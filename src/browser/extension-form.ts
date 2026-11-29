@@ -4,10 +4,10 @@ import { stripAnsi } from './helper-format';
 
 /*
  * OMP's ask tool (18.18.3+) asks with one agent-written HTML form. The bridge
- * sends the model OMP's own parser (@oh-my-pi/pi-tui html-form/parse.ts,
- * verified 18.18.6) reduced it to, never the markup; this module renders that
- * model with native controls and submits the data shape OMP's TUI dialog
- * submits (html-form/data.ts: choiceValue, textValue, fieldError).
+ * sends the model OMP's own parser (@oh-my-pi/pi-coding-agent tools/html-form/parse.ts,
+ * moved from @oh-my-pi/pi-tui in 19.3.0) reduced it to, never the markup; this
+ * module renders that model with native controls and submits the data shape
+ * OMP's TUI dialog submits (html-form/data.ts: choiceValue, textValue, fieldError).
  */
 export type FormSpanStyle = 'code' | 'strong' | 'em';
 export interface FormSpan { readonly text: string; readonly style: FormSpanStyle | null }

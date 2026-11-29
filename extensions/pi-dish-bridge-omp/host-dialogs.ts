@@ -39,8 +39,8 @@ export function patchOmpExtensionUiController(controller: unknown): void {
 }
 
 // OMP's ask tool (18.18.3+) sends one HTML form through ui.formDialog. Its own
-// parser (@oh-my-pi/pi-tui html-form) decides the fields and their submitted
-// data shape, so the web renders exactly what the TUI form would.
+// parser (@oh-my-pi/pi-coding-agent tools/html-form) decides the fields and
+// their submitted data shape, so the web renders exactly what the TUI form would.
 let formParser: HostMethod | null = null;
 
 export function useOmpFormParser(module: unknown): void {
@@ -62,5 +62,5 @@ try {
   ));
 } catch {}
 try {
-  useOmpFormParser(await import("@oh-my-pi/pi-tui/html-form/parse"));
+  useOmpFormParser(await import("@oh-my-pi/pi-coding-agent/tools/html-form/parse"));
 } catch {}

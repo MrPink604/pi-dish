@@ -8,7 +8,7 @@ declare module "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-control
   const controller: unknown;
   export = controller;
 }
-declare module "@oh-my-pi/pi-tui/html-form/parse" {
+declare module "@oh-my-pi/pi-coding-agent/tools/html-form/parse" {
   const parse: unknown;
   export = parse;
 }

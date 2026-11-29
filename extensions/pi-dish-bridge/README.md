@@ -20,7 +20,7 @@ For a managed OMP launch, pi-dish generates a tiny per-launch module in
 `~/.pi/dish/launch-wrappers/`. It imports the wrapper above and embeds the
 correlation token instead of relying on inherited environment variables. The
 generated module also imports OMP's `@oh-my-pi/pi-ai`,
-`modes/controllers/extension-ui-controller` and `@oh-my-pi/pi-tui/html-form/parse`
+`modes/controllers/extension-ui-controller` and `@oh-my-pi/pi-coding-agent/tools/html-form/parse`
 and passes them to the wrapper. OMP resolves those modules only for a literal
 specifier inside the importing extension's own directory tree. Remote `/login`
 uses the first to list providers; the others carry OMP's own approval prompts
