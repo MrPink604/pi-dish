@@ -1,3 +1,183 @@
+# Known defects and deferred follow-ups
+
+These review findings are not scheduled work. File:line references are as of
+the commit noted with the finding, where supplied; remove an item when fixed.
+The existing roadmap and migration status follow this list.
+
+## pi SDK bump
+
+- [ ] pi SDK 1.6.1 breaks pi-durable's `conversation().submit(tx, …)` (`bot-runtime.ts:3003/3344`); migrate it rather than only bumping versions.
+- [ ] The pi-bridge.integration canary fails on the 1.6.0 vs 1.6.1 version mismatch.
+
+## omp-models (67a9a30)
+
+- [ ] Add operator auth on mutating endpoints.
+- [ ] Handle shutdown drain and process-group kill.
+- [ ] Distinguish managed from controller processes.
+- [ ] Restore the lost Harness Settings parent form.
+- [ ] Address `execFile` maxBuffer.
+- [ ] The relay guard rejects filenames containing a literal `%`.
+
+## CU vault fill
+
+- [ ] Wire `topOrigin` through the envelope and Rust; the card row never shows.
+- [ ] Add an agent request rate cap.
+- [ ] Change the `[origin matched]` badge wording: it is only the claimed origin among the item URIs.
+- [ ] Fail closed on Rust/JS origin-parse mismatches.
+- [ ] Item names over 256 get a 400.
+- [ ] `aac` ERROR or multiline stdout fails a fill.
+- [ ] The non-CU `--origin` cap is now 256.
+- [ ] The relay treats undecodable `/files/100%25.txt` as CU, giving a 404 (pre-existing).
+- [ ] Guest loopback pi-dish-* skills get 401 since the bearer.
+
+## omp internal APIs
+
+- [ ] `showCollabAwareSelector` (`host-dialogs.ts:19-63`) and the AgentSession prototype patches (`native-state.ts:305-322`) are guarded uses of omp internals that a future omp could move.
+
+## CU restore
+
+- [ ] K close-order reap (`session-operations.ts:358–364`, `cu-agent-leases.ts:2633`).
+- [ ] Stale HTTP reply (`cu-agent-leases.ts:1634/2135`).
+- [ ] Route switch during staging (`session-launch.ts:581`).
+- [ ] Hand-back between kill and bind (`session-operations.ts:964`).
+- [ ] Crash before persisting the birth.
+- [ ] Takeover requestId (`cu-viewer.ts:608`).
+- [ ] Renew-fail abort vs MCP peer.
+- [ ] Old-JS checking badge.
+- [ ] Slice 2 P1-5.
+- [ ] Slice 2 P1-7.
+- [ ] Quarantine order.
+- [ ] `env -i SESSION_ID`.
+- [ ] Fake `invalid_cursor`.
+
+## Lease
+
+- [ ] Epoch-only fallback if the cursor is missing.
+- [ ] `preBindPending` reads a mutable flag.
+
+## Task links
+
+- [ ] SSE negative-stamp scan (`session-discovery.ts:733`).
+- [ ] `scanSessions` per child (`session-catalog-runtime.ts:355`, `session-index.ts:535`).
+- [ ] Duplicate exact result (`session-read-handlers.ts:148`).
+- [ ] Call header mid-task (`message-render.ts:343`, `transcript.ts:298`).
+- [ ] Chip focus (`live-tools.ts:196`).
+- [ ] Old-bridge listing cut.
+
+## CU panel
+
+- [ ] In-panel human control needs a lease-owner redesign.
+- [ ] Host removal does not retire the pane.
+- [ ] Handoff expiring ticket (`cu-viewer.ts:1140`).
+- [ ] Iframe edge swipe.
+- [ ] Same-session reload loses the panel.
+
+## Drawer/sidebar
+
+- [ ] Escape handling.
+- [ ] Resize backdrop.
+- [ ] Reduced-motion skew.
+- [ ] Sidebar headers are not keyboard-reachable.
+
+## Composer refs
+
+- [ ] Image-to-file fallback label (`composer-images.ts:450`).
+- [ ] Lookalike labels (`composer-refs.ts:95–118`).
+- [ ] Undo after strip.
+- [ ] Slash commands with attachments.
+- [ ] Old agy image-only.
+- [ ] README:553–569.
+
+## GLB viewer
+
+- [ ] Old `.gltf` is blank.
+- [ ] Basis PNG fallback.
+- [ ] 8 MiB cap.
+- [ ] Cache on reopen.
+- [ ] Chips.
+- [ ] KTX2 consent.
+
+## tmux loss
+
+- [ ] Relaunch redesign.
+- [ ] Retry-all/alerts.
+- [ ] Offline loss.
+- [ ] User sockets.
+- [ ] Busy agy.
+- [ ] Close-timer race.
+
+## Bot close descendants
+
+- [ ] Idle reservation (`session-operations.ts:275`, `tmux.ts:448`).
+- [ ] Guard mismatch (`session-ownership.ts:788`).
+- [ ] Host `self` (`bot-runtime.ts:525`).
+- [ ] Old peers.
+- [ ] Invalid basis.
+- [ ] Mixed reason.
+- [ ] Durable grants.
+- [ ] Cascade.
+
+## review CLI
+
+- [ ] Peer status (`pi-dish-review.ts:140`).
+- [ ] `resolveExplicitHost` (`pi-dish-review.ts:739`).
+- [ ] Index IDs (`reviews.ts:575`).
+- [ ] `--no-wait` wording.
+
+## Sweep 2 leftovers
+
+- [ ] KB STAGED recovery (`knowledge.ts:402`).
+- [ ] ACP resume `allowedCwd` (`acp-session.ts:1544`).
+- [ ] `bot-registry.test.ts:471`.
+- [ ] SVG policy.
+- [ ] Relay peer-stream leak (`relay-handlers.ts:192-204`).
+- [ ] Upload SAFE_ID.
+- [ ] KB first-push race (`knowledge.ts:858`).
+- [ ] Startup-guard "Script error.".
+- [ ] Bearer `<video>` 401.
+- [ ] Pin on ranked search.
+- [ ] Busy-select header.
+- [ ] Subagent log scroll.
+
+## PWA resume
+
+- [ ] Stale turn-1 bubble.
+- [ ] Catch-up order (`transcript.ts:314`).
+- [ ] `document.hidden`.
+- [ ] `pageshow`/online race.
+- [ ] Old peers' keepalive.
+
+## Agent refs
+
+- [ ] Short ref.
+- [ ] Codemode worker cards.
+- [ ] Peek hydration.
+- [ ] Batch limits.
+- [ ] `ensureSession` rows.
+- [ ] GET resolve.
+
+## False-finished
+
+- [ ] Status/transcript race.
+- [ ] `waitFor` abort.
+- [ ] OMP `willContinue`.
+
+## AGY idle
+
+- [ ] Carried-usage crash.
+- [ ] Undated brain step (`agy-brain.ts:933`).
+
+## Idle rollover
+
+- [ ] Atomic `new_context` close+reset.
+- [ ] Durable fork deletion.
+
+## Caching (b22096d)
+
+- [ ] Immutable `?v` caching.
+- [ ] Lazy vendor URLs.
+- [ ] Claude via OpenRouter/Vertex implicit cache miss.
+
 # pi-dish roadmap and migration status
 
 Updated 2026-09-28. **M0–M7, R1–R12, C1 and C2 are accepted and delivered on

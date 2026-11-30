@@ -1753,7 +1753,7 @@ verified coverage and outstanding gaps.
 
 Start with [AGENTS.md](AGENTS.md) for contributor commands and invariants.
 [CLAUDE.md](CLAUDE.md) documents the architecture in detail, and
-[BACKLOG.md](BACKLOG.md) tracks migration status and the next implementation steps. Historical task plans
+[BACKLOG.md](BACKLOG.md) tracks known defects, deferred follow-ups and migration status. Historical task plans
 are retained separately from the current work order.
 
 ## License
