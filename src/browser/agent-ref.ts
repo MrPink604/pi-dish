@@ -14,7 +14,7 @@ import { shortModelName } from './helper-usage';
 import type { EffectiveHost } from './host-catalog';
 import { sessionEntryFromRow, type SessionEntry, type SessionState } from './session-state';
 
-export type AgentRefState = 'working' | 'waiting' | 'idle' | 'finished' | 'closed' | 'ambiguous' | 'unavailable' | 'unknown';
+export type AgentRefState = 'working' | 'waiting' | 'idle' | 'finished' | 'failed' | 'closed' | 'ambiguous' | 'unavailable' | 'unknown';
 export type AgentRefTone = 'working' | 'ok' | 'warn' | 'muted';
 
 export interface AgentRefSession {
@@ -111,6 +111,8 @@ export interface AgentRefCardOptions {
   readonly bodyPreview?: string;
   readonly bodyFooter?: string;
   readonly bodyDefaultOpen?: boolean;
+  /** Collapsed single-line report summary (name · state · first line) expanding to metadata + body. */
+  readonly compact?: boolean;
 }
 
 const VALID_HOST_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
@@ -337,8 +339,19 @@ export function parseSpawnWorkerResult(text: string): SpawnWorkerParsed | null {
   return null;
 }
 
-/** Derive compact agent state (`working` / `waiting` / `idle` / `finished` / `closed` / `unavailable` / `unknown`). */
+/** Derive compact agent state (`working` / `waiting` / `idle` / `finished` / `failed` / `closed` / `unavailable` / `unknown`). */
 export function deriveAgentState(session: AgentRefSession | null | undefined, hint: AgentStateHint = {}): DerivedAgentState {
+  if (hint.reportStatus) {
+    const tone = hint.reportTone || 'muted';
+    if (hint.reportStatus === 'waiting') return { state: 'waiting', label: 'waiting', tone: 'warn' };
+    if (hint.reportStatus === 'still working') return { state: 'working', label: 'still working', tone: 'warn' };
+    if (hint.reportStatus === 'finished' || hint.reportStatus === 'another turn' || hint.reportStatus === 'new turn') {
+      return { state: 'finished', label: hint.reportStatus, tone: 'ok' };
+    }
+    if (tone === 'warn') return { state: 'failed', label: hint.reportStatus, tone: 'warn' };
+    return { state: 'closed', label: hint.reportStatus, tone: 'muted' };
+  }
+
   if (session) {
     if (session.isActive) {
       if (session.askPending) return { state: 'waiting', label: 'waiting', tone: 'warn' };
@@ -347,24 +360,6 @@ export function deriveAgentState(session: AgentRefSession | null | undefined, hi
     }
     if (session.subagentLive) return { state: 'working', label: 'subagent', tone: 'working' };
     if (session.hibernation) return { state: 'idle', label: 'idle', tone: 'muted' };
-    if (hint.reportStatus) {
-      if (hint.reportTone === 'warn') return { state: 'closed', label: hint.reportStatus, tone: 'warn' };
-      if (hint.reportStatus === 'finished' || hint.reportStatus === 'new turn') {
-        return { state: 'finished', label: hint.reportStatus, tone: 'ok' };
-      }
-      return { state: 'closed', label: 'closed', tone: 'muted' };
-    }
-    return { state: 'closed', label: 'closed', tone: 'muted' };
-  }
-
-  if (hint.reportStatus) {
-    const tone = hint.reportTone || 'muted';
-    if (hint.reportStatus === 'waiting') return { state: 'waiting', label: 'waiting', tone: 'warn' };
-    if (hint.reportStatus === 'still working') return { state: 'working', label: 'still working', tone: 'warn' };
-    if (hint.reportStatus === 'finished' || hint.reportStatus === 'new turn') {
-      return { state: 'finished', label: hint.reportStatus, tone: 'ok' };
-    }
-    if (tone === 'warn') return { state: 'closed', label: hint.reportStatus, tone: 'warn' };
     return { state: 'closed', label: 'closed', tone: 'muted' };
   }
 
@@ -514,19 +509,8 @@ export function renderAgentRefCard(opts: AgentRefCardOptions): string {
     : '';
 
   const hasBody = !!(opts.bodyHtml || opts.bodyFooter);
-  const detailsHtml = hasBody
-    ? `<details class="agent-ref-details"${opts.bodyDefaultOpen ? ' open' : ''}>` +
-      `<summary class="agent-ref-toggle">` +
-      `<span class="agent-ref-toggle-label">${escapeHtml(opts.bodyLabel || 'Report')}</span>` +
-      (opts.bodyPreview ? `<span class="agent-ref-preview">${escapeHtml(opts.bodyPreview)}</span>` : '') +
-      `</summary>` +
-      `<div class="agent-ref-body">${opts.bodyHtml || ''}` +
-      (opts.bodyFooter ? `<div class="agent-ref-footer">${escapeHtml(opts.bodyFooter)}</div>` : '') +
-      `</div></details>`
-    : '';
-
   const cardAttrs = [
-    `class="agent-ref agent-ref-card${session?.isActive ? ' live' : ''}"`,
+    `class="agent-ref agent-ref-card${opts.compact ? ' agent-ref-report-card' : ''}${session?.isActive ? ' live' : ''}"`,
     clean ? `data-agent-ref="${escapeHtml(clean)}"` : '',
     `data-agent-state="${escapeHtml(derived.state)}"`,
     opts.contextHost ? `data-agent-context-host="${escapeHtml(opts.contextHost)}"` : '',
@@ -538,6 +522,43 @@ export function renderAgentRefCard(opts: AgentRefCardOptions): string {
     opts.hint?.reportTone ? `data-agent-report-tone="${escapeHtml(opts.hint.reportTone)}"` : '',
     opts.hint?.spawnHint ? `data-agent-spawn="1"` : '',
   ].filter(Boolean).join(' ');
+
+  if (opts.compact) {
+    const showSubhead = !!(clean || metaInner || opts.actionsHtml);
+    const subheadHtml = showSubhead
+      ? `<div class="agent-ref-head agent-ref-report-subhead">` +
+        `<div class="agent-ref-meta">${metaInner}</div>` +
+        ((opts.actionsHtml || openBtnHtml) ? `<div class="agent-ref-report-actions">${opts.actionsHtml || ''}${openBtnHtml}</div>` : '') +
+        `</div>`
+      : '';
+    const expandedBodyHtml = hasBody
+      ? `<div class="agent-ref-body">${opts.bodyHtml || ''}` +
+        (opts.bodyFooter ? `<div class="agent-ref-footer">${escapeHtml(opts.bodyFooter)}</div>` : '') +
+        `</div>`
+      : '';
+    return `<div ${cardAttrs}>` +
+      `<details class="agent-ref-details"${opts.bodyDefaultOpen ? ' open' : ''}>` +
+      `<summary class="agent-ref-toggle agent-ref-report-summary">` +
+      `<span class="agent-ref-dot" aria-hidden="true"></span>` +
+      `<span class="agent-ref-name">${escapeHtml(name)}</span>` +
+      stateHtml +
+      (opts.bodyPreview ? `<span class="agent-ref-preview">${escapeHtml(opts.bodyPreview)}</span>` : '') +
+      `</summary>` +
+      `<div class="agent-ref-report-expanded">${subheadHtml}${expandedBodyHtml}</div>` +
+      `</details>` +
+      `</div>`;
+  }
+
+  const detailsHtml = hasBody
+    ? `<details class="agent-ref-details"${opts.bodyDefaultOpen ? ' open' : ''}>` +
+      `<summary class="agent-ref-toggle">` +
+      `<span class="agent-ref-toggle-label">${escapeHtml(opts.bodyLabel || 'Report')}</span>` +
+      (opts.bodyPreview ? `<span class="agent-ref-preview">${escapeHtml(opts.bodyPreview)}</span>` : '') +
+      `</summary>` +
+      `<div class="agent-ref-body">${opts.bodyHtml || ''}` +
+      (opts.bodyFooter ? `<div class="agent-ref-footer">${escapeHtml(opts.bodyFooter)}</div>` : '') +
+      `</div></details>`
+    : '';
 
   return `<div ${cardAttrs}>` +
     `<div class="agent-ref-head">` +
@@ -718,7 +739,7 @@ export function createAgentRefResolver(options: AgentRefResolverOptions) {
       const nameEl = el.querySelector<HTMLElement>('.agent-ref-name');
       if (nameEl && nameEl.textContent !== name) nameEl.textContent = name;
 
-      const titleRow = el.querySelector<HTMLElement>('.agent-ref-title-row');
+      const titleRow = el.querySelector<HTMLElement>('.agent-ref-title-row, .agent-ref-report-summary');
       let stateEl = el.querySelector<HTMLElement>('.agent-ref-state');
       if (derived.label) {
         if (!stateEl && titleRow) {

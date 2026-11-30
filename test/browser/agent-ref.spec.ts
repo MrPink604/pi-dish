@@ -138,12 +138,28 @@ test('bot chat renders spawn_worker and worker-report cards, batches metadata, a
       index: 5, role: 'custom', customType: 'bot-worker-report', display: true, timestamp: '2026-11-24T04:45:05.000Z',
       content: [{
         type: 'text',
-        text: `[worker report] "deep audit" (peer/${OMP_PEER}) finished.\n\n### Long Report\n\n${Array.from({ length: 10 }, (_, i) => `- check ${i + 1}: ok`).join('\n')}\n\nThe session is closed; it is no longer watched.`,
+        text: `[worker report] "deep audit" (peer/${OMP_PEER}) finished another turn.\n\n### Long Report\n\n${Array.from({ length: 10 }, (_, i) => `- check ${i + 1}: ok`).join('\n')}\n\nThe session is closed; it is no longer watched.`,
       }],
       details: { ref: `peer/${OMP_PEER}`, name: 'deep audit', state: 'finished', report: 2 },
     },
     {
-      index: 6, role: 'assistant', timestamp: '2026-11-24T04:45:10.000Z',
+      index: 6, role: 'custom', customType: 'bot-worker-report', display: true, timestamp: '2026-11-24T04:45:07.000Z',
+      content: [{
+        type: 'text',
+        text: `[worker report] "live-err" (${AGY_LOCAL}) ended with an error.\n\n429 rate limited on retry`,
+      }],
+      details: { ref: AGY_LOCAL, name: 'live-err', state: 'finished', report: 1 },
+    },
+    {
+      index: 7, role: 'user', timestamp: '2026-11-24T04:45:08.000Z',
+      content: `[worker report] "legacy-worker" (peer/${OMP_PEER}) finished.\n\nLegacy transcript line one.\nLine two.`,
+    },
+    {
+      index: 8, role: 'user', timestamp: '2026-11-24T04:45:09.000Z',
+      content: '[worker report] why did the nightly run retry?',
+    },
+    {
+      index: 9, role: 'assistant', timestamp: '2026-11-24T04:45:10.000Z',
       content: [{ type: 'text', text: 'Done — both workers reported back cleanly.' }],
     },
   ];
@@ -164,24 +180,56 @@ test('bot chat renders spawn_worker and worker-report cards, batches metadata, a
   await expect(spawnCard.locator('.agent-ref-model')).toHaveText('gemini-4-carbon');
   await expect(spawnCard.locator('.agent-ref-open')).toBeVisible();
 
-  // 2. [worker report] cards: short report opens by default; long report (>8 lines) starts collapsed and expands on click!
+  // 2. [worker report] cards: ALL start collapsed on one line (name, state, first line); expand on click or keyboard!
   const reportCards = page.locator('#messages > .message.bot-worker-report .agent-ref-card');
-  await expect(reportCards).toHaveCount(2);
+  await expect(reportCards).toHaveCount(4);
   const reportCard = reportCards.first();
   await expect(reportCard.locator('.agent-ref-name')).toHaveText('kit wave1: scout_rifle');
   await expect(reportCard.locator('.agent-ref-state')).toHaveText('finished');
+  await expect(reportCard.locator('.agent-ref-preview')).toHaveText('Findings');
+  await expect(reportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
+  // Verify collapsed summary stays one compact line.
+  const collapsedHeight = await reportCard.locator('.agent-ref-report-summary').evaluate(el => el.getBoundingClientRect().height);
+  expect(collapsedHeight).toBeLessThan(48);
+
+  // Keyboard activation (Enter opens, Space closes), then open for metadata & body assertions.
+  const firstSummary = reportCard.locator('summary.agent-ref-toggle');
+  await firstSummary.focus();
+  await page.keyboard.press('Enter');
+  await expect(reportCard.locator('details.agent-ref-details')).toHaveAttribute('open', '');
   await expect(reportCard.locator('.agent-ref-harness')).toHaveText('OMP');
   await expect(reportCard.locator('.agent-ref-model')).toHaveText('claude-opus-5-5');
   await expect(reportCard.locator('.agent-ref-host')).toHaveText('peer');
-  await expect(reportCard.locator('details.agent-ref-details')).toHaveAttribute('open', '');
   await expect(reportCard.locator('.agent-ref-body h3')).toHaveText('Findings');
   await expect(reportCard.locator('.agent-ref-footer')).toContainText('no longer watched');
+  await page.keyboard.press('Space');
+  await expect(reportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
 
+  // Second report ("another turn"): collapsed by default, expands on click.
   const longReportCard = reportCards.nth(1);
+  await expect(longReportCard.locator('.agent-ref-state')).toHaveText('another turn');
+  await expect(longReportCard.locator('.agent-ref-preview')).toHaveText('Long Report');
   await expect(longReportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
   await longReportCard.locator('.agent-ref-toggle').click();
   await expect(longReportCard.locator('details.agent-ref-details')).toHaveAttribute('open', '');
   await expect(longReportCard.locator('.agent-ref-body h3')).toHaveText('Long Report');
+
+  // Failed report on a still-active worker preserves its failed/error state instead of showing "working".
+  const failedReportCard = reportCards.nth(2);
+  await expect(failedReportCard).toHaveAttribute('data-agent-state', 'failed');
+  await expect(failedReportCard.locator('.agent-ref-state')).toHaveText('error');
+  await expect(failedReportCard.locator('.agent-ref-preview')).toHaveText('429 rate limited on retry');
+  await expect(failedReportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
+
+  // Legacy user-role [worker report] (no customType/details) renders as a collapsed card too.
+  const legacyReportCard = reportCards.nth(3);
+  await expect(legacyReportCard.locator('.agent-ref-state')).toHaveText('finished');
+  await expect(legacyReportCard.locator('.agent-ref-preview')).toHaveText('Legacy transcript line one.');
+  await expect(legacyReportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
+
+  // A user message starting with "[worker report]" that does NOT match the pattern keeps normal user rendering.
+  const plainUserMsg = page.locator('#messages > .message.user').filter({ hasText: '[worker report] why did the nightly run retry?' });
+  await expect(plainUserMsg).toHaveCount(1);
 
   // 3. Inline refs in prose: ~sk1_, peer/~sk1_, peer/01a1fc7c, #CHILD, GONE_REF, and ambiguous self/01a2aaaa are chips; random hex is NOT linkified; peer/01a1fc7c is NOT a file-link!
   const proseMsg = page.locator('#messages .message.assistant').filter({ hasText: 'Started' });
@@ -216,11 +264,17 @@ test('bot chat renders spawn_worker and worker-report cards, batches metadata, a
 
   await page.setViewportSize({ width: 330, height: 740 });
   await page.waitForTimeout(100);
+  const phoneCollapsedHeight = await reportCard.locator('.agent-ref-report-summary').evaluate(el => el.getBoundingClientRect().height);
+  expect(phoneCollapsedHeight).toBeLessThan(48);
+  await failedReportCard.locator('.agent-ref-toggle').click();
+  await expect(failedReportCard.locator('details.agent-ref-details')).toHaveAttribute('open', '');
   const overflow330 = await page.evaluate(() => {
     const m = document.getElementById('messages');
     return m ? { scrollWidth: m.scrollWidth, clientWidth: m.clientWidth } : null;
   });
   expect(overflow330!.scrollWidth).toBeLessThanOrEqual(overflow330!.clientWidth);
+  await failedReportCard.locator('.agent-ref-toggle').click();
+  await expect(failedReportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
 
   // 6. Clicking the gone ref shows "Session not found", and clicking the ambiguous ref shows "Ambiguous ref", without losing the bot chat.
   await goneChip.click();
@@ -229,7 +283,8 @@ test('bot chat renders spawn_worker and worker-report cards, batches metadata, a
   await expect(page.locator('#status')).toContainText('Ambiguous ref');
   await expect(reportCard).toBeVisible();
 
-  // 7. Clicking the worker report's Open button opens the CLOSED peer ~sk1_ session (routed through peer)!
+  // 7. Expanding the worker report and clicking Open opens the CLOSED peer ~sk1_ session (routed through peer)!
+  await reportCard.locator('.agent-ref-toggle').click();
   await reportCard.locator('.agent-ref-open').click();
   await expect(page.locator('#messages')).toContainText('Peer OMP worker transcript opened!');
 

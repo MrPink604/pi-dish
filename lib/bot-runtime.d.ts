@@ -92,6 +92,9 @@ export declare function botImageRefusal(images: readonly BotImage[], held: Image
  * `window` is `/messages?limit=1`. Null means keep waiting.
  */
 export declare function settledWorker(session: unknown, window: unknown, since: number): SettledWorker | null;
+export type WorkerReportMode = 'all' | 'final' | 'none';
+/** Report delivery mode for a spawned worker; absent or unknown values default to 'all'. */
+export declare function normalizeWorkerReportMode(value: unknown): WorkerReportMode;
 export interface WorkerRecord {
     name: string;
     /** The full session id, host-qualified for a remote worker. */
@@ -103,6 +106,8 @@ export interface WorkerRecord {
     startedAt: string;
     /** Reports delivered so far; the watch posts one per settle with new messages. */
     reports: number;
+    /** Report delivery mode; absent on older records (treated as 'all'). */
+    reportMode?: WorkerReportMode;
     /** Set by the bot's own close: once the session stops, the watch ends without a report. */
     closing?: true;
     /** Messages a script already took with `sessions wait`: the watch does not report an answer within them. */

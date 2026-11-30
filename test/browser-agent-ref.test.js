@@ -93,6 +93,13 @@ test('parseSpawnWorkerResult parses bot-runtime spawn outputs and rejects errors
     const remote = parseSpawnWorkerResult(`Started worker "audit-fleet" (omp on framework). Ref: framework/${OMP_ID}. Each answer it gives arrives as a "[worker report]" message.`);
     assert.ok(remote);
     assert.deepEqual({ ...remote }, { name: 'audit-fleet', harness: 'omp', host: 'framework', ref: `framework/${OMP_ID}` });
+    // New server report-mode suffixes stay compatible with old cached JS's SPAWN_WORKER_TEXT_RE.
+    const finalMode = parseSpawnWorkerResult(`Started worker "batch" (pi). Ref: ${AGY_ID}. Only a final "[worker report]" arrives when the watch ends (session stops or 24 hours pass).`);
+    assert.ok(finalMode);
+    assert.deepEqual({ ...finalMode }, { name: 'batch', harness: 'pi', host: null, ref: AGY_ID });
+    const noneMode = parseSpawnWorkerResult(`Started worker "silent" (omp on desktop). Ref: desktop/${OMP_ID}. Automatic "[worker report]" messages are off; use sessions wait or read to check it.`);
+    assert.ok(noneMode);
+    assert.deepEqual({ ...noneMode }, { name: 'silent', harness: 'omp', host: 'desktop', ref: `desktop/${OMP_ID}` });
     const singleJson = parseSpawnWorkerResult(JSON.stringify({ ref: `desktop/${AGY_ID}`, name: 'worker-a', host: 'desktop' }));
     assert.ok(singleJson);
     assert.deepEqual({ ...singleJson }, { name: 'worker-a', harness: 'agy', host: 'desktop', ref: `desktop/${AGY_ID}` });
@@ -106,20 +113,41 @@ test('deriveAgentState and shared card/chip renderers cover all states and degra
     assert.equal(deriveAgentState({ isActive: false, subagentLive: true }).state, 'working');
     assert.equal(deriveAgentState({ isActive: false, subagentLive: true }).label, 'subagent');
     assert.equal(deriveAgentState({ isActive: false }, { reportStatus: 'finished', reportTone: 'ok' }).state, 'finished');
+    assert.equal(deriveAgentState({ isActive: true, turnInProgress: false }, { reportStatus: 'finished', reportTone: 'ok' }).label, 'finished');
+    assert.equal(deriveAgentState({ isActive: true, turnInProgress: true }, { reportStatus: 'another turn', reportTone: 'ok' }).label, 'another turn');
+    assert.equal(deriveAgentState({ isActive: true, turnInProgress: false }, { reportStatus: 'error', reportTone: 'warn' }).state, 'failed');
+    assert.equal(deriveAgentState({ isActive: true, turnInProgress: false }, { reportStatus: 'error', reportTone: 'warn' }).label, 'error');
     assert.equal(deriveAgentState({ isActive: false }).state, 'closed');
     const ambig = deriveAgentState(null, { resolveStatus: 'ambiguous' });
     assert.equal(ambig.state, 'ambiguous');
     assert.equal(ambig.label, 'ambiguous ref');
     assert.equal(ambig.tone, 'warn');
     assert.equal(deriveAgentState(null, { resolveStatus: 'missing' }).state, 'unavailable');
-    // Short worker reports open by default (<= 8 lines and <= 600 chars); longer ones collapse.
+    // All worker reports (short and long) start collapsed by default.
     const shortReport = parseInjectedBotMessage('bot-worker-report', '[worker report] "quick" (framework/01a1fc7c) finished.\n\nAll 42 tests passed.');
-    assert.equal(shortReport?.defaultOpen, true);
+    assert.equal(shortReport?.defaultOpen, false);
     const longLines = Array.from({ length: 10 }, (_, i) => `- line ${i + 1}`).join('\n');
     const longReport = parseInjectedBotMessage('bot-worker-report', `[worker report] "audit" (framework/01a1fc7c) finished.\n\n${longLines}`);
     assert.equal(longReport?.defaultOpen, false);
     const longChars = parseInjectedBotMessage('bot-worker-report', `[worker report] "wall" (framework/01a1fc7c) finished.\n\n${'x'.repeat(650)}`);
     assert.equal(longChars?.defaultOpen, false);
+    // Compact report card puts name, state and first-line preview inside one collapsed <summary>.
+    const compactReport = renderAgentRefCard({
+        ref: `framework/${OMP_ID}`,
+        fallbackName: 'quick',
+        hint: { reportStatus: 'error', reportTone: 'warn' },
+        bodyHtml: '<p>429 rate limited</p>',
+        bodyPreview: '429 rate limited',
+        bodyDefaultOpen: false,
+        compact: true,
+    });
+    assert.match(compactReport, /agent-ref-report-card/);
+    assert.match(compactReport, /data-agent-state="failed"/);
+    assert.match(compactReport, /<details class="agent-ref-details"><summary class="agent-ref-toggle agent-ref-report-summary">/);
+    assert.match(compactReport, /agent-ref-name">quick</);
+    assert.match(compactReport, /agent-ref-state tone-warn">error</);
+    assert.match(compactReport, /agent-ref-preview">429 rate limited</);
+    assert.doesNotMatch(compactReport, /<details class="agent-ref-details" open>/);
     // Card with full metadata
     const richCard = renderAgentRefCard({
         ref: `framework/${OMP_ID}`,

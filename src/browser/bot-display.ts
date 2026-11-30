@@ -128,6 +128,8 @@ export interface ParsedBotNotice {
   readonly quiet?: boolean;
 }
 
+const WORKER_REPORT_RE = /^\[worker report\]\s+"([^"]+)"\s+\(([^)]+)\)\s+([^.\n]+)\.?(?:\n+([\s\S]*))?$/;
+
 function normalizeWorkerStatus(heading: string, state?: string): { label: string; tone: 'ok' | 'warn' | 'muted' } {
   const lower = heading.toLowerCase();
   if (state === 'waiting' || lower.includes('waiting')) return { label: 'waiting', tone: 'warn' };
@@ -136,7 +138,7 @@ function normalizeWorkerStatus(heading: string, state?: string): { label: string
   if (lower.includes('aborted')) return { label: 'aborted', tone: 'warn' };
   if (lower.includes('stopped without')) return { label: 'stopped · no answer', tone: 'warn' };
   if (lower.includes('stopped')) return { label: 'stopped', tone: 'muted' };
-  if (lower.includes('another turn')) return { label: 'new turn', tone: 'ok' };
+  if (lower.includes('another turn')) return { label: 'another turn', tone: 'ok' };
   return { label: 'finished', tone: 'ok' };
 }
 
@@ -159,7 +161,8 @@ export function parseInjectedBotMessage(customType: string | undefined, rawText:
 
   // 1. Worker report
   if (customType === 'bot-worker-report' || text.startsWith('[worker report] ')) {
-    const m = /^\[worker report\]\s+"([^"]+)"\s+\(([^)]+)\)\s+([^.\n]+)\.?(?:\n+([\s\S]*))?$/.exec(text);
+    const m = WORKER_REPORT_RE.exec(text);
+    if (!m && !(customType === 'bot-worker-report' && (ev?.name || ev?.ref))) return null;
     const name = ev?.name || m?.[1] || 'worker';
     const ref = ev?.ref || m?.[2] || undefined;
     const heading = m?.[3] || ev?.state || 'finished';
@@ -170,7 +173,6 @@ export function parseInjectedBotMessage(customType: string | undefined, rawText:
       return '';
     }).trim();
     const status = normalizeWorkerStatus(heading, ev?.state);
-    const short = !isLongBody(body, 8, 600);
     return {
       kind: 'worker-report',
       icon: '⚙',
@@ -181,8 +183,8 @@ export function parseInjectedBotMessage(customType: string | undefined, rawText:
       statusTone: status.tone,
       body,
       footer: footers.join(' ') || undefined,
-      collapsible: !!body,
-      defaultOpen: !!body && short,
+      collapsible: true,
+      defaultOpen: false,
     };
   }
 
@@ -403,7 +405,7 @@ export function renderBotNoticeHtml(notice: ParsedBotNotice, opts: {
   if (notice.kind === 'worker-report') {
     const session = notice.ref ? opts.matchRef(notice.ref) : null;
     const bodyHtml = notice.body ? `<div class="markdown-body">${opts.markdown(notice.body)}</div>` : '';
-    const preview = notice.collapsible ? bodyPreview(notice.body) : '';
+    const preview = bodyPreview(notice.body) || (notice.footer ? truncate(notice.footer, 120) : '');
     return `<div${opts.attrs} class="message custom-message bot-card bot-worker-report agent-ref-message" data-timestamp="${escapeHtml(opts.timestamp)}">` +
       renderAgentRefCard({
         ref: notice.ref,
@@ -418,6 +420,7 @@ export function renderBotNoticeHtml(notice: ParsedBotNotice, opts: {
         bodyPreview: preview,
         bodyFooter: notice.footer,
         bodyDefaultOpen: notice.defaultOpen,
+        compact: true,
       }) +
       `</div>`;
   }

@@ -100,11 +100,29 @@ test('parseInjectedBotMessage handles every injected bot kind (custom and user-r
     assert.equal(report.sender, 'audit');
     assert.equal(report.ref, 'desktop/01a1fbe8');
     assert.equal(report.status, 'finished');
+    assert.equal(report.defaultOpen, false);
     assert.equal(report.body, '# Findings\n\nAll good.');
     assert.equal(report.footer, 'The session is closed; it is no longer watched.');
+    const anotherTurn = parseInjectedBotMessage('bot-worker-report', '[worker report] "audit" (desktop/01a1fbe8) finished another turn.\n\nSecond pass done.');
+    assert.equal(anotherTurn?.status, 'another turn');
+    assert.equal(anotherTurn?.statusTone, 'ok');
+    assert.equal(anotherTurn?.defaultOpen, false);
     const failed = parseInjectedBotMessage('bot-worker-report', '[worker report] "audit" (desktop/01a1fbe8) ended with an error.\n\n429 rate limited');
     assert.equal(failed?.status, 'error');
     assert.equal(failed?.statusTone, 'warn');
+    assert.equal(failed?.defaultOpen, false);
+    const aborted = parseInjectedBotMessage('bot-worker-report', '[worker report] "audit" (desktop/01a1fbe8) was aborted.\n\nInterrupted');
+    assert.equal(aborted?.status, 'aborted');
+    assert.equal(aborted?.statusTone, 'warn');
+    // Legacy user-role [worker report] (old messages without customType or details) still parses as a collapsed report card.
+    const legacyReport = parseInjectedBotMessage(undefined, '[worker report] "old-worker" (desktop/01a1fbe8) finished.\n\nOld message format.');
+    assert.ok(legacyReport && legacyReport.kind === 'worker-report');
+    assert.equal(legacyReport.sender, 'old-worker');
+    assert.equal(legacyReport.ref, 'desktop/01a1fbe8');
+    assert.equal(legacyReport.defaultOpen, false);
+    // Messages that do not match the [worker report] pattern keep their old rendering.
+    assert.equal(parseInjectedBotMessage(undefined, '[worker report] why did that fail?'), null);
+    assert.equal(parseInjectedBotMessage('bot-worker-report', 'not a standard worker report'), null);
     const room = parseInjectedBotMessage('bot-room', '[room] Fleet to pi-dish: Both hosts are healthy.\n(Room message 2, hop 1 of at most 4. Reply with room_post only if Fleet needs an answer.)');
     assert.ok(room && room.kind === 'room');
     assert.equal(room.sender, 'Fleet');

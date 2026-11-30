@@ -128,15 +128,16 @@ test('bot transcript renders injected cards, source chips, codemode and bot tool
   await expect(changeCard).toContainText('+ bot display worktree (/home/user/pi-dish-bot-display)');
   await expect(changeCard.locator('.bot-change-undo')).toBeVisible();
 
-  // 3. Injected cards: worker report (shared agent-ref card with report collapsed under it, Open button), room, answer, routine, nudge, restart.
+  // 3. Injected cards: worker report (collapsed one-line summary with name, state, first-line preview; expands to metadata, Open button and body), room, answer, routine, nudge, restart.
   const reportCard = page.locator('#messages .message.bot-worker-report');
-  await expect(reportCard.locator('.agent-ref-card')).toHaveCount(1);
+  await expect(reportCard.locator('.agent-ref-card.agent-ref-report-card')).toHaveCount(1);
   await expect(reportCard.locator('.agent-ref-name')).toHaveText('self child transcript');
   await expect(reportCard.locator('.agent-ref-state')).toHaveText('finished');
-  await expect(reportCard.locator('.agent-ref-open')).toBeVisible();
+  await expect(reportCard.locator('.agent-ref-preview')).toContainText('Audit findings');
   await expect(reportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
   await reportCard.locator('.agent-ref-toggle').click();
   await expect(reportCard.locator('details.agent-ref-details')).toHaveAttribute('open', '');
+  await expect(reportCard.locator('.agent-ref-open')).toBeVisible();
   await expect(reportCard.locator('.agent-ref-body h1')).toHaveText('Audit findings');
   await expect(reportCard.locator('.agent-ref-footer')).toContainText('no longer watched');
 

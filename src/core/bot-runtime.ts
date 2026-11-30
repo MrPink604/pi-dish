@@ -281,6 +281,13 @@ function turnAnswer(message: unknown, end: TurnEnd): Pick<SettledWorker, 'text' 
   return { text: text || error, failed: end };
 }
 
+export type WorkerReportMode = 'all' | 'final' | 'none';
+
+/** Report delivery mode for a spawned worker; absent or unknown values default to 'all'. */
+export function normalizeWorkerReportMode(value: unknown): WorkerReportMode {
+  return value === 'final' || value === 'none' ? value : 'all';
+}
+
 export interface WorkerRecord {
   name: string;
   /** The full session id, host-qualified for a remote worker. */
@@ -292,6 +299,8 @@ export interface WorkerRecord {
   startedAt: string;
   /** Reports delivered so far; the watch posts one per settle with new messages. */
   reports: number;
+  /** Report delivery mode; absent on older records (treated as 'all'). */
+  reportMode?: WorkerReportMode;
   /** Set by the bot's own close: once the session stops, the watch ends without a report. */
   closing?: true;
   /** Messages a script already took with `sessions wait`: the watch does not report an answer within them. */
@@ -914,8 +923,11 @@ export function composeHandoff({ windowNumber, closed, tail, request, workers, f
           ? 'It was already handled in the last window before the context-limit rescue rollover: this is prior context only, so do NOT repeat it or re-run any side effects. This is the new window; do not call new_context again, and wait for or answer what comes next.'
           : 'You opened this window with new_context while handling it, and that call is done: this is the new window. Do not call new_context again for it; carry on with whatever else it asks, or tell the user the new window is open.');
   }
-  lines.push('', workers.length ? 'Workers you started that are still open (each new answer arrives as a report):' : 'No workers are open.');
-  for (const worker of workers) lines.push(`- ${worker.name}: ${worker.ref} (${worker.harness}${worker.host ? ` on ${worker.host}` : ''}, started ${worker.startedAt}${worker.watchEndedAt ? ', no longer watched' : ''})`);
+  lines.push('', workers.length ? 'Workers you started that are still open (each new answer arrives as a report unless noted):' : 'No workers are open.');
+  for (const worker of workers) {
+    const modeNote = worker.reportMode === 'final' || worker.reportMode === 'none' ? `, reports: ${worker.reportMode}` : '';
+    lines.push(`- ${worker.name}: ${worker.ref} (${worker.harness}${worker.host ? ` on ${worker.host}` : ''}, started ${worker.startedAt}${modeNote}${worker.watchEndedAt ? ', no longer watched' : ''})`);
+  }
   return lines.join('\n');
 }
 
@@ -981,10 +993,12 @@ const PREAMBLE = [
   'user, start pi-dish sessions (workers) to do the work, and keep what you learn. You have no shell and do not edit',
   'files; anything that needs doing on a machine goes to a worker.',
   '',
-  'Workers: spawn_worker starts a session with a complete brief and returns its ref at once. Each time the worker',
-  'ends a turn with something new, that answer is delivered to you once, as a message starting "[worker report]";',
-  'do not poll for it. A worker may end a turn while background work runs and report again when it finishes. It is',
-  'watched until it is closed or 24 hours pass, and the last report says so. Tell the user the ref when you start one',
+  'Workers: spawn_worker starts a session with a complete brief and returns its ref at once. By default (report: "all"),',
+  'each time the worker ends a turn with something new, that answer is delivered to you once, as a message starting',
+  '"[worker report]"; do not poll for it. A worker may end a turn while background work runs and report again when it',
+  'finishes. It is watched until it is closed or 24 hours pass, and the last report says so. Set report to "final" to',
+  'deliver one report only when the watch ends (session stops or 24 hours pass), or "none" to suppress reports and use',
+  'sessions wait/read yourself. Tell the user the ref when you start one',
   'and the outcome when it reports. Once you have what you need from a worker, close it with the sessions tool',
   '(action close); you can close workers you started and idle sessions descended from them. A spawn whose outcome is unknown is never retried for you:',
   'look for the session with the sessions tool before starting another. The sessions tool lists, reads, searches,',
@@ -1421,7 +1435,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
 
   // Workers -----------------------------------------------------------------
 
-  type WatchInput = { dispatchId: string; ref: string; name: string; since: number; startedAt: number };
+  type WatchInput = { dispatchId: string; ref: string; name: string; since: number; startedAt: number; report?: WorkerReportMode };
   /** `since`: the transcript length the last report saw; `reports`: how many were delivered. */
   type PollState = { phase: 'poll'; delayMs: number; since: number; reports: number };
   type ReportState = {
@@ -1448,39 +1462,52 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     phases: {
       poll: async (task, runtime, taskContext) => {
         const { dispatchId, ref, name, startedAt } = task.input;
+        const inputMode = normalizeWorkerReportMode(task.input.report);
+        if (inputMode === 'none') {
+          await runtime.commit(() => ({ status: 'terminal', outcome: { status: 'completed', result: null } }), taskContext);
+          return;
+        }
         const { delayMs, since, reports } = task.state.checkpoint as PollState;
+        const expired = runtime.now() - startedAt > WATCH_GIVE_UP_MS;
         let settled: SettledWorker | null = null;
         let active: boolean | null = null;
         try {
           const resolved: unknown = JSON.parse(await sessions(['resolve', ref, '--json', '--fields', 'all']));
-          const window: unknown = JSON.parse(await sessions(['show', ref, '--limit', '1', '--json']));
           const row = isRecord(resolved) ? resolved.session : null;
-          settled = settledWorker(row, window, since);
-          active = isRecord(row) && row.isActive === true;
+          const rowActive = isRecord(row) && row.isActive === true;
+          if (inputMode !== 'final' || !rowActive || expired) {
+            const window: unknown = JSON.parse(await sessions(['show', ref, '--limit', '1', '--json']));
+            settled = settledWorker(row, window, since);
+          }
+          active = rowActive;
         } catch (error) {
           // The hub may be restarting; a failed poll is retried, never reported.
           log(`watch ${name} (${ref}): ${error instanceof Error ? error.message : String(error)}`);
         }
-        const expired = runtime.now() - startedAt > WATCH_GIVE_UP_MS;
-        if (!settled && !expired) {
+        const stopped = active === false;
+        const waitMore = inputMode === 'final' ? (!stopped && !expired) : (!settled && !expired);
+        if (waitMore) {
           const next = { phase: 'poll', delayMs: Math.min(Math.round(delayMs * 1.5), pollMs.max), since, reports } as const;
           return runtime.sleepUntil(runtime.now() + delayMs, next, taskContext);
         }
-        const stopped = active === false;
         const number = reports + 1;
         const now = new Date().toISOString();
         await runtime.commit(async (tx) => {
           const worker = (await tx.doc(MemoryDoc, runtime.conversationId)).workers[dispatchId];
-          // The bot closed this worker itself, so it already has what it needs.
-          if (stopped && worker?.closing) {
-            worker.closedAt ??= now;
-            worker.watchEndedAt = now;
+          const mode = normalizeWorkerReportMode(worker?.reportMode ?? task.input.report);
+          // The bot closed this worker itself, or reports are off, so no report is posted.
+          if (mode === 'none' || (stopped && worker?.closing)) {
+            if (worker) {
+              if (stopped) worker.closedAt ??= now;
+              worker.watchEndedAt = now;
+            }
             return { status: 'terminal', outcome: { status: 'completed', result: null } };
           }
           const later = (nextSince: number) => ({
             status: 'sleeping' as const, until: runtime.now() + delayMs,
             checkpoint: { phase: 'poll' as const, delayMs: Math.min(Math.round(delayMs * 1.5), pollMs.max), since: nextSince, reports },
           });
+          if (mode === 'final' && !stopped && !expired) return later(since);
           // A script is waiting for this answer with sessions wait: it is the script's, unless the wait gives up.
           if (!stopped && !expired && worker?.waitingUntil !== undefined && runtime.now() < worker.waitingUntil) return later(since);
           const fresh = settled && settled.state !== 'inactive' ? settled : null;
@@ -1551,7 +1578,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
 
   const spawnWorker = durable.defineTool({
     name: 'spawn_worker',
-    description: 'Start a pi-dish session that carries out one task on its own. Returns its ref at once; each answer it gives arrives later as a "[worker report]" message. Give it a complete brief: it knows nothing of this conversation.',
+    description: 'Start a pi-dish session for one task and return its ref. Reports arrive as "[worker report]" per turn ("all", default), once when the watch ends ("final"), or never ("none"). Give a complete brief.',
     parameters: obj({
       name: str({ description: 'Short name for the worker session' }),
       brief: str({ description: 'The complete task: goal, context, constraints, and what to report back' }),
@@ -1560,16 +1587,19 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       harness: opt(str({ description: 'pi (default), omp or agy' })),
       model: opt(str({ description: 'provider/model-id; omitted: the harness default' })),
       thinking: opt(str({ description: 'Thinking level for the worker' })),
+      report: opt(oneOf(['all', 'final', 'none'] as const, { description: 'Reports: "all" (default), "final" (on watch end), or "none"' })),
     }),
     structuredOutputSchema: obj({
       ref: str({ description: 'The worker\'s ref, for sessions read, wait and close' }),
       name: str(),
       host: nullable(str({ description: 'Fleet host it runs on; null: this host' })),
+      report: opt(oneOf(['all', 'final', 'none'] as const)),
     }),
     // A rerun finds its own dispatch id and never launches twice (below).
     replay: 'safe',
     execute: async (args, api, callContext) => {
       const dispatchId = await api.memo('dispatch', crypto.randomUUID(), callContext);
+      const reportMode = normalizeWorkerReportMode(args.report);
       type Spawned = { sessionId: string; harness: string };
       let spawned = await api.memo<Spawned>('spawned', callContext);
       if (!spawned) {
@@ -1597,13 +1627,23 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         if (memory.workers[dispatchId]) return;
         memory.workers[dispatchId] = {
           name: args.name, ref, sessionId, harness, host: args.host ?? null, startedAt: new Date().toISOString(), reports: 0,
+          ...(reportMode !== 'all' ? { reportMode } : {}),
         };
-        // A fresh spawn's transcript is empty, so any answer is its own.
-        await tx.createTask(WorkerWatch, { dispatchId, ref, name: args.name, since: 0, startedAt: api.now() },
-          { ownership: { kind: 'conversation' }, background: true });
+        if (reportMode !== 'none') {
+          // A fresh spawn's transcript is empty, so any answer is its own.
+          await tx.createTask(WorkerWatch, {
+            dispatchId, ref, name: args.name, since: 0, startedAt: api.now(),
+            ...(reportMode !== 'all' ? { report: reportMode } : {}),
+          }, { ownership: { kind: 'conversation' }, background: true });
+        }
       }, callContext);
-      return both(`Started worker "${args.name}" (${harness}${args.host ? ` on ${args.host}` : ''}). Ref: ${ref}. Each answer it gives arrives as a "[worker report]" message.`,
-        { ref, name: args.name, host: args.host ?? null });
+      const reportNote = reportMode === 'none'
+        ? 'Automatic "[worker report]" messages are off; use sessions wait or read to check it.'
+        : reportMode === 'final'
+          ? 'Only a final "[worker report]" arrives when the watch ends (session stops or 24 hours pass).'
+          : 'Each answer it gives arrives as a "[worker report]" message.';
+      return both(`Started worker "${args.name}" (${harness}${args.host ? ` on ${args.host}` : ''}). Ref: ${ref}. ${reportNote}`,
+        { ref, name: args.name, host: args.host ?? null, report: reportMode });
     },
   });
 

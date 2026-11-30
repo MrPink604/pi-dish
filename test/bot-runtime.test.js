@@ -13,7 +13,7 @@ const url = require("node:url");
 const esbuild = require("esbuild");
 const { BotMirror, readBotMirrorHeader, lastBotTurn } = require('../lib/bot-mirror');
 const runtimeModule = require('../lib/bot-runtime');
-const { openBotRuntime, settledWorker, newContextRefusal, composeHandoff, composeInstructions, formatKnowledgeIndex, formatKnowledgeIndexes, KB_INDEX_MAX_BYTES, NOTEBOOK_MAX_BYTES, workerRefMatches, findOwnedWorker, authorizeDescendantClose, } = runtimeModule;
+const { openBotRuntime, settledWorker, newContextRefusal, composeHandoff, composeInstructions, formatKnowledgeIndex, formatKnowledgeIndexes, KB_INDEX_MAX_BYTES, NOTEBOOK_MAX_BYTES, workerRefMatches, findOwnedWorker, authorizeDescendantClose, normalizeWorkerReportMode, } = runtimeModule;
 const { encodeSessionKey, validSessionId } = require('../lib/session-key');
 const { openBotRegistry } = require('../lib/bot-registry');
 const { createBotHandlers, changeLines, ROOM_HOP_CAP } = require('../lib/bot-handlers');
@@ -526,6 +526,149 @@ test('a worker whose session closes ends the watch with a last report that says 
     await severalPolls();
     assert.equal(worker.polls(), polls, 'no polls after the watch ends');
     assert.equal(reportsOf(bot).length, 2);
+});
+test('spawn_worker exposes report mode in its schema and handoff, and normalizeWorkerReportMode defaults safely', async (t) => {
+    assert.equal(normalizeWorkerReportMode(undefined), 'all');
+    assert.equal(normalizeWorkerReportMode('all'), 'all');
+    assert.equal(normalizeWorkerReportMode('final'), 'final');
+    assert.equal(normalizeWorkerReportMode('none'), 'none');
+    assert.equal(normalizeWorkerReportMode('unexpected'), 'all');
+    const handoff = composeHandoff({
+        windowNumber: 2, closed: [], tail: [], request: 'check', forced: false,
+        workers: [
+            workerRecord('w-all', null),
+            { ...workerRecord('w-final', null), reportMode: 'final' },
+            { ...workerRecord('w-none', null), reportMode: 'none' },
+        ],
+    });
+    assert.match(handoff, /- w-all: w-all \(pi, started \)/);
+    assert.match(handoff, /- w-final: w-final \(pi, started , reports: final\)/);
+    assert.match(handoff, /- w-none: w-none \(pi, started , reports: none\)/);
+    const bot = await openTestBot(t, noSessions);
+    bot.respond(bot.faux.fauxAssistantMessage('Ready.'));
+    await bot.runtime.prompt('Hi', 'followUp');
+    await until(() => said(bot, 'Ready.'), 'bot answers');
+    const tools = bot.contexts[0].messages.flatMap(message => message.role === 'system'
+        ? (message.toolsAdded ?? [])
+        : []);
+    const spawnTool = tools.find(tool => tool.name === 'spawn_worker');
+    assert.ok(spawnTool, 'spawn_worker tool is exposed to the model');
+    assert.match(spawnTool.description, /"final"/);
+    assert.match(spawnTool.description, /"none"/);
+    const props = spawnTool.parameters?.properties ?? {};
+    assert.deepEqual(props.report?.enum, ['all', 'final', 'none']);
+});
+test('spawn_worker report:"none" delivers no reports before or after restart while remaining owned for sessions wait/close', async (t) => {
+    const worker = scriptedWorker();
+    const port = async (args, signal) => {
+        if (args[0] === 'wait')
+            return settledJson('MANUAL-READ-OK', 2);
+        return worker.port(args, signal);
+    };
+    const bot = await openTestBot(t, port);
+    bot.respond(toolCall(bot, 'spawn_worker', { name: 'silent', brief: 'Work quietly.', report: 'none' }), bot.faux.fauxAssistantMessage('Started silent.'));
+    await bot.runtime.prompt('Start silent worker', 'followUp');
+    await until(() => said(bot, 'Started silent.'), 'spawn finishes');
+    const started = bot.mirrorLines().find(line => line.type === 'message' && line.message.role === 'toolResult');
+    assert.match(textOf(started?.message), new RegExp(`^Started worker "silent" \\(pi\\)\\. Ref: ${WORKER_ID.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\. Automatic "\\[worker report\\]" messages are off`));
+    worker.answer('Turn 1 silent');
+    await severalPolls();
+    assert.equal(worker.polls(), 0, 'no watch polls for report:"none"');
+    assert.deepEqual(reportsOf(bot), [], 'no report delivered for turn 1');
+    // Persists across restart: still zero watches and zero reports, and sessions wait/close still recognize the owned worker.
+    await bot.reopen(() => {
+        worker.answer('Turn 2 silent');
+        worker.state.active = false;
+    });
+    await severalPolls();
+    assert.equal(worker.polls(), 0, 'no watch polls after restart');
+    assert.deepEqual(reportsOf(bot), [], 'no report delivered after restart or stop');
+    bot.respond(toolCall(bot, 'sessions', { action: 'wait', ref: '01a1f86c' }), toolCall(bot, 'sessions', { action: 'close', ref: '01a1f86c' }), bot.faux.fauxAssistantMessage('Checked and closed silent.'));
+    await bot.runtime.prompt('Check and close silent', 'followUp');
+    await until(() => said(bot, 'Checked and closed silent.'), 'wait and close finish');
+    const results = bot.mirrorLines().filter(line => line.type === 'message' && line.message.role === 'toolResult')
+        .map(line => line.message);
+    assert.match(textOf(results[1]), /MANUAL-READ-OK/);
+    assert.equal(results[2].isError, false, 'report:"none" worker stays owned for close after restart');
+});
+test('spawn_worker report:"final" suppresses intermediate turns across restart and delivers one report when the watch ends', async (t) => {
+    const worker = scriptedWorker();
+    const bot = await openTestBot(t, worker.port);
+    bot.respond(toolCall(bot, 'spawn_worker', { name: 'batch', brief: 'Run multi-step build.', report: 'final' }), bot.faux.fauxAssistantMessage('Started batch.'));
+    await bot.runtime.prompt('Start batch worker', 'followUp');
+    await until(() => worker.polls() >= 1, 'watch starts polling');
+    const started = bot.mirrorLines().find(line => line.type === 'message' && line.message.role === 'toolResult');
+    assert.match(textOf(started?.message), new RegExp(`^Started worker "batch" \\(pi\\)\\. Ref: ${WORKER_ID.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\. Only a final "\\[worker report\\]"`));
+    // Intermediate turn while active is not reported and does not even call show.
+    worker.answer('Step 1: background tests running');
+    const pollsBefore = worker.polls();
+    await until(() => worker.polls() > pollsBefore + 2, 'watcher keeps polling past turn 1');
+    assert.deepEqual(reportsOf(bot), [], 'intermediate turn is suppressed');
+    assert.equal(worker.calls.filter(args => args[0] === 'show').length, 0, 'show is skipped while active in final mode');
+    // Restart preserves report:"final": a second intermediate turn while active is still suppressed.
+    await bot.reopen(() => {
+        worker.state.busy = true;
+        worker.state.messages.push({ role: 'user', content: 'background job done' });
+        worker.answer('Step 2: packaging');
+    });
+    const afterReopen = worker.polls();
+    await until(() => worker.polls() > afterReopen + 2, 'resumed watcher keeps polling in final mode', 15_000);
+    assert.deepEqual(reportsOf(bot), [], 'intermediate turn after restart is still suppressed');
+    // When the worker finishes its last turn and stops, exactly one final report arrives.
+    bot.respond(relay(bot));
+    worker.state.busy = true;
+    worker.state.messages.push({ role: 'user', content: 'wrap up' });
+    worker.answer('FINAL-OK: all 42 tests passed.');
+    worker.state.active = false;
+    await until(() => reportsOf(bot).length === 1, 'the single final report arrives', 15_000);
+    await until(() => bot.mirrorLines().some(line => line.type === 'message' && textOf(line.message).startsWith('Relayed:')), 'bot answers final report');
+    const finalPolls = worker.polls();
+    await severalPolls();
+    assert.equal(worker.polls(), finalPolls, 'watch ends after delivering the final report');
+    assert.deepEqual(reportsOf(bot), [
+        `[worker report] "batch" (${WORKER_ID}) finished.\n\nFINAL-OK: all 42 tests passed.\n\nThe session is closed; it is no longer watched.`,
+    ]);
+});
+test('spawn_worker report:"final" stays silent when the bot closes the worker itself, and reports a crash without answer', async (t) => {
+    const closedByBot = scriptedWorker();
+    const botA = await openTestBot(t, closedByBot.port);
+    botA.respond(toolCall(botA, 'spawn_worker', { name: 'abortable', brief: 'Wait.', report: 'final' }), botA.faux.fauxAssistantMessage('Started abortable.'));
+    await botA.runtime.prompt('Start', 'followUp');
+    await until(() => closedByBot.polls() >= 1, 'watch polls');
+    closedByBot.answer('Interim answer');
+    await severalPolls();
+    assert.deepEqual(reportsOf(botA), []);
+    botA.respond(toolCall(botA, 'sessions', { action: 'close', ref: '01a1f86c' }), botA.faux.fauxAssistantMessage('Closed abortable.'));
+    await botA.runtime.prompt('Close it', 'followUp');
+    await until(() => said(botA, 'Closed abortable.'), 'bot closes worker');
+    await severalPolls();
+    assert.deepEqual(reportsOf(botA), [], 'bot-initiated close delivers no final report');
+    const crashed = scriptedWorker();
+    const botB = await openTestBot(t, crashed.port);
+    botB.respond(toolCall(botB, 'spawn_worker', { name: 'crasher', brief: 'Run.', report: 'final' }), botB.faux.fauxAssistantMessage('Started crasher.'), relay(botB));
+    await botB.runtime.prompt('Start crasher', 'followUp');
+    await until(() => crashed.polls() >= 1, 'watch polls crasher');
+    crashed.step(bashResult);
+    crashed.state.active = false;
+    await until(() => reportsOf(botB).length === 1, 'crash report arrives');
+    assert.deepEqual(reportsOf(botB), [
+        `[worker report] "crasher" (${WORKER_ID}) stopped without a final answer.\n\nThe session is closed; it is no longer watched.`,
+    ]);
+});
+test('spawn_worker explicit report:"all" delivers every turn-end answer', async (t) => {
+    const worker = scriptedWorker();
+    const bot = await openTestBot(t, worker.port);
+    bot.respond(toolCall(bot, 'spawn_worker', { name: 'chatty', brief: 'Report every turn.', report: 'all' }), bot.faux.fauxAssistantMessage('Started chatty.'), relay(bot), relay(bot));
+    await bot.runtime.prompt('Start chatty', 'followUp');
+    await until(() => worker.polls() >= 1, 'watch polls');
+    worker.answer('Turn one');
+    await until(() => reportsOf(bot).length === 1, 'turn 1 reported');
+    worker.state.busy = true;
+    worker.state.messages.push({ role: 'user', content: 'next' });
+    worker.answer('Turn two');
+    await until(() => reportsOf(bot).length === 2, 'turn 2 reported');
+    assert.equal(reportsOf(bot)[0], `[worker report] "chatty" (${WORKER_ID}) finished.\n\nTurn one`);
+    assert.equal(reportsOf(bot)[1], `[worker report] "chatty" (${WORKER_ID}) finished another turn.\n\nTurn two`);
 });
 test('a bot closes a worker it started and is refused for any other ref', async (t) => {
     const worker = scriptedWorker();
