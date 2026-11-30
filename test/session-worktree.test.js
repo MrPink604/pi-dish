@@ -294,10 +294,9 @@ test('non-fatal warnings: git fetch origin failure and npm ci --allow-remote=roo
             process.env.PI_DISH_WORKTREE_NPM_CI_TIMEOUT_MS = prevNpm;
     }
 });
-test('launch failure rolls back freshly created worktree and branch so retry succeeds without 409, and reports path/branch if rollback fails', async () => {
+test('launch failure rolls back freshly created worktree and branch so retry succeeds without 409, keeps worktree on uncertain outcomes, and reports path/branch if rollback fails', async () => {
     const fixture = createFixtureRepo();
-    let attempt = 0;
-    let corruptRepoDuringLaunch = false;
+    let mode = 'fail-once';
     const movedGit = path.join(fixture.root, 'moved-dot-git');
     const expectedPath = path.join(fs.realpathSync(fixture.root), 'demo-repo-feat-retry-me');
     const ops = createSessionOperations({
@@ -305,13 +304,21 @@ test('launch failure rolls back freshly created worktree and branch so retry suc
         launch: {
             validateHarnessPilotSelection: async () => { },
             launchNewSession: async ({ cwd }) => {
-                attempt++;
-                if (attempt === 1) {
+                if (mode === 'fail-once') {
+                    mode = 'ready';
                     assert.equal(cwd, expectedPath);
                     assert.equal(fs.existsSync(expectedPath), true, 'worktree exists when launch is attempted');
                     return { kind: 'fallback-forbidden', error: new LaunchError('simulated tmux launch failure', 500), status: 500 };
                 }
-                if (corruptRepoDuringLaunch) {
+                if (mode === 'uncertain') {
+                    return {
+                        kind: 'explicit-uncertain',
+                        error: new LaunchError('launch registration timed out', 504),
+                        status: 504,
+                        placement: { socket: '/tmp/tmux-test', paneId: '%1', knownProcesses: [] },
+                    };
+                }
+                if (mode === 'corrupt-rollback') {
                     // Move .git away mid-launch so git worktree remove --force and git branch -D fail during rollback.
                     fs.renameSync(path.join(fixture.repoDir, '.git'), movedGit);
                     return { kind: 'fallback-forbidden', error: new LaunchError('simulated second launch failure', 500), status: 500 };
@@ -335,8 +342,19 @@ test('launch failure rolls back freshly created worktree and branch so retry suc
     assert.equal(retried.id, 'session-after-retry');
     assert.equal(retried.worktree?.path, expectedPath);
     assert.equal(retried.worktree?.branch, 'feat/retry-me');
-    // 3. When rollback itself fails, the error names both the worktree path and branch.
-    corruptRepoDuringLaunch = true;
+    // 3. Uncertain launch outcome keeps the worktree and branch intact and explains why in the error.
+    mode = 'uncertain';
+    const uncertainPath = path.join(fs.realpathSync(fixture.root), 'demo-repo-feat-uncertain');
+    await assert.rejects(() => ops.createSessionWithDetails({ harness: 'pi', cwd: fixture.repoDir, worktree: { branch: 'feat/uncertain' } }), (error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        assert.match(message, /launch registration timed out/);
+        assert.ok(message.includes(`worktree kept at ${uncertainPath} (branch feat/uncertain); launch may still be running`), `uncertain error must report kept worktree: ${message}`);
+        return true;
+    });
+    assert.equal(fs.existsSync(uncertainPath), true, 'uncertain launch must keep worktree directory');
+    assert.equal(runGit(uncertainPath, ['rev-parse', '--abbrev-ref', 'HEAD']), 'feat/uncertain');
+    // 4. When rollback itself fails, the error names both the worktree path and branch.
+    mode = 'corrupt-rollback';
     const brokenPath = path.join(fs.realpathSync(fixture.root), 'demo-repo-feat-rollback-fail');
     try {
         await assert.rejects(() => ops.createSessionWithDetails({ harness: 'pi', cwd: fixture.repoDir, worktree: { branch: 'feat/rollback-fail' } }), (error) => {

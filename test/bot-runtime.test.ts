@@ -3744,18 +3744,21 @@ test('spawn_worker worktree passes CLI flags, preserves result prefix with path/
 test('spawn_worker fails loudly with session ref when worktree metadata is missing, and mentions branch/path on cut-off replay', async t => {
   let mode: 'missing-worktree' | 'hang-once' = 'missing-worktree';
   let hangStarted: (() => void) | null = null;
+  let releaseHang: (error: Error) => void = () => {};
   const hung = new Promise<void>(resolve => { hangStarted = resolve; });
   let spawnCalls = 0;
+  const spawnSignals: (AbortSignal | undefined)[] = [];
 
   const port: SessionsPort = async (args, signal) => {
     if (args[0] !== 'spawn') throw new Error(`unexpected ${args[0]}`);
     spawnCalls++;
+    spawnSignals.push(signal);
     if (mode === 'missing-worktree') {
       return JSON.stringify({ sessionId: 'orphan-wt-session', harness: 'pi' });
     }
     hangStarted?.();
     return await new Promise<string>((_resolve, reject) => {
-      signal?.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+      releaseHang = reject;
     });
   };
 
@@ -3790,10 +3793,14 @@ test('spawn_worker fails loudly with session ref when worktree metadata is missi
   );
   await bot.runtime.prompt('Start cut-off worktree spawn', 'followUp');
   await hung;
-  await bot.reopen();
+  const reopening = bot.reopen();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  releaseHang(new Error('stopped'));
+  await reopening;
   await until(() => said(bot, 'Cut-off handled.'), 'replayed cut-off spawn settles');
   const cutoffResult = toolResults(bot).at(-1);
   assert.equal(cutoffResult?.isError, true);
   assert.match(textOf(cutoffResult), /Branch "feat\/cutoff" may already exist at \/workspace\/pi-dish-cutoff; reuse it or choose a new branch name\./);
   assert.equal(spawnCalls, 2, 'replayed cut-off spawn did not invoke CLI a second time');
+  assert.deepEqual(spawnSignals, [undefined, undefined], 'spawn does not forward turn abortSignal to the CLI');
 });

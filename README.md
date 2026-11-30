@@ -329,15 +329,19 @@ Before mutating anything, the target server validates the branch name
 (`git check-ref-format --branch`) and path characters and refuses if the branch
 or path already exists, `cwd` is not a git repo, or the target path lies inside
 the repository root or `.git`. It then runs `git fetch origin` (non-fatal;
-reported as a warning), creates the worktree with
-`git worktree add --no-track -b <branch> -- <path> <base>` (so the new branch
-does not track `origin/main`), runs `npm ci --allow-remote=root` with a timeout
-when `package-lock.json` is present (non-fatal; reported as a warning), and
-starts the session with `cwd = <path>`. If the harness launch fails after the
-worktree is created, pi-dish rolls back the worktree and branch automatically.
-Capable hosts advertise `capabilities.spawnWorktree: true` from `GET /api/host`,
-and `pi-dish-sessions spawn` fails closed against older peers rather than
-silently launching in the shared `cwd`.
+reported as a warning; timeout overridable via
+`PI_DISH_WORKTREE_FETCH_TIMEOUT_MS`, default and cap 30000 ms), creates the
+worktree with `git worktree add --no-track -b <branch> -- <path> <base>` (so
+the new branch does not track `origin/main`), runs `npm ci --allow-remote=root`
+when `package-lock.json` is present (non-fatal; reported as a warning; timeout
+overridable via `PI_DISH_WORKTREE_NPM_CI_TIMEOUT_MS`, default and cap
+120000 ms), and starts the session with `cwd = <path>`. If the harness launch
+fails definitively after the worktree is created, pi-dish rolls back the
+worktree and branch automatically; if the launch outcome is uncertain and a
+harness may still be running, pi-dish keeps the worktree and names its path and
+branch in the error. Capable hosts advertise `capabilities.spawnWorktree: true`
+from `GET /api/host`, and `pi-dish-sessions spawn` fails closed against older
+peers rather than silently launching in the shared `cwd`.
 
 ### Private sessions
 

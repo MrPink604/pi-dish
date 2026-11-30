@@ -1621,7 +1621,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           if (args.worktree.base !== undefined) argv.push('--worktree-base', args.worktree.base);
           if (args.worktree.path !== undefined) argv.push('--worktree-path', args.worktree.path);
         }
-        const result: unknown = JSON.parse(await sessions(argv, callContext.abortSignal));
+        const result: unknown = JSON.parse(await sessions(argv));
         if (!isRecord(result) || typeof result.sessionId !== 'string') throw new Error('spawn returned no session id');
         let worktree: SpawnedWorktree | undefined;
         if (isRecord(result.worktree) && typeof result.worktree.path === 'string' && result.worktree.path && typeof result.worktree.branch === 'string' && result.worktree.branch) {

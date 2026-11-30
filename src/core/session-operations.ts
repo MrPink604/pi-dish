@@ -291,7 +291,15 @@ export function createSessionOperations(observations: SessionOperationObservatio
       throw error;
     }
     if (outcome.kind !== 'ready') {
-      if (prepared) await rollbackFailedWorktreeLaunch(prepared, outcome.error);
+      if (prepared) {
+        if (outcome.kind === 'fallback-forbidden' || outcome.kind === 'fallback-permitted') {
+          await rollbackFailedWorktreeLaunch(prepared, outcome.error);
+        }
+        throw new SessionOperationError(
+          errorStatus(outcome.error, outcome.status),
+          `${errorMessage(outcome.error)} (worktree kept at ${prepared.worktree.path} (branch ${prepared.worktree.branch}); launch may still be running)`,
+        );
+      }
       throw outcome.error;
     }
     const id = outcome.id;
