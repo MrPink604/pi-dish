@@ -82,9 +82,9 @@ interface FenceCloser {
 
 /**
  * Nearest closing fence index for every line that opens a CommonMark fenced
- * code block with a matching later closer (`-1` otherwise), computed in one
- * right-to-left monotonic-stack pass so adversarial fence-only inputs cannot
- * trigger quadratic scans.
+ * code block with a matching later closer (`-1` otherwise), computed in an
+ * O(n log n) right-to-left monotonic-stack pass with binary search so
+ * adversarial fence-only inputs cannot trigger quadratic scans.
  */
 function computeClosingFences(lines: readonly LineSpan[]): Int32Array {
   const closing = new Int32Array(lines.length).fill(-1);
