@@ -16,11 +16,16 @@ import { record } from './test-types.js';
 const worktreeMod: typeof import('../lib/session-worktree') = require('../lib/session-worktree');
 const {
   branchSlug,
+  MAX_GIT_FETCH_TIMEOUT_MS,
+  MAX_NPM_CI_TIMEOUT_MS,
   prepareSessionWorktree,
+  resolveCappedTimeoutMs,
   SPAWN_WORKTREE_CAPABILITY,
   validateWorktreeRequest,
   WorktreeError,
 } = worktreeMod;
+const { createSessionOperations }: typeof import('../lib/session-operations') = require('../lib/session-operations');
+const { LaunchError }: typeof import('../lib/session-launch') = require('../lib/session-launch');
 
 const SERVER = path.join(__dirname, '..', 'server.js');
 const FAKE_RPC_PI = path.join(__dirname, 'fixtures', 'fake-rpc-pi.js');
@@ -171,6 +176,11 @@ test('happy path: creates sibling worktree from subdirectory cwd, fetches origin
   assert.equal(fs.readFileSync(path.join(prepared.path, 'UPSTREAM.txt'), 'utf8'), 'from origin\n');
   assert.equal(runGit(prepared.path, ['rev-parse', '--abbrev-ref', 'HEAD']), 'feat/spawn-wt');
   assert.equal(runGit(prepared.path, ['rev-parse', 'HEAD']), upstreamCommit);
+  // DO 1: --no-track ensures the new branch never tracks origin/main.
+  assert.throws(
+    () => runGit(prepared.path, ['rev-parse', '--verify', '--quiet', 'feat/spawn-wt@{upstream}']),
+    'new branch must not have an upstream tracking ref pointing at origin/main',
+  );
 
   // Explicit path + explicit base (initialCommit) creates a separate worktree at the requested path.
   const customPath = path.join(fixture.root, 'custom-wt-dir');
@@ -257,6 +267,19 @@ test('refusals create nothing: non-git cwd, missing cwd, existing branch, existi
     () => prepareSessionWorktree(fixture.repoDir, { branch: 'feat/dotgit', path: path.join(fixture.repoDir, '.git', 'wt') }),
     (error: unknown) => error instanceof WorktreeError && error.status === 400 && /\.git/i.test(error.message),
   );
+  // DO 9: refuse explicit worktree.path inside the repository root (not only equal to it).
+  const insideRepoPath = path.join(fixture.repoDir, 'nested-worktree');
+  await assert.rejects(
+    () => prepareSessionWorktree(fixture.repoDir, { branch: 'feat/inside-repo', path: insideRepoPath }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 400 && /inside the repository root/i.test(error.message),
+  );
+  assert.equal(fs.existsSync(insideRepoPath), false);
+  const deepInsideRepoPath = path.join(fixture.repoDir, '.worktrees', 'wt-1');
+  await assert.rejects(
+    () => prepareSessionWorktree(fixture.repoDir, { branch: 'feat/deep-inside', path: deepInsideRepoPath }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 400 && /inside the repository root/i.test(error.message),
+  );
+  assert.equal(fs.existsSync(deepInsideRepoPath), false);
 
   // 6. Unknown base ref creates nothing
   const badBasePath = path.join(fixture.root, 'bad-base-wt');
@@ -287,20 +310,130 @@ test('non-fatal warnings: git fetch origin failure and npm ci --allow-remote=roo
   assert.match(prepared.warnings[0], /git fetch origin failed/i);
   assert.match(prepared.warnings[1], /npm ci --allow-remote=root failed/i);
 
-  // Also verify npm ci timeout produces a non-fatal warning using a slow stub npm executable.
+  // Also verify npm ci timeout produces a non-fatal warning AND kills the entire process group (including grandchildren).
   const fixture2 = createFixtureRepo({
     'package.json': JSON.stringify({ name: 'wt-slow', version: '1.0.0' }),
     'package-lock.json': JSON.stringify({ name: 'wt-slow', version: '1.0.0', lockfileVersion: 3, packages: {} }),
   });
+  const grandchildPidFile = path.join(fixture2.root, 'grandchild.pid');
   const fakeNpm = path.join(fixture2.root, 'slow-npm');
-  fs.writeFileSync(fakeNpm, `#!${process.execPath}\nsetTimeout(() => {}, 60000);\n`, { mode: 0o755 });
+  fs.writeFileSync(fakeNpm, [
+    `#!${process.execPath}`,
+    'const fs = require("fs");',
+    'const { spawn } = require("child_process");',
+    'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });',
+    `fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(child.pid));`,
+    'setTimeout(() => {}, 60000);',
+    '',
+  ].join('\n'), { mode: 0o755 });
   const timedOut = await prepareSessionWorktree(fixture2.repoDir, { branch: 'feat/timeout-case' }, {
     npmBin: fakeNpm,
-    npmCiTimeoutMs: 100,
+    npmCiTimeoutMs: 250,
   });
   assert.equal(fs.existsSync(timedOut.path), true, 'worktree created despite npm ci timeout');
   assert.ok(Array.isArray(timedOut.warnings) && timedOut.warnings.some(w => /npm ci --allow-remote=root failed.*timed out/i.test(w)),
     `expected timeout warning, got ${JSON.stringify(timedOut.warnings)}`);
+  if (fs.existsSync(grandchildPidFile)) {
+    const gcPid = Number(fs.readFileSync(grandchildPidFile, 'utf8').trim());
+    assert.ok(Number.isInteger(gcPid) && gcPid > 0);
+    // Give the kernel a brief moment to reap the signaled process group member.
+    let alive = true;
+    for (let i = 0; i < 20; i++) {
+      try { process.kill(gcPid, 0); } catch { alive = false; break; }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(alive, false, `npm ci timeout must kill grandchild process ${gcPid} via process group`);
+  }
+
+  // DO 5: env timeout overrides are capped so server worktree budgets always fit inside CLI/relay timeouts.
+  const prevFetch = process.env.PI_DISH_WORKTREE_FETCH_TIMEOUT_MS;
+  const prevNpm = process.env.PI_DISH_WORKTREE_NPM_CI_TIMEOUT_MS;
+  try {
+    process.env.PI_DISH_WORKTREE_FETCH_TIMEOUT_MS = '999999';
+    process.env.PI_DISH_WORKTREE_NPM_CI_TIMEOUT_MS = '999999';
+    assert.equal(resolveCappedTimeoutMs('PI_DISH_WORKTREE_FETCH_TIMEOUT_MS', 30_000, MAX_GIT_FETCH_TIMEOUT_MS), MAX_GIT_FETCH_TIMEOUT_MS);
+    assert.equal(resolveCappedTimeoutMs('PI_DISH_WORKTREE_NPM_CI_TIMEOUT_MS', 120_000, MAX_NPM_CI_TIMEOUT_MS), MAX_NPM_CI_TIMEOUT_MS);
+    process.env.PI_DISH_WORKTREE_FETCH_TIMEOUT_MS = '1500';
+    assert.equal(resolveCappedTimeoutMs('PI_DISH_WORKTREE_FETCH_TIMEOUT_MS', 30_000, MAX_GIT_FETCH_TIMEOUT_MS), 1500);
+  } finally {
+    if (prevFetch === undefined) delete process.env.PI_DISH_WORKTREE_FETCH_TIMEOUT_MS;
+    else process.env.PI_DISH_WORKTREE_FETCH_TIMEOUT_MS = prevFetch;
+    if (prevNpm === undefined) delete process.env.PI_DISH_WORKTREE_NPM_CI_TIMEOUT_MS;
+    else process.env.PI_DISH_WORKTREE_NPM_CI_TIMEOUT_MS = prevNpm;
+  }
+});
+
+test('launch failure rolls back freshly created worktree and branch so retry succeeds without 409, and reports path/branch if rollback fails', async () => {
+  const fixture = createFixtureRepo();
+  let attempt = 0;
+  let corruptRepoDuringLaunch = false;
+  const movedGit = path.join(fixture.root, 'moved-dot-git');
+  const expectedPath = path.join(fs.realpathSync(fixture.root), 'demo-repo-feat-retry-me');
+
+  const ops = createSessionOperations({
+    ownership: {} as import('../lib/session-ownership').SessionOwnership,
+    launch: {
+      validateHarnessPilotSelection: async () => {},
+      launchNewSession: async ({ cwd }) => {
+        attempt++;
+        if (attempt === 1) {
+          assert.equal(cwd, expectedPath);
+          assert.equal(fs.existsSync(expectedPath), true, 'worktree exists when launch is attempted');
+          return { kind: 'fallback-forbidden', error: new LaunchError('simulated tmux launch failure', 500), status: 500 };
+        }
+        if (corruptRepoDuringLaunch) {
+          // Move .git away mid-launch so git worktree remove --force and git branch -D fail during rollback.
+          fs.renameSync(path.join(fixture.repoDir, '.git'), movedGit);
+          return { kind: 'fallback-forbidden', error: new LaunchError('simulated second launch failure', 500), status: 500 };
+        }
+        return { kind: 'ready', id: 'session-after-retry' };
+      },
+      launchResumedSession: async () => ({ kind: 'ready', id: 'unused' }),
+      resumeRpcSession: async () => ({ kind: 'ready', id: 'unused' }),
+      spawnHarnessInTmux: async () => ({ kind: 'ready', id: 'unused' }),
+    },
+    getActiveSessions: () => [],
+    readSessionCwd: () => null,
+    recordLaunchProvenance: () => {},
+  });
+
+  // 1. First launch fails -> worktree directory and branch are rolled back cleanly.
+  await assert.rejects(
+    () => ops.createSessionWithDetails({ harness: 'pi', cwd: fixture.repoDir, worktree: { branch: 'feat/retry-me' } }),
+    /simulated tmux launch failure/,
+  );
+  assert.equal(fs.existsSync(expectedPath), false, 'failed launch removes newly created worktree directory');
+  assert.throws(
+    () => runGit(fixture.repoDir, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/retry-me']),
+    'failed launch deletes newly created branch',
+  );
+
+  // 2. Retrying the exact same branch/path succeeds instead of getting 409.
+  const retried = await ops.createSessionWithDetails({ harness: 'pi', cwd: fixture.repoDir, worktree: { branch: 'feat/retry-me' } });
+  assert.equal(retried.id, 'session-after-retry');
+  assert.equal(retried.worktree?.path, expectedPath);
+  assert.equal(retried.worktree?.branch, 'feat/retry-me');
+
+  // 3. When rollback itself fails, the error names both the worktree path and branch.
+  corruptRepoDuringLaunch = true;
+  const brokenPath = path.join(fs.realpathSync(fixture.root), 'demo-repo-feat-rollback-fail');
+  try {
+    await assert.rejects(
+      () => ops.createSessionWithDetails({ harness: 'pi', cwd: fixture.repoDir, worktree: { branch: 'feat/rollback-fail' } }),
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        assert.match(message, /simulated second launch failure/);
+        assert.match(message, /worktree rollback failed/i);
+        assert.ok(message.includes('feat/rollback-fail'), `error must include branch name: ${message}`);
+        assert.ok(message.includes(brokenPath), `error must include worktree path: ${message}`);
+        return true;
+      },
+    );
+  } finally {
+    if (fs.existsSync(movedGit) && !fs.existsSync(path.join(fixture.repoDir, '.git'))) {
+      fs.renameSync(movedGit, path.join(fixture.repoDir, '.git'));
+    }
+  }
 });
 
 test('shell-safety of hostile branch names: invalid names refused and git-legal shell metacharacters never invoke a shell', async () => {

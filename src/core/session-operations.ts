@@ -27,7 +27,13 @@ import {
 } from './cu-agent-leases';
 import * as recoveryStore from './session-recovery';
 import type { RecoveryControl, RecoveryRecord } from './session-recovery';
-import { prepareSessionWorktree, type PreparedWorktree, type WorktreeRequest } from './session-worktree';
+import {
+  prepareSessionWorktreeForLaunch,
+  rollbackSessionWorktree,
+  type PreparedWorktree,
+  type PreparedWorktreeForLaunch,
+  type WorktreeRequest,
+} from './session-worktree';
 import * as tmux from './tmux';
 
 export interface ActiveSessionObservation {
@@ -251,6 +257,17 @@ export function createSessionOperations(observations: SessionOperationObservatio
     return ownership.sessionSources.resolve({ route: sessionId, exact: false, live: ownership.liveSourceObservations(sessionId) });
   }
 
+  async function rollbackFailedWorktreeLaunch(prepared: PreparedWorktreeForLaunch, cause: unknown): Promise<never> {
+    const rollbackError = await rollbackSessionWorktree(prepared.repoRoot, prepared.worktree.path, prepared.worktree.branch);
+    if (rollbackError) {
+      throw new SessionOperationError(
+        errorStatus(cause, 500),
+        `${errorMessage(cause)} (worktree rollback failed for branch "${prepared.worktree.branch}" at ${prepared.worktree.path}: ${rollbackError})`,
+      );
+    }
+    throw cause;
+  }
+
   async function createSessionWithDetails({ harness = 'pi', name, model, thinking, cwd, target, private: privateSession = false, worktree }: CreateSessionOptions): Promise<CreateSessionResult> {
     const descriptor = getHarness(harness);
     if (!descriptor) throw new SessionOperationError(400, `Unknown harness: ${harness}`);
@@ -258,13 +275,25 @@ export function createSessionOperations(observations: SessionOperationObservatio
     if (privateSession && !descriptor.privateRootPath) {
       throw new SessionOperationError(400, `${descriptor.label} does not support private sessions.`);
     }
+    // Mirror launchNewSession's early agy-name rejection here so prepareSessionWorktree
+    // never creates a worktree and branch for a launch that will immediately refuse.
     if (descriptor.id === 'agy' && name) {
       throw new SessionOperationError(400, `${descriptor.label} does not support naming a new session; it sets the title after the first prompt.`);
     }
-    const preparedWorktree = worktree ? await prepareSessionWorktree(cwd, worktree) : undefined;
+    const prepared = worktree ? await prepareSessionWorktreeForLaunch(cwd, worktree) : undefined;
+    const preparedWorktree = prepared?.worktree;
     const launchCwd = preparedWorktree ? preparedWorktree.path : cwd;
-    const outcome = await launch.launchNewSession({ descriptor, name, model, thinking, cwd: launchCwd, target, private: privateSession });
-    if (outcome.kind !== 'ready') throw outcome.error;
+    let outcome: LaunchOutcome;
+    try {
+      outcome = await launch.launchNewSession({ descriptor, name, model, thinking, cwd: launchCwd, target, private: privateSession });
+    } catch (error) {
+      if (prepared) await rollbackFailedWorktreeLaunch(prepared, error);
+      throw error;
+    }
+    if (outcome.kind !== 'ready') {
+      if (prepared) await rollbackFailedWorktreeLaunch(prepared, outcome.error);
+      throw outcome.error;
+    }
     const id = outcome.id;
     // Naming happens after registration. A naming error must not imply launch never happened.
     if (name) {

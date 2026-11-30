@@ -315,6 +315,30 @@ as a breach, which applies to peer messages, routines and recovery; using
 [TASKS/antigravity-acp.md](TASKS/antigravity-acp.md) for the protocol
 evidence and design.
 
+### Worktree spawns
+
+`POST /api/sessions/new` accepts an optional `worktree: { branch, base?, path? }`
+object (forwarded by `pi-dish-sessions spawn --worktree-branch <branch>
+[--worktree-base <ref>] [--worktree-path <dir>]` and bots' `spawn_worker` tool)
+to create a git worktree on the target host and launch the new session directly
+inside it. `cwd` must point inside a git repository (`git -C cwd rev-parse
+--show-toplevel`); `base` defaults to `origin/main` and `path` defaults to a
+sibling of the repository root named `<repo-basename>-<branch-slug>`.
+
+Before mutating anything, the target server validates the branch name
+(`git check-ref-format --branch`) and path characters and refuses if the branch
+or path already exists, `cwd` is not a git repo, or the target path lies inside
+the repository root or `.git`. It then runs `git fetch origin` (non-fatal;
+reported as a warning), creates the worktree with
+`git worktree add --no-track -b <branch> -- <path> <base>` (so the new branch
+does not track `origin/main`), runs `npm ci --allow-remote=root` with a timeout
+when `package-lock.json` is present (non-fatal; reported as a warning), and
+starts the session with `cwd = <path>`. If the harness launch fails after the
+worktree is created, pi-dish rolls back the worktree and branch automatically.
+Capable hosts advertise `capabilities.spawnWorktree: true` from `GET /api/host`,
+and `pi-dish-sessions spawn` fails closed against older peers rather than
+silently launching in the shared `cwd`.
+
 ### Private sessions
 
 `POST /api/sessions/new` accepts `private: true` (and `pi-dish-sessions spawn

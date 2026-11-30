@@ -2,16 +2,24 @@ import crypto = require('crypto');
 import fs = require('fs');
 import os = require('os');
 import path = require('path');
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { record as isRecord } from './helper-values';
 
 /** Host capability advertised via GET /api/host when server-side spawn worktrees are supported. */
 export const SPAWN_WORKTREE_CAPABILITY = 'spawnWorktree';
 
 export const DEFAULT_WORKTREE_BASE = 'origin/main';
+/**
+ * Server-side worktree + launch timeouts stay strictly inside the CLI's 240 s
+ * poll budget and bot-relay's 270 s timeout:
+ * fetch (<= 30 s) + worktree add (45 s) + npm ci (<= 120 s) + launch (30 s) = 225 s < 240 s.
+ */
 export const DEFAULT_GIT_FETCH_TIMEOUT_MS = 30_000;
-export const DEFAULT_GIT_WORKTREE_TIMEOUT_MS = 60_000;
+export const MAX_GIT_FETCH_TIMEOUT_MS = 30_000;
+export const DEFAULT_GIT_WORKTREE_TIMEOUT_MS = 45_000;
 export const DEFAULT_NPM_CI_TIMEOUT_MS = 120_000;
+export const MAX_NPM_CI_TIMEOUT_MS = 120_000;
+export const DEFAULT_ROLLBACK_TIMEOUT_MS = 15_000;
 
 const MAX_BRANCH_LENGTH = 255;
 const MAX_BASE_LENGTH = 255;
@@ -51,6 +59,11 @@ export interface PreparedWorktree {
   warnings?: string[];
 }
 
+export interface PreparedWorktreeForLaunch {
+  worktree: PreparedWorktree;
+  repoRoot: string;
+}
+
 export interface PrepareWorktreeOptions {
   gitBin?: string;
   npmBin?: string;
@@ -66,11 +79,13 @@ export class WorktreeError extends Error {
   }
 }
 
-function optionalEnvMs(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (raw === undefined || raw === '') return fallback;
+/** Read a positive ms env override, capped at `maxMs` so server budgets never outgrow CLI/relay timeouts. */
+export function resolveCappedTimeoutMs(envName: string, fallback: number, maxMs: number): number {
+  const raw = process.env[envName];
+  if (raw === undefined || raw === '') return Math.min(fallback, maxMs);
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+  if (!Number.isFinite(parsed) || parsed <= 0) return Math.min(fallback, maxMs);
+  return Math.min(Math.floor(parsed), maxMs);
 }
 
 function gitEnv(): NodeJS.ProcessEnv {
@@ -130,6 +145,100 @@ function runExecFile(
         });
       },
     );
+  });
+}
+
+/**
+ * Run `npm ci --allow-remote=root` without a shell, placing it in its own POSIX
+ * process group (`detached: true`) so a timeout terminates npm and any child
+ * build/install processes together via `process.kill(-pid)`.
+ */
+function runNpmCi(
+  npmBin: string,
+  cwd: string,
+  timeoutMs: number,
+  maxBuffer = 4 * 1024 * 1024,
+): Promise<ExecFileOutcome> {
+  return new Promise(resolve => {
+    const detached = process.platform !== 'win32';
+    const child = spawn(npmBin, ['ci', '--allow-remote=root'], {
+      cwd,
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached,
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    let killEscalation: NodeJS.Timeout | undefined;
+
+    const killGroup = (signal: NodeJS.Signals) => {
+      if (child.pid === undefined) return;
+      if (detached) {
+        try { process.kill(-child.pid, signal); return; } catch {}
+      }
+      try { child.kill(signal); } catch {}
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup('SIGTERM');
+      killEscalation = setTimeout(() => { killGroup('SIGKILL'); }, 2000);
+      killEscalation.unref();
+    }, timeoutMs);
+    timer.unref();
+
+    const finish = (outcome: ExecFileOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
+      resolve(outcome);
+    };
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (stdoutBytes >= maxBuffer) return;
+      const take = chunk.subarray(0, maxBuffer - stdoutBytes);
+      stdoutBytes += take.length;
+      stdoutChunks.push(take);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderrBytes >= maxBuffer) return;
+      const take = chunk.subarray(0, maxBuffer - stderrBytes);
+      stderrBytes += take.length;
+      stderrChunks.push(take);
+    });
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      finish({
+        ok: false,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        code: error.code ?? null,
+        killed: timedOut,
+        signal: null,
+        message: error.message || String(error),
+      });
+    });
+    child.once('close', (code, signal) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code === 0 && !timedOut) {
+        finish({ ok: true, stdout, stderr, code: 0, killed: false, signal: null, message: '' });
+        return;
+      }
+      finish({
+        ok: false,
+        stdout,
+        stderr,
+        code,
+        killed: timedOut,
+        signal,
+        message: timedOut ? `timed out after ${timeoutMs}ms` : `exited with code ${String(code ?? signal ?? 'unknown')}`,
+      });
+    });
   });
 }
 
@@ -297,29 +406,67 @@ function sameOrInside(candidate: string, root: string): boolean {
 }
 
 /**
- * Prepare a git worktree on this host for a new session:
- * 1. Validate cwd is inside a git repo (`git -C cwd rev-parse --show-toplevel`),
- *    branch name (`git check-ref-format --branch`), branch non-existence, and target path non-existence.
- * 2. Run `git fetch origin` (non-fatal; appends a warning on failure).
- * 3. Verify `base` resolves to a commit, then run `git worktree add -b <branch> -- <path> <base>`.
- * 4. If `<path>/package-lock.json` exists, run `npm ci --allow-remote=root` with a timeout
- *    (non-fatal; appends a warning on failure).
- *
- * Refusals happen before mutating anything on disk or creating a branch.
- * All subprocesses run via `execFile` with argument arrays (never a shell).
+ * Remove a freshly created worktree and delete its newly created branch after a
+ * failed session launch so retries do not hit 409. Returns null on full success,
+ * or a diagnostic string describing what failed to roll back.
  */
-export async function prepareSessionWorktree(
+export async function rollbackSessionWorktree(
+  repoRoot: string,
+  worktreePath: string,
+  branch: string,
+  options: { gitBin?: string; timeoutMs?: number } = {},
+): Promise<string | null> {
+  const gitBin = options.gitBin || 'git';
+  const timeoutMs = options.timeoutMs ?? DEFAULT_ROLLBACK_TIMEOUT_MS;
+  const env = gitEnv();
+  const failures: string[] = [];
+
+  const removeOutcome = await runExecFile(
+    gitBin,
+    ['-C', repoRoot, 'worktree', 'remove', '--force', '--', worktreePath],
+    { timeout: timeoutMs, env },
+  );
+  if (!removeOutcome.ok) {
+    failures.push(`git worktree remove --force failed (${summarizeFailure(removeOutcome, timeoutMs)})`);
+  }
+
+  const branchOutcome = await runExecFile(
+    gitBin,
+    ['-C', repoRoot, 'branch', '-D', '--', branch],
+    { timeout: timeoutMs, env },
+  );
+  if (!branchOutcome.ok) {
+    failures.push(`git branch -D failed (${summarizeFailure(branchOutcome, timeoutMs)})`);
+  }
+
+  return failures.length ? failures.join('; ') : null;
+}
+
+/**
+ * Prepare a git worktree on this host for a new session, returning both the
+ * wire-visible worktree metadata and `repoRoot` so callers can roll back on
+ * launch failure.
+ */
+export async function prepareSessionWorktreeForLaunch(
   rawCwd: unknown,
   rawRequest: WorktreeRequest,
   options: PrepareWorktreeOptions = {},
-): Promise<PreparedWorktree> {
+): Promise<PreparedWorktreeForLaunch> {
   const request = validateWorktreeRequest(rawRequest);
   const resolvedCwd = validateWorktreeCwdInput(rawCwd);
   const gitBin = options.gitBin || 'git';
   const npmBin = options.npmBin || 'npm';
-  const fetchTimeoutMs = options.fetchTimeoutMs ?? optionalEnvMs('PI_DISH_WORKTREE_FETCH_TIMEOUT_MS', DEFAULT_GIT_FETCH_TIMEOUT_MS);
+  const fetchTimeoutMs = options.fetchTimeoutMs ?? resolveCappedTimeoutMs(
+    'PI_DISH_WORKTREE_FETCH_TIMEOUT_MS',
+    DEFAULT_GIT_FETCH_TIMEOUT_MS,
+    MAX_GIT_FETCH_TIMEOUT_MS,
+  );
   const worktreeTimeoutMs = options.worktreeTimeoutMs ?? DEFAULT_GIT_WORKTREE_TIMEOUT_MS;
-  const npmCiTimeoutMs = options.npmCiTimeoutMs ?? optionalEnvMs('PI_DISH_WORKTREE_NPM_CI_TIMEOUT_MS', DEFAULT_NPM_CI_TIMEOUT_MS);
+  const npmCiTimeoutMs = options.npmCiTimeoutMs ?? resolveCappedTimeoutMs(
+    'PI_DISH_WORKTREE_NPM_CI_TIMEOUT_MS',
+    DEFAULT_NPM_CI_TIMEOUT_MS,
+    MAX_NPM_CI_TIMEOUT_MS,
+  );
   const env = gitEnv();
 
   let cwdStat: fs.Stats;
@@ -390,7 +537,7 @@ export async function prepareSessionWorktree(
     throw new WorktreeError(`Refused: worktree path already exists: ${targetPath}`, 409);
   }
 
-  // Refuse targeting the repo root itself or anywhere inside the repository's git directory.
+  // Refuse targeting the repository root, anywhere inside it (or the main checkout), or inside .git.
   const commonDirOutcome = await runExecFile(gitBin, ['-C', repoRoot, 'rev-parse', '--git-common-dir'], {
     timeout: 10_000,
     env,
@@ -401,9 +548,15 @@ export async function prepareSessionWorktree(
   const realRepo = resolveTargetRealPath(repoRoot);
   const realGitCommon = resolveTargetRealPath(gitCommonDir);
   const realDotGit = resolveTargetRealPath(path.join(repoRoot, '.git'));
+  const realMainCheckout = path.basename(realGitCommon) === '.git' ? path.dirname(realGitCommon) : null;
   const realTarget = resolveTargetRealPath(targetPath);
-  if (realTarget === realRepo || sameOrInside(realTarget, realGitCommon) || sameOrInside(realTarget, realDotGit)) {
-    throw new WorktreeError(`Refused: worktree path cannot be the repository root or inside .git: ${targetPath}`, 400);
+  if (
+    sameOrInside(realTarget, realRepo)
+    || (realMainCheckout !== null && sameOrInside(realTarget, realMainCheckout))
+    || sameOrInside(realTarget, realGitCommon)
+    || sameOrInside(realTarget, realDotGit)
+  ) {
+    throw new WorktreeError(`Refused: worktree path cannot be inside the repository root or .git: ${targetPath}`, 400);
   }
 
   const base = request.base ?? DEFAULT_WORKTREE_BASE;
@@ -428,10 +581,11 @@ export async function prepareSessionWorktree(
     throw new WorktreeError(`Refused: base ref "${base}" does not resolve to a commit in ${repoRoot}${fetchHint}`, 400);
   }
 
-  // Step 2: git worktree add -b <branch> -- <path> <base>.
+  // Step 2: git worktree add --no-track -b <branch> -- <path> <base>.
+  // `--no-track` ensures the new feature branch never inherits origin/main as its upstream.
   const addOutcome = await runExecFile(
     gitBin,
-    ['-C', repoRoot, 'worktree', 'add', '-b', request.branch, '--', targetPath, base],
+    ['-C', repoRoot, 'worktree', 'add', '--no-track', '-b', request.branch, '--', targetPath, base],
     { timeout: worktreeTimeoutMs, env },
   );
   if (!addOutcome.ok) {
@@ -447,21 +601,28 @@ export async function prepareSessionWorktree(
     hasLockfile = fs.statSync(lockfilePath).isFile();
   } catch {}
   if (hasLockfile) {
-    const npmOutcome = await runExecFile(npmBin, ['ci', '--allow-remote=root'], {
-      cwd: targetPath,
-      timeout: npmCiTimeoutMs,
-      env: { ...process.env },
-      maxBuffer: 4 * 1024 * 1024,
-    });
+    const npmOutcome = await runNpmCi(npmBin, targetPath, npmCiTimeoutMs);
     if (!npmOutcome.ok) {
       warnings.push(`npm ci --allow-remote=root failed (${summarizeFailure(npmOutcome, npmCiTimeoutMs)})`);
     }
   }
 
   return {
-    path: targetPath,
-    branch: request.branch,
-    base,
-    ...(warnings.length ? { warnings } : {}),
+    repoRoot,
+    worktree: {
+      path: targetPath,
+      branch: request.branch,
+      base,
+      ...(warnings.length ? { warnings } : {}),
+    },
   };
+}
+
+/** Convenience wrapper returning the wire-visible prepared worktree metadata. */
+export async function prepareSessionWorktree(
+  rawCwd: unknown,
+  rawRequest: WorktreeRequest,
+  options: PrepareWorktreeOptions = {},
+): Promise<PreparedWorktree> {
+  return (await prepareSessionWorktreeForLaunch(rawCwd, rawRequest, options)).worktree;
 }

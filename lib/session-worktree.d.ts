@@ -2,9 +2,17 @@
 /** Host capability advertised via GET /api/host when server-side spawn worktrees are supported. */
 export declare const SPAWN_WORKTREE_CAPABILITY = "spawnWorktree";
 export declare const DEFAULT_WORKTREE_BASE = "origin/main";
+/**
+ * Server-side worktree + launch timeouts stay strictly inside the CLI's 240 s
+ * poll budget and bot-relay's 270 s timeout:
+ * fetch (<= 30 s) + worktree add (45 s) + npm ci (<= 120 s) + launch (30 s) = 225 s < 240 s.
+ */
 export declare const DEFAULT_GIT_FETCH_TIMEOUT_MS = 30000;
-export declare const DEFAULT_GIT_WORKTREE_TIMEOUT_MS = 60000;
+export declare const MAX_GIT_FETCH_TIMEOUT_MS = 30000;
+export declare const DEFAULT_GIT_WORKTREE_TIMEOUT_MS = 45000;
 export declare const DEFAULT_NPM_CI_TIMEOUT_MS = 120000;
+export declare const MAX_NPM_CI_TIMEOUT_MS = 120000;
+export declare const DEFAULT_ROLLBACK_TIMEOUT_MS = 15000;
 export interface WorktreeRequest {
     branch: string;
     base?: string;
@@ -15,6 +23,10 @@ export interface PreparedWorktree {
     branch: string;
     base: string;
     warnings?: string[];
+}
+export interface PreparedWorktreeForLaunch {
+    worktree: PreparedWorktree;
+    repoRoot: string;
 }
 export interface PrepareWorktreeOptions {
     gitBin?: string;
@@ -27,6 +39,8 @@ export declare class WorktreeError extends Error {
     readonly status: number;
     constructor(message: string, status?: number);
 }
+/** Read a positive ms env override, capped at `maxMs` so server budgets never outgrow CLI/relay timeouts. */
+export declare function resolveCappedTimeoutMs(envName: string, fallback: number, maxMs: number): number;
 /** Expand leading `~` or `~/...` against HOME; never expands `~otheruser`. */
 export declare function expandHomeDir(raw: string): string;
 /** Validate the request `cwd` string before touching the filesystem or running git. */
@@ -43,15 +57,19 @@ export declare function validateWorktreeRequest(raw: unknown): WorktreeRequest;
  */
 export declare function branchSlug(branch: string): string;
 /**
- * Prepare a git worktree on this host for a new session:
- * 1. Validate cwd is inside a git repo (`git -C cwd rev-parse --show-toplevel`),
- *    branch name (`git check-ref-format --branch`), branch non-existence, and target path non-existence.
- * 2. Run `git fetch origin` (non-fatal; appends a warning on failure).
- * 3. Verify `base` resolves to a commit, then run `git worktree add -b <branch> -- <path> <base>`.
- * 4. If `<path>/package-lock.json` exists, run `npm ci --allow-remote=root` with a timeout
- *    (non-fatal; appends a warning on failure).
- *
- * Refusals happen before mutating anything on disk or creating a branch.
- * All subprocesses run via `execFile` with argument arrays (never a shell).
+ * Remove a freshly created worktree and delete its newly created branch after a
+ * failed session launch so retries do not hit 409. Returns null on full success,
+ * or a diagnostic string describing what failed to roll back.
  */
+export declare function rollbackSessionWorktree(repoRoot: string, worktreePath: string, branch: string, options?: {
+    gitBin?: string;
+    timeoutMs?: number;
+}): Promise<string | null>;
+/**
+ * Prepare a git worktree on this host for a new session, returning both the
+ * wire-visible worktree metadata and `repoRoot` so callers can roll back on
+ * launch failure.
+ */
+export declare function prepareSessionWorktreeForLaunch(rawCwd: unknown, rawRequest: WorktreeRequest, options?: PrepareWorktreeOptions): Promise<PreparedWorktreeForLaunch>;
+/** Convenience wrapper returning the wire-visible prepared worktree metadata. */
 export declare function prepareSessionWorktree(rawCwd: unknown, rawRequest: WorktreeRequest, options?: PrepareWorktreeOptions): Promise<PreparedWorktree>;

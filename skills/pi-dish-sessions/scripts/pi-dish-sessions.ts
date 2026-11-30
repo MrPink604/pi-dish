@@ -736,15 +736,14 @@ async function assertIfIdleCloseSupported(base: string, host: string | null): Pr
 
 /** Fail closed before sending `worktree` to a host that predates server-side worktree creation. */
 async function assertSpawnWorktreeSupported(base: string, host: string | null): Promise<void> {
-  const target = host === 'self' ? null : host;
-  const label = target || 'this host';
-  let entry = await entryForHostName(base, target);
+  const label = host || 'this host';
+  let entry = await entryForHostName(base, host);
   if (entry && !entry.self && entry.reachable === false) {
-    throw new Error(`cannot create worktree: host ${target} is unreachable (${entry.error || 'unknown'})`);
+    throw new Error(`cannot create worktree: host ${host} is unreachable (${entry.error || 'unknown'})`);
   }
   if (!entry) {
     try {
-      const { data } = await api(base, target, '/api/host');
+      const { data } = await api(base, host, '/api/host');
       entry = core.fleetHost(data ?? {});
     } catch (error) {
       throw new Error(`cannot create worktree: ${label} did not answer /api/host (${core.errorMessage(error)}); set up the git worktree yourself before spawning`);
@@ -1519,7 +1518,6 @@ async function main() {
     }
 
     if (spec.name === 'spawn') {
-      const spawnHost = hostFlag === 'self' ? null : hostFlag;
       if ((args.worktree_base !== undefined || args.worktree_path !== undefined) && args.worktree_branch === undefined) {
         throw new Error('--worktree-base and --worktree-path require --worktree-branch');
       }
@@ -1527,14 +1525,14 @@ async function main() {
       if (hasWorktree) {
         if (!args.worktree_branch || !args.worktree_branch.trim()) throw new Error('--worktree-branch must be a non-empty string');
         if (!args.cwd || !args.cwd.trim()) throw new Error('worktree requires --cwd inside a git repository');
-        await assertSpawnWorktreeSupported(base, spawnHost);
+        await assertSpawnWorktreeSupported(base, hostFlag);
       }
       const discovered = discoverSessionWithSource(args.session, { noneMessage: 'no live pi-dish bridge sessions found; pass --session <id>' });
       const sourceSessionId = discovered.id;
       // Advisory launch provenance always names the caller fleet-globally, so
       // it is valid on whichever host PI_DISH_URL or --host reaches.
       const callerId = fleetCallerId(sourceSessionId);
-      const harness = await resolveSpawnHarness(base, spawnHost, args.harness, sourceSessionId);
+      const harness = await resolveSpawnHarness(base, hostFlag, args.harness, sourceSessionId);
       const body: SpawnBody = { async: true, requestedBySessionId: callerId, requestedBySource: discovered.source, harness };
       if (args.cwd) body.cwd = args.cwd;
       if (args.model) body.model = args.model;
@@ -1553,29 +1551,39 @@ async function main() {
         body.private = true;
         if (args.name) body.name = args.name;
       }
-      const { data } = await createSpawn(base, spawnHost, body, callerId, discovered.source);
+      const { data } = await createSpawn(base, hostFlag, body, callerId, discovered.source);
       if (args.no_wait) return print({ ...core.record(data ?? {}), harness }, args.json);
       const spawnId = core.record(data).spawnId;
       if (typeof spawnId !== 'string') throw new TypeError('spawn response did not report a spawnId');
-      const operation = await pollSpawn(base, spawnHost, spawnId, hasWorktree ? 240_000 : 45_000);
+      const operation = await pollSpawn(base, hostFlag, spawnId, hasWorktree ? 240_000 : 45_000);
       if (operation.status === 'error') throw new Error(String(operation.error || 'session spawn failed'));
       const id = operation.sessionId;
       if (typeof id !== 'string') throw new TypeError('spawn response did not report a sessionId');
+      if (hasWorktree) {
+        const wt = operation.worktree && typeof operation.worktree === 'object' ? core.record(operation.worktree) : null;
+        if (!wt || typeof wt.path !== 'string' || !wt.path || typeof wt.branch !== 'string' || !wt.branch) {
+          const ref = hostFlag ? `${hostFlag}/${id}` : id;
+          throw new Error(
+            `worktree was requested for branch "${args.worktree_branch}", but spawn returned ready session ${ref} without worktree metadata; `
+            + `no prompt was sent — close session ${ref} before retrying`,
+          );
+        }
+      }
       // A name is cosmetic. A harness that cannot rename must not leave a
       // launched session without its prompt, or report the spawn as failed.
       let nameError: string | undefined;
       if (args.name && !args.private) {
         try {
-          await api(base, spawnHost, `/api/sessions/${encodeURIComponent(id)}/rename`, jsonInit({ name: args.name }));
+          await api(base, hostFlag, `/api/sessions/${encodeURIComponent(id)}/rename`, jsonInit({ name: args.name }));
         } catch (error) {
           nameError = core.errorMessage(error);
           process.stderr.write(`pi-dish-sessions: session started but not named (${nameError})\n`);
         }
       }
-      if (args.prompt) await api(base, spawnHost, `/api/sessions/${encodeURIComponent(id)}/prompt`, jsonInit({ message: args.prompt }));
+      if (args.prompt) await api(base, hostFlag, `/api/sessions/${encodeURIComponent(id)}/prompt`, jsonInit({ message: args.prompt }));
       return print({
         ...operation, spawnId, sessionId: id, harness,
-        ...(spawnHost ? { host: spawnHost } : {}), ...(nameError ? { nameError } : {}),
+        ...(hostFlag ? { host: hostFlag } : {}), ...(nameError ? { nameError } : {}),
       }, args.json);
     }
 

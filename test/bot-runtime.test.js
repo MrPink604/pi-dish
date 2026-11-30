@@ -3212,3 +3212,51 @@ test('spawn_worker worktree passes CLI flags, preserves result prefix with path/
     assert.match(textOf(oldPeerResult), /does not support server-side worktree creation/i);
     assert.match(textOf(oldPeerResult), /set up the git worktree yourself/i);
 });
+test('spawn_worker fails loudly with session ref when worktree metadata is missing, and mentions branch/path on cut-off replay', async (t) => {
+    let mode = 'missing-worktree';
+    let hangStarted = null;
+    const hung = new Promise(resolve => { hangStarted = resolve; });
+    let spawnCalls = 0;
+    const port = async (args, signal) => {
+        if (args[0] !== 'spawn')
+            throw new Error(`unexpected ${args[0]}`);
+        spawnCalls++;
+        if (mode === 'missing-worktree') {
+            return JSON.stringify({ sessionId: 'orphan-wt-session', harness: 'pi' });
+        }
+        hangStarted?.();
+        return await new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+        });
+    };
+    const bot = await openTestBot(t, port, { pollMs: { first: 60_000, max: 60_000 } });
+    bot.respond(toolCall(bot, 'spawn_worker', {
+        name: 'missing-wt-meta',
+        host: 'tycho',
+        cwd: '/workspace/pi-dish',
+        brief: 'Work in worktree.',
+        worktree: { branch: 'feat/no-meta' },
+    }), bot.faux.fauxAssistantMessage('Noted missing worktree metadata.'));
+    await bot.runtime.prompt('Test missing worktree metadata', 'followUp');
+    await until(() => said(bot, 'Noted missing worktree metadata.'), 'missing worktree turn ends');
+    const missingResult = toolResults(bot).at(-1);
+    assert.equal(missingResult?.isError, true);
+    assert.match(textOf(missingResult), /without worktree metadata/i);
+    assert.match(textOf(missingResult), /tycho\/orphan-wt-session/);
+    // DO 4: cut-off worktree spawn replay warns that branch may already exist at path.
+    mode = 'hang-once';
+    bot.respond(toolCall(bot, 'spawn_worker', {
+        name: 'cutoff-wt',
+        cwd: '/workspace/pi-dish',
+        brief: 'Cut off mid-spawn.',
+        worktree: { branch: 'feat/cutoff', path: '/workspace/pi-dish-cutoff' },
+    }), bot.faux.fauxAssistantMessage('Cut-off handled.'));
+    await bot.runtime.prompt('Start cut-off worktree spawn', 'followUp');
+    await hung;
+    await bot.reopen();
+    await until(() => said(bot, 'Cut-off handled.'), 'replayed cut-off spawn settles');
+    const cutoffResult = toolResults(bot).at(-1);
+    assert.equal(cutoffResult?.isError, true);
+    assert.match(textOf(cutoffResult), /Branch "feat\/cutoff" may already exist at \/workspace\/pi-dish-cutoff; reuse it or choose a new branch name\./);
+    assert.equal(spawnCalls, 2, 'replayed cut-off spawn did not invoke CLI a second time');
+});

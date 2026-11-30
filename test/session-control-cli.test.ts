@@ -814,6 +814,7 @@ test('peer-session CLI close --exact --if-idle skips resolve, checks ifIdleClose
 test('peer-session CLI spawn --worktree-* forwards worktree payload and refuses older/unreachable peers fail-closed', async t => {
   const requests: { method?: string; url?: string; body: Record<string, unknown> | null }[] = [];
   let hostsMode: 'normal' | 'old-remote' | 'unreachable-remote' | 'no-hosts-old-self' = 'normal';
+  let omitWorktreeInReady = false;
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -860,16 +861,18 @@ test('peer-session CLI spawn --worktree-* forwards worktree payload and refuses 
         return;
       }
       if (req.method === 'GET' && (req.url === '/api/session-spawns/spawn-wt-1' || req.url === '/hosts/tycho/api/session-spawns/spawn-wt-1')) {
-        res.end(JSON.stringify({
-          status: 'ready',
-          sessionId: 'worker-wt-1',
-          worktree: {
-            path: '/work/repo-feat-x',
-            branch: 'feat/x',
-            base: 'origin/main',
-            warnings: ['npm ci --allow-remote=root failed (exit 1)'],
-          },
-        }));
+        res.end(JSON.stringify(omitWorktreeInReady
+          ? { status: 'ready', sessionId: 'orphan-wt-1' }
+          : {
+              status: 'ready',
+              sessionId: 'worker-wt-1',
+              worktree: {
+                path: '/work/repo-feat-x',
+                branch: 'feat/x',
+                base: 'origin/main',
+                warnings: ['npm ci --allow-remote=root failed (exit 1)'],
+              },
+            }));
         return;
       }
       res.statusCode = 404;
@@ -951,6 +954,20 @@ test('peer-session CLI spawn --worktree-* forwards worktree payload and refuses 
     (error: unknown) => /only valid with spawn/.test(String(record(error).stderr ?? '')),
   );
   assert.equal(requests.length, 0);
+
+  // 6. DO 3: if a server reports ready without worktree metadata when worktree was requested, fail loudly with session ref and do not send prompt.
+  omitWorktreeInReady = true;
+  requests.length = 0;
+  await assert.rejects(
+    () => run(['spawn', '--host', 'tycho', '--cwd', '/work/repo', '--worktree-branch', 'feat/missing-meta', '--prompt', 'Do work', '--json'], base),
+    (error: unknown) => {
+      const stderr = String(record(error).stderr ?? '');
+      assert.match(stderr, /without worktree metadata/i);
+      assert.match(stderr, /tycho\/orphan-wt-1/);
+      return true;
+    },
+  );
+  assert.equal(requests.some(r => r.url?.includes('/prompt')), false, 'must not send prompt when server omitted worktree metadata');
 });
 
 export {};
