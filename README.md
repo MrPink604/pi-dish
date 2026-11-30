@@ -1545,11 +1545,13 @@ Example configuration in `~/.pi/dish/settings.json`:
   atomically as compact JSON to `~/.pi/dish/alerts-state.json` (mode `0600`).
   Bots are woken only when `notifiedStatus !== status` (new firing, re-fire
   after resolution, resolution); `notifiedStatus` advances only after bot
-  delivery actually succeeds, so failed deliveries or restarts before digest
-  flush retry automatically on the next repeat. Repeats of an already-notified
-  alert update `lastSeen` and wake nobody. Missing fingerprints are derived
-  from a SHA-256 hash of sorted labels. Resolved and stale firing entries with
-  no repeats for 7 days are pruned (and total entries are capped at 10,000).
+  delivery actually succeeds, and is cleared on delivery failure (or timeout)
+  so the next firing or resolved observation wakes the bot instead of being
+  suppressed (Alertmanager repeats firing alerts but does not repeat resolved
+  ones). Repeats of an already-notified alert update `lastSeen` and wake
+  nobody. Missing fingerprints are derived from a SHA-256 hash of sorted
+  labels. Resolved and stale firing entries with no repeats for 7 days are
+  pruned (and total entries are capped at 10,000).
 - **Batching, ordering & rate limiting:** all transitioning alerts for one bot
   from a single webhook are batched into one fenced `[external alert]` message
   clearly marked as untrusted monitoring data (never instructions), with

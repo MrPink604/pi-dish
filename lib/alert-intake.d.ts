@@ -10,6 +10,7 @@ export declare const MIN_ALERT_TOKEN_LENGTH = 32;
 export declare const DEFAULT_PRUNE_TTL_MS: number;
 export declare const DEFAULT_RATE_LIMIT_MAX_WAKES = 6;
 export declare const DEFAULT_RATE_LIMIT_WINDOW_MS: number;
+export declare const DEFAULT_DELIVERY_TIMEOUT_MS = 120000;
 export declare const DEFAULT_FALLBACK_BOT = "Fleet";
 /** Empty default map: machine/host names belong in private ~/.pi/dish/settings.json, never Git. */
 export declare const DEFAULT_ALERT_HOST_MAP: Readonly<Record<string, string>>;
@@ -100,6 +101,7 @@ export interface AlertIntakePorts {
     auditFile?(): string;
     auditMaxBytes?: number;
     pruneTtlMs?: number;
+    deliveryTimeoutMs?: number;
     rateLimitOverride?: Partial<AlertRateLimitConfig>;
     now?(): number;
     log?(line: string): void;

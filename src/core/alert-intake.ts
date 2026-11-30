@@ -36,6 +36,7 @@ export const MIN_ALERT_TOKEN_LENGTH = 32;
 export const DEFAULT_PRUNE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_RATE_LIMIT_MAX_WAKES = 6;
 export const DEFAULT_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+export const DEFAULT_DELIVERY_TIMEOUT_MS = 120_000;
 export const DEFAULT_FALLBACK_BOT = 'Fleet';
 
 const MAX_STATE_FINGERPRINTS = 10_000;
@@ -172,6 +173,7 @@ export interface AlertIntakePorts {
   auditFile?(): string;
   auditMaxBytes?: number;
   pruneTtlMs?: number;
+  deliveryTimeoutMs?: number;
   rateLimitOverride?: Partial<AlertRateLimitConfig>;
   now?(): number;
   log?(line: string): void;
@@ -210,14 +212,15 @@ interface FileStamp {
   mtimeMs: number;
   size: number;
   ino: number;
+  mode: number;
 }
 
 function statStamp(file: string): FileStamp {
   try {
     const st = fs.statSync(file);
-    return { file, exists: true, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino };
+    return { file, exists: true, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino, mode: st.mode };
   } catch {
-    return { file, exists: false, mtimeMs: 0, size: 0, ino: 0 };
+    return { file, exists: false, mtimeMs: 0, size: 0, ino: 0, mode: 0 };
   }
 }
 
@@ -227,7 +230,8 @@ function sameStamp(a: FileStamp | null, b: FileStamp): boolean {
     && a.exists === b.exists
     && a.mtimeMs === b.mtimeMs
     && a.size === b.size
-    && a.ino === b.ino;
+    && a.ino === b.ino
+    && a.mode === b.mode;
 }
 
 function validAlertToken(raw: string | null): string | null {
@@ -787,6 +791,7 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
   const auditFile = ports.auditFile ?? (() => path.join(dishDir(), ALERTS_AUDIT_FILE));
   const auditMaxBytes = ports.auditMaxBytes ?? ALERTS_AUDIT_MAX_BYTES;
   const pruneTtlMs = ports.pruneTtlMs ?? DEFAULT_PRUNE_TTL_MS;
+  const deliveryTimeoutMs = ports.deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS;
   const now = ports.now ?? (() => Date.now());
   const log = ports.log ?? ((line: string) => console.error(line));
 
@@ -819,6 +824,9 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
       cachedFileToken = null;
       shortTokenWarned = false;
       if (stamp.exists) {
+        if ((stamp.mode & 0o077) !== 0) {
+          log(`[alerts] warning: ${ALERTS_TOKEN_FILE} has permissive mode ${(stamp.mode & 0o777).toString(8)}; recommended 0600`);
+        }
         try {
           const raw = fs.readFileSync(file, 'utf8').trim();
           const valid = validAlertToken(raw);
@@ -924,6 +932,23 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
     }
   }
 
+  async function deliverWithTimeout(bot: BotRow, delivery: AlertDelivery): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        ports.deliverBot(bot, delivery),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`delivery timed out after ${deliveryTimeoutMs}ms`));
+          }, deliveryTimeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   /** Chain deliveries per bot so firing and resolved never overtake each other while starting. */
   function dispatchDelivery(
     bot: BotRow,
@@ -941,11 +966,22 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
     const run = prev
       .catch(() => {})
       .then(async () => {
-        await ports.deliverBot(bot, delivery);
+        await deliverWithTimeout(bot, delivery);
         markFingerprintsNotified(notified);
       })
       .catch((error: unknown) => {
         log(`[alerts] delivery to ${sanitizeForLog(bot.name)} (${bot.id}) failed: ${errorMessage(error)}`);
+        const currentState = ensureState();
+        let changed = false;
+        for (const [fp, gen] of gens) {
+          if (inFlightFingerprints.get(fp)?.gen !== gen) continue;
+          if (!hasKey(currentState.fingerprints, fp)) continue;
+          if (currentState.fingerprints[fp].notifiedStatus !== null) {
+            currentState.fingerprints[fp].notifiedStatus = null;
+            changed = true;
+          }
+        }
+        if (changed) saveState();
       });
 
     const tracked = run.finally(() => {

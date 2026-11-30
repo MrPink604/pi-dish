@@ -164,6 +164,7 @@ async function createHarness(t, options = {}) {
         stateFile: () => stateFile,
         auditFile: () => auditFile,
         pruneTtlMs: options.pruneTtlMs,
+        deliveryTimeoutMs: options.deliveryTimeoutMs,
         rateLimitOverride: options.rateLimit,
         now: () => currentNow,
         log: line => { logs.push(line); },
@@ -446,6 +447,130 @@ test('delivery failure does not mark alert notified so the next repeat retries u
     h.advance(30_000);
     assert.equal((await h.post(resolved)).status, 200);
     assert.equal(delivered.length, 2);
+});
+test('failed resolved delivery clears notifiedStatus so the next re-fire wakes instead of being hidden', async (t) => {
+    let failDelivery = false;
+    const delivered = [];
+    const h = await createHarness(t, {
+        deliverImpl: async (_bot, delivery) => {
+            if (failDelivery)
+                throw new Error('relay down');
+            delivered.push(delivery);
+        },
+    });
+    const firing = alertmanagerPayload([{
+            status: 'firing',
+            fingerprint: 'refire-after-fail-fp',
+            labels: { alertname: 'DiskFull', host: 'host-a', severity: 'critical' },
+        }]);
+    const resolved = alertmanagerPayload([{
+            status: 'resolved',
+            fingerprint: 'refire-after-fail-fp',
+            labels: { alertname: 'DiskFull', host: 'host-a', severity: 'critical' },
+        }]);
+    // 1. Initial firing succeeds -> notifiedStatus = 'firing'.
+    assert.equal((await h.post(firing)).status, 202);
+    assert.equal(delivered.length, 1);
+    // 2. Resolved delivery fails -> notifiedStatus resets to null and persists.
+    failDelivery = true;
+    h.advance(60_000);
+    assert.equal((await h.post(resolved)).status, 202);
+    assert.equal(delivered.length, 1);
+    const stateAfterFail = JSON.parse(fs.readFileSync(h.stateFile, 'utf8'));
+    assert.equal(stateAfterFail.fingerprints['refire-after-fail-fp'].notifiedStatus, null);
+    // 3. Alertmanager does not repeat resolved; next incident re-fires -> MUST wake!
+    failDelivery = false;
+    h.advance(60_000);
+    const refire = await h.post(firing);
+    assert.equal(refire.status, 202);
+    assert.equal(refire.body.transitions, 1);
+    assert.equal(refire.body.deduped, 0);
+    assert.equal(delivered.length, 2);
+});
+test('hung delivery times out, unpins inFlightFingerprints, clears notifiedStatus, and allows the next repeat to wake', async (t) => {
+    let hangFirst = true;
+    const delivered = [];
+    const h = await createHarness(t, {
+        deliveryTimeoutMs: 50,
+        deliverImpl: async (_bot, delivery) => {
+            if (hangFirst) {
+                hangFirst = false;
+                await new Promise(() => { });
+            }
+            delivered.push(delivery);
+        },
+    });
+    const firing = alertmanagerPayload([{
+            status: 'firing',
+            fingerprint: 'hang-fp-1',
+            labels: { alertname: 'HungCheck', host: 'host-a', severity: 'warning' },
+        }]);
+    // First attempt hangs until deliveryTimeoutMs rejects and cleans up.
+    assert.equal((await h.post(firing)).status, 202);
+    assert.equal(delivered.length, 0);
+    assert.ok(h.logs.some(line => line.includes('delivery timed out')));
+    // Next repeat is NOT pinned by inFlightFingerprints and delivers cleanly.
+    const retry = await h.post(firing);
+    assert.equal(retry.status, 202);
+    assert.equal(retry.body.transitions, 1);
+    assert.equal(delivered.length, 1);
+});
+test('permissive alerts-token file (0644) logs one warning without the token and still accepts requests', async (t) => {
+    const home = makeHome();
+    const prevHome = process.env.HOME;
+    const prevEnvToken = process.env.PI_DISH_ALERTS_TOKEN;
+    process.env.HOME = home;
+    delete process.env.PI_DISH_ALERTS_TOKEN;
+    t.after(() => {
+        if (prevHome === undefined)
+            delete process.env.HOME;
+        else
+            process.env.HOME = prevHome;
+        if (prevEnvToken === undefined)
+            delete process.env.PI_DISH_ALERTS_TOKEN;
+        else
+            process.env.PI_DISH_ALERTS_TOKEN = prevEnvToken;
+    });
+    const tokenPath = path.join(home, '.pi', 'dish', 'alerts-token');
+    fs.writeFileSync(tokenPath, `${ALERT_TOKEN}\n`, { mode: 0o644 });
+    fs.chmodSync(tokenPath, 0o644);
+    const registry = (0, bot_registry_1.openBotRegistry)(path.join(home, '.pi', 'dish', 'bots.sqlite'));
+    registry.seedFleet();
+    const logs = [];
+    const deliveries = [];
+    const intake = (0, alert_intake_1.createAlertIntake)({
+        bots: () => registry,
+        deliverBot: async (_bot, delivery) => { deliveries.push(delivery); },
+        log: line => { logs.push(line); },
+    });
+    const app = express();
+    app.use('/api/alerts', intake.middleware);
+    const server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    t.after(async () => {
+        intake.stop();
+        await intake.drain();
+        await new Promise(resolve => server.close(() => resolve()));
+        registry.close();
+    });
+    const send = (fp) => fetch(`${base}/api/alerts`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ALERT_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(alertmanagerPayload([{
+                status: 'firing',
+                fingerprint: fp,
+                labels: { alertname: 'PermCheck', host: 'unknown' },
+            }])),
+    });
+    assert.equal((await send('perm-fp-1')).status, 202);
+    assert.equal((await send('perm-fp-2')).status, 202);
+    await intake.drain();
+    assert.equal(deliveries.length, 2);
+    const permWarnings = logs.filter(line => line.includes('permissive mode') && line.includes('644'));
+    assert.equal(permWarnings.length, 1, 'should warn once while file stat is unchanged');
+    for (const line of logs)
+        assert.equal(line.includes(ALERT_TOKEN), false, 'warning must never include token');
 });
 test('bots off returns 503 and no active target bot returns 503 without advancing state or injecting log newlines', async (t) => {
     // Bots off -> 503.
