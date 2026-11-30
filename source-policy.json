@@ -460,6 +460,11 @@
         "path": "scripts/supervise-tailnet.sh",
         "consumer": "scripts/pi-dish-tmux.sh launches the restart supervisor",
         "evidence": "test/tmux-service.test.js covers ordinary restart, clean exit and duplicate-owner exit-code propagation"
+      },
+      {
+        "path": "scripts/tk",
+        "consumer": "AGENTS.md documents the tk ticket CLI for .tickets/ defects and follow-ups",
+        "evidence": "vendored wedow/ticket v0.3.2 (MIT, scripts/tk.LICENSE) with a documented fixed pd- ID prefix patch; exercised manually when adopted"
       }
     ],
     "linguistAttributes": ".gitattributes"

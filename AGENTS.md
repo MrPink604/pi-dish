@@ -38,8 +38,21 @@ The remaining test/tool families are tracked separately in the migration plan.
 - [BACKLOG.md](BACKLOG.md): migration status, completed boundaries and next steps.
 - [CLAUDE.md](CLAUDE.md): detailed architecture and implementation invariants;
   read the sections relevant to the code you change.
+- [.tickets/](.tickets/): known defects and deferred follow-ups (see Tickets).
 - `TASKS/` and `docs/history/` contain design and implementation history.
   Check current code and tests before treating a historical gap as open work.
+
+## Tickets
+
+Defects and follow-ups live in `.tickets/`, one Markdown file per ticket, managed
+with the vendored tk (`scripts/tk help`). IDs always start with `pd-`.
+
+- List: `scripts/tk ls --status=open` (filter by area with `-T <tag>`).
+- Create: `scripts/tk create "Area: title" -t bug|task -p 2 --tags <area> -d "details with file:line refs"`
+  (priority 0–4, 0 highest; use 1 for security or data loss).
+- Search: `rg <term> .tickets/`.
+- Fix: put the ticket ID in the fix commit message and run `scripts/tk close <id>`
+  in that same commit.
 
 ## Scope and changes
 
