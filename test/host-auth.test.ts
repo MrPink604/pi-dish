@@ -143,6 +143,7 @@ test('GET /api/host describes the host and its capabilities', async () => {
   assert.equal('terminal' in body.capabilities, false);
   // Coarse host capacity for the fleet view and `load`.
   assert.equal(body.capabilities.hostHealth, true);
+  assert.equal(body.capabilities.spawnWorktree, true);
 });
 
 test('hostId is generated once and survives a restart', async () => {

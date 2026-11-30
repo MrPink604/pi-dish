@@ -1574,19 +1574,34 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       model: opt(str({ description: 'provider/model-id; omitted: the harness default' })),
       thinking: opt(str({ description: 'Thinking level for the worker' })),
       report: opt(oneOf(['all', 'none'] as const, { description: 'Reports: "all" (default) or "none"' })),
+      worktree: opt(obj({
+        branch: str(),
+        base: opt(str()),
+        path: opt(str()),
+      }, { description: 'Create git worktree from cwd (default base origin/main, sibling path)' })),
     }),
     structuredOutputSchema: obj({
       ref: str({ description: 'The worker\'s ref, for sessions read, wait and close' }),
       name: str(),
       host: nullable(str({ description: 'Fleet host it runs on; null: this host' })),
       report: opt(oneOf(['all', 'none'] as const)),
+      worktree: opt(obj({ path: str(), branch: str(), warnings: opt(arr(str())) })),
     }),
     // A rerun finds its own dispatch id and never launches twice (below).
     replay: 'safe',
     execute: async (args, api, callContext) => {
+      if (args.worktree) {
+        if (!args.cwd || !args.cwd.trim()) {
+          return refusal('Refused: worktree requires cwd inside a git repository.');
+        }
+        if (!args.worktree.branch || !args.worktree.branch.trim()) {
+          return refusal('Refused: worktree.branch must be a non-empty string.');
+        }
+      }
       const dispatchId = await api.memo('dispatch', crypto.randomUUID(), callContext);
       const reportMode = normalizeWorkerReportMode(args.report);
-      type Spawned = { sessionId: string; harness: string };
+      type SpawnedWorktree = { path: string; branch: string; warnings?: string[] };
+      type Spawned = { sessionId: string; harness: string; worktree?: SpawnedWorktree };
       let spawned = await api.memo<Spawned>('spawned', callContext);
       if (!spawned) {
         if (await api.memo<boolean>('attempted', callContext)) {
@@ -1598,13 +1613,31 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         if (args.host) argv.push('--host', args.host);
         if (args.model) argv.push('--model', args.model);
         if (args.thinking) argv.push('--thinking-level', args.thinking);
+        if (args.worktree) {
+          argv.push('--worktree-branch', args.worktree.branch);
+          if (args.worktree.base !== undefined) argv.push('--worktree-base', args.worktree.base);
+          if (args.worktree.path !== undefined) argv.push('--worktree-path', args.worktree.path);
+        }
         const result: unknown = JSON.parse(await sessions(argv));
         if (!isRecord(result) || typeof result.sessionId !== 'string') throw new Error('spawn returned no session id');
+        let worktree: SpawnedWorktree | undefined;
+        if (isRecord(result.worktree) && typeof result.worktree.path === 'string' && typeof result.worktree.branch === 'string') {
+          const warnings = Array.isArray(result.worktree.warnings)
+            ? result.worktree.warnings.filter((warning): warning is string => typeof warning === 'string' && warning.length > 0)
+            : [];
+          worktree = {
+            path: result.worktree.path,
+            branch: result.worktree.branch,
+            ...(warnings.length ? { warnings } : {}),
+          };
+        }
         spawned = await api.memo<Spawned>('spawned', {
-          sessionId: result.sessionId, harness: String(result.harness ?? args.harness ?? 'pi'),
+          sessionId: result.sessionId,
+          harness: String(result.harness ?? args.harness ?? 'pi'),
+          ...(worktree ? { worktree } : {}),
         }, callContext);
       }
-      const { sessionId, harness } = spawned;
+      const { sessionId, harness, worktree } = spawned;
       // Keep the full id: a timestamp/uuid prefix can collide with sessions started
       // on the same host, and this ref is also the watch's durable handle.
       const ref = fullWorkerRef(sessionId, args.host ?? null);
@@ -1624,8 +1657,14 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       const reportNote = reportMode === 'none'
         ? 'Automatic "[worker report]" messages are off; use sessions wait or read to check it.'
         : 'Each answer it gives arrives as a "[worker report]" message.';
-      return both(`Started worker "${args.name}" (${harness}${args.host ? ` on ${args.host}` : ''}). Ref: ${ref}. ${reportNote}`,
-        { ref, name: args.name, host: args.host ?? null, report: reportMode });
+      const worktreeNote = worktree
+        ? ` Worktree: ${worktree.path} (branch ${worktree.branch}).`
+          + (worktree.warnings?.length ? ` Warnings: ${worktree.warnings.join('; ')}.` : '')
+        : '';
+      return both(
+        `Started worker "${args.name}" (${harness}${args.host ? ` on ${args.host}` : ''}). Ref: ${ref}. ${reportNote}${worktreeNote}`,
+        { ref, name: args.name, host: args.host ?? null, report: reportMode, ...(worktree ? { worktree } : {}) },
+      );
     },
   });
 

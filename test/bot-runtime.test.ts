@@ -3631,3 +3631,112 @@ test('context_notes refuses mismatched action/field combinations and write witho
   assert.equal(results[7].isError, false);
   assert.equal(textOf(results[7]), keep, 'none of the refused calls wiped or altered the notebook');
 });
+
+test('spawn_worker worktree passes CLI flags, preserves result prefix with path/branch/warnings, stays within codemode budget, and refuses missing cwd or old peer', async t => {
+  const spawnCalls: string[][] = [];
+  let failOldPeer = false;
+  const port: SessionsPort = async args => {
+    if (args[0] === 'spawn') {
+      spawnCalls.push(args);
+      if (failOldPeer) {
+        throw new Error('pi-dish-sessions spawn failed: cannot create worktree: tycho does not support server-side worktree creation (update pi-dish there, or set up the git worktree yourself before spawning)');
+      }
+      const branch = args[args.indexOf('--worktree-branch') + 1];
+      const wtPath = args.includes('--worktree-path')
+        ? args[args.indexOf('--worktree-path') + 1]
+        : `/workspace/pi-dish-${branch.replace(/\//g, '-')}`;
+      return JSON.stringify({
+        sessionId: WORKER_ID,
+        harness: 'pi',
+        worktree: {
+          path: wtPath,
+          branch,
+          base: args.includes('--worktree-base') ? args[args.indexOf('--worktree-base') + 1] : 'origin/main',
+          warnings: ['npm ci --allow-remote=root failed (exit 1)'],
+        },
+      });
+    }
+    throw new Error(`unexpected ${args[0]}`);
+  };
+  const bot = await openTestBot(t, port, { pollMs: { first: 60_000, max: 60_000 } });
+  bot.respond(
+    // 1. Direct call with worktree + warnings.
+    toolCall(bot, 'spawn_worker', {
+      name: 'wt-worker',
+      host: 'tycho',
+      cwd: '/workspace/pi-dish',
+      brief: 'Fix the bug in the worktree.',
+      report: 'none',
+      worktree: { branch: 'feat/wt-fix', base: 'origin/main', path: '/workspace/pi-dish-custom' },
+    }),
+    // 2. Missing cwd with worktree must refuse without calling sessions.
+    toolCall(bot, 'spawn_worker', {
+      name: 'no-cwd-wt',
+      brief: 'Should refuse.',
+      worktree: { branch: 'feat/no-cwd' },
+    }),
+    // 3. Codemode script receives structured worktree output.
+    script(bot, 'return await tools.spawn_worker({ name: "cm-wt", cwd: "/workspace/pi-dish", brief: "Check", report: "none", worktree: { branch: "feat/cm" } });'),
+    bot.faux.fauxAssistantMessage('Done with worktrees.'),
+  );
+
+  await bot.runtime.prompt('Test worktree spawns', 'followUp');
+  await until(() => said(bot, 'Done with worktrees.'), 'worktree turn finishes');
+
+  // Verify codemode section keeps every tool inline under 3000 tokens and declares worktree on spawn_worker.
+  const systemMsgs = bot.requests[0].filter(
+    (message): message is import('@earendil-works/pi-ai').SystemMessage => message.role === 'system',
+  );
+  const cmBlock = systemMsgs.map(message => message.sections?.codemode).find((section): section is string => typeof section === 'string') ?? '';
+  assert.doesNotMatch(cmBlock, /Some tools are not listed/, 'all built-in bot tools remain inline in codemode');
+  assert.match(cmBlock, /worktree\?: \{ base\?: string; branch: string; path\?: string; \};/);
+
+  // 1. Direct call argv and result text keep exact "Started worker ... Ref: ..." prefix + append worktree & warning.
+  assert.equal(spawnCalls.length, 2, 'only the two valid worktree spawns called sessions CLI');
+  assert.equal(spawnCalls[0][spawnCalls[0].indexOf('--worktree-branch') + 1], 'feat/wt-fix');
+  assert.equal(spawnCalls[0][spawnCalls[0].indexOf('--worktree-base') + 1], 'origin/main');
+  assert.equal(spawnCalls[0][spawnCalls[0].indexOf('--worktree-path') + 1], '/workspace/pi-dish-custom');
+  const results = toolResults(bot);
+  assert.equal(results[0].isError, false);
+  const directText = textOf(results[0]);
+  assert.match(directText, new RegExp(`^Started worker "wt-worker" \\(pi on tycho\\)\\. Ref: tycho/${WORKER_ID.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.`));
+  assert.match(directText, /Worktree: \/workspace\/pi-dish-custom \(branch feat\/wt-fix\)\./);
+  assert.match(directText, /Warnings: npm ci --allow-remote=root failed \(exit 1\)\./);
+
+  // 2. Missing cwd refused before CLI invocation.
+  assert.equal(results[1].isError, true);
+  assert.match(textOf(results[1]), /worktree requires cwd inside a git repository/i);
+
+  // 3. Codemode structured output includes worktree path, branch, and warnings.
+  assert.equal(results[2].isError, false);
+  assert.deepEqual(returned(results[2]), {
+    ref: WORKER_ID,
+    name: 'cm-wt',
+    host: null,
+    report: 'none',
+    worktree: {
+      path: '/workspace/pi-dish-feat-cm',
+      branch: 'feat/cm',
+      warnings: ['npm ci --allow-remote=root failed (exit 1)'],
+    },
+  });
+
+  // 4. Older peer refusal propagates cleanly to the bot telling it to set up the worktree itself.
+  failOldPeer = true;
+  bot.respond(
+    toolCall(bot, 'spawn_worker', {
+      name: 'old-peer-wt',
+      host: 'tycho',
+      cwd: '/workspace/pi-dish',
+      brief: 'Try old peer.',
+      worktree: { branch: 'feat/old-peer' },
+    }),
+    bot.faux.fauxAssistantMessage('Understood, I will set up the worktree myself.'),
+  );
+  await bot.runtime.prompt('Spawn on old peer', 'followUp');
+  await until(() => said(bot, 'Understood, I will set up the worktree myself.'), 'old peer turn finishes');
+  const oldPeerResult = toolResults(bot).at(-1);
+  assert.equal(oldPeerResult?.isError, true);
+  assert.match(textOf(oldPeerResult), /does not support server-side worktree creation/i);
+  assert.match(textOf(oldPeerResult), /set up the git worktree yourself/i);
+});

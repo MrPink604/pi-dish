@@ -55,8 +55,11 @@ function log(line: string): void {
 function sessionsPort(routeId: string): SessionsPort {
   return (args, signal) => new Promise((resolve, reject) => {
     execFile(process.execPath, [SESSIONS_CLI, ...args], {
-      // `wait` has its own --timeout.
-      env: { ...process.env, PI_DISH_SESSION_ID: routeId }, maxBuffer: 8 << 20, timeout: args[0] === 'wait' ? 0 : 120_000, signal,
+      // `wait` has its own --timeout; worktree spawns may run git fetch + npm ci before launch.
+      env: { ...process.env, PI_DISH_SESSION_ID: routeId },
+      maxBuffer: 8 << 20,
+      timeout: args[0] === 'wait' ? 0 : args[0] === 'spawn' && args.includes('--worktree-branch') ? 270_000 : 120_000,
+      signal,
     }, (error, stdout, stderr) => {
       if (!error) return resolve(stdout);
       const detail = String(stderr).trim().replace(/^pi-dish-sessions: /, '');

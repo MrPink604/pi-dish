@@ -111,15 +111,18 @@ const COMMANDS = [
     },
     {
         name: 'spawn',
-        usage: 'spawn [--cwd DIR] [--name NAME] [--harness ID] [--model REF] [--thinking-level LEVEL] [--prompt TEXT] [--private] [--no-wait] [--host NAME] [--json]',
+        usage: 'spawn [--cwd DIR] [--name NAME] [--harness ID] [--model REF] [--thinking-level LEVEL] [--prompt TEXT] [--worktree-branch BRANCH [--worktree-base REF] [--worktree-path DIR]] [--private] [--no-wait] [--host NAME] [--json]',
         summary: 'Start an ordinary, durable session (not a subagent) and optionally give it its first prompt.',
         flags: [
-            ['--cwd DIR', 'working directory for the new session'],
+            ['--cwd DIR', 'working directory for the new session (must be inside a git repo when --worktree-branch is used)'],
             ['--name NAME', 'rename the session once it is live; a harness that cannot rename keeps its own title, and the spawn still succeeds'],
             ['--harness ID', 'coding agent to run (default: the harness this session itself runs on)'],
             ['--model REF', 'canonical provider/id model ref (default: the host default)'],
             ['--thinking-level LEVEL', 'reasoning level for the model, such as low, high or max (default: the harness default)'],
             ['--prompt TEXT', 'first prompt, sent once the session is ready'],
+            ['--worktree-branch BRANCH', 'create a new git worktree on this branch from --cwd and start the session inside it'],
+            ['--worktree-base REF', 'base commit/ref for the worktree branch (default: origin/main; requires --worktree-branch)'],
+            ['--worktree-path DIR', 'explicit target path for the worktree (default: sibling "<repo>-<branch-slug>"; requires --worktree-branch)'],
             ['--private', 'hidden until the PIN is entered in pi-dish; transcript outside the fleet session backup (pi/omp only; no --prompt)'],
             ['--no-wait', 'return the spawn id immediately instead of waiting for readiness'],
         ],
@@ -396,6 +399,7 @@ const VALUE_FLAGS = new Map([
     ['--host', 'host'], ['--before', 'before'], ['--max-chars', 'max_chars'], ['--fields', 'fields'],
     ['--days', 'days'], ['--sort', 'sort'], ['--thinking-level', 'thinking_level'],
     ['--since', 'since'], ['--timeout', 'timeout'], ['--scope', 'scope'],
+    ['--worktree-branch', 'worktree_branch'], ['--worktree-base', 'worktree_base'], ['--worktree-path', 'worktree_path'],
 ]);
 const BOOL_FLAGS = new Map([
     ['--json', 'json'], ['--active', 'active'], ['--no-wait', 'no_wait'], ['--private', 'private'],
@@ -657,6 +661,27 @@ async function assertIfIdleCloseSupported(base, host) {
     }
     if (!hostSupports(entry, 'ifIdleClose')) {
         throw new Error(`cannot verify live idle state: ${host || 'this host'} does not support idle-guarded close (update pi-dish there)`);
+    }
+}
+/** Fail closed before sending `worktree` to a host that predates server-side worktree creation. */
+async function assertSpawnWorktreeSupported(base, host) {
+    const target = host === 'self' ? null : host;
+    const label = target || 'this host';
+    let entry = await entryForHostName(base, target);
+    if (entry && !entry.self && entry.reachable === false) {
+        throw new Error(`cannot create worktree: host ${target} is unreachable (${entry.error || 'unknown'})`);
+    }
+    if (!entry) {
+        try {
+            const { data } = await api(base, target, '/api/host');
+            entry = core.fleetHost(data ?? {});
+        }
+        catch (error) {
+            throw new Error(`cannot create worktree: ${label} did not answer /api/host (${core.errorMessage(error)}); set up the git worktree yourself before spawning`);
+        }
+    }
+    if (!hostSupports(entry, 'spawnWorktree')) {
+        throw new Error(`cannot create worktree: ${label} does not support server-side worktree creation (update pi-dish there, or set up the git worktree yourself before spawning)`);
     }
 }
 async function pollSpawn(base, host, spawnId, timeoutMs = 45000) {
@@ -1327,6 +1352,9 @@ async function main() {
         return fail('--if-idle is only valid with close');
     if (args.exact && spec.name !== 'close')
         return fail('--exact is only valid with close');
+    if ((args.worktree_branch !== undefined || args.worktree_base !== undefined || args.worktree_path !== undefined) && spec.name !== 'spawn') {
+        return fail('--worktree-branch, --worktree-base and --worktree-path are only valid with spawn');
+    }
     const base = defaultBase(args.url);
     // This session's own identity is always resolved locally, so `session`
     // ignores --host; every other command routes through it.
@@ -1485,12 +1513,24 @@ async function main() {
             return;
         }
         if (spec.name === 'spawn') {
+            const spawnHost = hostFlag === 'self' ? null : hostFlag;
+            if ((args.worktree_base !== undefined || args.worktree_path !== undefined) && args.worktree_branch === undefined) {
+                throw new Error('--worktree-base and --worktree-path require --worktree-branch');
+            }
+            const hasWorktree = args.worktree_branch !== undefined;
+            if (hasWorktree) {
+                if (!args.worktree_branch || !args.worktree_branch.trim())
+                    throw new Error('--worktree-branch must be a non-empty string');
+                if (!args.cwd || !args.cwd.trim())
+                    throw new Error('worktree requires --cwd inside a git repository');
+                await assertSpawnWorktreeSupported(base, spawnHost);
+            }
             const discovered = discoverSessionWithSource(args.session, { noneMessage: 'no live pi-dish bridge sessions found; pass --session <id>' });
             const sourceSessionId = discovered.id;
             // Advisory launch provenance always names the caller fleet-globally, so
             // it is valid on whichever host PI_DISH_URL or --host reaches.
             const callerId = fleetCallerId(sourceSessionId);
-            const harness = await resolveSpawnHarness(base, hostFlag, args.harness, sourceSessionId);
+            const harness = await resolveSpawnHarness(base, spawnHost, args.harness, sourceSessionId);
             const body = { async: true, requestedBySessionId: callerId, requestedBySource: discovered.source, harness };
             if (args.cwd)
                 body.cwd = args.cwd;
@@ -1498,6 +1538,13 @@ async function main() {
                 body.model = args.model;
             if (args.thinking_level)
                 body.thinking = args.thinking_level;
+            if (hasWorktree) {
+                body.worktree = {
+                    branch: args.worktree_branch,
+                    ...(args.worktree_base !== undefined ? { base: args.worktree_base } : {}),
+                    ...(args.worktree_path !== undefined ? { path: args.worktree_path } : {}),
+                };
+            }
             // A private session is invisible to this CLI once spawned: name it in the
             // spawn request, and it cannot take a first prompt.
             if (args.private) {
@@ -1507,13 +1554,13 @@ async function main() {
                 if (args.name)
                     body.name = args.name;
             }
-            const { data } = await createSpawn(base, hostFlag, body, callerId, discovered.source);
+            const { data } = await createSpawn(base, spawnHost, body, callerId, discovered.source);
             if (args.no_wait)
                 return print({ ...core.record(data ?? {}), harness }, args.json);
             const spawnId = core.record(data).spawnId;
             if (typeof spawnId !== 'string')
                 throw new TypeError('spawn response did not report a spawnId');
-            const operation = await pollSpawn(base, hostFlag, spawnId);
+            const operation = await pollSpawn(base, spawnHost, spawnId, hasWorktree ? 240_000 : 45_000);
             if (operation.status === 'error')
                 throw new Error(String(operation.error || 'session spawn failed'));
             const id = operation.sessionId;
@@ -1524,7 +1571,7 @@ async function main() {
             let nameError;
             if (args.name && !args.private) {
                 try {
-                    await api(base, hostFlag, `/api/sessions/${encodeURIComponent(id)}/rename`, jsonInit({ name: args.name }));
+                    await api(base, spawnHost, `/api/sessions/${encodeURIComponent(id)}/rename`, jsonInit({ name: args.name }));
                 }
                 catch (error) {
                     nameError = core.errorMessage(error);
@@ -1532,10 +1579,10 @@ async function main() {
                 }
             }
             if (args.prompt)
-                await api(base, hostFlag, `/api/sessions/${encodeURIComponent(id)}/prompt`, jsonInit({ message: args.prompt }));
+                await api(base, spawnHost, `/api/sessions/${encodeURIComponent(id)}/prompt`, jsonInit({ message: args.prompt }));
             return print({
                 ...operation, spawnId, sessionId: id, harness,
-                ...(hostFlag ? { host: hostFlag } : {}), ...(nameError ? { nameError } : {}),
+                ...(spawnHost ? { host: spawnHost } : {}), ...(nameError ? { nameError } : {}),
             }, args.json);
         }
         if (spec.name === 'search') {

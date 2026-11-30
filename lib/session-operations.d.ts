@@ -5,6 +5,7 @@ import type { BeforeLifecycleAction, LiveSession, SessionOwnership } from './ses
 import type { HarnessLaunchTarget, SessionLaunch } from './session-launch';
 import { type CuBrokerCapabilities } from './cu-agent-leases';
 import type { RecoveryRecord } from './session-recovery';
+import { type PreparedWorktree, type WorktreeRequest } from './session-worktree';
 export interface ActiveSessionObservation {
     id: string;
     harnessId: unknown;
@@ -39,6 +40,12 @@ export interface CreateSessionOptions {
     sourceBasis?: string | null;
     /** HTTP `private` flag; only harnesses with a private root support it. */
     private?: boolean;
+    /** Optional git worktree to create on this host before launching the session inside it. */
+    worktree?: WorktreeRequest;
+}
+export interface CreateSessionResult {
+    id: string;
+    worktree?: PreparedWorktree;
 }
 export interface ResumeSessionOptions {
     model?: unknown;
@@ -60,6 +67,7 @@ export type SessionSpawnOperation = {
     status: 'ready';
     createdAt: number;
     sessionId: string;
+    worktree?: PreparedWorktree;
 } | {
     status: 'error';
     createdAt: number;
@@ -143,6 +151,7 @@ export declare class SessionOperationError extends Error {
 export type BounceLiveSession = LiveSession;
 export interface SessionOperations {
     createSession(options: CreateSessionOptions): Promise<string>;
+    createSessionWithDetails(options: CreateSessionOptions): Promise<CreateSessionResult>;
     startSessionSpawn(options: CreateSessionOptions): string;
     getSessionSpawn(spawnId: string): SessionSpawnOperation | undefined;
     recordSessionLaunch(sessionId: string, sourceSessionId: string, operationId?: string, sourceBasis?: string | null): string | null;

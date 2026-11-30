@@ -12,6 +12,7 @@ import * as tmux from './tmux';
 import { PRIVATE_UNLOCK_HEADER } from './private-access';
 import { FORM_CLIENT_HEADER, PAGE_FORMS_CAPABILITY } from './page-forms';
 import { REVIEW_CLIENT_HEADER, REVIEWS_CAPABILITY, REVIEWS_DISMISS_CAPABILITY } from './reviews';
+import { SPAWN_WORKTREE_CAPABILITY } from './session-worktree';
 import { record as isRecord } from './helper-values';
 
 export type TransportRequest = express.Request<Record<string, string>, unknown, unknown, ParsedQs, Record<string, unknown>>;
@@ -235,6 +236,7 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
       shares: true, pages: true, comments: true, skills: true, harnesses: true,
       resolve: true, docs: true, routines: true, recovery: true, sessionBounces: true,
       refAliases: true, cacheLifetimes: true, hostHealth: true, push: true, privateUnlock: true, ifIdleClose: true,
+      [SPAWN_WORKTREE_CAPABILITY]: true,
       // The page-form protocol (owner view, receipts, fingerprints); bump the name on a breaking change.
       [PAGE_FORMS_CAPABILITY]: true,
       // Review decks under /api/sessions/:id/reviews (src/core/reviews.ts).

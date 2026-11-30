@@ -27,6 +27,7 @@ import {
 } from './cu-agent-leases';
 import * as recoveryStore from './session-recovery';
 import type { RecoveryControl, RecoveryRecord } from './session-recovery';
+import { prepareSessionWorktree, type PreparedWorktree, type WorktreeRequest } from './session-worktree';
 import * as tmux from './tmux';
 
 export interface ActiveSessionObservation {
@@ -65,6 +66,13 @@ export interface CreateSessionOptions {
   sourceBasis?: string | null;
   /** HTTP `private` flag; only harnesses with a private root support it. */
   private?: boolean;
+  /** Optional git worktree to create on this host before launching the session inside it. */
+  worktree?: WorktreeRequest;
+}
+
+export interface CreateSessionResult {
+  id: string;
+  worktree?: PreparedWorktree;
 }
 
 export interface ResumeSessionOptions {
@@ -84,7 +92,7 @@ export interface ResumeSessionResult {
 
 export type SessionSpawnOperation =
   | { status: 'starting'; createdAt: number }
-  | { status: 'ready'; createdAt: number; sessionId: string }
+  | { status: 'ready'; createdAt: number; sessionId: string; worktree?: PreparedWorktree }
   | {
     status: 'error';
     createdAt: number;
@@ -187,6 +195,7 @@ export type BounceLiveSession = LiveSession;
 
 export interface SessionOperations {
   createSession(options: CreateSessionOptions): Promise<string>;
+  createSessionWithDetails(options: CreateSessionOptions): Promise<CreateSessionResult>;
   startSessionSpawn(options: CreateSessionOptions): string;
   getSessionSpawn(spawnId: string): SessionSpawnOperation | undefined;
   recordSessionLaunch(sessionId: string, sourceSessionId: string, operationId?: string, sourceBasis?: string | null): string | null;
@@ -242,14 +251,19 @@ export function createSessionOperations(observations: SessionOperationObservatio
     return ownership.sessionSources.resolve({ route: sessionId, exact: false, live: ownership.liveSourceObservations(sessionId) });
   }
 
-  async function createSession({ harness = 'pi', name, model, thinking, cwd, target, private: privateSession = false }: CreateSessionOptions): Promise<string> {
+  async function createSessionWithDetails({ harness = 'pi', name, model, thinking, cwd, target, private: privateSession = false, worktree }: CreateSessionOptions): Promise<CreateSessionResult> {
     const descriptor = getHarness(harness);
     if (!descriptor) throw new SessionOperationError(400, `Unknown harness: ${harness}`);
     if (descriptor.managed) throw new SessionOperationError(400, `${descriptor.label} sessions are started by pi-dish, not as new sessions.`);
     if (privateSession && !descriptor.privateRootPath) {
       throw new SessionOperationError(400, `${descriptor.label} does not support private sessions.`);
     }
-    const outcome = await launch.launchNewSession({ descriptor, name, model, thinking, cwd, target, private: privateSession });
+    if (descriptor.id === 'agy' && name) {
+      throw new SessionOperationError(400, `${descriptor.label} does not support naming a new session; it sets the title after the first prompt.`);
+    }
+    const preparedWorktree = worktree ? await prepareSessionWorktree(cwd, worktree) : undefined;
+    const launchCwd = preparedWorktree ? preparedWorktree.path : cwd;
+    const outcome = await launch.launchNewSession({ descriptor, name, model, thinking, cwd: launchCwd, target, private: privateSession });
     if (outcome.kind !== 'ready') throw outcome.error;
     const id = outcome.id;
     // Naming happens after registration. A naming error must not imply launch never happened.
@@ -260,7 +274,11 @@ export function createSessionOperations(observations: SessionOperationObservatio
       }
       await session.setName(name);
     }
-    return id;
+    return { id, ...(preparedWorktree ? { worktree: preparedWorktree } : {}) };
+  }
+
+  async function createSession(options: CreateSessionOptions): Promise<string> {
+    return (await createSessionWithDetails(options)).id;
   }
 
   function recordSessionLaunch(
@@ -291,11 +309,11 @@ export function createSessionOperations(observations: SessionOperationObservatio
         if (!descriptor) throw new SessionOperationError(400, `Unknown harness: ${options.harness}`);
         try { await launch.validateHarnessPilotSelection(descriptor, { model: options.model, thinking: options.thinking, cwd: options.cwd }); }
         catch (error) { throw new SessionOperationError(errorStatus(error, 500), errorMessage(error)); }
-        return createSession(options);
+        return createSessionWithDetails(options);
       })
-      .then(sessionId => {
+      .then(({ id: sessionId, worktree }) => {
         if (options.sourceSessionId) recordSessionLaunch(sessionId, options.sourceSessionId, spawnId, options.sourceBasis);
-        operation = { status: 'ready', createdAt, sessionId };
+        operation = { status: 'ready', createdAt, sessionId, ...(worktree ? { worktree } : {}) };
         sessionSpawnOperations.set(spawnId, operation);
       })
       .catch(error => {
@@ -320,7 +338,13 @@ export function createSessionOperations(observations: SessionOperationObservatio
             ...cuBrokerUnavailableResponseFields(error),
           };
         } else {
-          operation = { status: 'error', createdAt, error: errorMessage(error) };
+          const status = errorStatus(error, 500);
+          operation = {
+            status: 'error',
+            createdAt,
+            error: errorMessage(error),
+            ...(status !== 500 ? { httpStatus: status } : {}),
+          };
         }
         sessionSpawnOperations.set(spawnId, operation);
       })
@@ -1051,7 +1075,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
   }
 
   return {
-    createSession, startSessionSpawn, getSessionSpawn: spawnId => sessionSpawnOperations.get(spawnId), recordSessionLaunch,
+    createSession, createSessionWithDetails, startSessionSpawn, getSessionSpawn: spawnId => sessionSpawnOperations.get(spawnId), recordSessionLaunch,
     resumeSessionById, probeRecoveryLive, closeSession, restartSession, hibernateSession,
     closeSessionById: async (sessionId, options) => sessionOperationResponse(await closeSession(sessionId, options)),
     restartSessionById: async (sessionId, options) => sessionOperationResponse(await restartSession(sessionId, options)),

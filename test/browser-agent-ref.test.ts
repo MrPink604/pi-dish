@@ -134,6 +134,12 @@ test('parseSpawnWorkerResult parses bot-runtime spawn outputs and rejects errors
   assert.ok(noneMode);
   assert.deepEqual({ ...noneMode }, { name: 'silent', harness: 'omp', host: 'desktop', ref: `desktop/${OMP_ID}` });
 
+  const withWorktree = parseSpawnWorkerResult(
+    `Started worker "wt-fix" (pi on tycho). Ref: tycho/${OMP_ID}. Each answer it gives arrives as a "[worker report]" message. Worktree: /home/user/repo-wt-fix (branch feat/wt-fix). Warnings: npm ci --allow-remote=root failed (exit 1).`,
+  );
+  assert.ok(withWorktree);
+  assert.deepEqual({ ...withWorktree }, { name: 'wt-fix', harness: 'pi', host: 'tycho', ref: `tycho/${OMP_ID}` });
+
   const singleJson = parseSpawnWorkerResult(JSON.stringify({ ref: `desktop/${AGY_ID}`, name: 'worker-a', host: 'desktop' }));
   assert.ok(singleJson);
   assert.deepEqual({ ...singleJson }, { name: 'worker-a', harness: 'agy', host: 'desktop', ref: `desktop/${AGY_ID}` });

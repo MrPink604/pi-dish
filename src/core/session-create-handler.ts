@@ -4,6 +4,7 @@ import { CuBrokerUnavailableError, CuSeatBusyError, cuBrokerUnavailableResponseF
 import sessionProvenance = require('./session-provenance');
 import type { HarnessLaunchTarget, SessionLaunch } from './session-launch';
 import type { SessionOperations } from './session-operations';
+import { validateWorktreeCwdInput, validateWorktreeRequest, type WorktreeRequest } from './session-worktree';
 
 export interface SessionCreatePorts {
   sessionOperations: SessionOperations;
@@ -40,6 +41,15 @@ export function createSessionCreateHandlers(ports: SessionCreatePorts) {
     if (thinking !== undefined && !THINKING_LEVELS.includes(thinking as string)) {
       return res.status(400).json({ error: 'Invalid reasoning level' });
     }
+    let worktree: WorktreeRequest | undefined;
+    if (body.worktree !== undefined) {
+      try {
+        worktree = validateWorktreeRequest(body.worktree);
+        validateWorktreeCwdInput(cwd);
+      } catch (error) {
+        return res.status(errorStatus(error, 400)).json({ error: errorMessage(error) });
+      }
+    }
     // requestedBySessionId is the public provenance field; sourceSessionId stays
     // a compatibility alias. The header lets the bundled CLI identify itself.
     const claimedSource = req.get('X-Pi-Dish-Session-Id')
@@ -66,6 +76,7 @@ export function createSessionCreateHandlers(ports: SessionCreatePorts) {
       cwd,
       target: target as HarnessLaunchTarget | null | undefined,
       private: isPrivate === true,
+      ...(worktree ? { worktree } : {}),
     };
     if (body.async === true) {
       const spawnId = ports.sessionOperations.startSessionSpawn({
@@ -79,13 +90,14 @@ export function createSessionCreateHandlers(ports: SessionCreatePorts) {
       return res.status(errorStatus(error, 500)).json({ error: errorMessage(error) });
     }
     try {
-      const id = await ports.sessionOperations.createSession(selected);
+      const { id, worktree: preparedWorktree } = await ports.sessionOperations.createSessionWithDetails(selected);
       const operationId = sourceSessionId
         ? ports.sessionOperations.recordSessionLaunch(id, sourceSessionId, undefined, sourceBasis) : null;
       res.json({
         success: true,
         id,
         ...(operationId ? { operationId } : {}),
+        ...(preparedWorktree ? { worktree: preparedWorktree } : {}),
       });
     } catch (error) {
       if (error instanceof CuSeatBusyError) {

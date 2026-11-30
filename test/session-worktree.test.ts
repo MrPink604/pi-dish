@@ -1,0 +1,442 @@
+/**
+ * Focused unit and end-to-end server tests for server-side git worktree creation
+ * during session spawn (`src/core/session-worktree.ts` + `POST /api/sessions/new`).
+ */
+import test = require('node:test');
+import assert = require('node:assert');
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import fs = require('node:fs');
+import net = require('node:net');
+import os = require('node:os');
+import path = require('node:path');
+import type { AddressInfo } from 'node:net';
+import { sanitizeTestEnv } from './test-env.js';
+import { record } from './test-types.js';
+
+const worktreeMod: typeof import('../lib/session-worktree') = require('../lib/session-worktree');
+const {
+  branchSlug,
+  prepareSessionWorktree,
+  SPAWN_WORKTREE_CAPABILITY,
+  validateWorktreeRequest,
+  WorktreeError,
+} = worktreeMod;
+
+const SERVER = path.join(__dirname, '..', 'server.js');
+const FAKE_RPC_PI = path.join(__dirname, 'fixtures', 'fake-rpc-pi.js');
+
+const ownedDirs = new Set<string>();
+const children = new Map<ChildProcess, Promise<void>>();
+
+test.after(async () => {
+  for (const child of children.keys()) {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null && !child.killed) {
+      child.kill('SIGTERM');
+    }
+  }
+  await Promise.all(children.values());
+  for (const dir of ownedDirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  ownedDirs.add(dir);
+  return dir;
+}
+
+function runGit(cwd: string, args: string[]): string {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env }).trim();
+}
+
+interface FixtureRepo {
+  root: string;
+  repoDir: string;
+  originDir: string;
+  initialCommit: string;
+}
+
+/** Create an isolated temp git repo with a local bare `origin` remote and optional initial files. */
+function createFixtureRepo(files: Record<string, string> = {}): FixtureRepo {
+  const root = makeTempDir('pi-dish-wt-');
+  const originDir = path.join(root, 'origin.git');
+  const repoDir = path.join(root, 'demo-repo');
+  execFileSync('git', ['init', '-q', '--bare', originDir], { encoding: 'utf8' });
+  execFileSync('git', ['init', '-q', '-b', 'main', repoDir], { encoding: 'utf8' });
+  runGit(repoDir, ['config', 'user.email', 'test@example.com']);
+  runGit(repoDir, ['config', 'user.name', 'Test User']);
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# demo\n');
+  fs.mkdirSync(path.join(repoDir, 'src', 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'src', 'nested', 'index.txt'), 'nested\n');
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(repoDir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content);
+  }
+  runGit(repoDir, ['add', '.']);
+  runGit(repoDir, ['commit', '-q', '-m', 'initial commit']);
+  runGit(repoDir, ['remote', 'add', 'origin', originDir]);
+  runGit(repoDir, ['push', '-q', '-u', 'origin', 'main']);
+  const initialCommit = runGit(repoDir, ['rev-parse', 'HEAD']);
+  return { root, repoDir, originDir, initialCommit };
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      if (address === null || typeof address === 'string') {
+        probe.close(() => reject(new Error('Expected loopback TCP address')));
+        return;
+      }
+      const { port }: AddressInfo = address;
+      probe.close(error => error ? reject(error) : resolve(port));
+    });
+  });
+}
+
+async function bootServer(extraEnv: NodeJS.ProcessEnv = {}) {
+  const home = makeTempDir('pi-dish-wt-home-');
+  const tmuxRoot = makeTempDir('pi-dish-wt-tmux-');
+  fs.mkdirSync(path.join(home, '.pi', 'agent', 'sessions'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.pi', 'dish'), { recursive: true });
+  const port = await freePort();
+  const env: NodeJS.ProcessEnv = {
+    ...sanitizeTestEnv(process.env),
+    HOME: home,
+    PORT: String(port),
+    TMUX_TMPDIR: tmuxRoot,
+    PI_DISH_HEADLESS: 'rpc',
+    PI_DISH_PI_COMMAND: `${process.execPath} ${FAKE_RPC_PI}`,
+    PI_OFFLINE: '1',
+    ...extraEnv,
+  };
+  delete env.PI_DISH_TOKEN;
+  const child = spawn(process.execPath, [SERVER], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  children.set(child, new Promise<void>(resolve => child.once('close', () => resolve())));
+  let stderr = '';
+  child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  child.stdout.resume();
+
+  const base = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${base}/api/host`);
+      if (res.ok) return { base, home, child };
+    } catch {}
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  throw new Error(`server did not start within 10s: ${stderr}`);
+}
+
+test('happy path: creates sibling worktree from subdirectory cwd, fetches origin, and supports custom base/path', async () => {
+  const fixture = createFixtureRepo({
+    'package.json': JSON.stringify({ name: 'wt-ok', version: '1.0.0' }),
+    'package-lock.json': JSON.stringify({
+      name: 'wt-ok',
+      version: '1.0.0',
+      lockfileVersion: 3,
+      requires: true,
+      packages: { '': { name: 'wt-ok', version: '1.0.0' } },
+    }),
+  });
+
+  // Push a newer commit to bare origin from a temporary second clone so `git fetch origin` actually updates origin/main.
+  const pusher = path.join(fixture.root, 'pusher');
+  execFileSync('git', ['clone', '-q', fixture.originDir, pusher], { encoding: 'utf8' });
+  runGit(pusher, ['config', 'user.email', 'test@example.com']);
+  runGit(pusher, ['config', 'user.name', 'Test User']);
+  fs.writeFileSync(path.join(pusher, 'UPSTREAM.txt'), 'from origin\n');
+  runGit(pusher, ['add', 'UPSTREAM.txt']);
+  runGit(pusher, ['commit', '-q', '-m', 'upstream commit']);
+  runGit(pusher, ['push', '-q', 'origin', 'main']);
+  const upstreamCommit = runGit(pusher, ['rev-parse', 'HEAD']);
+
+  // Call from a nested subdirectory: repo root must come from rev-parse --show-toplevel, sibling of demo-repo.
+  const nestedCwd = path.join(fixture.repoDir, 'src', 'nested');
+  const prepared = await prepareSessionWorktree(nestedCwd, { branch: 'feat/spawn-wt' });
+  const expectedPath = path.join(fs.realpathSync(fixture.root), `demo-repo-${branchSlug('feat/spawn-wt')}`);
+  assert.equal(prepared.path, expectedPath);
+  assert.equal(prepared.branch, 'feat/spawn-wt');
+  assert.equal(prepared.base, 'origin/main');
+  assert.equal(prepared.warnings, undefined, 'offline zero-dep npm ci and local origin fetch produce no warnings');
+  assert.equal(fs.readFileSync(path.join(prepared.path, 'UPSTREAM.txt'), 'utf8'), 'from origin\n');
+  assert.equal(runGit(prepared.path, ['rev-parse', '--abbrev-ref', 'HEAD']), 'feat/spawn-wt');
+  assert.equal(runGit(prepared.path, ['rev-parse', 'HEAD']), upstreamCommit);
+
+  // Explicit path + explicit base (initialCommit) creates a separate worktree at the requested path.
+  const customPath = path.join(fixture.root, 'custom-wt-dir');
+  const custom = await prepareSessionWorktree(fixture.repoDir, {
+    branch: 'fix/older-base',
+    base: fixture.initialCommit,
+    path: customPath,
+  });
+  assert.equal(custom.path, path.resolve(customPath));
+  assert.equal(custom.branch, 'fix/older-base');
+  assert.equal(custom.base, fixture.initialCommit);
+  assert.equal(runGit(custom.path, ['rev-parse', 'HEAD']), fixture.initialCommit);
+  assert.equal(fs.existsSync(path.join(custom.path, 'UPSTREAM.txt')), false);
+});
+
+test('refusals create nothing: non-git cwd, missing cwd, existing branch, existing path, bad base, and unsafe paths', async () => {
+  const fixture = createFixtureRepo();
+  const nonGitDir = makeTempDir('pi-dish-wt-nongit-');
+
+  const branchesBefore = () => runGit(fixture.repoDir, ['branch', '--list']).split('\n').map(s => s.trim()).filter(Boolean);
+  const worktreesBefore = () => runGit(fixture.repoDir, ['worktree', 'list', '--porcelain']);
+  const initBranches = branchesBefore();
+  const initWorktrees = worktreesBefore();
+
+  // 1. Non-git cwd
+  await assert.rejects(
+    () => prepareSessionWorktree(nonGitDir, { branch: 'feat/non-git' }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 400 && /not inside a git repository/i.test(error.message),
+  );
+  assert.equal(fs.existsSync(path.join(path.dirname(nonGitDir), `${path.basename(nonGitDir)}-feat-non-git`)), false);
+
+  // 2. Missing cwd
+  await assert.rejects(
+    () => prepareSessionWorktree(path.join(fixture.root, 'does-not-exist'), { branch: 'feat/missing' }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 400 && /does not exist/i.test(error.message),
+  );
+
+  // 3. Branch already exists ("main")
+  const mainSibling = path.join(fs.realpathSync(fixture.root), 'demo-repo-main');
+  await assert.rejects(
+    () => prepareSessionWorktree(fixture.repoDir, { branch: 'main' }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 409 && /already exists/i.test(error.message),
+  );
+  assert.equal(fs.existsSync(mainSibling), false, 'existing branch refusal creates no directory');
+
+  // 4. Target path already exists (directory, file, and broken symlink)
+  const existingDir = path.join(fixture.root, 'already-dir');
+  fs.mkdirSync(existingDir);
+  await assert.rejects(
+    () => prepareSessionWorktree(fixture.repoDir, { branch: 'feat/dir-clash', path: existingDir }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 409 && /path already exists/i.test(error.message),
+  );
+
+  const existingFile = path.join(fixture.root, 'already-file');
+  fs.writeFileSync(existingFile, 'occupied');
+  await assert.rejects(
+    () => prepareSessionWorktree(fixture.repoDir, { branch: 'feat/file-clash', path: existingFile }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 409 && /path already exists/i.test(error.message),
+  );
+
+  const brokenLink = path.join(fixture.root, 'broken-link');
+  fs.symlinkSync(path.join(fixture.root, 'no-such-target'), brokenLink);
+  await assert.rejects(
+    () => prepareSessionWorktree(fixture.repoDir, { branch: 'feat/link-clash', path: brokenLink }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 409 && /path already exists/i.test(error.message),
+  );
+
+  // 5. Disallowed path characters, traversal, relative path, or targeting .git
+  for (const badPath of [
+    'relative/path',
+    '/tmp/foo/../bar',
+    '/tmp/bad;path',
+    '/tmp/bad$(id)',
+    '/tmp/bad\nline',
+    '/',
+  ]) {
+    assert.throws(
+      () => validateWorktreeRequest({ branch: 'feat/ok', path: badPath }),
+      (error: unknown) => error instanceof WorktreeError && error.status === 400,
+      `should reject unsafe path: ${JSON.stringify(badPath)}`,
+    );
+  }
+  await assert.rejects(
+    () => prepareSessionWorktree(fixture.repoDir, { branch: 'feat/dotgit', path: path.join(fixture.repoDir, '.git', 'wt') }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 400 && /\.git/i.test(error.message),
+  );
+
+  // 6. Unknown base ref creates nothing
+  const badBasePath = path.join(fixture.root, 'bad-base-wt');
+  await assert.rejects(
+    () => prepareSessionWorktree(fixture.repoDir, { branch: 'feat/bad-base', base: 'origin/no-such-branch', path: badBasePath }),
+    (error: unknown) => error instanceof WorktreeError && error.status === 400 && /does not resolve to a commit/i.test(error.message),
+  );
+  assert.equal(fs.existsSync(badBasePath), false);
+
+  // Repo branches and worktrees are completely untouched after all refusals.
+  assert.deepEqual(branchesBefore(), initBranches);
+  assert.equal(worktreesBefore(), initWorktrees);
+});
+
+test('non-fatal warnings: git fetch origin failure and npm ci --allow-remote=root failure/timeout do not abort worktree creation', async () => {
+  // Broken package-lock.json triggers real offline npm ci --allow-remote=root failure.
+  const fixture = createFixtureRepo({
+    'package.json': JSON.stringify({ name: 'wt-broken', version: '1.0.0' }),
+    'package-lock.json': 'not valid json',
+  });
+  // Break origin URL so git fetch origin also fails non-fatally while local origin/main still resolves.
+  runGit(fixture.repoDir, ['remote', 'set-url', 'origin', path.join(fixture.root, 'missing-origin.git')]);
+
+  const prepared = await prepareSessionWorktree(fixture.repoDir, { branch: 'feat/warn-case' });
+  assert.equal(fs.existsSync(prepared.path), true, 'worktree created despite fetch and npm ci failures');
+  assert.equal(runGit(prepared.path, ['rev-parse', '--abbrev-ref', 'HEAD']), 'feat/warn-case');
+  assert.ok(Array.isArray(prepared.warnings) && prepared.warnings.length === 2, `expected 2 warnings, got ${JSON.stringify(prepared.warnings)}`);
+  assert.match(prepared.warnings[0], /git fetch origin failed/i);
+  assert.match(prepared.warnings[1], /npm ci --allow-remote=root failed/i);
+
+  // Also verify npm ci timeout produces a non-fatal warning using a slow stub npm executable.
+  const fixture2 = createFixtureRepo({
+    'package.json': JSON.stringify({ name: 'wt-slow', version: '1.0.0' }),
+    'package-lock.json': JSON.stringify({ name: 'wt-slow', version: '1.0.0', lockfileVersion: 3, packages: {} }),
+  });
+  const fakeNpm = path.join(fixture2.root, 'slow-npm');
+  fs.writeFileSync(fakeNpm, `#!${process.execPath}\nsetTimeout(() => {}, 60000);\n`, { mode: 0o755 });
+  const timedOut = await prepareSessionWorktree(fixture2.repoDir, { branch: 'feat/timeout-case' }, {
+    npmBin: fakeNpm,
+    npmCiTimeoutMs: 100,
+  });
+  assert.equal(fs.existsSync(timedOut.path), true, 'worktree created despite npm ci timeout');
+  assert.ok(Array.isArray(timedOut.warnings) && timedOut.warnings.some(w => /npm ci --allow-remote=root failed.*timed out/i.test(w)),
+    `expected timeout warning, got ${JSON.stringify(timedOut.warnings)}`);
+});
+
+test('shell-safety of hostile branch names: invalid names refused and git-legal shell metacharacters never invoke a shell', async () => {
+  const fixture = createFixtureRepo();
+  const marker = path.join(fixture.root, 'pwned-marker');
+
+  // 1. Invalid git branch names & flag-injection attempts are refused before mutating anything and never execute shell commands.
+  const rejectedHostile = [
+    `feat/$(touch ${marker})`,
+    `feat/\`touch ${marker}\``,
+    `feat/x; touch ${marker}`,
+    '--orphan',
+    '-f',
+    '-b',
+    'HEAD',
+    '@{-1}',
+    'feat/a..b',
+    'feat/bad.lock',
+    'feat/line\nbreak',
+    'feat/with\0nul',
+  ];
+  for (const branch of rejectedHostile) {
+    await assert.rejects(
+      () => prepareSessionWorktree(fixture.repoDir, { branch }),
+      (error: unknown) => error instanceof WorktreeError && error.status === 400,
+      `expected refusal for hostile branch: ${JSON.stringify(branch)}`,
+    );
+    assert.equal(fs.existsSync(marker), false, `shell command must not run for ${JSON.stringify(branch)}`);
+  }
+
+  // 2. Spaceless shell metacharacters that git check-ref-format --branch accepts still never touch a shell
+  // and derive a sanitized sibling directory name.
+  const spacelessHostile = `feat/$(touch>${marker});echo`;
+  const prepared = await prepareSessionWorktree(fixture.repoDir, { branch: spacelessHostile });
+  assert.equal(fs.existsSync(marker), false, 'execFile argument arrays never execute shell metacharacters');
+  assert.equal(runGit(prepared.path, ['rev-parse', '--abbrev-ref', 'HEAD']), spacelessHostile);
+  assert.match(path.basename(prepared.path), /^demo-repo-[A-Za-z0-9._-]+$/, 'derived worktree dirname contains only safe slug chars');
+});
+
+test('POST /api/sessions/new creates worktree on target host, advertises spawnWorktree capability, and launches session in worktree cwd', async () => {
+  const fixture = createFixtureRepo({
+    'package.json': JSON.stringify({ name: 'wt-server', version: '1.0.0' }),
+    'package-lock.json': 'broken-lockfile-json',
+  });
+  const { base } = await bootServer();
+
+  // 1. Host advertises spawnWorktree capability.
+  const hostRes = await fetch(`${base}/api/host`);
+  assert.equal(hostRes.status, 200);
+  const hostBody = record(await hostRes.json());
+  assert.equal(record(hostBody.capabilities)[SPAWN_WORKTREE_CAPABILITY], true);
+
+  // 2. Async spawn (path used by pi-dish-sessions and spawn_worker) launches session with cwd = worktree path and reports npm ci warning.
+  const asyncRes = await fetch(`${base}/api/sessions/new`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      async: true,
+      harness: 'pi',
+      cwd: fixture.repoDir,
+      worktree: { branch: 'feat/http-async' },
+    }),
+  });
+  assert.equal(asyncRes.status, 202);
+  const { spawnId } = record(await asyncRes.json());
+  assert.equal(typeof spawnId, 'string');
+
+  let op: Record<string, unknown> = {};
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const pollRes = await fetch(`${base}/api/session-spawns/${encodeURIComponent(String(spawnId))}`);
+    op = record(await pollRes.json());
+    if (op.status !== 'starting') break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.equal(op.status, 'ready', `expected ready, got ${JSON.stringify(op)}`);
+  assert.equal(typeof op.sessionId, 'string');
+  const wt = record(op.worktree);
+  const expectedPath = path.join(fs.realpathSync(fixture.root), 'demo-repo-feat-http-async');
+  assert.equal(wt.path, expectedPath);
+  assert.equal(wt.branch, 'feat/http-async');
+  assert.ok(Array.isArray(wt.warnings) && wt.warnings.some(w => /npm ci --allow-remote=root failed/i.test(String(w))));
+
+  // Verify the launched session's actual cwd is the new worktree path.
+  const resolveRes = await fetch(`${base}/api/sessions/resolve?id=${encodeURIComponent(String(op.sessionId))}`);
+  assert.equal(resolveRes.status, 200);
+  const resolved = record(await resolveRes.json());
+  assert.equal(record(resolved.session).cwd, expectedPath);
+
+  // Close the fake RPC session cleanly so no child process lingers.
+  const closeRes = await fetch(`${base}/api/sessions/${encodeURIComponent(String(op.sessionId))}/close`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(closeRes.status, 200);
+
+  // 3. Duplicate branch refusal surfaces cleanly as spawn error (and HTTP 400 on sync bad payload).
+  const dupRes = await fetch(`${base}/api/sessions/new`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      async: true,
+      harness: 'pi',
+      cwd: fixture.repoDir,
+      worktree: { branch: 'feat/http-async' },
+    }),
+  });
+  assert.equal(dupRes.status, 202);
+  const { spawnId: dupSpawnId } = record(await dupRes.json());
+  let dupOp: Record<string, unknown> = {};
+  const dupDeadline = Date.now() + 10_000;
+  while (Date.now() < dupDeadline) {
+    const pollRes = await fetch(`${base}/api/session-spawns/${encodeURIComponent(String(dupSpawnId))}`);
+    dupOp = record(await pollRes.json());
+    if (dupOp.status !== 'starting') break;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  assert.equal(dupOp.status, 'error');
+  assert.match(String(dupOp.error), /already exists/i);
+  assert.equal(dupOp.httpStatus, 409);
+
+  // 4. Synchronous HTTP 400/409 validation rejects missing cwd and existing branch cleanly.
+  const missingCwdRes = await fetch(`${base}/api/sessions/new`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ async: true, harness: 'pi', worktree: { branch: 'feat/no-cwd' } }),
+  });
+  assert.equal(missingCwdRes.status, 400);
+  assert.match(String(record(await missingCwdRes.json()).error), /requires cwd/i);
+
+  const syncDupRes = await fetch(`${base}/api/sessions/new`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ harness: 'pi', cwd: fixture.repoDir, worktree: { branch: 'feat/http-async' } }),
+  });
+  assert.equal(syncDupRes.status, 409);
+  assert.match(String(record(await syncDupRes.json()).error), /already exists/i);
+});

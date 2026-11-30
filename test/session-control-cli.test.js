@@ -767,3 +767,124 @@ test('peer-session CLI close --exact --if-idle skips resolve, checks ifIdleClose
         return true;
     });
 });
+test('peer-session CLI spawn --worktree-* forwards worktree payload and refuses older/unreachable peers fail-closed', async (t) => {
+    const requests = [];
+    let hostsMode = 'normal';
+    const server = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (chunk) => chunks.push(chunk));
+        req.on('end', () => {
+            let body = null;
+            try {
+                body = (0, test_types_js_1.record)(JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'));
+            }
+            catch { }
+            requests.push({ method: req.method, url: req.url, body });
+            res.setHeader('Content-Type', 'application/json');
+            if (req.url === '/api/hosts') {
+                if (hostsMode === 'no-hosts-old-self') {
+                    res.statusCode = 404;
+                    res.end(JSON.stringify({ error: 'not found' }));
+                    return;
+                }
+                res.end(JSON.stringify({
+                    hosts: [
+                        { self: true, name: null, label: 'beelink', reachable: true, capabilities: { sessions: true, spawns: true, spawnWorktree: true } },
+                        {
+                            self: false, name: 'tycho', label: 'tycho',
+                            reachable: hostsMode !== 'unreachable-remote',
+                            ...(hostsMode === 'unreachable-remote' ? { error: 'timeout' } : {}),
+                            capabilities: { sessions: true, spawns: true, ...(hostsMode === 'normal' ? { spawnWorktree: true } : {}) },
+                        },
+                    ],
+                }));
+                return;
+            }
+            if (req.url === '/api/host') {
+                res.end(JSON.stringify({
+                    hostId: '11111111-2222-4333-8444-555555555555',
+                    label: 'beelink',
+                    version: '1.0.0',
+                    capabilities: { sessions: true, spawns: true },
+                }));
+                return;
+            }
+            if (req.method === 'GET' && (req.url === '/api/harnesses' || req.url === '/hosts/tycho/api/harnesses')) {
+                res.end(JSON.stringify({ harnesses: [{ id: 'pi', label: 'Pi', available: true }] }));
+                return;
+            }
+            if (req.method === 'POST' && (req.url === '/api/sessions/new' || req.url === '/hosts/tycho/api/sessions/new')) {
+                res.statusCode = 202;
+                res.end(JSON.stringify({ pending: true, spawnId: 'spawn-wt-1' }));
+                return;
+            }
+            if (req.method === 'GET' && (req.url === '/api/session-spawns/spawn-wt-1' || req.url === '/hosts/tycho/api/session-spawns/spawn-wt-1')) {
+                res.end(JSON.stringify({
+                    status: 'ready',
+                    sessionId: 'worker-wt-1',
+                    worktree: {
+                        path: '/work/repo-feat-x',
+                        branch: 'feat/x',
+                        base: 'origin/main',
+                        warnings: ['npm ci --allow-remote=root failed (exit 1)'],
+                    },
+                }));
+                return;
+            }
+            res.statusCode = 404;
+            res.end(JSON.stringify({ error: 'not found' }));
+        });
+    });
+    const base = await listenServer(server);
+    t.after(() => new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+    // 1. Remote peer supporting spawnWorktree receives worktree payload and returns worktree details.
+    const remoteOut = (0, test_types_js_1.record)(JSON.parse((await run([
+        'spawn', '--host', 'tycho', '--cwd', '/work/repo',
+        '--worktree-branch', 'feat/x', '--worktree-base', 'origin/main', '--worktree-path', '/work/repo-feat-x',
+        '--json',
+    ], base)).stdout));
+    const remoteSpawnReq = (0, test_types_js_1.present)(requests.find(r => r.url === '/hosts/tycho/api/sessions/new'));
+    assert.deepEqual((0, test_types_js_1.present)(remoteSpawnReq.body).worktree, {
+        branch: 'feat/x', base: 'origin/main', path: '/work/repo-feat-x',
+    });
+    assert.equal(remoteOut.sessionId, 'worker-wt-1');
+    assert.deepEqual(remoteOut.worktree, {
+        path: '/work/repo-feat-x',
+        branch: 'feat/x',
+        base: 'origin/main',
+        warnings: ['npm ci --allow-remote=root failed (exit 1)'],
+    });
+    // 2. Older remote peer without spawnWorktree capability is refused fail-closed before POST /api/sessions/new.
+    hostsMode = 'old-remote';
+    requests.length = 0;
+    await assert.rejects(() => run(['spawn', '--host', 'tycho', '--cwd', '/work/repo', '--worktree-branch', 'feat/old', '--json'], base), (error) => {
+        const stderr = String((0, test_types_js_1.record)(error).stderr ?? '');
+        assert.match(stderr, /tycho does not support server-side worktree creation/i);
+        assert.match(stderr, /set up the git worktree yourself/i);
+        return true;
+    });
+    assert.equal(requests.some(r => r.url?.includes('/api/sessions/new')), false, 'must never launch on an older peer in plain cwd');
+    // 3. Unreachable remote peer is refused fail-closed without POST /api/sessions/new.
+    hostsMode = 'unreachable-remote';
+    requests.length = 0;
+    await assert.rejects(() => run(['spawn', '--host', 'tycho', '--cwd', '/work/repo', '--worktree-branch', 'feat/down', '--json'], base), (error) => {
+        assert.match(String((0, test_types_js_1.record)(error).stderr ?? ''), /host tycho is unreachable/i);
+        return true;
+    });
+    assert.equal(requests.some(r => r.url?.includes('/api/sessions/new')), false);
+    // 4. Fallback to /api/host when /api/hosts is unavailable also refuses older host fail-closed.
+    hostsMode = 'no-hosts-old-self';
+    requests.length = 0;
+    await assert.rejects(() => run(['spawn', '--cwd', '/work/repo', '--worktree-branch', 'feat/old-self', '--json'], base), (error) => {
+        assert.match(String((0, test_types_js_1.record)(error).stderr ?? ''), /does not support server-side worktree creation/i);
+        return true;
+    });
+    assert.equal(requests.some(r => r.url?.includes('/api/sessions/new')), false);
+    // 5. Invalid flag combinations are rejected before hitting the server.
+    hostsMode = 'normal';
+    requests.length = 0;
+    await assert.rejects(() => run(['spawn', '--cwd', '/work/repo', '--worktree-base', 'main', '--json'], base), (error) => /require --worktree-branch/.test(String((0, test_types_js_1.record)(error).stderr ?? '')));
+    await assert.rejects(() => run(['spawn', '--worktree-branch', 'feat/no-cwd', '--json'], base), (error) => /requires --cwd/.test(String((0, test_types_js_1.record)(error).stderr ?? '')));
+    await assert.rejects(() => run(['list', '--worktree-branch', 'feat/bad-cmd'], base), (error) => /only valid with spawn/.test(String((0, test_types_js_1.record)(error).stderr ?? '')));
+    assert.equal(requests.length, 0);
+});
