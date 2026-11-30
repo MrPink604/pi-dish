@@ -185,6 +185,7 @@ async function createHarness(t, options = {}) {
         closed = true;
         intake.stop();
         await intake.drain();
+        server.closeAllConnections();
         await new Promise(resolve => server.close(() => resolve()));
         registry.close();
     };
@@ -489,13 +490,15 @@ test('failed resolved delivery clears notifiedStatus so the next re-fire wakes i
 });
 test('hung delivery times out, unpins inFlightFingerprints, clears notifiedStatus, and allows the next repeat to wake', async (t) => {
     let hangFirst = true;
+    let releaseHung;
+    t.after(() => { releaseHung?.(); });
     const delivered = [];
     const h = await createHarness(t, {
         deliveryTimeoutMs: 50,
         deliverImpl: async (_bot, delivery) => {
             if (hangFirst) {
                 hangFirst = false;
-                await new Promise(() => { });
+                await new Promise(resolve => { releaseHung = resolve; });
             }
             delivered.push(delivery);
         },
@@ -551,6 +554,7 @@ test('permissive alerts-token file (0644) logs one warning without the token and
     t.after(async () => {
         intake.stop();
         await intake.drain();
+        server.closeAllConnections();
         await new Promise(resolve => server.close(() => resolve()));
         registry.close();
     });
@@ -938,6 +942,7 @@ test('rate-limit coalescing: transitions over limit coalesce into one digest mes
     t.after(async () => {
         intake.stop();
         await intake.drain();
+        server.closeAllConnections();
         await new Promise(resolve => server.close(() => resolve()));
         registry.close();
     });
@@ -1186,7 +1191,7 @@ test('BotRuntime accepts kind: "alert" delivery, wakes the bot, and mirrors as b
     assert.ok(mirrorLines.some(line => line.type === 'custom_message' && line.customType === 'bot-alert'));
 });
 // --- 13. Full server.js middleware, auth-boundary, PI_DISH_BOTS=off, settings.token ignored, real Unix socket delivery ---
-test('server.js: PI_DISH_BOTS=off returns 503, settings.alerts.token is ignored, auth boundary/CORS/share/peer hold', async () => {
+test('server.js: PI_DISH_BOTS=off returns 503, settings.alerts.token is ignored, auth boundary/CORS/share/peer hold', async (t) => {
     const home = makeHome();
     const sharePort = await freePort();
     // Put token ONLY in settings.json first — must NOT enable alert intake (0644 settings is not a token source).
@@ -1196,10 +1201,15 @@ test('server.js: PI_DISH_BOTS=off returns 503, settings.alerts.token is ignored,
         alerts: { token: ALERT_TOKEN },
         remotes: [{ name: 'peer', url: 'http://127.0.0.1:1' }],
     }));
-    const { base } = await bootServer(home, {
+    const { base, child } = await bootServer(home, {
         PI_DISH_TOKEN: MAIN_TOKEN,
         PI_DISH_SHARE_PORT: String(sharePort),
         PI_DISH_SHARE_HOST: '127.0.0.1',
+    });
+    t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null && !child.killed)
+            child.kill('SIGKILL');
+        await children.get(child);
     });
     const payload = JSON.stringify(alertmanagerPayload([{
             status: 'firing',
@@ -1290,7 +1300,10 @@ test('server.js tailnet/tunnel mode (no PI_DISH_TOKEN) delivers end-to-end to li
     fs.writeFileSync(path.join(botDir, 'relay.lock'), JSON.stringify({ pid: selfProc.pid, startTime: selfProc.startTime, build: (0, code_build_1.codeBuild)() }), { mode: 0o600 });
     const sockPath = path.join(socketDir, `${crypto.createHash('sha256').update(fleet.id).digest('hex').slice(0, 24)}.sock`);
     const receivedFrames = [];
+    const relaySockets = new Set();
     const fakeRelay = net.createServer(sock => {
+        relaySockets.add(sock);
+        sock.once('close', () => relaySockets.delete(sock));
         let buf = '';
         sock.setEncoding('utf8');
         sock.on('data', chunk => {
@@ -1310,10 +1323,17 @@ test('server.js tailnet/tunnel mode (no PI_DISH_TOKEN) delivers end-to-end to li
         fakeRelay.once('error', reject);
         fakeRelay.listen(sockPath, () => resolve());
     });
-    t.after(() => new Promise(resolve => fakeRelay.close(() => resolve())));
-    const { base } = await bootServer(home, {
+    const { base, child } = await bootServer(home, {
         PI_DISH_BOTS: 'on',
         PI_DISH_SOCKET_DIR: socketDir,
+    });
+    t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null && !child.killed)
+            child.kill('SIGKILL');
+        await children.get(child);
+        for (const sock of relaySockets)
+            sock.destroy();
+        await new Promise(resolve => fakeRelay.close(() => resolve()));
     });
     const payload = JSON.stringify(alertmanagerPayload([{
             status: 'firing',
