@@ -4,7 +4,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 // Focused unit tests for bot notebook section parsing, reading, atomic patching, and over-cap diagnostics.
 const test = require("node:test");
 const assert = require("node:assert");
-const { parseNotebookSections, readNotebookSection, notebookSectionSizes, formatOverCapRefusal, applyNotebookPatch, } = require('../lib/bot-notebook');
+const { parseNotebookSections, readNotebookSection, notebookSectionSizes, formatOverCapRefusal, applyNotebookPatch, executeNotebookPatch, } = require('../lib/bot-notebook');
 function expectOk(result) {
     if (!result.ok)
         assert.fail(`expected ok, got error: ${result.error}`);
@@ -214,4 +214,81 @@ test('formatOverCapRefusal reports exact UTF-8 byte deficit and section sizes su
     const plainMsg = formatOverCapRefusal(plain, 100);
     assert.match(plainMsg, /120 bytes is 20 bytes over the 100-byte cap/);
     assert.match(plainMsg, /No "## " sections found/);
+    // Cap section list at top 20 plus "(N more)".
+    const many = Array.from({ length: 35 }, (_, i) => `## S${String(i).padStart(2, '0')}\n${'x'.repeat(10 + i * 5)}`).join('\n\n');
+    const manyBytes = Buffer.byteLength(many, 'utf8');
+    const cappedMsg = formatOverCapRefusal(many, manyBytes - 50);
+    const bulletLines = cappedMsg.split('\n').filter(line => line.startsWith('- '));
+    assert.equal(bulletLines.length, 21, '20 largest sections plus one "(N more)" summary line');
+    assert.match(bulletLines[0], /^- S34: \d+ bytes$/);
+    assert.match(bulletLines[20], /^- \(15 more\): \d+ bytes$/);
+    const listedBytes = bulletLines.reduce((sum, line) => sum + Number(/: (\d+) bytes$/.exec(line)[1]), 0);
+    assert.equal(listedBytes, manyBytes);
+    // Inputs far over the cap (>4x) short-circuit before parsing.
+    const huge = '## A\n' + 'x'.repeat(1000);
+    const hugeMsg = formatOverCapRefusal(huge, 100);
+    assert.match(hugeMsg, /too large for section breakdown/);
+});
+test('section body text rejects embedded "## " headings outside fences while allowing subsections and fenced headings', () => {
+    for (const op of [
+        { op: 'replace_section', heading: 'Status', text: 'ok\n## Sneaky\nbad' },
+        { op: 'append_section', heading: 'Status', text: '## Status\ndup' },
+        { op: 'add_section', heading: 'New', text: 'line\n## Extra\nnope' },
+    ]) {
+        const err = expectErr(applyNotebookPatch(SAMPLE, [op], 16384));
+        assert.match(err, /must not contain "## " headings/);
+    }
+    const fencedAndSub = expectOk(applyNotebookPatch(SAMPLE, [{
+            op: 'replace_section',
+            heading: 'Status',
+            text: '### Sub\n```md\n## Fenced example\n```\nDone.',
+        }], 16384));
+    assert.deepEqual(parseNotebookSections(fencedAndSub.notebook).map(s => s.heading), ['Status', 'Active Work', 'Notes']);
+});
+test('fence scan stays linear on 100 KB of fence-like lines and handles nested fence lengths', () => {
+    const nested = ['````md', '```', '## Inside 4-tick fence', '````', '## Outside', 'body'].join('\n');
+    assert.deepEqual(parseNotebookSections(nested).map(s => s.heading), ['Outside']);
+    const adversarial = '```notclosed\n'.repeat(8_000) + '## Tail\nok';
+    assert.ok(Buffer.byteLength(adversarial, 'utf8') > 100_000);
+    const start = performance.now();
+    const sections = parseNotebookSections(adversarial);
+    const elapsedMs = performance.now() - start;
+    assert.deepEqual(sections.map(s => s.heading), ['Tail']);
+    assert.ok(elapsedMs < 500, `expected linear fence scan (<500ms), took ${elapsedMs.toFixed(1)}ms`);
+});
+test('executeNotebookPatch is replay-idempotent via lastPatchTask and refuses cleanly when commit sees drift', async () => {
+    const memory = { notebook: '## A\none', notebookSavedIn: -1, windows: [{}, {}] };
+    let commits = 0;
+    const store = (taskId, staleSnapshot) => ({
+        taskId,
+        snapshot: async () => staleSnapshot ?? { ...memory },
+        commit: async (change) => { commits++; return change(memory); },
+    });
+    // First run applies append_section + add_section and stamps lastPatchTask.
+    const ops = [
+        { op: 'append_section', heading: 'A', text: 'two' },
+        { op: 'add_section', heading: 'B', text: 'beta' },
+    ];
+    const first = expectOk(await executeNotebookPatch(store('task-1'), ops, 16384));
+    assert.equal(memory.notebook, '## A\none\ntwo\n\n## B\nbeta');
+    assert.equal(memory.notebookSavedIn, 2);
+    assert.equal(memory.lastPatchTask, 'task-1');
+    assert.equal(first.bytes, Buffer.byteLength(memory.notebook, 'utf8'));
+    assert.equal(commits, 1);
+    // Rerun with same taskId (snapshot hit): returns success with current bytes without re-applying or committing.
+    const rerunSnapshot = expectOk(await executeNotebookPatch(store('task-1'), ops, 16384));
+    assert.equal(rerunSnapshot.bytes, first.bytes);
+    assert.equal(memory.notebook, '## A\none\ntwo\n\n## B\nbeta');
+    assert.equal(commits, 1);
+    // Rerun with same taskId when snapshot was stale (commit hit): still idempotent inside commit.
+    const rerunCommit = expectOk(await executeNotebookPatch(store('task-1', { notebook: '## A\none', notebookSavedIn: -1, windows: [{}, {}] }), ops, 16384));
+    assert.equal(rerunCommit.bytes, first.bytes);
+    assert.equal(memory.notebook, '## A\none\ntwo\n\n## B\nbeta');
+    assert.equal(commits, 2);
+    // Snapshot passes preview, but concurrent change deletes section before commit -> refused inside commit, memory untouched.
+    const savedBefore = memory.notebook;
+    const driftErr = expectErr(await executeNotebookPatch(store('task-2', { notebook: '## A\none\n\n## Ghost\nhere', notebookSavedIn: 2, windows: [{}, {}] }), [{ op: 'append_section', heading: 'Ghost', text: 'race' }], 16384));
+    assert.match(driftErr, /"Ghost" not found/);
+    assert.equal(memory.notebook, savedBefore);
+    assert.equal(memory.lastPatchTask, 'task-1', 'refused commit does not overwrite lastPatchTask');
 });

@@ -219,6 +219,8 @@ export interface BotMemory {
     notebook: string;
     /** How many windows were closed when the notebook was last saved; -1 for never. */
     notebookSavedIn: number;
+    /** Durable task id of the last committed `context_notes` patch, for replay idempotency. */
+    lastPatchTask?: string;
     /** Window index (`windows.length`) that already received its one 90%-limit rescue turn. */
     limitRescueIn?: number;
     idleAttempt?: IdleAttempt;

@@ -3006,3 +3006,38 @@ test('context_notes tool description and codemode declaration advertise patch an
     assert.equal(result.isError, false);
     assert.deepEqual(returned(result), { section: '## Fleet\nbeelink\ntycho' });
 });
+test('context_notes refuses mismatched action/field combinations and write without text without wiping the notebook', async (t) => {
+    const bot = await openTestBot(t, noSessions);
+    const keep = '## Status\nDo not wipe.';
+    bot.respond(toolCall(bot, 'context_notes', { action: 'write', text: keep }), 
+    // Mixing write + ops must refuse and preserve existing notebook.
+    toolCall(bot, 'context_notes', { action: 'write', ops: [{ op: 'append_section', heading: 'Status', text: 'more' }] }), 
+    // write without text must refuse.
+    toolCall(bot, 'context_notes', { action: 'write' }), 
+    // write with both text and ops must refuse.
+    toolCall(bot, 'context_notes', { action: 'write', text: 'x', ops: [{ op: 'delete_section', heading: 'Status' }] }), 
+    // read with ops must refuse.
+    toolCall(bot, 'context_notes', { action: 'read', ops: [{ op: 'delete_section', heading: 'Status' }] }), 
+    // section on write or patch must refuse.
+    toolCall(bot, 'context_notes', { action: 'write', text: 'x', section: 'Status' }), toolCall(bot, 'context_notes', { action: 'patch', section: 'Status', ops: [{ op: 'append_section', heading: 'Status', text: 'x' }] }), 
+    // Verify notebook is still intact.
+    toolCall(bot, 'context_notes', { action: 'read' }), bot.faux.fauxAssistantMessage('Still intact.'));
+    await bot.runtime.prompt('Check argument guards', 'followUp');
+    await until(() => said(bot, 'Still intact.'), 'argument guard turn finishes');
+    const results = toolResults(bot);
+    assert.equal(results[0].isError, false);
+    assert.equal(results[1].isError, true);
+    assert.match(textOf(results[1]), /"ops" is only valid with action "patch"/);
+    assert.equal(results[2].isError, true);
+    assert.match(textOf(results[2]), /"write" needs "text"/);
+    assert.equal(results[3].isError, true);
+    assert.match(textOf(results[3]), /"ops" is only valid with action "patch"/);
+    assert.equal(results[4].isError, true);
+    assert.match(textOf(results[4]), /"ops" is only valid with action "patch"/);
+    assert.equal(results[5].isError, true);
+    assert.match(textOf(results[5]), /"section" is only valid with action "read"/);
+    assert.equal(results[6].isError, true);
+    assert.match(textOf(results[6]), /"section" is only valid with action "read"/);
+    assert.equal(results[7].isError, false);
+    assert.equal(textOf(results[7]), keep, 'none of the refused calls wiped or altered the notebook');
+});

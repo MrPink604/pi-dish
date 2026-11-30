@@ -51,6 +51,17 @@ export interface NotebookSectionSize {
     label: string;
     bytes: number;
 }
+export interface NotebookPatchMemory {
+    notebook: string;
+    notebookSavedIn: number;
+    lastPatchTask?: string;
+    readonly windows: readonly unknown[];
+}
+export interface NotebookPatchStore {
+    taskId: string;
+    snapshot: () => Promise<NotebookPatchMemory | undefined>;
+    commit: <T>(change: (memory: NotebookPatchMemory) => T) => Promise<T>;
+}
 /** Parse all `## ` sections in `doc`, ignoring `## ` lines inside closed fenced code blocks. */
 export declare function parseNotebookSections(doc: string): NotebookSection[];
 export declare function formatExistingHeadings(sections: readonly NotebookSection[]): string;
@@ -62,7 +73,7 @@ export declare function readNotebookSection(doc: string, heading: string): Noteb
  * the first `## ` heading. The returned byte counts sum to `Buffer.byteLength(doc, 'utf8')`.
  */
 export declare function notebookSectionSizes(doc: string): NotebookSectionSize[];
-/** Refusal message when `candidate` exceeds `maxBytes`, with exact byte deficit and per-section sizes. */
+/** Refusal message when `candidate` exceeds `maxBytes`, with exact byte deficit and top-20 section sizes. */
 export declare function formatOverCapRefusal(candidate: string, maxBytes: number): string;
 /**
  * Apply `ops` sequentially and atomically to `notebook`, checking `maxBytes` on
@@ -73,3 +84,11 @@ export declare function applyNotebookPatch(notebook: string, ops: readonly Noteb
     notebook: string;
     bytes: number;
 }>;
+/**
+ * Replay-safe patch execution over a durable notebook store: checks `lastPatchTask`
+ * before applying so a crashed tool task that already committed returns success
+ * with the current byte count instead of re-applying or failing.
+ */
+export declare function executeNotebookPatch(store: NotebookPatchStore, ops: readonly NotebookPatchOp[], maxBytes: number): Promise<NotebookResult<{
+    bytes: number;
+}>>;

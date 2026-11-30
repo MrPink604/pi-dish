@@ -54,7 +54,7 @@ import {
   type IdleRolloverPlan,
 } from './bot-idle-rollover';
 import {
-  applyNotebookPatch,
+  executeNotebookPatch,
   formatOverCapRefusal,
   readNotebookSection,
   type NotebookPatchOp,
@@ -724,6 +724,8 @@ export interface BotMemory {
   notebook: string;
   /** How many windows were closed when the notebook was last saved; -1 for never. */
   notebookSavedIn: number;
+  /** Durable task id of the last committed `context_notes` patch, for replay idempotency. */
+  lastPatchTask?: string;
   /** Window index (`windows.length`) that already received its one 90%-limit rescue turn. */
   limitRescueIn?: number;
   idleAttempt?: IdleAttempt;
@@ -1960,22 +1962,21 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   ]);
   const contextNotes = durable.defineTool({
     name: 'context_notes',
-    description: [
-      `Read, patch, or replace your notebook (at most ${NOTEBOOK_MAX_BYTES} bytes), the memory carried to a new context window.`,
-      'Prefer "patch" for routine edits instead of reading and rewriting the whole notebook (do not script read-replace-write in codemode).',
-      '"read" returns all notes, or one "## " section when "section" is given.',
-      '"patch" applies "ops" atomically over "## " sections (headings match trimmed text after "## "; section "text" omits the "## " line; replace_text requires a unique match).',
-      '"write" replaces the whole notebook.',
-    ].join(' '),
+    description: `Notebook kept across windows (max ${NOTEBOOK_MAX_BYTES} B). Prefer "patch" (atomic "## " ops; text omits "## ") over "write"; never script read-replace-write. "read" takes optional "section".`,
     parameters: obj({
       action: oneOf(['read', 'write', 'patch'] as const),
-      section: opt(str({ description: 'For read: return only this "## " section (trimmed heading text)' })),
-      text: opt(str({ description: 'For write: full notebook text' })),
-      ops: opt(arr(patchOpSchema, { description: 'For patch: atomic list of edits applied in order' })),
+      section: opt(str()),
+      text: opt(str()),
+      ops: opt(arr(patchOpSchema)),
     }),
-    // A rerun could append a section twice or fail on an already-applied add/delete/replace.
-    replay: 'unsafe',
+    replay: 'safe',
     execute: async (args, api, callContext) => {
+      if (args.ops !== undefined && args.action !== 'patch') {
+        return refusal('Refused: "ops" is only valid with action "patch".');
+      }
+      if (args.section !== undefined && args.action !== 'read') {
+        return refusal('Refused: "section" is only valid with action "read".');
+      }
       if (args.action === 'read') {
         const memory = await api.snapshot(MemoryDoc, api.conversationId, callContext);
         if (args.section === undefined) return text(memory?.notebook || '(the notebook is empty)');
@@ -1984,23 +1985,19 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       }
       if (args.action === 'patch') {
         const ops: readonly NotebookPatchOp[] = args.ops ?? [];
-        if (!ops.length) return refusal('Not saved: patch requires a non-empty ops array.');
-        const snapshot = await api.snapshot(MemoryDoc, api.conversationId, callContext);
-        const preview = applyNotebookPatch(snapshot?.notebook ?? '', ops, NOTEBOOK_MAX_BYTES);
-        if (!preview.ok) return refusal(preview.error);
-        const outcome: { refused: string } | { bytes: number } = await api.commit(async (tx) => {
-          const memory = await tx.doc(MemoryDoc, api.conversationId);
-          const applied = applyNotebookPatch(memory.notebook, ops, NOTEBOOK_MAX_BYTES);
-          if (!applied.ok) return { refused: applied.error };
-          memory.notebook = applied.value.notebook;
-          memory.notebookSavedIn = memory.windows.length;
-          return { bytes: applied.value.bytes };
-        }, callContext);
-        if ('refused' in outcome) return refusal(outcome.refused);
+        const outcome = await executeNotebookPatch({
+          taskId: String(api.taskId),
+          snapshot: () => api.snapshot(MemoryDoc, api.conversationId, callContext),
+          commit: change => api.commit(async tx => change(await tx.doc(MemoryDoc, api.conversationId)), callContext),
+        }, ops, NOTEBOOK_MAX_BYTES);
+        if (!outcome.ok) return refusal(outcome.error);
         const count = ops.length;
-        return text(`Patched (${count} ${count === 1 ? 'op' : 'ops'}; ${outcome.bytes} of ${NOTEBOOK_MAX_BYTES} bytes). Your instructions show it from the next window on.`);
+        return text(`Patched (${count} ${count === 1 ? 'op' : 'ops'}; ${outcome.value.bytes} of ${NOTEBOOK_MAX_BYTES} bytes). Your instructions show it from the next window on.`);
       }
-      const notebook = args.text ?? '';
+      if (args.text === undefined) {
+        return refusal('Not saved: "write" needs "text" (the whole notebook); use action "patch" with "ops" for edits.');
+      }
+      const notebook = args.text;
       const bytes = Buffer.byteLength(notebook, 'utf8');
       if (bytes > NOTEBOOK_MAX_BYTES) return refusal(formatOverCapRefusal(notebook, NOTEBOOK_MAX_BYTES));
       await api.commit(async (tx) => {
@@ -2775,8 +2772,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   }
   const sandbox = new CappedSandbox({ memoryLimitBytes: SCRIPT_MEMORY_BYTES });
   // Scripts reach only the bot's own tools, and start no model calls of their own.
-  // Built-in bot tools are a small fixed set; give them headroom above the 3000-token default so `sessions` is not evicted.
-  registry.install(createCodemodeExtension({ sandbox, models: false, inlineBudget: 4000 }));
+  registry.install(createCodemodeExtension({ sandbox, models: false }));
 
   fs.mkdirSync(path.dirname(options.storageFile), { recursive: true });
   const harness = await durable.Harness.open(await openNodeSqliteStorage(options.storageFile), {
