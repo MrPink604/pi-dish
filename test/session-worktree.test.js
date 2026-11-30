@@ -50,7 +50,7 @@ function createFixtureRepo(files = {}) {
     const root = makeTempDir('pi-dish-wt-');
     const originDir = path.join(root, 'origin.git');
     const repoDir = path.join(root, 'demo-repo');
-    (0, node_child_process_1.execFileSync)('git', ['init', '-q', '--bare', originDir], { encoding: 'utf8' });
+    (0, node_child_process_1.execFileSync)('git', ['init', '-q', '--bare', '-b', 'main', originDir], { encoding: 'utf8' });
     (0, node_child_process_1.execFileSync)('git', ['init', '-q', '-b', 'main', repoDir], { encoding: 'utf8' });
     runGit(repoDir, ['config', 'user.email', 'test@example.com']);
     runGit(repoDir, ['config', 'user.name', 'Test User']);
@@ -132,7 +132,7 @@ test('happy path: creates sibling worktree from subdirectory cwd, fetches origin
     });
     // Push a newer commit to bare origin from a temporary second clone so `git fetch origin` actually updates origin/main.
     const pusher = path.join(fixture.root, 'pusher');
-    (0, node_child_process_1.execFileSync)('git', ['clone', '-q', fixture.originDir, pusher], { encoding: 'utf8' });
+    (0, node_child_process_1.execFileSync)('git', ['clone', '-q', '-b', 'main', fixture.originDir, pusher], { encoding: 'utf8' });
     runGit(pusher, ['config', 'user.email', 'test@example.com']);
     runGit(pusher, ['config', 'user.name', 'Test User']);
     fs.writeFileSync(path.join(pusher, 'UPSTREAM.txt'), 'from origin\n');
