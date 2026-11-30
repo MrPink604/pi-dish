@@ -53,6 +53,12 @@ import {
   type IdleRolloverConfig,
   type IdleRolloverPlan,
 } from './bot-idle-rollover';
+import {
+  applyNotebookPatch,
+  formatOverCapRefusal,
+  readNotebookSection,
+  type NotebookPatchOp,
+} from './bot-notebook';
 
 /** The notebook's cap, in UTF-8 bytes. */
 export const NOTEBOOK_MAX_BYTES = 16 * 1024;
@@ -734,7 +740,7 @@ export function newContextRefusal(memory: BotMemory, workSinceRollover: boolean)
     return 'Refused: nothing has happened since the last new window, so this is already the new window: a rollover you were asked for is done. Carry on with the work, or tell the user the new window is open; roll over again once this window has filled.';
   }
   if (memory.notebookSavedIn !== memory.windows.length) {
-    return 'Refused: you have not saved your notebook in this window. Save it with context_notes (write the whole notebook, even if little changed), then call new_context again.';
+    return 'Refused: you have not saved your notebook in this window. Update it with context_notes (use action "patch" for targeted edits, or "write" to rewrite it), then call new_context again.';
   }
   return null;
 }
@@ -1945,19 +1951,58 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     },
   });
 
+  const patchOpSchema = union([
+    obj({ op: lit('replace_section'), heading: str(), text: str() }),
+    obj({ op: lit('append_section'), heading: str(), text: str() }),
+    obj({ op: lit('add_section'), heading: str(), text: str(), after: opt(str()) }),
+    obj({ op: lit('delete_section'), heading: str() }),
+    obj({ op: lit('replace_text'), find: str(), text: str() }),
+  ]);
   const contextNotes = durable.defineTool({
     name: 'context_notes',
-    description: `Read or replace your notebook (at most ${NOTEBOOK_MAX_BYTES} bytes). It is the memory that carries over to a new context window. "write" replaces the whole notebook.`,
-    parameters: obj({ action: oneOf(['read', 'write'] as const), text: opt(str()) }),
-    replay: 'safe',
+    description: [
+      `Read, patch, or replace your notebook (at most ${NOTEBOOK_MAX_BYTES} bytes), the memory carried to a new context window.`,
+      'Prefer "patch" for routine edits instead of reading and rewriting the whole notebook (do not script read-replace-write in codemode).',
+      '"read" returns all notes, or one "## " section when "section" is given.',
+      '"patch" applies "ops" atomically over "## " sections (headings match trimmed text after "## "; section "text" omits the "## " line; replace_text requires a unique match).',
+      '"write" replaces the whole notebook.',
+    ].join(' '),
+    parameters: obj({
+      action: oneOf(['read', 'write', 'patch'] as const),
+      section: opt(str({ description: 'For read: return only this "## " section (trimmed heading text)' })),
+      text: opt(str({ description: 'For write: full notebook text' })),
+      ops: opt(arr(patchOpSchema, { description: 'For patch: atomic list of edits applied in order' })),
+    }),
+    // A rerun could append a section twice or fail on an already-applied add/delete/replace.
+    replay: 'unsafe',
     execute: async (args, api, callContext) => {
       if (args.action === 'read') {
         const memory = await api.snapshot(MemoryDoc, api.conversationId, callContext);
-        return text(memory?.notebook || '(the notebook is empty)');
+        if (args.section === undefined) return text(memory?.notebook || '(the notebook is empty)');
+        const found = readNotebookSection(memory?.notebook || '', args.section);
+        return found.ok ? text(found.value) : refusal(found.error);
+      }
+      if (args.action === 'patch') {
+        const ops: readonly NotebookPatchOp[] = args.ops ?? [];
+        if (!ops.length) return refusal('Not saved: patch requires a non-empty ops array.');
+        const snapshot = await api.snapshot(MemoryDoc, api.conversationId, callContext);
+        const preview = applyNotebookPatch(snapshot?.notebook ?? '', ops, NOTEBOOK_MAX_BYTES);
+        if (!preview.ok) return refusal(preview.error);
+        const outcome: { refused: string } | { bytes: number } = await api.commit(async (tx) => {
+          const memory = await tx.doc(MemoryDoc, api.conversationId);
+          const applied = applyNotebookPatch(memory.notebook, ops, NOTEBOOK_MAX_BYTES);
+          if (!applied.ok) return { refused: applied.error };
+          memory.notebook = applied.value.notebook;
+          memory.notebookSavedIn = memory.windows.length;
+          return { bytes: applied.value.bytes };
+        }, callContext);
+        if ('refused' in outcome) return refusal(outcome.refused);
+        const count = ops.length;
+        return text(`Patched (${count} ${count === 1 ? 'op' : 'ops'}; ${outcome.bytes} of ${NOTEBOOK_MAX_BYTES} bytes). Your instructions show it from the next window on.`);
       }
       const notebook = args.text ?? '';
       const bytes = Buffer.byteLength(notebook, 'utf8');
-      if (bytes > NOTEBOOK_MAX_BYTES) return refusal(`Not saved: ${bytes} bytes is over the ${NOTEBOOK_MAX_BYTES}-byte cap. Shorten it and write it again.`);
+      if (bytes > NOTEBOOK_MAX_BYTES) return refusal(formatOverCapRefusal(notebook, NOTEBOOK_MAX_BYTES));
       await api.commit(async (tx) => {
         const memory = await tx.doc(MemoryDoc, api.conversationId);
         memory.notebook = notebook;
@@ -2730,7 +2775,8 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   }
   const sandbox = new CappedSandbox({ memoryLimitBytes: SCRIPT_MEMORY_BYTES });
   // Scripts reach only the bot's own tools, and start no model calls of their own.
-  registry.install(createCodemodeExtension({ sandbox, models: false }));
+  // Built-in bot tools are a small fixed set; give them headroom above the 3000-token default so `sessions` is not evicted.
+  registry.install(createCodemodeExtension({ sandbox, models: false, inlineBudget: 4000 }));
 
   fs.mkdirSync(path.dirname(options.storageFile), { recursive: true });
   const harness = await durable.Harness.open(await openNodeSqliteStorage(options.storageFile), {

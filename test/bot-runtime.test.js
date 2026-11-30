@@ -13,7 +13,7 @@ const url = require("node:url");
 const esbuild = require("esbuild");
 const { BotMirror, readBotMirrorHeader, lastBotTurn } = require('../lib/bot-mirror');
 const runtimeModule = require('../lib/bot-runtime');
-const { openBotRuntime, settledWorker, newContextRefusal, composeHandoff, composeInstructions, formatKnowledgeIndex, formatKnowledgeIndexes, KB_INDEX_MAX_BYTES, workerRefMatches, findOwnedWorker, authorizeDescendantClose, } = runtimeModule;
+const { openBotRuntime, settledWorker, newContextRefusal, composeHandoff, composeInstructions, formatKnowledgeIndex, formatKnowledgeIndexes, KB_INDEX_MAX_BYTES, NOTEBOOK_MAX_BYTES, workerRefMatches, findOwnedWorker, authorizeDescendantClose, } = runtimeModule;
 const { encodeSessionKey, validSessionId } = require('../lib/session-key');
 const { openBotRegistry } = require('../lib/bot-registry');
 const { createBotHandlers, changeLines, ROOM_HOP_CAP } = require('../lib/bot-handlers');
@@ -2888,4 +2888,121 @@ test('reopening a mirror and runtime restores lastModel without duplicate model_
     await laggingBot.runtime.prompt('Next prompt after lagging restart', 'followUp');
     await until(() => said(laggingBot, 'Answered in window 2 without extra rollover.'), 'prompt answered in window 2');
     assert.equal(laggingBot.mirrorLines().filter(line => line.customType === 'bot-context-window').length, 1, 'no needless window 3 rollover');
+});
+test('context_notes supports atomic patch, section read, and over-cap byte-deficit breakdowns while preserving read/write', async (t) => {
+    const bot = await openTestBot(t, noSessions);
+    const initial = '## Status\nGreen.\n\n## Tasks\n- one\n- two\n\n## Scratch\nold stuff';
+    const initialBytes = Buffer.byteLength(initial, 'utf8');
+    const overWrite = `## Huge\n${'a'.repeat(12_000)}\n\n## Extra\n${'b'.repeat(5_000)}`;
+    const overWriteBytes = Buffer.byteLength(overWrite, 'utf8');
+    bot.respond(
+    // 0: legacy read on empty notebook
+    toolCall(bot, 'context_notes', { action: 'read' }), 
+    // 1: legacy write
+    toolCall(bot, 'context_notes', { action: 'write', text: initial }), 
+    // 2: legacy full read
+    toolCall(bot, 'context_notes', { action: 'read' }), 
+    // 3: read single section
+    toolCall(bot, 'context_notes', { action: 'read', section: 'Tasks' }), 
+    // 4: read missing section fails loudly with existing headings
+    toolCall(bot, 'context_notes', { action: 'read', section: 'Nope' }), 
+    // 5: atomic patch exercising all 5 ops
+    toolCall(bot, 'context_notes', {
+        action: 'patch',
+        ops: [
+            { op: 'replace_section', heading: 'Status', text: 'All green on tycho.' },
+            { op: 'append_section', heading: 'Tasks', text: '- three' },
+            { op: 'add_section', heading: 'Hosts', text: 'beelink, tycho', after: 'Status' },
+            { op: 'delete_section', heading: 'Scratch' },
+            { op: 'replace_text', find: '- two', text: '- two (done)' },
+        ],
+    }), 
+    // 6: read full notebook after patch
+    toolCall(bot, 'context_notes', { action: 'read' }), 
+    // 7: atomic failure: op 0 deletes Hosts, op 1 fails on missing heading -> nothing written
+    toolCall(bot, 'context_notes', {
+        action: 'patch',
+        ops: [
+            { op: 'delete_section', heading: 'Hosts' },
+            { op: 'append_section', heading: 'Missing', text: 'boom' },
+        ],
+    }), 
+    // 8: verify Hosts still exists after failed patch
+    toolCall(bot, 'context_notes', { action: 'read', section: 'Hosts' }), 
+    // 9: over-cap write refusal includes byte deficit and per-section sizes
+    toolCall(bot, 'context_notes', { action: 'write', text: overWrite }), 
+    // 10: over-cap patch refusal includes byte deficit and per-section sizes, leaves notebook unchanged
+    toolCall(bot, 'context_notes', {
+        action: 'patch',
+        ops: [{ op: 'append_section', heading: 'Hosts', text: 'x'.repeat(NOTEBOOK_MAX_BYTES) }],
+    }), 
+    // 11: verify notebook unchanged after both over-cap refusals
+    toolCall(bot, 'context_notes', { action: 'read', section: 'Hosts' }), 
+    // 12: roll over into window 2 (allowed because patch saved in window 1)
+    toolCall(bot, 'new_context', { summary: 'Tested notebook patch' }), bot.faux.fauxAssistantMessage('Window 1 done.'), 
+    // Window 2: failed patch does NOT mark notebook saved; successful patch does.
+    toolCall(bot, 'context_notes', { action: 'patch', ops: [{ op: 'delete_section', heading: 'NoSuch' }] }), toolCall(bot, 'new_context', { summary: 'Should be refused' }), toolCall(bot, 'context_notes', { action: 'patch', ops: [{ op: 'append_section', heading: 'Tasks', text: '- four' }] }), toolCall(bot, 'new_context', { summary: 'Saved via patch in window 2' }), bot.faux.fauxAssistantMessage('Window 2 done.'));
+    await bot.runtime.prompt('Exercise context_notes', 'followUp');
+    await until(() => said(bot, 'Window 1 done.'), 'window 1 completes');
+    const r1 = toolResults(bot);
+    assert.equal(textOf(r1[0]), '(the notebook is empty)');
+    assert.equal(r1[0].isError, false);
+    assert.equal(textOf(r1[1]), `Saved (${initialBytes} of ${NOTEBOOK_MAX_BYTES} bytes). Your instructions show it from the next window on.`);
+    assert.equal(textOf(r1[2]), initial);
+    assert.equal(textOf(r1[3]), '## Tasks\n- one\n- two');
+    assert.equal(r1[4].isError, true);
+    assert.match(textOf(r1[4]), /"Nope" not found/);
+    assert.match(textOf(r1[4]), /Existing headings: "Status", "Tasks", "Scratch"/);
+    assert.equal(r1[5].isError, false);
+    assert.match(textOf(r1[5]), /^Patched \(5 ops; \d+ of 16384 bytes\)\./);
+    const expectedPatched = '## Status\nAll green on tycho.\n\n## Hosts\nbeelink, tycho\n\n## Tasks\n- one\n- two (done)\n- three';
+    assert.equal(textOf(r1[6]), expectedPatched);
+    assert.equal(r1[7].isError, true);
+    assert.match(textOf(r1[7]), /ops\[1\] \(append_section\).*"Missing" not found/);
+    assert.equal(textOf(r1[8]), '## Hosts\nbeelink, tycho', 'failed multi-op patch wrote nothing');
+    assert.equal(r1[9].isError, true);
+    assert.match(textOf(r1[9]), new RegExp(`${overWriteBytes} bytes is ${overWriteBytes - NOTEBOOK_MAX_BYTES} bytes over the ${NOTEBOOK_MAX_BYTES}-byte cap`));
+    assert.match(textOf(r1[9]), /- Huge: \d+ bytes/);
+    assert.match(textOf(r1[9]), /- Extra: \d+ bytes/);
+    assert.equal(r1[10].isError, true);
+    assert.match(textOf(r1[10]), /bytes over the 16384-byte cap/);
+    assert.match(textOf(r1[10]), /- Hosts: \d+ bytes/);
+    assert.match(textOf(r1[10]), /- Tasks: \d+ bytes/);
+    assert.equal(textOf(r1[11]), '## Hosts\nbeelink, tycho', 'over-cap refusals left stored notebook intact');
+    assert.equal(r1[12].isError, false);
+    await bot.runtime.prompt('Continue in window 2', 'followUp');
+    await until(() => said(bot, 'Window 2 done.'), 'window 2 completes');
+    const r2 = toolResults(bot).slice(13);
+    assert.equal(r2[0].isError, true, 'failed patch in window 2 errors');
+    assert.equal(r2[1].isError, true, 'failed patch did not mark notebook saved for new_context');
+    assert.match(textOf(r2[1]), /not saved your notebook in this window/);
+    assert.equal(r2[2].isError, false, 'successful patch in window 2 succeeds');
+    assert.equal(r2[3].isError, false, 'successful patch satisfies new_context');
+});
+test('context_notes tool description and codemode declaration advertise patch and work from codemode scripts', async (t) => {
+    const bot = await openTestBot(t, noSessions);
+    bot.respond(script(bot, [
+        'await tools.context_notes({ action: "patch", ops: [{ op: "add_section", heading: "Fleet", text: "beelink" }] });',
+        'await tools.context_notes({ action: "patch", ops: [{ op: "append_section", heading: "Fleet", text: "tycho" }] });',
+        'return { section: await tools.context_notes({ action: "read", section: "Fleet" }) };',
+    ].join('\n')), bot.faux.fauxAssistantMessage('Patched from codemode.'));
+    await bot.runtime.prompt('Patch notebook in codemode', 'followUp');
+    await until(() => said(bot, 'Patched from codemode.'), 'script run ends');
+    const systemMsgs = bot.requests[0].filter((message) => message.role === 'system');
+    const toolDef = systemMsgs.flatMap(message => message.toolsAdded ?? []).find(tool => tool.name === 'context_notes');
+    assert.ok(toolDef, 'context_notes tool is registered');
+    assert.match(toolDef.description, /Prefer "patch"/);
+    assert.match(toolDef.description, /read-replace-write/);
+    const cmBlock = systemMsgs.map(message => message.sections?.codemode).find((section) => typeof section === 'string') ?? '';
+    assert.doesNotMatch(cmBlock, /Some tools are not listed/, 'all built-in bot tools remain inline in codemode');
+    assert.match(cmBlock, /sessions\(args:/, 'sessions stays inline alongside context_notes');
+    assert.match(cmBlock, /context_notes\(args:/, 'codemode section declares context_notes');
+    assert.match(cmBlock, /"patch"/);
+    assert.match(cmBlock, /section\?: string/);
+    for (const opName of ['replace_section', 'append_section', 'add_section', 'delete_section', 'replace_text']) {
+        assert.ok(cmBlock.includes(opName), `codemode declaration includes ${opName}`);
+    }
+    const result = toolResults(bot)[0];
+    assert.equal(result.isError, false);
+    assert.deepEqual(returned(result), { section: '## Fleet\nbeelink\ntycho' });
 });
