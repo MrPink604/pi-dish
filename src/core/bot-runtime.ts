@@ -1894,7 +1894,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     state: oneOf(['working', 'active', 'subagent', 'inactive'] as const),
     lastActivity: opt(str()),
     messages: opt(num()),
-    host: opt(str()),
+    host: opt(str({ description: 'absent: this host' })),
   };
   const sessionsTool = durable.defineTool({
     name: 'sessions',
@@ -1906,7 +1906,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       message: opt(str({ description: 'Text to send (send)' })),
       host: opt(str({ description: 'Host filter (list, search) or target (load)' })),
       limit: opt(num({ description: 'Rows or messages to show' })),
-      since: opt(num({ description: 'wait: settle once transcript has >N messages (omitted: first answer or idle last)' })),
+      since: opt(num({ description: 'wait: settle once transcript has >N messages (omitted: a fresh worker\'s first answer, else an idle session\'s last)' })),
       timeout: opt(num({ description: `wait: max seconds (default ${WAIT_DEFAULT_SECS}, cap ${WAIT_MAX_SECS}); fails past it` })),
     }),
     structuredOutputSchema: union([
@@ -2653,7 +2653,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     relation: oneOf(['self', 'ancestor', 'descendant'] as const),
     status: str({ description: 'active, paused or retired' }), model: str(), thinking: nullable(str()),
     places: arr(obj({ host: nullable(str()), cwd: str(), label: str() })), revision: num(),
-    running: bool(), lastTurnAt: nullable(str()),
+    running: bool({ description: 'Relay process up' }), lastTurnAt: nullable(str()),
   };
   type ShownBot = RosterBot & { identity: string; createdAt: string; updatedAt: string };
   type ShownRevision = { revision: number; by: string; turn: string | null; fields: string[]; at: string; changes: string[] };
