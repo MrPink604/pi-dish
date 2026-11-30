@@ -279,8 +279,8 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
   const cors: TransportHandler = (req, res, next) => {
     // Never expose unauthenticated agent controls to another browser origin.
     if (!authToken) return next();
-    // Page forms, computer-use and local omp-models routes answer pi-dish's own pages only, never another origin.
-    if (/^\/api\/(?:page-forms|cu|omp-models)(?:\/|$)/i.test(req.path) || /^\/hosts\/[^/]+\/api\/cu(?:\/|$)/i.test(req.path)) return next();
+    // Page forms, computer-use, local omp-models and alert-intake routes never answer another browser origin.
+    if (/^\/api\/(?:page-forms|cu|omp-models|alerts)(?:\/|$)/i.test(req.path) || /^\/hosts\/[^/]+\/api\/cu(?:\/|$)/i.test(req.path)) return next();
     const origin = req.headers.origin;
     if (origin && allowedOrigins().includes(origin)) {
       res.header('Access-Control-Allow-Origin', origin);

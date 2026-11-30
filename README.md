@@ -1472,6 +1472,144 @@ failing branch sends one `[CI recovered]` message. Push opens the bot chat;
 normal notification focus and subscription rules still apply. If the bot
 relay is unavailable, the event stays queued without repeating the push.
 
+### Alert intake
+
+`POST /api/alerts` accepts webhooks from **Grafana 13 unified alerting** and
+**Prometheus Alertmanager** (v4) on the bot hub (`"bots": true`), deduplicates
+them, and delivers transitions to the matching host bot's conversation without
+spamming.
+
+#### Auth and token generation
+
+The endpoint is **off by default**: without a dedicated alert intake token
+configured, `POST /api/alerts` returns `503` and never accepts unauthenticated
+requests — even when `PI_DISH_TOKEN` is unset or the hub is fronted by a
+reverse proxy or tunnel. The intake token authorizes `POST /api/alerts` only
+(never any other `/api` or `/hosts` route), and the endpoint is not exposed on
+the share listener (`PI_DISH_SHARE_PORT`), never sets CORS headers, and is
+blocked on the `/hosts/<name>/api` peer proxy.
+
+Generate a dedicated `0600` token file on the bot hub:
+
+```bash
+(umask 077 && openssl rand -hex 32 > ~/.pi/dish/alerts-token)
+```
+
+Token precedence: `PI_DISH_ALERTS_TOKEN` env var → `~/.pi/dish/alerts-token` →
+`alerts.token` in `~/.pi/dish/settings.json` (private `0600` file; never
+returned by `GET /api/settings`). Callers must send
+`Authorization: Bearer <token>` (verified in constant time before the body is
+read). Bodies are capped at 1 MiB (`413` above that); malformed JSON or bad
+payload shapes return `400`.
+
+#### Routing, deduplication and anti-spam
+
+Each alert's `host` label (or `instance` with any `:port` stripped when `host`
+is absent) maps to an active bot name via `alerts.hostMap` in
+`~/.pi/dish/settings.json`, merged over these defaults:
+
+| Label (`host` / `instance`) | Default bot |
+|---|---|
+| `beelink` | `beelink-ops` |
+| `desktop` | `desktop-ops` |
+| `framework` | `framework-ops` |
+| `inference-build` | `inference-build-ops` |
+| `aeor` | `aeor-ops` |
+| `aeor-inference` | `aeor-inference-ops` |
+| `raspberrypi`, `rpi5-openclaw` | `rpi5-ops` |
+
+Unmatched hosts, missing bots, and retired bots fall back to `Fleet`
+(configurable via `alerts.fallbackBot`). Optional settings in
+`~/.pi/dish/settings.json`:
+
+```json
+{
+  "bots": true,
+  "alerts": {
+    "hostMap": {
+      "nas": "nas-ops",
+      "raspberrypi": "rpi5-ops"
+    },
+    "fallbackBot": "Fleet",
+    "rateLimit": {
+      "maxWakes": 6,
+      "windowMs": 600000
+    }
+  }
+}
+```
+
+- **Accepted payloads:** Alertmanager webhook v4 JSON (`status`, `alerts[]`
+  with `status`, `labels`, `annotations`, `startsAt`, `endsAt`, `fingerprint`,
+  `generatorURL`, plus `groupLabels`, `commonLabels`, `commonAnnotations`) and
+  Grafana's superset (including `version: "1"`, `dashboardURL`, `values`,
+  `panelURL`, `silenceURL`). Unknown fields are ignored.
+- **Deduplication & persistence:** per-fingerprint state (`status`,
+  `firstSeen`, `lastSeen`, `lastNotified`) is written atomically to
+  `~/.pi/dish/alerts-state.json` (mode `0600`). Bots are woken only on
+  transitions (new firing, re-fire after resolution, resolution); repeats of an
+  already-known firing alert update `lastSeen` and wake nobody. Missing
+  fingerprints are derived from a SHA-256 hash of sorted labels. Resolved and
+  stale firing entries with no repeats for 7 days are pruned.
+- **Batching & rate limiting:** all transitioning alerts for one bot from a
+  single webhook are batched into one fenced `[external alert]` message clearly
+  marked as untrusted monitoring data (never instructions), with per-field
+  length caps (~500 chars for `summary`/`description`). Wakes are rate-limited
+  per bot (default 6 per 10 minutes); transitions over the limit are coalesced
+  in memory and flushed as one `[external alert digest]` once the window opens.
+- **Audit log:** each authenticated webhook appends one NDJSON record (time,
+  source IP, status, counts, routing, woken/deferred bots — never the token) to
+  `~/.pi/dish/alerts-audit.ndjson` (mode `0600`, rotated to `.1` at 1 MiB).
+
+#### Examples
+
+**curl:**
+
+```bash
+TOKEN=$(cat ~/.pi/dish/alerts-token)
+curl -sS -X POST "http://127.0.0.1:3333/api/alerts" \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "version": "4",
+    "status": "firing",
+    "commonLabels": { "host": "beelink" },
+    "alerts": [{
+      "status": "firing",
+      "fingerprint": "beelink-high-mem-1",
+      "labels": { "alertname": "HighMemory", "host": "beelink", "severity": "warning" },
+      "annotations": {
+        "summary": "Memory usage above 90%",
+        "description": "Available RAM on beelink has been under 10% for 5m."
+      },
+      "startsAt": "2026-11-29T18:00:00Z",
+      "generatorURL": "http://prometheus:9090/graph"
+    }]
+  }'
+```
+
+**Grafana 13 webhook contact point:**
+
+- **Integration:** Webhook
+- **URL:** `https://<your-hub>/api/alerts` (or `http://<hub-tailnet-ip>:3333/api/alerts`)
+- **HTTP Method:** `POST`
+- **Authorization Header — Scheme:** `Bearer`, **Credentials:** `<contents of ~/.pi/dish/alerts-token>`
+  (or custom HTTP header `Authorization: Bearer <token>`)
+
+**Prometheus Alertmanager (`alertmanager.yml`):**
+
+```yaml
+receivers:
+  - name: pi-dish
+    webhook_configs:
+      - url: "http://<hub-tailnet-ip>:3333/api/alerts"
+        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/pi-dish-alerts.token
+```
+
 ### Knowledge base
 
 Bots keep what they learn in a knowledge base: Markdown topic pages under

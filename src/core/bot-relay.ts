@@ -261,9 +261,9 @@ async function main(): Promise<void> {
           return respond(sock, cmd, true, { queued: false });
         }
         case 'deliver': {
-          // Durable input from pi-dish (room, cross-family conversation, routine, or CI).
+          // Durable input from pi-dish (room, cross-family conversation, routine, CI, or external alert).
           const { kind, requestId, text, data } = cmd;
-          if ((kind !== 'room' && kind !== 'ask' && kind !== 'answer' && kind !== 'routine' && kind !== 'ci') || typeof requestId !== 'string' || typeof text !== 'string' || !isRecord(data)) {
+          if ((kind !== 'room' && kind !== 'ask' && kind !== 'answer' && kind !== 'routine' && kind !== 'ci' && kind !== 'alert') || typeof requestId !== 'string' || typeof text !== 'string' || !isRecord(data)) {
             return respond(sock, cmd, false, undefined, 'deliver needs kind, requestId, text and data');
           }
           const queued = bot.busy;

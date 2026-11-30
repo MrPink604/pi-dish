@@ -311,9 +311,9 @@ export interface FreshSeed {
     purpose: string;
 }
 export type BotSeed = ForkSeed | FreshSeed;
-/** A relayed room message, cross-family question or answer, routine run, or CI event. */
+/** A relayed room message, cross-family question or answer, routine run, CI event, or external alert. */
 export interface BotInput {
-    kind: 'room' | 'ask' | 'answer' | 'routine' | 'ci';
+    kind: 'room' | 'ask' | 'answer' | 'routine' | 'ci' | 'alert';
     requestId: string;
     text: string;
     data: Record<string, string | number>;

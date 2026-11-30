@@ -66,6 +66,7 @@ import { getPrimeDaemon } from './prime-daemon';
 import { createAgyImportRuntime } from './agy-import';
 import { createAgySessionHandlers } from './agy-session-handlers';
 import { createBotHandlers, type BotControl } from './bot-handlers';
+import { createAlertIntake, type AlertIntake } from './alert-intake';
 import { BOTS_SETTING, botRegistryAvailable, openBotRegistry, type BotRegistry, type BotRow } from './bot-registry';
 import { botRoute, deliverStartingBot, deliverToBot, liveBotRelay, startBot, startBots } from './bot-supervisor';
 import { lastBotTurn } from './bot-mirror';
@@ -148,6 +149,19 @@ export function startServer(rootDirectory: string): Server {
   // Raw cua-spacesd viewer/gRPC-Web proxy: mounted before compression and
   // jsonBody so binary gRPC-Web payloads pass untouched, behind strict bearer auth.
   app.use('/api/cu/spaces', accessHandlers.requireBearer, cuHandlers.spacesProxy);
+  // Alert intake webhook: mounted before compression, global jsonBody (30 MB),
+  // CORS, and apiGate so unauthenticated callers cannot buffer large bodies,
+  // cross-origin browser calls get no CORS, and the route bypasses apiGate ONLY
+  // after passing its own constant-time bearer check. Initialized below beside
+  // bots before listeners bind.
+  let alertIntake: AlertIntake | undefined;
+  app.use('/api/alerts', (req, res, next) => {
+    if (!alertIntake) {
+      res.status(503).json({ error: 'Alert intake is not ready' });
+      return;
+    }
+    alertIntake.middleware(req, res, next);
+  });
   app.use(accessHandlers.compression);
   app.use(accessHandlers.jsonBody);
   app.use(accessHandlers.cors);
@@ -1189,6 +1203,22 @@ export function startServer(rootDirectory: string): Server {
   app.post('/api/bots/:id/routines', routineHandlers.botCreate);
   app.post('/api/bots/:id/routines/:routine/remove', routineHandlers.botRemove);
 
+  alertIntake = createAlertIntake({
+    bots,
+    readSettings: readDishSettings,
+    deliverBot: async (bot, delivery) => {
+      if (!botsRun) return;
+      if (liveBotRelay(path.join(dishDir(), 'bots', bot.id)) === null) {
+        const backoff = tmuxBackoffReason();
+        if (backoff) throw new Error(`bot ${bot.name} is offline during tmux recovery backoff: ${backoff}`);
+      }
+      await deliverStartingBot(bot.id, { ...delivery }, () => startBotIfStopped(bot.id), {
+        isActive: () => bots()?.get(bot.id)?.status === 'active',
+      });
+    },
+    log: line => console.error(line),
+  });
+
   // Follows the setting: a changed `knowledgeRemote` applies from the next request.
   let knowledgeBase: KnowledgeBase | null = null;
   function knowledge(): KnowledgeBase | null {
@@ -1488,6 +1518,7 @@ export function startServer(rootDirectory: string): Server {
     recoveryRunner.stop();
     routineRunner?.stop();
     ciWatcher?.stop();
+    alertIntake?.stop();
     cuVaultFill?.stop();
     tmuxServerWatch?.stop();
     stopTmuxNoServerWatch?.();

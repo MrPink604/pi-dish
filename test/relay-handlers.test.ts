@@ -15,7 +15,7 @@ import { Readable, Writable } from 'node:stream';
 import * as fleetArtifacts from '../lib/fleet-artifacts';
 import * as remoteHosts from '../lib/remote-hosts';
 import type { DirectRemote } from '../lib/remote-hosts';
-import { createRelayHandlers, namesCuRoute, namesVaultBridgeRoute, relayFirstResponse } from '../lib/relay-handlers';
+import { createRelayHandlers, namesAlertsRoute, namesCuRoute, namesVaultBridgeRoute, relayFirstResponse } from '../lib/relay-handlers';
 
 class StubSocket extends EventEmitter {
   connecting: boolean;
@@ -518,6 +518,47 @@ test('namesCuRoute normalizes dot segments, encodings, and host prefixes so /api
     assert.equal(res.status, 404, variant);
   }
   assert.equal(peerHit, false, 'blocked CU fill traversal variants must never reach peer');
+});
+
+test('namesAlertsRoute blocks case, encoded, slash, and traversal variants from peer proxying', async (t) => {
+  for (const blocked of [
+    '/alerts',
+    '/ALERTS',
+    '/alerts/',
+    '/%61lerts',
+    '/%2561lerts',
+    '//alerts',
+    '/foo/../alerts',
+    '/%2e%2e/api/alerts',
+    '/hosts/peer/api/alerts',
+    '/alerts/%zz',
+  ]) {
+    assert.equal(namesAlertsRoute(blocked), true, blocked);
+  }
+  for (const allowed of ['/sessions', '/alerts-other', '/vault/alerts']) {
+    assert.equal(namesAlertsRoute(allowed), false, allowed);
+  }
+
+  let peerHit = false;
+  const peer = http.createServer((_req, res) => {
+    peerHit = true;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const peerPort = await listen(t, peer);
+  const base = await mountRawApi(t, 1000);
+  bindDirectPeer(t, 'alerts-peer', peerPort);
+
+  for (const variant of [
+    '/hosts/alerts-peer/api/alerts',
+    '/hosts/alerts-peer/api/ALERTS',
+    '/hosts/alerts-peer/api/%61lerts',
+    '/hosts/alerts-peer/api/foo/../alerts',
+  ]) {
+    const res = await fetch(`${base}${variant}`, { method: 'POST' });
+    assert.equal(res.status, 404, variant);
+  }
+  assert.equal(peerHit, false, 'blocked alerts paths must never reach peer');
 });
 
 export {};

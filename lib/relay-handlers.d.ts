@@ -11,6 +11,13 @@ import { type HostDescriptor, type TransportRequest, type TransportResponse, typ
  */
 export declare function namesVaultBridgeRoute(rawPath: string): boolean;
 /**
+ * Matches any `/hosts/:name/api` suffix that a downstream hop could interpret
+ * as a `/api/alerts` route (case-insensitively, after repeated percent
+ * decoding, backslash conversion, duplicate-slash collapse, and dot-segment
+ * normalization). Undecodable paths fail closed as a match.
+ */
+export declare function namesAlertsRoute(rawPath: string): boolean;
+/**
  * Whether a generic-proxy path reaches the owner's page-form routes as any
  * hop could read it: Express matches routes case-insensitively, and a
  * normalizing proxy may decode (repeatedly), turn backslashes into slashes and

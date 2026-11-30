@@ -45,6 +45,29 @@ export function namesVaultBridgeRoute(rawPath: string): boolean {
 }
 
 /**
+ * Matches any `/hosts/:name/api` suffix that a downstream hop could interpret
+ * as a `/api/alerts` route (case-insensitively, after repeated percent
+ * decoding, backslash conversion, duplicate-slash collapse, and dot-segment
+ * normalization). Undecodable paths fail closed as a match.
+ */
+export function namesAlertsRoute(rawPath: string): boolean {
+  const pathname = rawPath.split('?')[0];
+  let decoded = pathname;
+  for (let round = 0; round < 3; round++) {
+    let next: string;
+    try { next = decodeURIComponent(decoded); } catch { return true; }
+    if (next === decoded) break;
+    decoded = next;
+  }
+  const slashed = decoded.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  const normRoot = path.posix.normalize(slashed.startsWith('/') ? slashed : `/${slashed}`).toLowerCase();
+  const normApi = path.posix.normalize(`/api/${slashed.replace(/^\/+/, '')}`).toLowerCase();
+  return /^\/(?:api\/)?alerts(?:\/|$)/.test(normRoot)
+    || /^\/(?:api\/)?alerts(?:\/|$)/.test(normApi)
+    || /^\/hosts\/[^/]+\/(?:api\/)?alerts(?:\/|$)/.test(normRoot);
+}
+
+/**
  * Whether a generic-proxy path reaches the owner's page-form routes as any
  * hop could read it: Express matches routes case-insensitively, and a
  * normalizing proxy may decode (repeatedly), turn backslashes into slashes and
@@ -452,6 +475,10 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     if (!remote) return res.status(404).type('text/plain').send('Not found');
     // The vault bridge belongs to the host's own listener; it is never a fleet route.
     if (namesVaultBridgeRoute(req.originalUrl || '') || namesVaultBridgeRoute(req.url) || namesVaultBridgeRoute(req.path)) {
+      return res.status(404).type('text/plain').send('Not found');
+    }
+    // Alert intake belongs to the hub's own listener with its dedicated token; it is never a fleet route.
+    if (namesAlertsRoute(req.originalUrl || '') || namesAlertsRoute(req.url) || namesAlertsRoute(req.path)) {
       return res.status(404).type('text/plain').send('Not found');
     }
     // Page forms are owner-only: only this host's dedicated relay (behind its

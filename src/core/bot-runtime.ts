@@ -959,9 +959,9 @@ export interface FreshSeed {
 
 export type BotSeed = ForkSeed | FreshSeed;
 
-/** A relayed room message, cross-family question or answer, routine run, or CI event. */
+/** A relayed room message, cross-family question or answer, routine run, CI event, or external alert. */
 export interface BotInput {
-  kind: 'room' | 'ask' | 'answer' | 'routine' | 'ci';
+  kind: 'room' | 'ask' | 'answer' | 'routine' | 'ci' | 'alert';
   requestId: string;
   text: string;
   data: Record<string, string | number>;
@@ -1258,14 +1258,14 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   const WorkerWatchTask = 'bot.worker-watch';
   /** Entries that start a run: what a change made in the run is attributed to. */
   const INPUT_KINDS: Readonly<Record<string, true>> = {
-    'pi.user': true, [ReportEntry]: true, 'bot.room': true, 'bot.ask': true, 'bot.answer': true, 'bot.purpose': true, 'bot.routine': true, 'bot.ci': true, 'bot.limit': true,
+    'pi.user': true, [ReportEntry]: true, 'bot.room': true, 'bot.ask': true, 'bot.answer': true, 'bot.purpose': true, 'bot.routine': true, 'bot.ci': true, 'bot.alert': true, 'bot.limit': true,
   };
   /** Inputs from other bots: a turn they wake continues their chain one hop on. */
   const CHAINED_KINDS: Readonly<Record<string, true>> = { 'bot.room': true, 'bot.ask': true, 'bot.answer': true };
   /** Entries the transcript shows as notices rather than as the user's words. */
   const CUSTOM_TYPES: Readonly<Record<string, string>> = {
     [ReportEntry]: 'bot-worker-report', 'pi.reset': 'bot-context-window', 'bot.room': 'bot-room', 'bot.ask': 'bot-question',
-    'bot.answer': 'bot-answer', 'bot.purpose': 'bot-purpose', 'bot.routine': 'bot-routine', 'bot.ci': 'bot-ci', 'bot.limit': 'bot-context-limit',
+    'bot.answer': 'bot-answer', 'bot.purpose': 'bot-purpose', 'bot.routine': 'bot-routine', 'bot.ci': 'bot-ci', 'bot.alert': 'bot-alert', 'bot.limit': 'bot-context-limit',
   };
   const roleOf = (kind: string) => kind === 'pi.assistant' ? 'assistant' : kind === 'pi.user' ? 'user' : kind === 'pi.reset' ? 'handoff' : kind.replace(/^bot\./, '');
   /** Questions from other families this bot has answered, so each answer goes back once. */
