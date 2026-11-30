@@ -1204,10 +1204,9 @@ export function startServer(rootDirectory: string): Server {
   app.post('/api/bots/:id/routines/:routine/remove', routineHandlers.botRemove);
 
   alertIntake = createAlertIntake({
-    bots,
-    readSettings: readDishSettings,
+    bots: () => (botsRun ? bots() : null),
     deliverBot: async (bot, delivery) => {
-      if (!botsRun) return;
+      if (!botsRun) throw new Error('Bots are switched off on this host (PI_DISH_BOTS=off).');
       if (liveBotRelay(path.join(dishDir(), 'bots', bot.id)) === null) {
         const backoff = tmuxBackoffReason();
         if (backoff) throw new Error(`bot ${bot.name} is offline during tmux recovery backoff: ${backoff}`);

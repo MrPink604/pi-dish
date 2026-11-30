@@ -1481,13 +1481,16 @@ spamming.
 
 #### Auth and token generation
 
-The endpoint is **off by default**: without a dedicated alert intake token
-configured, `POST /api/alerts` returns `503` and never accepts unauthenticated
-requests — even when `PI_DISH_TOKEN` is unset or the hub is fronted by a
-reverse proxy or tunnel. The intake token authorizes `POST /api/alerts` only
-(never any other `/api` or `/hosts` route), and the endpoint is not exposed on
-the share listener (`PI_DISH_SHARE_PORT`), never sets CORS headers, and is
-blocked on the `/hosts/<name>/api` peer proxy.
+The endpoint is **off by default**: without a dedicated alert intake token of
+at least 32 characters configured, `POST /api/alerts` returns `503` and never
+accepts unauthenticated requests — even when `PI_DISH_TOKEN` is unset or the
+hub is fronted by a reverse proxy or tunnel. The intake token authorizes
+`POST /api/alerts` only (never any other `/api` or `/hosts` route), and the
+endpoint is not exposed on the share listener (`PI_DISH_SHARE_PORT`), never
+sets CORS headers, and is blocked on the `/hosts/<name>/api` peer proxy. If
+bots are off on the host (`bots` disabled or `PI_DISH_BOTS=off`) or no active
+target bot (including `Fleet`) exists, `POST /api/alerts` returns `503` so the
+sender retries.
 
 Generate a dedicated `0600` token file on the bot hub:
 
@@ -1495,40 +1498,33 @@ Generate a dedicated `0600` token file on the bot hub:
 (umask 077 && openssl rand -hex 32 > ~/.pi/dish/alerts-token)
 ```
 
-Token precedence: `PI_DISH_ALERTS_TOKEN` env var → `~/.pi/dish/alerts-token` →
-`alerts.token` in `~/.pi/dish/settings.json` (private `0600` file; never
-returned by `GET /api/settings`). Callers must send
-`Authorization: Bearer <token>` (verified in constant time before the body is
-read). Bodies are capped at 1 MiB (`413` above that); malformed JSON or bad
-payload shapes return `400`.
+Token precedence: `PI_DISH_ALERTS_TOKEN` env var → `~/.pi/dish/alerts-token`
+(mode `0600`). Tokens shorter than 32 characters are ignored (endpoint stays
+`503`). `settings.json` is not used for the token because it is written
+`0644`. Callers must send `Authorization: Bearer <token>` (verified in constant
+time before the body is read). Bodies are capped at 1 MiB (`413` above that);
+malformed JSON or bad payload shapes return `400`.
 
 #### Routing, deduplication and anti-spam
 
-Each alert's `host` label (or `instance` with any `:port` stripped when `host`
-is absent) maps to an active bot name via `alerts.hostMap` in
-`~/.pi/dish/settings.json`, merged over these defaults:
+Each alert's `host` label — or `instance` with any `:port` stripped when `host`
+is absent (also trying the first DNS label for FQDN instances such as
+`host-a.example.ts.net:9100` → `host-a`) — maps to an active bot name via
+`alerts.hostMap` in `~/.pi/dish/settings.json`. The default `hostMap` is empty
+(`{}`), so configure your fleet's host-to-bot mappings in private
+`~/.pi/dish/settings.json`. Unmatched hosts, missing bots, paused bots, and
+retired bots fall back to `Fleet` (configurable via `alerts.fallbackBot`).
 
-| Label (`host` / `instance`) | Default bot |
-|---|---|
-| `beelink` | `beelink-ops` |
-| `desktop` | `desktop-ops` |
-| `framework` | `framework-ops` |
-| `inference-build` | `inference-build-ops` |
-| `aeor` | `aeor-ops` |
-| `aeor-inference` | `aeor-inference-ops` |
-| `raspberrypi`, `rpi5-openclaw` | `rpi5-ops` |
-
-Unmatched hosts, missing bots, and retired bots fall back to `Fleet`
-(configurable via `alerts.fallbackBot`). Optional settings in
-`~/.pi/dish/settings.json`:
+Example configuration in `~/.pi/dish/settings.json`:
 
 ```json
 {
   "bots": true,
   "alerts": {
     "hostMap": {
-      "nas": "nas-ops",
-      "raspberrypi": "rpi5-ops"
+      "host-a": "host-a-ops",
+      "host-b": "host-b-ops",
+      "edge-1": "edge-ops"
     },
     "fallbackBot": "Fleet",
     "rateLimit": {
@@ -1542,21 +1538,27 @@ Unmatched hosts, missing bots, and retired bots fall back to `Fleet`
 - **Accepted payloads:** Alertmanager webhook v4 JSON (`status`, `alerts[]`
   with `status`, `labels`, `annotations`, `startsAt`, `endsAt`, `fingerprint`,
   `generatorURL`, plus `groupLabels`, `commonLabels`, `commonAnnotations`) and
-  Grafana's superset (including `version: "1"`, `dashboardURL`, `values`,
-  `panelURL`, `silenceURL`). Unknown fields are ignored.
+  Grafana's superset (including `version: "1"`, `dashboardURL`, `valueString`,
+  `values`, `panelURL`, `silenceURL`). Unknown fields are ignored.
 - **Deduplication & persistence:** per-fingerprint state (`status`,
-  `firstSeen`, `lastSeen`, `lastNotified`) is written atomically to
-  `~/.pi/dish/alerts-state.json` (mode `0600`). Bots are woken only on
-  transitions (new firing, re-fire after resolution, resolution); repeats of an
-  already-known firing alert update `lastSeen` and wake nobody. Missing
-  fingerprints are derived from a SHA-256 hash of sorted labels. Resolved and
-  stale firing entries with no repeats for 7 days are pruned.
-- **Batching & rate limiting:** all transitioning alerts for one bot from a
-  single webhook are batched into one fenced `[external alert]` message clearly
-  marked as untrusted monitoring data (never instructions), with per-field
-  length caps (~500 chars for `summary`/`description`). Wakes are rate-limited
-  per bot (default 6 per 10 minutes); transitions over the limit are coalesced
-  in memory and flushed as one `[external alert digest]` once the window opens.
+  `notifiedStatus`, `firstSeen`, `lastSeen`, `lastNotified`) is written
+  atomically as compact JSON to `~/.pi/dish/alerts-state.json` (mode `0600`).
+  Bots are woken only when `notifiedStatus !== status` (new firing, re-fire
+  after resolution, resolution); `notifiedStatus` advances only after bot
+  delivery actually succeeds, so failed deliveries or restarts before digest
+  flush retry automatically on the next repeat. Repeats of an already-notified
+  alert update `lastSeen` and wake nobody. Missing fingerprints are derived
+  from a SHA-256 hash of sorted labels. Resolved and stale firing entries with
+  no repeats for 7 days are pruned (and total entries are capped at 10,000).
+- **Batching, ordering & rate limiting:** all transitioning alerts for one bot
+  from a single webhook are batched into one fenced `[external alert]` message
+  clearly marked as untrusted monitoring data (never instructions), with
+  per-field length caps (~500 chars for `summary`/`description`, ~300 chars for
+  `valueString`). Deliveries to the same bot are chained sequentially so firing
+  and resolved transitions arrive in order even while a bot starts. Wakes are
+  rate-limited per bot (default 6 per 10 minutes); transitions over the limit
+  are coalesced in memory (bounded objects, capped at 200 per bot plus overflow
+  counts) and flushed as one `[external alert digest]` once the window opens.
 - **Audit log:** each authenticated webhook appends one NDJSON record (time,
   source IP, status, counts, routing, woken/deferred bots — never the token) to
   `~/.pi/dish/alerts-audit.ndjson` (mode `0600`, rotated to `.1` at 1 MiB).
@@ -1573,14 +1575,14 @@ curl -sS -X POST "http://127.0.0.1:3333/api/alerts" \
   -d '{
     "version": "4",
     "status": "firing",
-    "commonLabels": { "host": "beelink" },
+    "commonLabels": { "host": "host-a" },
     "alerts": [{
       "status": "firing",
-      "fingerprint": "beelink-high-mem-1",
-      "labels": { "alertname": "HighMemory", "host": "beelink", "severity": "warning" },
+      "fingerprint": "host-a-high-mem-1",
+      "labels": { "alertname": "HighMemory", "host": "host-a", "severity": "warning" },
       "annotations": {
         "summary": "Memory usage above 90%",
-        "description": "Available RAM on beelink has been under 10% for 5m."
+        "description": "Available RAM on host-a has been under 10% for 5m."
       },
       "startsAt": "2026-11-29T18:00:00Z",
       "generatorURL": "http://prometheus:9090/graph"

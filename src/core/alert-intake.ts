@@ -4,14 +4,18 @@
  *
  * Security model:
  * - Mounted ahead of global jsonBody (30 MB), CORS, and apiGate.
- * - Requires a dedicated intake bearer token (compared in constant time via
- *   SHA-256 digests) before reading the request body.
- * - Feature is off (503) when no alert token is configured; never falls open
+ * - Requires a dedicated intake bearer token (min 32 chars, env or 0600 file,
+ *   compared in constant time via SHA-256 digests) before reading the body.
+ * - Feature is off (503) when no valid token is configured; never falls open
  *   even when PI_DISH_TOKEN is unset or behind a public tunnel.
  * - Never calls next() past /api/alerts, so the alert token grants access to
  *   this endpoint only and cannot traverse or unlock any other route.
- * - Untrusted labels, annotations, and URLs are length-capped, sanitized, and
- *   placed strictly inside a dynamically-sized JSON markdown fence.
+ * - Dynamic key maps use null-prototype objects + Object.hasOwn so labels or
+ *   fingerprints like `constructor`, `__proto__`, or `toString` never collide
+ *   with Object.prototype.
+ * - Untrusted labels, annotations, valueString, and URLs are capped and
+ *   sanitized at parse time and placed strictly inside a dynamically-sized
+ *   JSON markdown fence.
  */
 import crypto = require('crypto');
 import express = require('express');
@@ -28,6 +32,7 @@ export const ALERTS_STATE_FILE = 'alerts-state.json';
 export const ALERTS_AUDIT_FILE = 'alerts-audit.ndjson';
 export const ALERTS_MAX_BODY_BYTES = 1024 * 1024;
 export const ALERTS_AUDIT_MAX_BYTES = 1024 * 1024;
+export const MIN_ALERT_TOKEN_LENGTH = 32;
 export const DEFAULT_PRUNE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_RATE_LIMIT_MAX_WAKES = 6;
 export const DEFAULT_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
@@ -35,10 +40,12 @@ export const DEFAULT_FALLBACK_BOT = 'Fleet';
 
 const MAX_STATE_FINGERPRINTS = 10_000;
 const MAX_PENDING_PER_BOT = 200;
+const MAX_OVERFLOW_TRACKED = 2000;
 const MAX_RENDERED_ALERTS = 25;
 const MAX_SUMMARY_CHARS = 500;
 const MAX_DESCRIPTION_CHARS = 500;
 const MAX_ANNOTATION_CHARS = 500;
+const MAX_VALUE_STRING_CHARS = 300;
 const MAX_SHORT_FIELD_CHARS = 160;
 const MAX_LABEL_VALUE_CHARS = 200;
 const MAX_LABEL_KEY_CHARS = 64;
@@ -47,23 +54,26 @@ const MAX_FINGERPRINT_CHARS = 128;
 const MAX_EXTRA_LABELS = 24;
 const MAX_EXTRA_ANNOTATIONS = 10;
 const MAX_OVERFLOW_ALERTNAMES = 20;
+const AUTH_FAILURE_LOG_INTERVAL_MS = 10_000;
 
 const GO_ZERO_TIME_RE = /^0001-01-01T00:00:00(?:\.0+)?Z$/;
+const IPV4_LITERAL_RE = /^\d+(?:\.\d+){3}$/;
 // Strip non-whitespace C0/C1 control characters and Unicode bidi overrides.
 const UNSAFE_CONTROL_TEST_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
 const UNSAFE_CONTROL_GLOBAL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+const LOG_UNSAFE_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
 const LINE_SEP_RE = /[\u2028\u2029]/g;
 
-export const DEFAULT_ALERT_HOST_MAP: Readonly<Record<string, string>> = Object.freeze({
-  beelink: 'beelink-ops',
-  desktop: 'desktop-ops',
-  framework: 'framework-ops',
-  'inference-build': 'inference-build-ops',
-  aeor: 'aeor-ops',
-  'aeor-inference': 'aeor-inference-ops',
-  raspberrypi: 'rpi5-ops',
-  'rpi5-openclaw': 'rpi5-ops',
-});
+function nullRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+function hasKey(obj: object, key: string): boolean {
+  return Object.hasOwn(obj, key);
+}
+
+/** Empty default map: machine/host names belong in private ~/.pi/dish/settings.json, never Git. */
+export const DEFAULT_ALERT_HOST_MAP: Readonly<Record<string, string>> = Object.freeze(nullRecord<string>());
 
 export type AlertStatus = 'firing' | 'resolved';
 
@@ -76,11 +86,18 @@ export interface NormalizedAlert {
   severity: string | null;
   summary: string | null;
   description: string | null;
+  valueString: string | null;
   startsAt: string | null;
   endsAt: string | null;
   generatorURL: string | null;
   dashboardURL: string | null;
+  /** Routing label `host` (bounded, sanitized) when explicitly supplied. */
+  routingHost: string | null;
+  /** Routing label `instance` (bounded, sanitized) when explicitly supplied. */
+  routingInstance: string | null;
+  /** Bounded extra labels (excluding promoted alertname/host/severity). */
   labels: Record<string, string>;
+  /** Bounded extra annotations (excluding promoted summary/description). */
   annotations: Record<string, string>;
 }
 
@@ -91,6 +108,7 @@ export interface ParsedWebhook {
 
 export interface AlertFingerprintState {
   status: AlertStatus;
+  notifiedStatus: AlertStatus | null;
   firstSeen: string;
   lastSeen: string;
   lastNotified: string | null;
@@ -181,22 +199,55 @@ interface BotPendingDigest {
   overflowFiring: number;
   overflowResolved: number;
   overflowAlertnames: Set<string>;
+  /** Tracked status per overflowed fingerprint (capped) so digest delivery marks them notified. */
+  overflowFingerprints: Map<string, AlertStatus>;
   timer: NodeJS.Timeout | null;
 }
 
-/** Read the dedicated alert intake token: env > ~/.pi/dish/alerts-token > settings.alerts.token. */
-export function readAlertToken(settings: Record<string, unknown> = readDishSettings()): string | null {
+interface FileStamp {
+  file: string;
+  exists: boolean;
+  mtimeMs: number;
+  size: number;
+  ino: number;
+}
+
+function statStamp(file: string): FileStamp {
+  try {
+    const st = fs.statSync(file);
+    return { file, exists: true, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino };
+  } catch {
+    return { file, exists: false, mtimeMs: 0, size: 0, ino: 0 };
+  }
+}
+
+function sameStamp(a: FileStamp | null, b: FileStamp): boolean {
+  return a !== null
+    && a.file === b.file
+    && a.exists === b.exists
+    && a.mtimeMs === b.mtimeMs
+    && a.size === b.size
+    && a.ino === b.ino;
+}
+
+function validAlertToken(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return trimmed.length >= MIN_ALERT_TOKEN_LENGTH ? trimmed : null;
+}
+
+/**
+ * Read the dedicated alert intake token: PI_DISH_ALERTS_TOKEN env var > ~/.pi/dish/alerts-token (0600 file).
+ * Settings.json is intentionally NOT a token source because it is written 0644.
+ * Tokens shorter than MIN_ALERT_TOKEN_LENGTH (32 chars) are treated as unconfigured.
+ */
+export function readAlertToken(): string | null {
   const fromEnv = (process.env.PI_DISH_ALERTS_TOKEN || '').trim();
-  if (fromEnv) return fromEnv;
+  if (fromEnv) return validAlertToken(fromEnv);
   try {
     const fromFile = fs.readFileSync(path.join(dishDir(), ALERTS_TOKEN_FILE), 'utf8').trim();
-    if (fromFile) return fromFile;
+    if (fromFile) return validAlertToken(fromFile);
   } catch {}
-  const alerts = settings.alerts;
-  if (isRecord(alerts) && typeof alerts.token === 'string') {
-    const fromSettings = alerts.token.trim();
-    if (fromSettings) return fromSettings;
-  }
   return null;
 }
 
@@ -222,9 +273,12 @@ export function resolveAlertConfig(
   rateLimitOverride?: Partial<AlertRateLimitConfig>,
 ): AlertConfig {
   const alerts = isRecord(settings.alerts) ? settings.alerts : {};
-  const token = tokenOverride !== undefined ? tokenOverride : readAlertToken(settings);
+  const token = tokenOverride !== undefined ? validAlertToken(tokenOverride) : readAlertToken();
 
-  const hostMap: Record<string, string> = { ...DEFAULT_ALERT_HOST_MAP };
+  const hostMap = nullRecord<string>();
+  for (const key of Object.keys(DEFAULT_ALERT_HOST_MAP)) {
+    hostMap[key] = DEFAULT_ALERT_HOST_MAP[key];
+  }
   if (isRecord(alerts.hostMap)) {
     for (const [rawKey, rawVal] of Object.entries(alerts.hostMap)) {
       const key = rawKey.trim().toLowerCase();
@@ -260,7 +314,7 @@ export function resolveAlertConfig(
   return { token, hostMap, fallbackBot, rateLimit: { maxWakes, windowMs } };
 }
 
-/** Strip trailing `:port` from an `instance` label (e.g. `beelink:9100` -> `beelink`, `[::1]:9100` -> `::1`). */
+/** Strip trailing `:port` from an `instance` label (e.g. `host-a:9100` -> `host-a`, `[::1]:9100` -> `::1`). */
 export function stripInstancePort(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -269,6 +323,14 @@ export function stripInstancePort(raw: string): string {
   // Strip single trailing `:port` (numeric or symbolic) without breaking bare IPv6 literals.
   const hostPort = /^([^:]+):[^:]*$/.exec(trimmed);
   return (hostPort ? hostPort[1] : trimmed).trim();
+}
+
+function firstDnsLabel(host: string): string | null {
+  if (!host || host.includes(':') || IPV4_LITERAL_RE.test(host)) return null;
+  const dot = host.indexOf('.');
+  if (dot <= 0) return null;
+  const label = host.slice(0, dot).trim();
+  return label || null;
 }
 
 export function computeAlertFingerprint(labels: Readonly<Record<string, string>>, supplied?: string | null): string {
@@ -286,15 +348,39 @@ export function computeAlertFingerprint(labels: Readonly<Record<string, string>>
   return crypto.createHash('sha256').update(JSON.stringify(pairs)).digest('hex').slice(0, 32);
 }
 
+function sanitizeAndCap(value: string, maxChars: number): string {
+  const cleaned = value
+    .replace(UNSAFE_CONTROL_GLOBAL_RE, '')
+    .replace(LINE_SEP_RE, ' ');
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+function sanitizeForLog(value: string, maxChars = MAX_SHORT_FIELD_CHARS): string {
+  const cleaned = value.replace(LOG_UNSAFE_RE, ' ');
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
 function readStringMap(value: unknown, fieldName: string): { ok: true; map: Record<string, string> } | { ok: false; error: string } {
-  if (value === undefined || value === null) return { ok: true, map: {} };
+  if (value === undefined || value === null) return { ok: true, map: nullRecord<string>() };
   if (!isRecord(value)) return { ok: false, error: `${fieldName} must be an object` };
-  const map: Record<string, string> = {};
+  const map = nullRecord<string>();
   for (const [k, v] of Object.entries(value)) {
     if (typeof v === 'string') map[k] = v;
     else if (typeof v === 'number' || typeof v === 'boolean') map[k] = String(v);
   }
   return { ok: true, map };
+}
+
+function mergeStringMaps(
+  base: Readonly<Record<string, string>>,
+  override: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const out = nullRecord<string>();
+  for (const key of Object.keys(base)) out[key] = base[key];
+  for (const key of Object.keys(override)) out[key] = override[key];
+  return out;
 }
 
 function optionalNonEmptyString(value: unknown): string | null {
@@ -313,7 +399,33 @@ function isAlertStatus(value: unknown): value is AlertStatus {
   return value === 'firing' || value === 'resolved';
 }
 
-/** Validate and normalize Alertmanager v4 and Grafana 13 webhook JSON payloads. */
+function boundExtraMap(
+  source: Readonly<Record<string, string>>,
+  skip: ReadonlySet<string>,
+  maxEntries: number,
+  maxValueChars: number,
+): Record<string, string> {
+  const out = nullRecord<string>();
+  let count = 0;
+  for (const key of Object.keys(source).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (skip.has(key)) continue;
+    if (count >= maxEntries) break;
+    const cleanKey = sanitizeAndCap(key, MAX_LABEL_KEY_CHARS);
+    if (!cleanKey) continue;
+    out[cleanKey] = sanitizeAndCap(source[key], maxValueChars);
+    count++;
+  }
+  return out;
+}
+
+const PROMOTED_LABELS: ReadonlySet<string> = new Set(['alertname', 'host', 'severity']);
+const PROMOTED_ANNOTATIONS: ReadonlySet<string> = new Set(['summary', 'description']);
+
+/**
+ * Validate and normalize Alertmanager v4 and Grafana 13 webhook JSON payloads.
+ * Render caps and sanitization are applied at parse time so queued/pending digest
+ * entries remain strictly bounded in memory.
+ */
 export function parseAlertWebhook(body: unknown): { ok: true; value: ParsedWebhook } | { ok: false; error: string } {
   if (!isRecord(body)) {
     return { ok: false, error: 'Expected a JSON object body' };
@@ -356,63 +468,98 @@ export function parseAlertWebhook(body: unknown): { ok: true; value: ParsedWebho
     const ownAnnotations = readStringMap(raw.annotations, `alerts[${i}].annotations`);
     if (!ownAnnotations.ok) return ownAnnotations;
 
-    const mergedLabels: Record<string, string> = { ...commonLabels.map, ...ownLabels.map };
-    const mergedAnnotations: Record<string, string> = { ...commonAnnotations.map, ...ownAnnotations.map };
+    const mergedLabels = mergeStringMaps(commonLabels.map, ownLabels.map);
+    const mergedAnnotations = mergeStringMaps(commonAnnotations.map, ownAnnotations.map);
 
-    const hostLabel = optionalNonEmptyString(mergedLabels.host);
-    const instanceLabel = optionalNonEmptyString(mergedLabels.instance);
-    const derivedHost = hostLabel ?? (instanceLabel ? stripInstancePort(instanceLabel) || null : null);
-    const alertname = optionalNonEmptyString(mergedLabels.alertname)
-      ?? optionalNonEmptyString(groupLabels.map.alertname)
+    // Compute stable fingerprint from full raw merged labels before capping extra labels.
+    const fingerprint = sanitizeAndCap(
+      computeAlertFingerprint(mergedLabels, optionalNonEmptyString(raw.fingerprint)),
+      MAX_FINGERPRINT_CHARS,
+    );
+
+    const rawHost = hasKey(mergedLabels, 'host') ? optionalNonEmptyString(mergedLabels.host) : null;
+    const rawInstance = hasKey(mergedLabels, 'instance') ? optionalNonEmptyString(mergedLabels.instance) : null;
+    const routingHost = rawHost ? sanitizeAndCap(rawHost, MAX_SHORT_FIELD_CHARS) : null;
+    const routingInstance = rawInstance ? sanitizeAndCap(rawInstance, MAX_SHORT_FIELD_CHARS) : null;
+    const derivedHost = routingHost
+      ?? (routingInstance ? (sanitizeAndCap(stripInstancePort(routingInstance), MAX_SHORT_FIELD_CHARS) || null) : null);
+
+    const rawAlertname = (hasKey(mergedLabels, 'alertname') ? optionalNonEmptyString(mergedLabels.alertname) : null)
+      ?? (hasKey(groupLabels.map, 'alertname') ? optionalNonEmptyString(groupLabels.map.alertname) : null)
       ?? 'unnamed-alert';
-    const severity = optionalNonEmptyString(mergedLabels.severity);
-    const summary = optionalNonEmptyString(mergedAnnotations.summary);
-    const description = optionalNonEmptyString(mergedAnnotations.description);
-    const startsAt = optionalTimestamp(raw.startsAt);
-    const endsAt = optionalTimestamp(raw.endsAt);
-    const generatorURL = optionalNonEmptyString(raw.generatorURL);
-    const dashboardURL = optionalNonEmptyString(raw.dashboardURL);
-    const fingerprint = computeAlertFingerprint(mergedLabels, optionalNonEmptyString(raw.fingerprint));
+    const rawSeverity = hasKey(mergedLabels, 'severity') ? optionalNonEmptyString(mergedLabels.severity) : null;
+    const rawSummary = hasKey(mergedAnnotations, 'summary') ? optionalNonEmptyString(mergedAnnotations.summary) : null;
+    const rawDescription = hasKey(mergedAnnotations, 'description') ? optionalNonEmptyString(mergedAnnotations.description) : null;
+    const rawValueString = optionalNonEmptyString(raw.valueString);
+    const rawStartsAt = optionalTimestamp(raw.startsAt);
+    const rawEndsAt = optionalTimestamp(raw.endsAt);
+    const rawGeneratorURL = optionalNonEmptyString(raw.generatorURL);
+    const rawDashboardURL = optionalNonEmptyString(raw.dashboardURL);
 
     alerts.push({
       status,
       fingerprint,
-      alertname,
+      alertname: sanitizeAndCap(rawAlertname, MAX_SHORT_FIELD_CHARS),
       host: derivedHost,
-      instance: instanceLabel,
-      severity,
-      summary,
-      description,
-      startsAt,
-      endsAt,
-      generatorURL,
-      dashboardURL,
-      labels: mergedLabels,
-      annotations: mergedAnnotations,
+      instance: routingInstance,
+      severity: rawSeverity ? sanitizeAndCap(rawSeverity, MAX_SHORT_FIELD_CHARS) : null,
+      summary: rawSummary ? sanitizeAndCap(rawSummary, MAX_SUMMARY_CHARS) : null,
+      description: rawDescription ? sanitizeAndCap(rawDescription, MAX_DESCRIPTION_CHARS) : null,
+      valueString: rawValueString ? sanitizeAndCap(rawValueString, MAX_VALUE_STRING_CHARS) : null,
+      startsAt: rawStartsAt ? sanitizeAndCap(rawStartsAt, MAX_SHORT_FIELD_CHARS) : null,
+      endsAt: rawEndsAt ? sanitizeAndCap(rawEndsAt, MAX_SHORT_FIELD_CHARS) : null,
+      generatorURL: rawGeneratorURL ? sanitizeAndCap(rawGeneratorURL, MAX_URL_CHARS) : null,
+      dashboardURL: rawDashboardURL ? sanitizeAndCap(rawDashboardURL, MAX_URL_CHARS) : null,
+      routingHost,
+      routingInstance,
+      labels: boundExtraMap(mergedLabels, PROMOTED_LABELS, MAX_EXTRA_LABELS, MAX_LABEL_VALUE_CHARS),
+      annotations: boundExtraMap(mergedAnnotations, PROMOTED_ANNOTATIONS, MAX_EXTRA_ANNOTATIONS, MAX_ANNOTATION_CHARS),
     });
   }
 
   return { ok: true, value: { status: topStatus, alerts } };
 }
 
-/** Resolve target active bot for an alert using `host` (or `instance` without :port) -> `hostMap` -> fallback `Fleet`. */
+function lookupHostMap(hostMap: Readonly<Record<string, string>>, key: string): string | null {
+  if (!key || !hasKey(hostMap, key)) return null;
+  const mapped = hostMap[key];
+  return typeof mapped === 'string' && mapped.trim() ? mapped.trim() : null;
+}
+
+/**
+ * Resolve target active bot for an alert using `host` (or `instance` with `:port`
+ * stripped, plus its first DNS label for FQDN instances) -> `hostMap` -> fallback `Fleet`.
+ * Paused and retired bots are treated as inactive and fall back to `Fleet`.
+ */
 export function resolveAlertTarget(
-  alert: Pick<NormalizedAlert, 'labels'>,
+  alert: Pick<NormalizedAlert, 'labels'> & Partial<Pick<NormalizedAlert, 'routingHost' | 'routingInstance'>>,
   config: Pick<AlertConfig, 'hostMap' | 'fallbackBot'>,
   bots: readonly BotRow[],
 ): { bot: BotRow | null; matchedBotName: string; fallback: boolean } {
-  const hostRaw = optionalNonEmptyString(alert.labels.host);
-  const instanceRaw = optionalNonEmptyString(alert.labels.instance);
-  const routingKey = hostRaw
-    ? hostRaw.toLowerCase()
-    : (instanceRaw ? stripInstancePort(instanceRaw).toLowerCase() : '');
+  const hostRaw = alert.routingHost !== undefined
+    ? optionalNonEmptyString(alert.routingHost)
+    : (hasKey(alert.labels, 'host') ? optionalNonEmptyString(alert.labels.host) : null);
+  const instanceRaw = alert.routingInstance !== undefined
+    ? optionalNonEmptyString(alert.routingInstance)
+    : (hasKey(alert.labels, 'instance') ? optionalNonEmptyString(alert.labels.instance) : null);
+
+  let mappedName: string | null = null;
+  if (hostRaw) {
+    mappedName = lookupHostMap(config.hostMap, hostRaw.toLowerCase());
+  } else if (instanceRaw) {
+    const stripped = stripInstancePort(instanceRaw).toLowerCase();
+    mappedName = lookupHostMap(config.hostMap, stripped);
+    if (!mappedName) {
+      const dnsLabel = firstDnsLabel(stripped);
+      if (dnsLabel) mappedName = lookupHostMap(config.hostMap, dnsLabel);
+    }
+  }
 
   const findActive = (name: string): BotRow | null => {
     const lower = name.toLowerCase();
     return bots.find(row => row.status === 'active' && row.name.toLowerCase() === lower) ?? null;
   };
 
-  const mappedName = routingKey ? config.hostMap[routingKey] : undefined;
   if (mappedName) {
     const matched = findActive(mappedName);
     if (matched) return { bot: matched, matchedBotName: matched.name, fallback: false };
@@ -424,14 +571,6 @@ export function resolveAlertTarget(
     matchedBotName: fallback ? fallback.name : config.fallbackBot,
     fallback: true,
   };
-}
-
-function sanitizeAndCap(value: string, maxChars: number): string {
-  const cleaned = value
-    .replace(UNSAFE_CONTROL_GLOBAL_RE, '')
-    .replace(LINE_SEP_RE, ' ');
-  if (cleaned.length <= maxChars) return cleaned;
-  return `${cleaned.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
 function longestBacktickRun(text: string): number {
@@ -459,6 +598,7 @@ function renderBoundedAlertObject(
     severity: alert.severity ? sanitizeAndCap(alert.severity, MAX_SHORT_FIELD_CHARS) : null,
     summary: alert.summary ? sanitizeAndCap(alert.summary, MAX_SUMMARY_CHARS) : null,
     description: alert.description ? sanitizeAndCap(alert.description, MAX_DESCRIPTION_CHARS) : null,
+    ...(alert.valueString ? { valueString: sanitizeAndCap(alert.valueString, MAX_VALUE_STRING_CHARS) } : {}),
     startsAt: alert.startsAt ? sanitizeAndCap(alert.startsAt, MAX_SHORT_FIELD_CHARS) : null,
     endsAt: alert.endsAt ? sanitizeAndCap(alert.endsAt, MAX_SHORT_FIELD_CHARS) : null,
     generatorURL: alert.generatorURL ? sanitizeAndCap(alert.generatorURL, MAX_URL_CHARS) : null,
@@ -473,32 +613,11 @@ function renderBoundedAlertObject(
     }
   }
 
-  // Keep useful extra labels (such as mountpoint, device, service, job) bounded inside the fence.
-  const promotedLabels = new Set(['alertname', 'host', 'severity']);
-  const extraLabels: Record<string, string> = {};
-  let labelCount = 0;
-  for (const key of Object.keys(alert.labels).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-    if (promotedLabels.has(key)) continue;
-    if (labelCount >= MAX_EXTRA_LABELS) break;
-    const cleanKey = sanitizeAndCap(key, MAX_LABEL_KEY_CHARS);
-    if (!cleanKey) continue;
-    extraLabels[cleanKey] = sanitizeAndCap(alert.labels[key], MAX_LABEL_VALUE_CHARS);
-    labelCount++;
-  }
-  if (labelCount > 0) out.labels = extraLabels;
+  const extraLabels = boundExtraMap(alert.labels, PROMOTED_LABELS, MAX_EXTRA_LABELS, MAX_LABEL_VALUE_CHARS);
+  if (Object.keys(extraLabels).length > 0) out.labels = extraLabels;
 
-  const promotedAnnotations = new Set(['summary', 'description']);
-  const extraAnnotations: Record<string, string> = {};
-  let annotationCount = 0;
-  for (const key of Object.keys(alert.annotations).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-    if (promotedAnnotations.has(key)) continue;
-    if (annotationCount >= MAX_EXTRA_ANNOTATIONS) break;
-    const cleanKey = sanitizeAndCap(key, MAX_LABEL_KEY_CHARS);
-    if (!cleanKey) continue;
-    extraAnnotations[cleanKey] = sanitizeAndCap(alert.annotations[key], MAX_ANNOTATION_CHARS);
-    annotationCount++;
-  }
-  if (annotationCount > 0) out.annotations = extraAnnotations;
+  const extraAnnotations = boundExtraMap(alert.annotations, PROMOTED_ANNOTATIONS, MAX_EXTRA_ANNOTATIONS, MAX_ANNOTATION_CHARS);
+  if (Object.keys(extraAnnotations).length > 0) out.annotations = extraAnnotations;
 
   return out;
 }
@@ -573,7 +692,7 @@ export function formatAlertMessage(
 }
 
 function emptyState(): AlertStateStore {
-  return { version: 1, fingerprints: {} };
+  return { version: 1, fingerprints: nullRecord<AlertFingerprintState>() };
 }
 
 function loadAlertState(file: string, log: (line: string) => void): AlertStateStore {
@@ -591,15 +710,25 @@ function loadAlertState(file: string, log: (line: string) => void): AlertStateSt
       log(`[alerts] ignoring malformed state file ${file}`);
       return emptyState();
     }
-    const fingerprints: Record<string, AlertFingerprintState> = {};
+    const fingerprints = nullRecord<AlertFingerprintState>();
     for (const [fp, value] of Object.entries(parsed.fingerprints)) {
       if (!isRecord(value)) continue;
       if (!isAlertStatus(value.status)) continue;
       if (typeof value.firstSeen !== 'string' || typeof value.lastSeen !== 'string') continue;
       const lastNotified = value.lastNotified === null || typeof value.lastNotified === 'string'
         ? value.lastNotified : null;
+      let notifiedStatus: AlertStatus | null;
+      if (value.notifiedStatus === null) {
+        notifiedStatus = null;
+      } else if (isAlertStatus(value.notifiedStatus)) {
+        notifiedStatus = value.notifiedStatus;
+      } else {
+        // Legacy state compatibility: entries with a recorded lastNotified were already notified.
+        notifiedStatus = lastNotified !== null ? value.status : null;
+      }
       fingerprints[fp] = {
         status: value.status,
+        notifiedStatus,
         firstSeen: value.firstSeen,
         lastSeen: value.lastSeen,
         lastNotified,
@@ -612,25 +741,28 @@ function loadAlertState(file: string, log: (line: string) => void): AlertStateSt
   }
 }
 
-function pruneAlertState(state: AlertStateStore, nowMs: number, ttlMs: number): boolean {
+function pruneExpiredFingerprints(state: AlertStateStore, nowMs: number, ttlMs: number): boolean {
   let changed = false;
-  for (const [fp, entry] of Object.entries(state.fingerprints)) {
+  for (const fp of Object.keys(state.fingerprints)) {
+    const entry = state.fingerprints[fp];
     const seenMs = Date.parse(entry.lastSeen);
     if (!Number.isFinite(seenMs) || nowMs - seenMs >= ttlMs) {
       delete state.fingerprints[fp];
       changed = true;
     }
   }
-  const keys = Object.keys(state.fingerprints);
-  if (keys.length > MAX_STATE_FINGERPRINTS) {
-    keys.sort((a, b) => Date.parse(state.fingerprints[a].lastSeen) - Date.parse(state.fingerprints[b].lastSeen));
-    const dropCount = keys.length - MAX_STATE_FINGERPRINTS;
-    for (let i = 0; i < dropCount; i++) {
-      delete state.fingerprints[keys[i]];
-      changed = true;
-    }
-  }
   return changed;
+}
+
+function enforceStateCap(state: AlertStateStore): boolean {
+  const keys = Object.keys(state.fingerprints);
+  if (keys.length <= MAX_STATE_FINGERPRINTS) return false;
+  keys.sort((a, b) => Date.parse(state.fingerprints[a].lastSeen) - Date.parse(state.fingerprints[b].lastSeen));
+  const dropCount = keys.length - MAX_STATE_FINGERPRINTS;
+  for (let i = 0; i < dropCount; i++) {
+    delete state.fingerprints[keys[i]];
+  }
+  return true;
 }
 
 function appendAuditLine(file: string, maxBytes: number, entry: AlertAuditEntry, log: (line: string) => void): void {
@@ -651,13 +783,68 @@ function appendAuditLine(file: string, maxBytes: number, entry: AlertAuditEntry,
 }
 
 export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
-  const readSettings = ports.readSettings ?? readDishSettings;
   const stateFile = ports.stateFile ?? (() => path.join(dishDir(), ALERTS_STATE_FILE));
   const auditFile = ports.auditFile ?? (() => path.join(dishDir(), ALERTS_AUDIT_FILE));
   const auditMaxBytes = ports.auditMaxBytes ?? ALERTS_AUDIT_MAX_BYTES;
   const pruneTtlMs = ports.pruneTtlMs ?? DEFAULT_PRUNE_TTL_MS;
   const now = ports.now ?? (() => Date.now());
   const log = ports.log ?? ((line: string) => console.error(line));
+
+  // mtime-keyed caches for the default disk-backed token and settings readers.
+  let cachedTokenStamp: FileStamp | null = null;
+  let cachedFileToken: string | null = null;
+  let cachedSettingsStamp: FileStamp | null = null;
+  let cachedSettings: Record<string, unknown> = {};
+  let shortTokenWarned = false;
+
+  function readCachedToken(): string | null {
+    if (ports.readToken) {
+      const raw = ports.readToken();
+      return validAlertToken(raw);
+    }
+    const fromEnv = (process.env.PI_DISH_ALERTS_TOKEN || '').trim();
+    if (fromEnv) {
+      const valid = validAlertToken(fromEnv);
+      if (valid) shortTokenWarned = false;
+      else if (!shortTokenWarned) {
+        shortTokenWarned = true;
+        log(`[alerts] PI_DISH_ALERTS_TOKEN is shorter than ${MIN_ALERT_TOKEN_LENGTH} characters; alert intake stays disabled`);
+      }
+      return valid;
+    }
+    const file = path.join(dishDir(), ALERTS_TOKEN_FILE);
+    const stamp = statStamp(file);
+    if (!sameStamp(cachedTokenStamp, stamp)) {
+      cachedTokenStamp = stamp;
+      cachedFileToken = null;
+      shortTokenWarned = false;
+      if (stamp.exists) {
+        try {
+          const raw = fs.readFileSync(file, 'utf8').trim();
+          const valid = validAlertToken(raw);
+          if (raw && !valid) {
+            shortTokenWarned = true;
+            log(`[alerts] ${ALERTS_TOKEN_FILE} is shorter than ${MIN_ALERT_TOKEN_LENGTH} characters; alert intake stays disabled`);
+          }
+          cachedFileToken = valid;
+        } catch {
+          cachedFileToken = null;
+        }
+      }
+    }
+    return cachedFileToken;
+  }
+
+  function readCachedSettings(): Record<string, unknown> {
+    if (ports.readSettings) return ports.readSettings();
+    const file = path.join(dishDir(), 'settings.json');
+    const stamp = statStamp(file);
+    if (!sameStamp(cachedSettingsStamp, stamp)) {
+      cachedSettingsStamp = stamp;
+      cachedSettings = stamp.exists ? readDishSettings() : {};
+    }
+    return cachedSettings;
+  }
 
   let loadedStatePath: string | null = null;
   let state: AlertStateStore = emptyState();
@@ -674,7 +861,7 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
   function saveState(): void {
     try {
       const file = stateFile();
-      replaceFile(file, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+      replaceFile(file, `${JSON.stringify(state)}\n`, 0o600);
     } catch (error) {
       log(`[alerts] state persist failed: ${errorMessage(error)}`);
     }
@@ -682,8 +869,26 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
 
   const wakeHistory = new Map<string, number[]>();
   const pendingDigests = new Map<string, BotPendingDigest>();
+  const botDeliveryChains = new Map<string, Promise<void>>();
+  const inFlightFingerprints = new Map<string, { status: AlertStatus; gen: number }>();
   const inFlight = new Set<Promise<void>>();
+  let inFlightGen = 0;
   let stopped = false;
+
+  let lastAuthFailureLogMs = -Infinity;
+  let suppressedAuthFailures = 0;
+
+  function logAuthFailure(ip: string): void {
+    const nowMs = now();
+    if (nowMs - lastAuthFailureLogMs < AUTH_FAILURE_LOG_INTERVAL_MS) {
+      suppressedAuthFailures++;
+      return;
+    }
+    const suffix = suppressedAuthFailures > 0 ? ` (+${suppressedAuthFailures} suppressed)` : '';
+    suppressedAuthFailures = 0;
+    lastAuthFailureLogMs = nowMs;
+    log(`[alerts] unauthorized request from ${sanitizeForLog(ip, 64)}${suffix}`);
+  }
 
   function pruneWakeHistory(botId: string, nowMs: number, windowMs: number): number[] {
     const existing = wakeHistory.get(botId);
@@ -701,20 +906,76 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
     wakeHistory.set(botId, kept);
   }
 
-  function dispatchDelivery(bot: BotRow, delivery: AlertDelivery): void {
-    const promise = Promise.resolve()
-      .then(() => ports.deliverBot(bot, delivery))
-      .catch((error: unknown) => {
-        log(`[alerts] delivery to ${bot.name} (${bot.id}) failed: ${errorMessage(error)}`);
-      });
-    inFlight.add(promise);
-    void promise.finally(() => { inFlight.delete(promise); });
+  function markFingerprintsNotified(notified: readonly { fingerprint: string; status: AlertStatus }[]): void {
+    if (notified.length === 0) return;
+    const currentState = ensureState();
+    const deliveredIso = new Date(now()).toISOString();
+    let changed = false;
+    for (const item of notified) {
+      if (!hasKey(currentState.fingerprints, item.fingerprint)) continue;
+      const entry = currentState.fingerprints[item.fingerprint];
+      entry.notifiedStatus = item.status;
+      entry.lastNotified = deliveredIso;
+      changed = true;
+    }
+    if (changed) {
+      enforceStateCap(currentState);
+      saveState();
+    }
   }
 
-  function currentConfig(): AlertConfig {
-    const settings = readSettings();
-    const tokenOverride = ports.readToken ? ports.readToken() : undefined;
-    return resolveAlertConfig(settings, tokenOverride, ports.rateLimitOverride);
+  /** Chain deliveries per bot so firing and resolved never overtake each other while starting. */
+  function dispatchDelivery(
+    bot: BotRow,
+    delivery: AlertDelivery,
+    notified: readonly { fingerprint: string; status: AlertStatus }[],
+  ): void {
+    const gens = new Map<string, number>();
+    for (const item of notified) {
+      const gen = ++inFlightGen;
+      gens.set(item.fingerprint, gen);
+      inFlightFingerprints.set(item.fingerprint, { status: item.status, gen });
+    }
+
+    const prev = botDeliveryChains.get(bot.id) ?? Promise.resolve();
+    const run = prev
+      .catch(() => {})
+      .then(async () => {
+        await ports.deliverBot(bot, delivery);
+        markFingerprintsNotified(notified);
+      })
+      .catch((error: unknown) => {
+        log(`[alerts] delivery to ${sanitizeForLog(bot.name)} (${bot.id}) failed: ${errorMessage(error)}`);
+      });
+
+    const tracked = run.finally(() => {
+      for (const [fp, gen] of gens) {
+        if (inFlightFingerprints.get(fp)?.gen === gen) {
+          inFlightFingerprints.delete(fp);
+        }
+      }
+      inFlight.delete(tracked);
+      if (botDeliveryChains.get(bot.id) === tracked) {
+        botDeliveryChains.delete(bot.id);
+      }
+    });
+
+    botDeliveryChains.set(bot.id, tracked);
+    inFlight.add(tracked);
+  }
+
+  function currentConfig(token: string | null): AlertConfig {
+    return resolveAlertConfig(readCachedSettings(), token, ports.rateLimitOverride);
+  }
+
+  function latestPendingStatus(fingerprint: string): AlertStatus | null {
+    for (const bucket of pendingDigests.values()) {
+      const entry = bucket.entries.get(fingerprint);
+      if (entry) return entry.alert.status;
+      const overflow = bucket.overflowFingerprints.get(fingerprint);
+      if (overflow) return overflow;
+    }
+    return null;
   }
 
   function enqueuePending(botId: string, alerts: readonly NormalizedAlert[], nowMs: number, windowMs: number): void {
@@ -726,6 +987,7 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
         overflowFiring: 0,
         overflowResolved: 0,
         overflowAlertnames: new Set(),
+        overflowFingerprints: new Map(),
         timer: null,
       };
       pendingDigests.set(botId, bucket);
@@ -734,9 +996,13 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
     for (const alert of alerts) {
       const existing = bucket.entries.get(alert.fingerprint);
       if (existing) {
-        existing.alert = alert;
-        existing.transitionCount++;
-        if (existing.statuses.length < 10) existing.statuses.push(alert.status);
+        if (existing.alert.status !== alert.status) {
+          existing.alert = alert;
+          existing.transitionCount++;
+          if (existing.statuses.length < 10) existing.statuses.push(alert.status);
+        } else {
+          existing.alert = alert;
+        }
       } else if (bucket.entries.size < MAX_PENDING_PER_BOT) {
         bucket.entries.set(alert.fingerprint, {
           alert,
@@ -749,6 +1015,9 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
         else bucket.overflowResolved++;
         if (bucket.overflowAlertnames.size < MAX_OVERFLOW_ALERTNAMES) {
           bucket.overflowAlertnames.add(alert.alertname);
+        }
+        if (bucket.overflowFingerprints.has(alert.fingerprint) || bucket.overflowFingerprints.size < MAX_OVERFLOW_TRACKED) {
+          bucket.overflowFingerprints.set(alert.fingerprint, alert.status);
         }
       }
     }
@@ -769,75 +1038,79 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
   }
 
   function flushBotDigest(botId: string): void {
-    if (stopped) return;
-    const bucket = pendingDigests.get(botId);
-    if (!bucket) return;
-    if (bucket.timer) {
-      clearTimeout(bucket.timer);
-      bucket.timer = null;
-    }
+    try {
+      if (stopped) return;
+      const bucket = pendingDigests.get(botId);
+      if (!bucket) return;
+      if (bucket.timer) {
+        clearTimeout(bucket.timer);
+        bucket.timer = null;
+      }
 
-    const config = currentConfig();
-    const nowMs = now();
-    const recent = pruneWakeHistory(botId, nowMs, config.rateLimit.windowMs);
-    if (recent.length >= config.rateLimit.maxWakes) {
-      scheduleDigestTimer(botId, bucket, nowMs, config.rateLimit.windowMs);
-      return;
-    }
+      const config = currentConfig(readCachedToken());
+      const nowMs = now();
+      const recent = pruneWakeHistory(botId, nowMs, config.rateLimit.windowMs);
+      if (recent.length >= config.rateLimit.maxWakes) {
+        scheduleDigestTimer(botId, bucket, nowMs, config.rateLimit.windowMs);
+        return;
+      }
 
-    pendingDigests.delete(botId);
-    const entries = [...bucket.entries.values()];
-    if (entries.length === 0 && bucket.overflowCount === 0) return;
+      pendingDigests.delete(botId);
+      const entries = [...bucket.entries.values()];
+      if (entries.length === 0 && bucket.overflowCount === 0) return;
 
-    const registry = ports.bots();
-    if (!registry) {
-      log(`[alerts] digest flush skipped: bot registry unavailable`);
-      return;
-    }
-    const allBots = registry.list();
-    let target = allBots.find(b => b.id === botId && b.status === 'active') ?? null;
-    if (!target) {
-      target = allBots.find(b => b.status === 'active' && b.name.toLowerCase() === config.fallbackBot.toLowerCase()) ?? null;
-    }
-    if (!target) {
-      log(`[alerts] digest flush skipped: target bot ${botId} and fallback ${config.fallbackBot} unavailable`);
-      return;
-    }
+      const registry = ports.bots();
+      if (!registry) {
+        log('[alerts] digest flush skipped: bot registry unavailable');
+        return;
+      }
+      const allBots = registry.list();
+      let target = allBots.find(b => b.id === botId && b.status === 'active') ?? null;
+      if (!target) {
+        target = allBots.find(b => b.status === 'active' && b.name.toLowerCase() === config.fallbackBot.toLowerCase()) ?? null;
+      }
+      if (!target) {
+        log(`[alerts] digest flush skipped: target bot ${botId} and fallback ${sanitizeForLog(config.fallbackBot)} unavailable`);
+        return;
+      }
 
-    const text = formatAlertMessage([], {
-      digest: true,
-      entries,
-      overflowCount: bucket.overflowCount,
-      overflowFiring: bucket.overflowFiring,
-      overflowResolved: bucket.overflowResolved,
-      overflowAlertnames: [...bucket.overflowAlertnames],
-    });
+      const text = formatAlertMessage([], {
+        digest: true,
+        entries,
+        overflowCount: bucket.overflowCount,
+        overflowFiring: bucket.overflowFiring,
+        overflowResolved: bucket.overflowResolved,
+        overflowAlertnames: [...bucket.overflowAlertnames],
+      });
 
-    let firing = bucket.overflowFiring;
-    let resolved = bucket.overflowResolved;
-    const nowIso = new Date(nowMs).toISOString();
-    const currentState = ensureState();
-    for (const entry of entries) {
-      if (entry.alert.status === 'firing') firing++;
-      else resolved++;
-      const tracked = currentState.fingerprints[entry.alert.fingerprint];
-      if (tracked) tracked.lastNotified = nowIso;
+      let firing = bucket.overflowFiring;
+      let resolved = bucket.overflowResolved;
+      const notified: { fingerprint: string; status: AlertStatus }[] = [];
+      for (const entry of entries) {
+        if (entry.alert.status === 'firing') firing++;
+        else resolved++;
+        notified.push({ fingerprint: entry.alert.fingerprint, status: entry.alert.status });
+      }
+      for (const [fp, status] of bucket.overflowFingerprints) {
+        notified.push({ fingerprint: fp, status });
+      }
+
+      recordWake(target.id, nowMs, config.rateLimit.windowMs);
+      dispatchDelivery(target, {
+        kind: 'alert',
+        requestId: `alert-digest:${crypto.randomUUID()}`,
+        text,
+        data: {
+          source: 'webhook',
+          digest: 1,
+          alertCount: entries.length + bucket.overflowCount,
+          firing,
+          resolved,
+        },
+      }, notified);
+    } catch (error) {
+      log(`[alerts] digest flush error: ${errorMessage(error)}`);
     }
-    saveState();
-
-    recordWake(target.id, nowMs, config.rateLimit.windowMs);
-    dispatchDelivery(target, {
-      kind: 'alert',
-      requestId: `alert-digest:${crypto.randomUUID()}`,
-      text,
-      data: {
-        source: 'webhook',
-        digest: 1,
-        alertCount: entries.length + bucket.overflowCount,
-        firing,
-        resolved,
-      },
-    });
   }
 
   const parseBody = express.json({
@@ -870,68 +1143,114 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
 
     const registry = ports.bots();
     if (!registry) {
+      appendAuditLine(auditFile(), auditMaxBytes, {
+        ts: nowIso,
+        ip,
+        status: 503,
+        counts: { received: parsed.value.alerts.length, firing: 0, resolved: 0, transitions: 0, deduped: 0 },
+        routing: {},
+        woken: false,
+        wokenBots: [],
+        deferredBots: [],
+        error: 'Bots are not enabled on this host',
+      }, log);
       res.status(503).json({ error: 'Bots are not enabled on this host' });
       return;
     }
 
     const allBots = registry.list();
+    // Resolve routing first so missing targets fail closed (503) before mutating state.
+    const resolvedAlerts = parsed.value.alerts.map(alert => ({
+      alert,
+      target: resolveAlertTarget(alert, config, allBots),
+    }));
+    const missingTarget = resolvedAlerts.find(item => item.target.bot === null);
+    if (missingTarget) {
+      const safeName = sanitizeForLog(missingTarget.alert.alertname);
+      const safeRoute = sanitizeForLog(missingTarget.target.matchedBotName);
+      log(`[alerts] no active target bot for ${safeName} (mapped=${safeRoute}, fallback=${sanitizeForLog(config.fallbackBot)})`);
+      appendAuditLine(auditFile(), auditMaxBytes, {
+        ts: nowIso,
+        ip,
+        status: 503,
+        counts: { received: parsed.value.alerts.length, firing: 0, resolved: 0, transitions: 0, deduped: 0 },
+        routing: {},
+        woken: false,
+        wokenBots: [],
+        deferredBots: [],
+        error: 'No active target bot available',
+      }, log);
+      res.status(503).json({ error: 'No active target bot available' });
+      return;
+    }
+
     const currentState = ensureState();
-    let stateDirty = pruneAlertState(currentState, nowMs, pruneTtlMs);
+    let stateDirty = pruneExpiredFingerprints(currentState, nowMs, pruneTtlMs);
 
     let firingCount = 0;
     let resolvedCount = 0;
     let transitionsCount = 0;
     let dedupedCount = 0;
 
-    const routing: Record<string, AlertRouteSummary> = {};
+    const routing = nullRecord<AlertRouteSummary>();
     const transitionsByBot = new Map<string, { bot: BotRow; alerts: NormalizedAlert[] }>();
+    const batchLatestStatus = new Map<string, AlertStatus>();
 
-    for (const alert of parsed.value.alerts) {
+    for (const { alert, target } of resolvedAlerts) {
       if (alert.status === 'firing') firingCount++;
       else resolvedCount++;
 
-      const resolvedTarget = resolveAlertTarget(alert, config, allBots);
-      const routeKey = resolvedTarget.matchedBotName;
-      const routeSummary = routing[routeKey] ?? (routing[routeKey] = {
-        alerts: 0,
-        transitions: 0,
-        woken: false,
-        deferred: false,
-      });
+      const bot = target.bot!;
+      const routeKey = bot.name;
+      let routeSummary = hasKey(routing, routeKey) ? routing[routeKey] : undefined;
+      if (!routeSummary) {
+        routeSummary = { alerts: 0, transitions: 0, woken: false, deferred: false };
+        routing[routeKey] = routeSummary;
+      }
       routeSummary.alerts++;
 
-      const prev = currentState.fingerprints[alert.fingerprint];
-      const isTransition = !prev || prev.status !== alert.status;
+      const prev = hasKey(currentState.fingerprints, alert.fingerprint)
+        ? currentState.fingerprints[alert.fingerprint]
+        : undefined;
+      const effectiveStatus = batchLatestStatus.get(alert.fingerprint)
+        ?? latestPendingStatus(alert.fingerprint)
+        ?? inFlightFingerprints.get(alert.fingerprint)?.status
+        ?? (prev ? prev.notifiedStatus : null);
+      const isTransition = effectiveStatus !== alert.status;
 
       if (!isTransition) {
-        prev.lastSeen = nowIso;
-        stateDirty = true;
+        if (prev) {
+          prev.lastSeen = nowIso;
+          stateDirty = true;
+        }
         dedupedCount++;
         continue;
       }
 
       transitionsCount++;
       routeSummary.transitions++;
+      batchLatestStatus.set(alert.fingerprint, alert.status);
+      // Record observation without advancing notifiedStatus; notifiedStatus updates only after delivery succeeds.
       currentState.fingerprints[alert.fingerprint] = {
         status: alert.status,
+        notifiedStatus: prev ? prev.notifiedStatus : null,
         firstSeen: prev ? prev.firstSeen : nowIso,
         lastSeen: nowIso,
         lastNotified: prev ? prev.lastNotified : null,
       };
       stateDirty = true;
 
-      if (!resolvedTarget.bot) {
-        log(`[alerts] no active target bot for ${alert.alertname} (mapped=${routeKey}, fallback=${config.fallbackBot})`);
-        continue;
-      }
-
-      let group = transitionsByBot.get(resolvedTarget.bot.id);
+      let group = transitionsByBot.get(bot.id);
       if (!group) {
-        group = { bot: resolvedTarget.bot, alerts: [] };
-        transitionsByBot.set(resolvedTarget.bot.id, group);
+        group = { bot, alerts: [] };
+        transitionsByBot.set(bot.id, group);
       }
       group.alerts.push(alert);
     }
+
+    // Prune after inserts so even a massive single webhook stays within MAX_STATE_FINGERPRINTS.
+    if (enforceStateCap(currentState)) stateDirty = true;
+    if (stateDirty) saveState();
 
     const wokenBots: string[] = [];
     const deferredBots: string[] = [];
@@ -939,7 +1258,7 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
     for (const [botId, group] of transitionsByBot) {
       const recent = pruneWakeHistory(botId, nowMs, config.rateLimit.windowMs);
       const pending = pendingDigests.get(botId);
-      const routeSummary = routing[group.bot.name];
+      const routeSummary = hasKey(routing, group.bot.name) ? routing[group.bot.name] : undefined;
 
       if (recent.length >= config.rateLimit.maxWakes) {
         enqueuePending(botId, group.alerts, nowMs, config.rateLimit.windowMs);
@@ -957,15 +1276,10 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
         continue;
       }
 
-      for (const alert of group.alerts) {
-        const tracked = currentState.fingerprints[alert.fingerprint];
-        if (tracked) tracked.lastNotified = nowIso;
-      }
-      stateDirty = true;
-
       const text = formatAlertMessage(group.alerts, { digest: false });
       const batchFiring = group.alerts.filter(a => a.status === 'firing').length;
       const batchResolved = group.alerts.length - batchFiring;
+      const notified = group.alerts.map(a => ({ fingerprint: a.fingerprint, status: a.status }));
 
       recordWake(botId, nowMs, config.rateLimit.windowMs);
       dispatchDelivery(group.bot, {
@@ -979,12 +1293,10 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
           firing: batchFiring,
           resolved: batchResolved,
         },
-      });
+      }, notified);
       if (routeSummary) routeSummary.woken = true;
       wokenBots.push(group.bot.name);
     }
-
-    if (stateDirty) saveState();
 
     const httpStatus = wokenBots.length > 0 || deferredBots.length > 0 ? 202 : 200;
     appendAuditLine(auditFile(), auditMaxBytes, {
@@ -1015,58 +1327,74 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
   }
 
   const middleware: TransportHandler = (req, res) => {
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
 
-    // Never fall through to /api or allow sub-path traversal past this mount.
-    if (req.path !== '/' && req.path !== '') {
-      res.status(404).json({ error: 'Not found' });
-      return;
-    }
-
-    const config = currentConfig();
-    if (!config.token) {
-      res.status(503).json({ error: 'Alert intake is not configured on this host' });
-      return;
-    }
-
-    // Authenticate BEFORE reading/buffering the request body or checking method.
-    if (!verifyAlertToken(extractBearerToken(req.headers.authorization), config.token)) {
-      res.status(401).json({ error: 'Unauthorized: alert intake bearer token required' });
-      return;
-    }
-
-    if (req.method !== 'POST') {
-      res.setHeader('Allow', 'POST');
-      res.status(405).json({ error: 'Method not allowed' });
-      return;
-    }
-
-    parseBody(req, res, (err?: unknown) => {
-      if (err) {
-        const rec = isRecord(err) ? err : {};
-        const status = typeof rec.status === 'number' && rec.status >= 400 && rec.status < 600 ? rec.status : 400;
-        const message = status === 413
-          ? 'Request body exceeds 1 MB limit'
-          : status === 415
-            ? 'Unsupported content encoding'
-            : 'Invalid JSON body';
-        appendAuditLine(auditFile(), auditMaxBytes, {
-          ts: new Date(now()).toISOString(),
-          ip: req.socket.remoteAddress || 'unknown',
-          status,
-          counts: { received: 0, firing: 0, resolved: 0, transitions: 0, deduped: 0 },
-          routing: {},
-          woken: false,
-          wokenBots: [],
-          deferredBots: [],
-          error: message,
-        }, log);
-        res.status(status).json({ error: message });
+      // Never fall through to /api or allow sub-path traversal past this mount.
+      if (req.path !== '/' && req.path !== '') {
+        res.status(404).json({ error: 'Not found' });
         return;
       }
-      handleWebhook(req, res, config);
-    });
+
+      // Check token before reading settings.json or buffering request body.
+      const token = readCachedToken();
+      if (!token) {
+        res.status(503).json({ error: 'Alert intake is not configured on this host' });
+        return;
+      }
+
+      if (!verifyAlertToken(extractBearerToken(req.headers.authorization), token)) {
+        logAuthFailure(req.socket.remoteAddress || 'unknown');
+        res.status(401).json({ error: 'Unauthorized: alert intake bearer token required' });
+        return;
+      }
+
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        res.status(405).json({ error: 'Method not allowed' });
+        return;
+      }
+
+      const config = currentConfig(token);
+      parseBody(req, res, (err?: unknown) => {
+        try {
+          if (err) {
+            const rec = isRecord(err) ? err : {};
+            const status = typeof rec.status === 'number' && rec.status >= 400 && rec.status < 600 ? rec.status : 400;
+            const message = status === 413
+              ? 'Request body exceeds 1 MB limit'
+              : status === 415
+                ? 'Unsupported content encoding'
+                : 'Invalid JSON body';
+            appendAuditLine(auditFile(), auditMaxBytes, {
+              ts: new Date(now()).toISOString(),
+              ip: req.socket.remoteAddress || 'unknown',
+              status,
+              counts: { received: 0, firing: 0, resolved: 0, transitions: 0, deduped: 0 },
+              routing: {},
+              woken: false,
+              wokenBots: [],
+              deferredBots: [],
+              error: message,
+            }, log);
+            res.status(status).json({ error: message });
+            return;
+          }
+          handleWebhook(req, res, config);
+        } catch (innerError) {
+          log(`[alerts] unhandled webhook error: ${errorMessage(innerError)}`);
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Internal alert intake error' });
+          }
+        }
+      });
+    } catch (error) {
+      log(`[alerts] unhandled middleware error: ${errorMessage(error)}`);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Internal alert intake error' });
+      }
+    }
   };
 
   return {
@@ -1077,7 +1405,7 @@ export function createAlertIntake(ports: AlertIntakePorts): AlertIntake {
       }
     },
     flushDue(): void {
-      const config = currentConfig();
+      const config = currentConfig(readCachedToken());
       const nowMs = now();
       for (const botId of [...pendingDigests.keys()]) {
         const recent = pruneWakeHistory(botId, nowMs, config.rateLimit.windowMs);
