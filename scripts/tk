@@ -4,6 +4,8 @@
 # MIT licence: scripts/tk.LICENSE.
 # pi-dish patch: generate_id uses the fixed prefix "pd" instead of deriving it
 # from the cwd basename, so every clone and worktree creates pd-xxxx IDs.
+# pi-dish patch: create regenerates the ID while .tickets/<id>.md already
+# exists, so a random-suffix collision never overwrites a ticket.
 set -euo pipefail
 
 # ticket - minimal ticket system with dependency tracking
@@ -186,6 +188,7 @@ cmd_create() {
     title="${title:-Untitled}"
     local id
     id=$(generate_id)
+    while [[ -e "$TICKETS_DIR/${id}.md" ]]; do id=$(generate_id); done
     local file="$TICKETS_DIR/${id}.md"
     local now
     now=$(_iso_date)
