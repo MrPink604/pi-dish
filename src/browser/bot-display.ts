@@ -138,7 +138,7 @@ function normalizeWorkerStatus(heading: string, state?: string): { label: string
   if (lower.includes('aborted')) return { label: 'aborted', tone: 'warn' };
   if (lower.includes('stopped without')) return { label: 'stopped · no answer', tone: 'warn' };
   if (lower.includes('stopped')) return { label: 'stopped', tone: 'muted' };
-  if (lower.includes('another turn')) return { label: 'another turn', tone: 'ok' };
+  if (lower.includes('another turn')) return { label: 'new turn', tone: 'ok' };
   return { label: 'finished', tone: 'ok' };
 }
 
@@ -184,7 +184,7 @@ export function parseInjectedBotMessage(customType: string | undefined, rawText:
       body,
       footer: footers.join(' ') || undefined,
       collapsible: true,
-      defaultOpen: false,
+      defaultOpen: status.label === 'waiting',
     };
   }
 

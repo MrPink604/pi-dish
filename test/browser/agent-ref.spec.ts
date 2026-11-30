@@ -151,15 +151,23 @@ test('bot chat renders spawn_worker and worker-report cards, batches metadata, a
       details: { ref: AGY_LOCAL, name: 'live-err', state: 'finished', report: 1 },
     },
     {
-      index: 7, role: 'user', timestamp: '2026-11-24T04:45:08.000Z',
+      index: 7, role: 'custom', customType: 'bot-worker-report', display: true, timestamp: '2026-11-24T04:45:07.500Z',
+      content: [{
+        type: 'text',
+        text: `[worker report] "asks" (${GONE_REF}) is waiting for an answer.\n\nWhich branch should I push?`,
+      }],
+      details: { ref: GONE_REF, name: 'asks', state: 'waiting', report: 1 },
+    },
+    {
+      index: 8, role: 'user', timestamp: '2026-11-24T04:45:08.000Z',
       content: `[worker report] "legacy-worker" (peer/${OMP_PEER}) finished.\n\nLegacy transcript line one.\nLine two.`,
     },
     {
-      index: 8, role: 'user', timestamp: '2026-11-24T04:45:09.000Z',
+      index: 9, role: 'user', timestamp: '2026-11-24T04:45:09.000Z',
       content: '[worker report] why did the nightly run retry?',
     },
     {
-      index: 9, role: 'assistant', timestamp: '2026-11-24T04:45:10.000Z',
+      index: 10, role: 'assistant', timestamp: '2026-11-24T04:45:10.000Z',
       content: [{ type: 'text', text: 'Done — both workers reported back cleanly.' }],
     },
   ];
@@ -180,13 +188,14 @@ test('bot chat renders spawn_worker and worker-report cards, batches metadata, a
   await expect(spawnCard.locator('.agent-ref-model')).toHaveText('gemini-4-carbon');
   await expect(spawnCard.locator('.agent-ref-open')).toBeVisible();
 
-  // 2. [worker report] cards: ALL start collapsed on one line (name, state, first line); expand on click or keyboard!
+  // 2. [worker report] cards: non-waiting start collapsed on one line (name, state, first line, Open); waiting opens immediately!
   const reportCards = page.locator('#messages > .message.bot-worker-report .agent-ref-card');
-  await expect(reportCards).toHaveCount(4);
+  await expect(reportCards).toHaveCount(5);
   const reportCard = reportCards.first();
   await expect(reportCard.locator('.agent-ref-name')).toHaveText('kit wave1: scout_rifle');
   await expect(reportCard.locator('.agent-ref-state')).toHaveText('finished');
   await expect(reportCard.locator('.agent-ref-preview')).toHaveText('Findings');
+  await expect(reportCard.locator('.agent-ref-open')).toBeVisible();
   await expect(reportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
   // Verify collapsed summary stays one compact line.
   const collapsedHeight = await reportCard.locator('.agent-ref-report-summary').evaluate(el => el.getBoundingClientRect().height);
@@ -205,24 +214,34 @@ test('bot chat renders spawn_worker and worker-report cards, batches metadata, a
   await page.keyboard.press('Space');
   await expect(reportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
 
-  // Second report ("another turn"): collapsed by default, expands on click.
+  // Second report ("new turn"): collapsed by default, expands on click.
   const longReportCard = reportCards.nth(1);
-  await expect(longReportCard.locator('.agent-ref-state')).toHaveText('another turn');
+  await expect(longReportCard.locator('.agent-ref-state')).toHaveText('new turn');
   await expect(longReportCard.locator('.agent-ref-preview')).toHaveText('Long Report');
   await expect(longReportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
   await longReportCard.locator('.agent-ref-toggle').click();
   await expect(longReportCard.locator('details.agent-ref-details')).toHaveAttribute('open', '');
   await expect(longReportCard.locator('.agent-ref-body h3')).toHaveText('Long Report');
 
-  // Failed report on a still-active worker preserves its failed/error state instead of showing "working".
+  // Error report on a still-active worker preserves its error state instead of showing "working".
   const failedReportCard = reportCards.nth(2);
-  await expect(failedReportCard).toHaveAttribute('data-agent-state', 'failed');
+  await expect(failedReportCard).toHaveAttribute('data-agent-state', 'closed');
   await expect(failedReportCard.locator('.agent-ref-state')).toHaveText('error');
   await expect(failedReportCard.locator('.agent-ref-preview')).toHaveText('429 rate limited on retry');
   await expect(failedReportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
 
+  // Waiting report (worker asking a question) starts open so the user sees it immediately.
+  // Clicking its summary-line Open button must NOT toggle <details>.
+  const waitingReportCard = reportCards.nth(3);
+  await expect(waitingReportCard.locator('.agent-ref-state')).toHaveText('waiting');
+  await expect(waitingReportCard.locator('details.agent-ref-details')).toHaveAttribute('open', '');
+  await expect(waitingReportCard.locator('.agent-ref-body')).toContainText('Which branch should I push?');
+  await waitingReportCard.locator('.agent-ref-open').click();
+  await expect(page.locator('#status')).toContainText('Session not found');
+  await expect(waitingReportCard.locator('details.agent-ref-details')).toHaveAttribute('open', '');
+
   // Legacy user-role [worker report] (no customType/details) renders as a collapsed card too.
-  const legacyReportCard = reportCards.nth(3);
+  const legacyReportCard = reportCards.nth(4);
   await expect(legacyReportCard.locator('.agent-ref-state')).toHaveText('finished');
   await expect(legacyReportCard.locator('.agent-ref-preview')).toHaveText('Legacy transcript line one.');
   await expect(legacyReportCard.locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
@@ -283,8 +302,7 @@ test('bot chat renders spawn_worker and worker-report cards, batches metadata, a
   await expect(page.locator('#status')).toContainText('Ambiguous ref');
   await expect(reportCard).toBeVisible();
 
-  // 7. Expanding the worker report and clicking Open opens the CLOSED peer ~sk1_ session (routed through peer)!
-  await reportCard.locator('.agent-ref-toggle').click();
+  // 7. One-tap Open on a collapsed worker report opens the CLOSED peer ~sk1_ session (routed through peer) without expanding first!
   await reportCard.locator('.agent-ref-open').click();
   await expect(page.locator('#messages')).toContainText('Peer OMP worker transcript opened!');
 

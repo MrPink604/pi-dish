@@ -3822,7 +3822,6 @@ pre.tool-code code.hljs {
 }
 .agent-ref-card[data-agent-state='working'] { --agent-accent: var(--cyan); }
 .agent-ref-card[data-agent-state='waiting'],
-.agent-ref-card[data-agent-state='failed'],
 .agent-ref-card[data-agent-state='ambiguous'] { --agent-accent: var(--warning); }
 .agent-ref-card[data-agent-state='idle'],
 .agent-ref-card[data-agent-state='finished'] { --agent-accent: var(--success); }
@@ -3847,14 +3846,12 @@ pre.tool-code code.hljs {
   margin-top: 6px;
   background: var(--text-muted);
 }
-.agent-ref.live .agent-ref-dot { background: var(--success-bright); }
-.agent-ref[data-agent-state='working'] .agent-ref-dot { background: var(--cyan); }
-.agent-ref[data-agent-state='waiting'] .agent-ref-dot,
-.agent-ref[data-agent-state='failed'] .agent-ref-dot,
-.agent-ref[data-agent-state='ambiguous'] .agent-ref-dot { background: var(--warning); }
-.agent-ref[data-agent-state='idle'] .agent-ref-dot,
-.agent-ref[data-agent-state='finished'] .agent-ref-dot { background: var(--success-bright); }
-.agent-ref[data-agent-state='closed'] .agent-ref-dot { background: var(--text-muted); }
+.agent-ref[data-agent-state='working'] > .agent-ref-head > .agent-ref-dot { background: var(--cyan); }
+.agent-ref[data-agent-state='waiting'] > .agent-ref-head > .agent-ref-dot,
+.agent-ref[data-agent-state='ambiguous'] > .agent-ref-head > .agent-ref-dot { background: var(--warning); }
+.agent-ref[data-agent-state='idle'] > .agent-ref-head > .agent-ref-dot,
+.agent-ref[data-agent-state='finished'] > .agent-ref-head > .agent-ref-dot,
+.agent-ref.live > .agent-ref-head > .agent-ref-dot { background: var(--success-bright); }
 
 .agent-ref-main {
   flex: 1 1 auto;
@@ -4012,21 +4009,33 @@ pre.tool-code code.hljs {
 }
 .agent-ref-report-summary {
   flex-wrap: nowrap;
-  padding: 6px 10px;
-  min-height: 32px;
+  padding: 5px 8px 5px 10px;
+  min-height: 34px;
   overflow: hidden;
 }
 .agent-ref-report-summary > .agent-ref-dot {
   align-self: center;
   margin-top: 0;
 }
+.agent-ref-report-card[data-agent-state='working'] .agent-ref-report-summary > .agent-ref-dot { background: var(--cyan); }
+.agent-ref-report-card[data-agent-state='waiting'] .agent-ref-report-summary > .agent-ref-dot,
+.agent-ref-report-card[data-agent-state='ambiguous'] .agent-ref-report-summary > .agent-ref-dot { background: var(--warning); }
+.agent-ref-report-card[data-agent-state='idle'] .agent-ref-report-summary > .agent-ref-dot,
+.agent-ref-report-card[data-agent-state='finished'] .agent-ref-report-summary > .agent-ref-dot,
+.agent-ref-report-card.live .agent-ref-report-summary > .agent-ref-dot { background: var(--success-bright); }
 .agent-ref-report-summary > .agent-ref-name {
   flex: 0 1 auto;
-  max-width: 45%;
+  max-width: 40%;
 }
 .agent-ref-report-summary > .agent-ref-preview {
-  flex: 1 1 40px;
+  flex: 1 1 0;
   font-size: 12px;
+}
+.agent-ref-report-summary > .agent-ref-open {
+  margin-left: auto;
+  padding: 2px 8px;
+  min-height: 24px;
+  font-size: 11px;
 }
 .agent-ref-report-subhead {
   justify-content: space-between;
@@ -4209,13 +4218,18 @@ pre.tool-code code.hljs {
     padding: 5px 8px 5px 9px;
   }
   .agent-ref-report-summary {
-    padding: 7px 8px;
+    padding: 5px 6px 5px 8px;
     gap: 5px;
     min-height: 36px;
   }
   .agent-ref-report-summary > .agent-ref-name {
-    max-width: 42%;
+    max-width: 38%;
     font-size: 12.5px;
+  }
+  .agent-ref-report-summary > .agent-ref-open {
+    padding: 3px 7px;
+    min-height: 26px;
+    font-size: 10.5px;
   }
   .agent-ref-report-subhead {
     padding: 6px 8px 6px 9px;

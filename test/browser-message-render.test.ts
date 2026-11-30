@@ -101,9 +101,13 @@ test('parseInjectedBotMessage handles every injected bot kind (custom and user-r
   assert.equal(report.body, '# Findings\n\nAll good.');
   assert.equal(report.footer, 'The session is closed; it is no longer watched.');
   const anotherTurn = parseInjectedBotMessage('bot-worker-report', '[worker report] "audit" (desktop/01a1fbe8) finished another turn.\n\nSecond pass done.');
-  assert.equal(anotherTurn?.status, 'another turn');
+  assert.equal(anotherTurn?.status, 'new turn');
   assert.equal(anotherTurn?.statusTone, 'ok');
   assert.equal(anotherTurn?.defaultOpen, false);
+  const waiting = parseInjectedBotMessage('bot-worker-report', '[worker report] "audit" (desktop/01a1fbe8) is waiting for an answer.\n\nWhich branch?');
+  assert.equal(waiting?.status, 'waiting');
+  assert.equal(waiting?.statusTone, 'warn');
+  assert.equal(waiting?.defaultOpen, true);
   const failed = parseInjectedBotMessage('bot-worker-report', '[worker report] "audit" (desktop/01a1fbe8) ended with an error.\n\n429 rate limited');
   assert.equal(failed?.status, 'error');
   assert.equal(failed?.statusTone, 'warn');

@@ -92,7 +92,7 @@ export declare function botImageRefusal(images: readonly BotImage[], held: Image
  * `window` is `/messages?limit=1`. Null means keep waiting.
  */
 export declare function settledWorker(session: unknown, window: unknown, since: number): SettledWorker | null;
-export type WorkerReportMode = 'all' | 'final' | 'none';
+export type WorkerReportMode = 'all' | 'none';
 /** Report delivery mode for a spawned worker; absent or unknown values default to 'all'. */
 export declare function normalizeWorkerReportMode(value: unknown): WorkerReportMode;
 export interface WorkerRecord {

@@ -14,7 +14,7 @@ import { shortModelName } from './helper-usage';
 import type { EffectiveHost } from './host-catalog';
 import { sessionEntryFromRow, type SessionEntry, type SessionState } from './session-state';
 
-export type AgentRefState = 'working' | 'waiting' | 'idle' | 'finished' | 'failed' | 'closed' | 'ambiguous' | 'unavailable' | 'unknown';
+export type AgentRefState = 'working' | 'waiting' | 'idle' | 'finished' | 'closed' | 'ambiguous' | 'unavailable' | 'unknown';
 export type AgentRefTone = 'working' | 'ok' | 'warn' | 'muted';
 
 export interface AgentRefSession {
@@ -339,17 +339,17 @@ export function parseSpawnWorkerResult(text: string): SpawnWorkerParsed | null {
   return null;
 }
 
-/** Derive compact agent state (`working` / `waiting` / `idle` / `finished` / `failed` / `closed` / `unavailable` / `unknown`). */
+/** Derive compact agent state (`working` / `waiting` / `idle` / `finished` / `closed` / `unavailable` / `unknown`). */
 export function deriveAgentState(session: AgentRefSession | null | undefined, hint: AgentStateHint = {}): DerivedAgentState {
   if (hint.reportStatus) {
     const tone = hint.reportTone || 'muted';
     if (hint.reportStatus === 'waiting') return { state: 'waiting', label: 'waiting', tone: 'warn' };
     if (hint.reportStatus === 'still working') return { state: 'working', label: 'still working', tone: 'warn' };
-    if (hint.reportStatus === 'finished' || hint.reportStatus === 'another turn' || hint.reportStatus === 'new turn') {
+    if (hint.reportStatus === 'finished' || hint.reportStatus === 'new turn') {
       return { state: 'finished', label: hint.reportStatus, tone: 'ok' };
     }
-    if (tone === 'warn') return { state: 'failed', label: hint.reportStatus, tone: 'warn' };
-    return { state: 'closed', label: hint.reportStatus, tone: 'muted' };
+    if (tone === 'warn') return { state: 'closed', label: hint.reportStatus, tone: 'warn' };
+    return { state: 'closed', label: 'closed', tone: 'muted' };
   }
 
   if (session) {
@@ -528,7 +528,7 @@ export function renderAgentRefCard(opts: AgentRefCardOptions): string {
     const subheadHtml = showSubhead
       ? `<div class="agent-ref-head agent-ref-report-subhead">` +
         `<div class="agent-ref-meta">${metaInner}</div>` +
-        ((opts.actionsHtml || openBtnHtml) ? `<div class="agent-ref-report-actions">${opts.actionsHtml || ''}${openBtnHtml}</div>` : '') +
+        (opts.actionsHtml ? `<div class="agent-ref-report-actions">${opts.actionsHtml}</div>` : '') +
         `</div>`
       : '';
     const expandedBodyHtml = hasBody
@@ -543,6 +543,7 @@ export function renderAgentRefCard(opts: AgentRefCardOptions): string {
       `<span class="agent-ref-name">${escapeHtml(name)}</span>` +
       stateHtml +
       (opts.bodyPreview ? `<span class="agent-ref-preview">${escapeHtml(opts.bodyPreview)}</span>` : '') +
+      openBtnHtml +
       `</summary>` +
       `<div class="agent-ref-report-expanded">${subheadHtml}${expandedBodyHtml}</div>` +
       `</details>` +
