@@ -85,22 +85,21 @@ function sameOwner(left: ActiveOwner | null, right: ActiveOwner): boolean {
 }
 
 /**
- * Staged review decks. The inline layout renders them in the transcript (`#messages`):
- * one card at a time, preselected recommended defaults, lazy shots with lightbox
- * navigation, Focus-mode visibility and a 1-line receipt once answered. Drafts live
- * in the shared `drafts` store; the lightbox's history entry in `view-history.ts`.
+ * Inline staged review decks rendered in the transcript (`#messages` by default).
+ * One card at a time, preselected recommended defaults, lazy shots with lightbox
+ * navigation, Focus-mode visibility, and automatic collapse to a 1-line receipt on
+ * submission. Drafts live in the shared `drafts` store; the lightbox's history
+ * entry in `view-history.ts`.
  */
 export function createReviewDecks(options: {
   document: Document;
   sessionState: SessionState;
-  /** Shared by every instance, so two decks on one review edit one draft. */
+  /** One store for every instance, so two decks on one review edit one draft object. */
   drafts: ReviewDraftStore;
   /** Where the decks render; the transcript by default. */
   root?: () => HTMLElement | null;
-  /** `inline` anchors decks in the transcript with a jump bar; `page` (the review view) lists them in order. */
+  /** Stamped on each deck as `data-layout`; the app renders only `inline` for now. */
   layout?: 'inline' | 'page';
-  /** Whether a captured owner is still current; by default, while its session stays selected. */
-  owns?: (selection: SelectionOwner) => boolean;
   request: ApiRequest;
   host: (id: string | null) => HostEndpoint | null;
   /** Whether the host is known to lack `reviewsV1` (returns false only when definitely absent). */
@@ -125,7 +124,6 @@ export function createReviewDecks(options: {
   const { document, sessionState } = options;
   const root = options.root ?? (() => document.getElementById('messages'));
   const layout = options.layout ?? 'inline';
-  const ownsSelection = options.owns ?? sessionState.ownsSelection;
   const win = document.defaultView;
   const history = win ? viewHistory(win) : null;
   const lightboxEntry = history?.layer('piDishReviewLightbox') ?? null;
@@ -188,16 +186,32 @@ export function createReviewDecks(options: {
     if (dismissArmedId === reviewId) disarmDismiss(false);
   }
 
-  function isPrivateSession(hostId: string | null, sessionId: string): boolean {
+  /** Persisted only when known public: the session is selected or listed and neither says private. */
+  function isPublicSession(hostId: string | null, sessionId: string): boolean {
     const current = sessionState.currentSession;
-    if (current && current.id === sessionId && (current.host || null) === hostId && current.private === true) {
-      return true;
-    }
-    return sessionState.findSession(sessionId, hostId)?.private === true;
+    const selected = current && current.id === sessionId && (current.host || null) === hostId ? current : undefined;
+    const listed = sessionState.findSession(sessionId, hostId);
+    return (!!selected || !!listed) && selected?.private !== true && listed?.private !== true;
   }
 
   function draftOwner(hostId: string | null, sessionId: string): DraftOwner {
-    return { hostId, sessionId, isPrivate: () => isPrivateSession(hostId, sessionId) };
+    return { hostId, sessionId, isPublic: () => isPublicSession(hostId, sessionId) };
+  }
+
+  /** The value each review field held when the draft last took it (rendered or typed); later DOM changes are the user's. */
+  const syncedFields = new WeakMap<Element, string>();
+
+  /** Copies one field into the draft; false when it names no answer. */
+  function writeField(draft: ReviewDraft, input: HTMLInputElement | HTMLTextAreaElement): boolean {
+    const entry = draft.answers[input.dataset.questionId || ''];
+    const kind = input.dataset.reviewInput;
+    if (!entry) return false;
+    if (kind === 'text') entry.value = input.value;
+    else if (kind === 'note') entry.note = input.value;
+    else if (kind === 'other') entry.other = input.value;
+    else return false;
+    syncedFields.set(input, input.value);
+    return true;
   }
 
   function loadDraft(hostId: string | null, review: ClientReview): ReviewDraft {
@@ -213,7 +227,7 @@ export function createReviewDecks(options: {
   }
 
   function owns(owner: ActiveOwner): boolean {
-    if (disposed || !ownsSelection(owner.selection)) return false;
+    if (disposed || !sessionState.ownsSelection(owner.selection)) return false;
     return sameEndpoint(options.host(owner.selection.host), owner.endpoint);
   }
 
@@ -686,8 +700,7 @@ export function createReviewDecks(options: {
   }
 
   function placeDeck(container: HTMLElement, el: HTMLElement, review: ClientReview): boolean {
-    // The page layout lists decks in creation order (the caller's); only the transcript anchors them.
-    const indexed = layout === 'inline' ? Array.from(container.querySelectorAll<HTMLElement>('[data-msg-index]')) : [];
+    const indexed = Array.from(container.querySelectorAll<HTMLElement>('[data-msg-index]'));
     if (review.anchorMessageIndex !== null && indexed.length) {
       const exact = container.querySelector<HTMLElement>(`[data-msg-index="${review.anchorMessageIndex}"]`);
       if (exact) {
@@ -752,7 +765,8 @@ export function createReviewDecks(options: {
     const created = !el;
     if (!el) {
       el = document.createElement('section');
-      el.className = layout === 'page' ? 'review-deck review-deck-page' : 'review-deck';
+      el.className = 'review-deck';
+      el.dataset.layout = layout;
       el.dataset.reviewId = review.id;
       el.setAttribute('aria-label', `Review: ${review.title}`);
     }
@@ -784,7 +798,7 @@ export function createReviewDecks(options: {
     if (disposed) return;
     const container = root();
     const openReviews = [...reviewsById.values()].filter(review => review.status === 'open');
-    if (layout !== 'inline' || !container || !openReviews.length || !activeOwner || !owns(activeOwner)) {
+    if (!container || !openReviews.length || !activeOwner || !owns(activeOwner)) {
       jumpBarEl?.remove();
       jumpBarEl = null;
       return;
@@ -1275,14 +1289,8 @@ export function createReviewDecks(options: {
       }
       return;
     }
-    const questionId = input.dataset.questionId || '';
-    if (!questionId) return;
     const draft = loadDraft(activeOwner.selection.host, review);
-    const entry = draft.answers[questionId];
-    if (!entry) return;
-    if (kind === 'text') entry.value = input.value;
-    else if (kind === 'note') entry.note = input.value;
-    else if (kind === 'other') entry.other = input.value;
+    if (!writeField(draft, input)) return;
     saveDraft(activeOwner.selection.host, review, draft);
     if (errors.delete(reviewId)) {
       deck.querySelector('.review-error')?.remove();
@@ -1427,26 +1435,23 @@ export function createReviewDecks(options: {
     }
   }
 
+  /**
+   * Saves fields changed without an input event reaching the draft (pagehide, leaving
+   * for a companion page). Only those: an idle deck's DOM is not newer than the shared
+   * draft, so it neither overwrites another deck's answer nor recreates a cleared key.
+   */
   function flushDrafts(): void {
     if (disposed || !activeOwner || !owns(activeOwner)) return;
     const hostId = activeOwner.selection.host;
     const container = root();
+    if (!container) return;
     for (const review of reviewsById.values()) {
-      if (review.status !== 'open' || isPrivateSession(hostId, review.sessionId)) continue;
+      const deck = review.status === 'open' ? deckElement(container, review.id) : null;
+      const edited = deck ? Array.from(deck.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-question-id][data-review-input]'))
+        .filter(input => input.value !== (syncedFields.get(input) ?? input.defaultValue)) : [];
+      if (!edited.length) continue;
       const draft = loadDraft(hostId, review);
-      const deck = container ? deckElement(container, review.id) : null;
-      if (deck) {
-        for (const input of deck.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-review-input]')) {
-          const kind = input.dataset.reviewInput;
-          const qid = input.dataset.questionId || '';
-          const entry = qid ? draft.answers[qid] : undefined;
-          if (!entry) continue;
-          if (kind === 'text') entry.value = input.value;
-          else if (kind === 'note') entry.note = input.value;
-          else if (kind === 'other') entry.other = input.value;
-        }
-      }
-      saveDraft(hostId, review, draft);
+      if (edited.map(input => writeField(draft, input)).includes(true)) saveDraft(hostId, review, draft);
     }
   }
 

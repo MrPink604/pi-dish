@@ -1720,16 +1720,17 @@ lazy-loaded media shots (plain URLs on same-origin/cookie/proxy hosts; authentic
 fetch + revocable `blob:` URLs on bearer-protected peers, never putting tokens in
 URLs) opened in `.lightbox-overlay`, an off-screen `.review-jump-bar`
 in `.input-area`, and in-place collapse to a 1-line receipt on submission.
-Drafts live in one `createReviewDraftStore` (`src/browser/review-drafts.ts`) shared
-by every deck instance, which edit the same draft object, so one instance's
-`pagehide` flush cannot write back an older copy. Non-private drafts persist in
-`localStorage` under `pi-dish-review-draft:<sessionKey>:<reviewId>` (stamped
-`savedAt`; pruned after 30 days untouched); a copy older builds left in
-`sessionStorage` under that key is still read and moved on the next save. A
-private session's draft stays in memory and never touches either storage.
+Drafts live in one `createReviewDraftStore` (`src/browser/review-drafts.ts`) that
+every deck instance shares, editing one draft object per review. A known-public
+session's draft is kept in `sessionStorage` under
+`pi-dish-review-draft:<sessionKey>:<reviewId>`; a private session's, or one whose
+session is not selected or listed, stays in memory. Each field edit (input event)
+saves the draft; `flushDrafts` (pagehide, leaving for a companion page) saves only fields
+whose DOM value changed since the draft last took them, so an idle deck never
+overwrites an answer or recreates a cleared key.
 `submissionId` is persisted before submit, including untouched quick-submit.
-`createReviewDecks` takes `root`, `owns` (default: the selected session) and
-`layout: 'inline' | 'page'`; the app uses only the inline layout.
+`createReviewDecks` takes the shared `drafts`, a `root` (default `#messages`) and a
+`layout` stamped as `data-layout`; the app renders only `inline`.
 Each stream `init` (connect/reconnect) fetches and forward-merges the review list
 without polling or regressing newer receipts, and unchanged decks keep their DOM
 nodes across transcript re-renders so focus, caret and typed text survive.

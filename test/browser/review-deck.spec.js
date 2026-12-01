@@ -306,14 +306,6 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await deck.locator('[data-review-action="prev-card"]').click();
     await (0, fixtures_js_1.expect)(deck.locator('.review-option[data-question-id="hero_pick"][data-value="B"]')).toHaveAttribute('aria-pressed', 'true');
     await (0, fixtures_js_1.expect)(deck.locator('input[data-review-input="note"][data-question-id="hero_pick"]')).toHaveValue('Prefer cooler cyan tint');
-    // The draft lives in localStorage, so a new window (a relaunched PWA, restoring the saved session) shows it too.
-    const relaunched = await page.context().newPage();
-    await relaunched.setViewportSize({ width: 390, height: 844 });
-    await relaunched.goto(self.base);
-    const relaunchedDeck = relaunched.locator(`.review-deck[data-review-id="${created.id}"]`);
-    await (0, fixtures_js_1.expect)(relaunchedDeck.locator('.review-option[data-question-id="hero_pick"][data-value="B"]')).toHaveAttribute('aria-pressed', 'true');
-    await (0, fixtures_js_1.expect)(relaunchedDeck.locator('input[data-review-input="note"][data-question-id="hero_pick"]')).toHaveValue('Prefer cooler cyan tint');
-    await relaunched.close();
     // Focus mode hides tool calls/results while keeping the review deck visible.
     await page.locator('#btnPanel').click();
     await page.locator('#btnFocusMobile').click();
@@ -591,10 +583,10 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await (0, fixtures_js_1.expect)(deck3El.locator('.review-error')).toContainText('Retry me');
     (0, fixtures_js_1.expect)(sentIds).toHaveLength(1);
     const storedSubId = await page.evaluate(reviewId => {
-        for (let i = 0; i < localStorage.length; i++) {
-            const k = localStorage.key(i);
+        for (let i = 0; i < sessionStorage.length; i++) {
+            const k = sessionStorage.key(i);
             if (k && k.endsWith(`:${reviewId}`)) {
-                const parsed = JSON.parse(localStorage.getItem(k) || 'null');
+                const parsed = JSON.parse(sessionStorage.getItem(k) || 'null');
                 return parsed && typeof parsed === 'object' && 'submissionId' in parsed ? parsed.submissionId : null;
             }
         }
@@ -666,7 +658,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     const revokedOnSubmit = await page.evaluate(() => Reflect.get(window, '__revokedBlobUrls'));
     for (const src of secondBlobSrcs)
         (0, fixtures_js_1.expect)(revokedOnSubmit).toContain(src);
-    // Part B: private session keeps review drafts in memory only — zero localStorage or sessionStorage persistence across PIN lock.
+    // Part B: private session keeps review drafts in memory only — zero sessionStorage persistence across PIN lock.
     const pinRes = await fetch(`${self.base}/api/private-sessions/pin`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }),
     });
@@ -690,7 +682,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
             {
                 id: 'c1',
                 title: 'Secret choices',
-                context: 'Must never land in localStorage or sessionStorage.',
+                context: 'Must never land in sessionStorage.',
                 questions: [{
                         id: 'secret_pick',
                         type: 'choice',
@@ -726,26 +718,34 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await privDeckEl.locator('[data-review-action="prev-card"]').click();
     await (0, fixtures_js_1.expect)(privDeckEl.locator('.review-option[data-question-id="secret_pick"][data-value="b"]')).toHaveAttribute('aria-pressed', 'true');
     await (0, fixtures_js_1.expect)(privDeckEl.locator('input[data-review-input="note"][data-question-id="secret_pick"]')).toHaveValue('top secret answer');
-    // ...and NEVER writes to localStorage or sessionStorage.
-    const leaked = (id) => page.evaluate(privateId => {
+    // ...and NEVER writes to sessionStorage.
+    const leakedBeforeLock = await page.evaluate(id => {
         const out = [];
-        for (const store of [localStorage, sessionStorage]) {
-            for (let i = 0; i < store.length; i++) {
-                const k = store.key(i) || '';
-                const v = store.getItem(k) || '';
-                if (k.includes(privateId) || v.includes('top secret answer'))
-                    out.push(`${k}=${v}`);
-            }
+        for (let i = 0; i < sessionStorage.length; i++) {
+            const k = sessionStorage.key(i) || '';
+            const v = sessionStorage.getItem(k) || '';
+            if (k.includes(id) || v.includes('top secret answer'))
+                out.push(`${k}=${v}`);
         }
         return out;
-    }, id);
-    (0, fixtures_js_1.expect)(await leaked(privId)).toEqual([]);
-    // Locking private sessions reloads and leaves zero trace in either storage.
+    }, privId);
+    (0, fixtures_js_1.expect)(leakedBeforeLock).toEqual([]);
+    // Locking private sessions reloads and leaves zero trace in sessionStorage.
     await Promise.all([
         page.waitForNavigation(),
         page.locator('#btnPrivateSessions').click(),
     ]);
-    (0, fixtures_js_1.expect)(await leaked(privId)).toEqual([]);
+    const leakedAfterLock = await page.evaluate(id => {
+        const out = [];
+        for (let i = 0; i < sessionStorage.length; i++) {
+            const k = sessionStorage.key(i) || '';
+            const v = sessionStorage.getItem(k) || '';
+            if (k.includes(id) || v.includes('top secret answer'))
+                out.push(`${k}=${v}`);
+        }
+        return out;
+    }, privId);
+    (0, fixtures_js_1.expect)(leakedAfterLock).toEqual([]);
     (0, fixtures_js_1.expect)(errors).toEqual([]);
 });
 (0, fixtures_js_1.test)('reject with optional reason, two-tap dismiss, receipts, draft clearing, cross-host dismiss, and capability gating at 390x844 and desktop', async ({ page, fleet }) => {
@@ -823,12 +823,12 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await (0, fixtures_js_1.expect)(dismissBtn).toHaveAttribute('aria-pressed', 'false');
     await (0, fixtures_js_1.expect)(dismissBtn).toHaveText('Dismiss');
     await (0, fixtures_js_1.expect)(page.locator('[data-review-action="dismiss"].armed')).toHaveCount(1);
-    // Save a draft edit on the deck to verify Reject clears the stored draft too, even with an unanswered required text field.
+    // Save a draft edit on the deck to verify Reject clears sessionStorage draft too, even with an unanswered required text field.
     await rejectEl.locator('.review-option[data-question-id="approach"][data-value="b"]').click();
     await (0, fixtures_js_1.expect)(dismissDeckBtn).not.toHaveClass(/\barmed\b/);
     const hasDraft = async (reviewId) => page.evaluate(id => {
-        for (let i = 0; i < localStorage.length; i++) {
-            if ((localStorage.key(i) || '').endsWith(`:${id}`))
+        for (let i = 0; i < sessionStorage.length; i++) {
+            if ((sessionStorage.key(i) || '').endsWith(`:${id}`))
                 return true;
         }
         return false;
@@ -1007,4 +1007,66 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await (0, fixtures_js_1.expect)(raceEl).toHaveClass(/\bis-dismissed\b/);
     await page.unroute(`**/api/sessions/${fixtures_js_1.ROOT}/reviews/${raceDeck.id}/dismiss`);
     (0, fixtures_js_1.expect)(errors).toEqual([]);
+});
+(0, fixtures_js_1.test)('two decks over one draft store: an idle deck\'s flush never overwrites or recreates a draft, and a flush saves a field changed without an input event', async ({ page, fleet }) => {
+    (0, fixtures_js_1.expect)(fleet.self.base).toBeTruthy();
+    // The deck module itself, on the app page: two instances, their own roots, one store.
+    await page.addScriptTag({ path: path.join(__dirname, '../../public/browser.js') });
+    const result = await page.evaluate(async () => {
+        const raw = {
+            id: 'rv_harness', sessionId: 'harness', title: 'Harness', status: 'open', createdAt: 1,
+            cards: [{ id: 'c1', title: 'C', context: 'Two decks.', questions: [{ id: 'note', type: 'text', prompt: 'Note' }] }],
+        };
+        const state = PiDishBrowser.createSessionState({ getSelfHostId: () => 'self', getHostLabel: id => id, onListsChanged() { }, onCurrentChanged() { } });
+        state.setSessionLists([{ hostId: 'self', active: [{ id: 'harness' }] }]);
+        state.setCurrentSession('harness', 'self');
+        const store = PiDishBrowser.createReviewDraftStore(sessionStorage);
+        const roots = [document.createElement('div'), document.createElement('div')];
+        document.body.append(...roots);
+        const decks = roots.map(root => PiDishBrowser.createReviewDecks({
+            document, sessionState: state, drafts: store, root: () => root,
+            request: async () => new Response(JSON.stringify({ reviews: [raw] }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+            host: () => ({ base: 'http://harness.test' }), mediaUrl: (_host, apiPath) => apiPath, pageUrl: (_host, url) => url, markdown: text => text,
+        }));
+        for (const deck of decks) {
+            deck.mount();
+            await deck.load();
+        }
+        const field = (index) => {
+            const found = roots[index]?.querySelector('textarea[data-question-id="note"]');
+            if (!found)
+                throw new Error(`deck ${index} did not render`);
+            return found;
+        };
+        const key = 'pi-dish-review-draft:self harness:rv_harness';
+        const stored = () => {
+            const saved = JSON.parse(sessionStorage.getItem(key) || 'null');
+            if (!saved || typeof saved !== 'object' || !('answers' in saved))
+                return null;
+            return JSON.stringify(saved.answers);
+        };
+        // The second deck takes a real edit; the first, idle, is flushed as on pagehide.
+        field(1).value = 'page answer';
+        field(1).dispatchEvent(new Event('input', { bubbles: true }));
+        decks[0].flushDrafts();
+        decks[1].flushDrafts();
+        const afterIdleFlush = stored();
+        sessionStorage.removeItem(key);
+        decks[0].flushDrafts();
+        decks[1].flushDrafts();
+        const recreated = sessionStorage.getItem(key) !== null;
+        // A value no input event reported (IME, autofill, dictation) is what the flush saves.
+        field(0).value = 'unreported answer';
+        decks[0].flushDrafts();
+        const flushed = stored();
+        for (const deck of decks)
+            deck.dispose();
+        for (const root of roots)
+            root.remove();
+        sessionStorage.removeItem(key);
+        return { afterIdleFlush, recreated, flushed };
+    });
+    (0, fixtures_js_1.expect)(result.afterIdleFlush).toContain('"value":"page answer"');
+    (0, fixtures_js_1.expect)(result.recreated).toBe(false);
+    (0, fixtures_js_1.expect)(result.flushed).toContain('"value":"unreported answer"');
 });

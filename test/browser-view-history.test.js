@@ -46,6 +46,19 @@ test('closing the lightbox and reopening it in one tick: the push waits for the 
     assert.equal(userPops.length, 1);
     assert.equal(lightbox.current(), false);
 });
+test('a reopen closed again before the earlier Back lands pushes nothing', () => {
+    const { win, history, land } = fakeWindow();
+    const lightbox = viewHistory(win).layer('piDishReviewLightbox');
+    let open = true;
+    lightbox.push(() => open);
+    lightbox.pop();
+    lightbox.push(() => open);
+    open = false;
+    land();
+    assert.equal(history.state, null);
+    assert.equal(history.length, 2);
+    assert.equal(lightbox.token, null);
+});
 test('a covered inbox entry is adopted again on Back, and only one this boot pushed', () => {
     const { win, history, userBack, userForward } = fakeWindow();
     const inbox = viewHistory(win).layer('piDishReviewInbox');
