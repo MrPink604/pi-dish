@@ -24,7 +24,7 @@ interface WorkerScope {
 
 const worker = self as unknown as WorkerScope;
 
-interface PushMessage { kind: string; title: string; body: string; tag: string; hostId: string; sessionId: string | null; vaultRequestId: string | null }
+interface PushMessage { kind: string; title: string; body: string; tag: string; hostId: string; sessionId: string | null; vaultRequestId: string | null; reviewId: string | null }
 
 function decode(value: unknown): PushMessage | null {
   if (!value || typeof value !== 'object') return null;
@@ -34,6 +34,7 @@ function decode(value: unknown): PushMessage | null {
     kind: typeof data.kind === 'string' ? data.kind : '', title: data.title, body: data.body, tag: data.tag, hostId: data.hostId,
     sessionId: typeof data.sessionId === 'string' ? data.sessionId : null,
     vaultRequestId: typeof data.vaultRequestId === 'string' ? data.vaultRequestId : null,
+    reviewId: typeof data.reviewId === 'string' ? data.reviewId : null,
   };
 }
 
@@ -52,7 +53,7 @@ worker.addEventListener('push', event => {
     if (shown.kind !== 'test' && windows.some(client => client.focused && client.visibilityState === 'visible')) return;
     await worker.registration.showNotification(shown.title, {
       body: shown.body, tag: shown.tag, icon: 'icon-192.png', badge: 'badge-96.png',
-      data: { hostId: shown.hostId, sessionId: shown.sessionId, vaultRequestId: shown.vaultRequestId },
+      data: { hostId: shown.hostId, sessionId: shown.sessionId, vaultRequestId: shown.vaultRequestId, reviewId: shown.reviewId },
     });
   })());
 });
@@ -60,12 +61,15 @@ worker.addEventListener('push', event => {
 worker.addEventListener('notificationclick', event => {
   event.notification.close();
   const data: unknown = event.notification.data;
-  const target = data && typeof data === 'object' ? data as { hostId?: unknown; sessionId?: unknown; vaultRequestId?: unknown } : {};
-  // A vault request opens its requesting session (or the vault panel); a session notification opens its session.
-  type OpenMessage = { type: 'pi-dish-open-vault'; requestId: string } | { type: 'pi-dish-open-session'; hostId: string; sessionId: string };
+  const target = data && typeof data === 'object' ? data as { hostId?: unknown; sessionId?: unknown; vaultRequestId?: unknown; reviewId?: unknown } : {};
+  // A vault request opens its requesting session (or the vault panel); a session notification opens its session,
+  // at its review when it names one. The review rides on the session message so an older open tab still opens the session.
+  type OpenMessage = { type: 'pi-dish-open-vault'; requestId: string }
+    | { type: 'pi-dish-open-session'; hostId: string; sessionId: string; reviewId: string | null };
   const open: OpenMessage | null = typeof target.vaultRequestId === 'string' ? { type: 'pi-dish-open-vault', requestId: target.vaultRequestId }
     : typeof target.hostId === 'string' && typeof target.sessionId === 'string'
-      ? { type: 'pi-dish-open-session', hostId: target.hostId, sessionId: target.sessionId } : null;
+      ? { type: 'pi-dish-open-session', hostId: target.hostId, sessionId: target.sessionId,
+        reviewId: typeof target.reviewId === 'string' ? target.reviewId : null } : null;
   event.waitUntil((async () => {
     const windows = await worker.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const existing = windows.find(client => new URL(client.url).origin === worker.location.origin);
@@ -79,7 +83,11 @@ worker.addEventListener('notificationclick', event => {
     }
     const url = new URL('./', worker.location.href);
     if (open?.type === 'pi-dish-open-vault') url.searchParams.set('openVault', open.requestId);
-    else if (open?.type === 'pi-dish-open-session') { url.searchParams.set('openHost', open.hostId); url.searchParams.set('openSession', open.sessionId); }
+    else if (open?.type === 'pi-dish-open-session') {
+      url.searchParams.set('openHost', open.hostId);
+      url.searchParams.set('openSession', open.sessionId);
+      if (open.reviewId) url.searchParams.set('openReview', open.reviewId);
+    }
     await worker.clients.openWindow(url.href);
   })());
 });

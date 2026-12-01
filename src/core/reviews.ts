@@ -18,6 +18,8 @@ import { record } from './helper-values';
 
 export const REVIEWS_CAPABILITY = 'reviewsV1';
 export const REVIEWS_DISMISS_CAPABILITY = 'reviewsDismissV1';
+/** `GET /api/reviews`: the host-wide list of open reviews. */
+export const REVIEW_INBOX_CAPABILITY = 'reviewInboxV1';
 export const REVIEW_CLIENT_HEADER = 'x-pi-dish-client';
 export const REVIEW_CLIENT_VALUE = '1';
 export const MAX_CARDS = 6;
@@ -712,6 +714,35 @@ export function findReviewById(reviewId: string, log: (line: string) => void): R
     }
   }
   return null;
+}
+
+/** One open review as the host-wide inbox lists it: metadata only, never cards or answers. */
+export interface InboxReview {
+  id: string;
+  sessionId: string;
+  title: string;
+  createdAt: number;
+  cards: number;
+  questions: number;
+  blocked: boolean;
+  /** Browser features needed to answer it; a browser that lacks one shows "Reload pi-dish to open". */
+  requires: string[];
+}
+
+// Until the spec gains a priority field, a title that leads with "Blocked"/"Blocking" (optionally bracketed) marks it.
+const BLOCKED_TITLE_RE = /^\s*\[?\s*block(?:ed|ing)\b/i;
+
+export function inboxReview(review: ReviewRecord): InboxReview {
+  return {
+    id: review.id, sessionId: review.sessionId, title: review.spec.title, createdAt: review.createdAt,
+    cards: review.spec.cards.length, questions: reviewQuestions(review.spec).length,
+    blocked: BLOCKED_TITLE_RE.test(review.spec.title), requires: [],
+  };
+}
+
+/** Inbox order: blocked first, then oldest. */
+export function compareInbox(a: InboxReview, b: InboxReview): number {
+  return Number(b.blocked) - Number(a.blocked) || a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
 // ---- the browser's view -------------------------------------------------------------

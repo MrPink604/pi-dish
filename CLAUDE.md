@@ -284,9 +284,9 @@ drops its provider slug (`shortModelName`) before it ellipsizes —
 ## Main-pane takeovers are the norm; modals are the exception
 
 Content-rich or exploratory surfaces swap into the main viewing pane and get
-the full width/height: the session-scoped diff view and file viewer, and eight
+the full width/height: the session-scoped diff view and file viewer, and nine
 `<main>`-level takeovers — usage, advanced search, new session, skills, routines,
-subagents, recovery and fleet. `src/browser/main-pane.ts` owns their exclusion policy,
+subagents, recovery, fleet and the review inbox. `src/browser/main-pane.ts` owns their exclusion policy,
 registered once in `app.ts`; controllers retain their own close, disposal and
 request-generation behavior. Opening one takeover closes its peers, not itself.
 Recovery and subagents also retire file/diff/settings surfaces; ordinary
@@ -1730,6 +1730,25 @@ and styles use only existing theme CSS variables in `public/style.css` (Solarize
 Dark and Graphite). Fallback `[review response: …]` user messages render collapsed
 as `.message.custom-message.review-response-notice`.
 
+Open-review inbox (`reviewInboxV1`): `GET /api/reviews` lists this host's open
+decks (`{hostId, reviews: [{id, sessionId, sessionName, title, createdAt, cards,
+questions, blocked, requires}]}`), blocked first (title starting "Blocked"/"Blocking")
+then oldest. It reads a metadata-only index owned by `createReviewHandlers`
+(built by `start()` or on first use, updated by every store write and by
+`removeSession`), skips unknown sessions and private sessions locked for the
+request, and answers with an ETag hashed over that filtered body (`Cache-Control:
+private, no-cache`, `Vary: Authorization, X-Pi-Dish-Private-Unlock`; 304 on
+`If-None-Match`, which CORS allows while exposing `ETag`).
+`src/browser/review-inbox.ts` polls every capable pollable host (10 s while visible,
+at once on submit/reject/dismiss, `review_updated`, opening the inbox and host
+changes; a PIN unlock drops the ETags), keys entries by the reporting host,
+and drives the badges (sidebar header; on a phone the session header and empty
+state, shown only while something waits), `navigator.setAppBadge`, the per-bot
+`◆ N` chips and the `.sidebar-review-row` child rows (leaf rows keyed `rev:host:id`,
+never `.session-item`). The `.main.reviews-open` takeover pushes one history entry
+so Back closes it in place; row and sidebar taps select the owning session and
+scroll its deck into view (`reviewDecks.reveal`).
+
 ## Multi-host fleet (TASKS/multi-host.md; lib/host-identity.js, lib/remote-hosts.js)
 
 One pane of glass over several pi-dish hosts, t3code-shaped: **the client is
@@ -1964,7 +1983,12 @@ working session idle for `FINISHED_IDLE_SAMPLES` (2) consecutive samples;
 nothing. Agent-launched peers (launch provenance) are skipped. Payloads are
 `{kind, title, body, hostId, sessionId, tag}`; `tag` is `hostId:sessionId`
 and the push `topic` is its hash, so an offline device collapses to the latest
-state. Gone (404/410) endpoints are pruned only after `GONE_GRACE_MS` (10 min)
+state. A created review sends kind `review` (with `reviewId`) under the same
+tag, so a bot's notifications replace each other; that turn's `finished` is then
+skipped (the review rang mid-turn, or within 30 s of it). A private session's
+review names neither session nor review (`sessionId: null`, tag
+`hostId:private-review`).
+Gone (404/410) endpoints are pruned only after `GONE_GRACE_MS` (10 min)
 since registration: FCM answers 410 for subscriptions it has not finished
 provisioning, and pruning then would silently drop a working device.
 
@@ -1973,8 +1997,8 @@ on secure origins and listens for `pi-dish-open-session` messages; `sync()` runs
 on self/peer identification and registers with hosts not yet `on` this page
 load. Device opt-in is `localStorage['pi-dish-push']`. The worker suppresses
 non-test notifications while any pi-dish window is focused and visible; a click
-focuses an existing window (posting the session) or opens
-`./?openHost=…&openSession=…`, which startup writes into the saved-session key
+focuses an existing window (posting the session and any `reviewId`) or opens
+`./?openHost=…&openSession=…[&openReview=…]`, which startup writes into the saved-session key
 before `restoreSavedSession`. The worker has **no fetch handler and no cache**
 on purpose — regenerated scripts must never be served stale. It is typed with
 local worker interfaces because the browser program's lib is DOM, not

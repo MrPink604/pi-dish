@@ -1,6 +1,7 @@
 // Generated from src/core/review-handlers.ts; edit that source and run npm run build:core.
 import type { ApplicationRequest, RouteHandler } from './http-boundary';
 import * as reviews from './reviews';
+import type { ReviewRecord } from './reviews';
 export interface ReviewHandlerPorts {
     sessionKnown(sessionId: string): boolean;
     /** Whether a request without a private-session unlock token must not see this session. */
@@ -16,9 +17,17 @@ export interface ReviewHandlerPorts {
     log(line: string): void;
     /** How long a just-detached (or not yet reattached) waiting CLI keeps an answer from becoming a message. */
     graceMs?: number;
+    /** This host's id, named in the host-wide inbox. */
+    hostId?(): string | null;
+    /** The session's or bot's display name, when known cheaply. */
+    sessionName?(sessionId: string): string | null;
+    /** A review was just stored open (push notification). Must not throw. */
+    reviewCreated?(review: ReviewRecord): void;
 }
 export interface ReviewHandlers {
     create: RouteHandler;
+    /** `GET /api/reviews`: open reviews across this host's sessions, ETag-validated. */
+    inbox: RouteHandler;
     list: RouteHandler;
     get: RouteHandler;
     lookup: RouteHandler;

@@ -70,6 +70,7 @@ import { createStreamingRenderer } from './streaming-render';
 import { createMood } from './mood';
 import { createExtensionUI } from './extension-ui';
 import { createReviewDecks } from './review-deck';
+import { createReviewInbox } from './review-inbox';
 import { sameWindowArtifactUrl } from './pwa-navigation';
 import { createBrowserAssets } from './browser-assets';
 import { createDiagrams } from './diagrams';
@@ -141,7 +142,7 @@ const upload: ApiUpload = (host, path, body, onProgress) => apiTransport.upload(
 const privateSessions: PrivateSessions = createPrivateSessions({
   document, request, label: host => hostDisplayLabel(host),
   hosts: () => effectiveHosts().filter(host => hostSupportsCapability(host, 'privateUnlock', appConfig)),
-  refresh: () => sidebarLists.load(sidebarQuery.query || undefined),
+  refresh: () => { reviewInbox.reset(); return sidebarLists.load(sidebarQuery.query || undefined); },
   reload: () => location.reload(),
 });
 function resolveHost(host?: HostTarget) { return hostDirectory.resolveHost(host); }
@@ -281,6 +282,7 @@ function hostsChanged() {
   composerSpeech.updateButton();
   cuViewerController.syncSessionChip();
   reviewDecks.sync();
+  void reviewInbox.refresh();
   void bots.sync();
   renderSessions();
   agentRefs.hydrate();
@@ -583,6 +585,7 @@ async function startApp(): Promise<void> {
   composerSpeech.mount();
   pushNotifications.mount();
   vaultApprovals.mount();
+  reviewInbox.mount();
   terminalController.mountKeybar();
   panelResize.terminal();
   panelResize.sidebar();
@@ -594,6 +597,8 @@ async function startApp(): Promise<void> {
   const openHost = opened.get('openHost'), openSession = opened.get('openSession');
   if (openHost && openSession) {
     try { localStorage.setItem('pi-dish-session', sessionKey(openHost, openSession)); } catch {}
+    const openReview = opened.get('openReview');
+    if (openReview) reviewDecks.reveal({ host: openHost, sessionId: openSession, reviewId: openReview });
     history.replaceState(null, '', location.pathname);
   }
   if (opened.has('openVault')) {
@@ -715,6 +720,7 @@ const sidebarControls: ReturnType<typeof createSidebarControls> = createSidebarC
   finishClose: (id, host, owner) => sessionInfo.finishClose(id, host, owner), refresh: loadPrevious,
   ref: session => sessionRefFor(session), copy: copyTextToClipboard, status: setStatus,
   bots: () => bots.list, botsHostId: () => bots.hostId,
+  openReview: target => { void openSessionTarget(target.hostId, target.sessionId, target.reviewId); },
 });
 
 const bots = createBots({
@@ -747,7 +753,7 @@ function renderSessions() {
       contextMetric: displayPreferences.contextMetric, pending: [...pendingSessionSpawns.entries()], selectedSpawn: sessionView.spawnId,
       expanded: sidebarControls.expanded, collapsed: sidebarControls.collapsed, pinned: sidebarControls.pinned, roots: sidebarFamilyRootMap,
       closeConfirm: sidebarControls.closeConfirm, closeBusy: sidebarControls.closeBusy, multiHost: isMultiHost(),
-      bots: bots.list, botRetireArmed: bots.armed, botsHostId: bots.hostId, selfHostId: hostDirectory.self.hostId,
+      bots: bots.list, botRetireArmed: bots.armed, botsHostId: bots.hostId, selfHostId: hostDirectory.self.hostId, reviews: reviewInbox.sidebar(),
       unread: sidebarActivity.unread, hostChip, cuSeat: (hostId, context) => cuViewerController.seatCue(hostId, context),
       hosts: effectiveHosts().map(host => {
         const cache = hostSessionLoader.getCache(host);
@@ -844,15 +850,7 @@ const pushNotifications: PushNotifications = createPushNotifications({
   window, storage: localStorage, request, hosts: effectiveHosts,
   supports: host => hostSupportsCapability(host, 'push', appConfig), label: host => hostDisplayLabel(host),
   changed: () => { void displayPreferences.render(); },
-  // A click is a fresh user selection: anything selected while lists load wins.
-  open: async (hostId, sessionId) => {
-    const generation = sessionState.selectionGeneration;
-    if (!hostEntryFor(hostId)) return;
-    await sidebarLists.loadHost(hostId);
-    if (!sessionState.findSession(sessionId, hostId)) await sidebarLists.loadHost(hostId, true);
-    const found = sessionState.findSession(sessionId, hostId);
-    if (found && generation === sessionState.selectionGeneration) void revealSession(sessionId, found.host || null);
-  },
+  open: (hostId, sessionId, reviewId) => openSessionTarget(hostId, sessionId, reviewId),
   openVault: requestId => vaultApprovals.open(requestId),
 });
 
@@ -870,6 +868,21 @@ function revealSession(id: string, host: string | null) {
   closeSettingsModal();
   if (window.innerWidth <= 768) sidebarQuery.close();
   return sessionView.select(id, { host });
+}
+/**
+ * A notification, inbox or sidebar review tap: a fresh user selection, so
+ * anything selected while the host's lists load wins. A named review scrolls
+ * into view once its deck renders.
+ */
+async function openSessionTarget(hostId: string | null, sessionId: string, reviewId: string | null) {
+  const generation = sessionState.selectionGeneration;
+  if (!hostEntryFor(hostId)) return;
+  await sidebarLists.loadHost(hostId);
+  if (!sessionState.findSession(sessionId, hostId)) await sidebarLists.loadHost(hostId, true);
+  const found = sessionState.findSession(sessionId, hostId);
+  if (!found || generation !== sessionState.selectionGeneration) return;
+  if (reviewId) reviewDecks.reveal({ host: hostId, sessionId, reviewId });
+  void revealSession(sessionId, found.host || null);
 }
 
 const recoveryController: ReturnType<typeof createRecovery> = createRecovery({
@@ -1034,7 +1047,7 @@ const messageStreamController: ReturnType<typeof createMessageStream> = createMe
   originFailure: failure => noteReachability('stream', failure),
   probeOrigin: () => probeOriginFailure(requestOrigin),
   get activity() { return sessionActivity; }, renderer: messageRenderer, get streaming() { return streamingRenderer; }, tools: liveToolsController, get delivery() { return promptDelivery; }, get extensionUI() { return extensionUI; }, get sideChat() { return sideChat; },
-  reviewUpdate: (payload, session) => reviewDecks.applyUpdate(payload, session),
+  reviewUpdate: (payload, session) => { reviewDecks.applyUpdate(payload, session); void reviewInbox.refresh(); },
   reviews: owner => reviewDecks.load(owner),
   status: setStatus, catchup: (owner, preserveLive) => transcriptController.catchup(owner, preserveLive), refresh: refreshSessions, artifacts: owner => sessionInfo.refreshArtifacts(owner),
   ...chromeScroll, follow: () => appChrome.following, highlight: root => richText.highlight(root),
@@ -1217,8 +1230,20 @@ const extensionUI: ReturnType<typeof createExtensionUI> = createExtensionUI({
   status: setStatus,
 });
 
+// Open reviews across the fleet: counts, sidebar child rows and the inbox takeover.
+const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
+  document, window, request: readHostApi, root: document.querySelector<HTMLElement>('.main')!,
+  hosts: pollableHosts, supports: host => hostSupportsCapability(host, 'reviewInboxV1', appConfig), fleetReady: () => hostFleetReady,
+  sessionName: (hostId, sessionId) => sessionState.findSession(sessionId, hostId)?.name || null,
+  hostLabel: hostId => hostLabelFor(hostId) || hostId || 'this host', multiHost: isMultiHost,
+  closeOtherViews: () => mainPane.beforeTakeover('reviews'),
+  open: target => { void openSessionTarget(target.hostId, target.sessionId, target.reviewId); },
+  changed: () => renderSessions(),
+});
+
 const reviewDecks: ReturnType<typeof createReviewDecks> = createReviewDecks({
   document, sessionState, request: readHostApi, host: hostEntryFor,
+  settled: () => { void reviewInbox.refresh(); }, selfHostId: () => hostDirectory.self.hostId,
   supports: endpoint => {
     const entry = effectiveHosts().find(candidate => candidate.base === endpoint.base);
     if (!entry?.capabilities) return true;
@@ -1324,6 +1349,8 @@ document.addEventListener('keydown', function(e) {
     e.preventDefault(); skillsController.escape();
   } else if (newSessionController.isOpen()) {
     e.preventDefault(); newSessionController.close();
+  } else if (reviewInbox.isOpen()) {
+    e.preventDefault(); reviewInbox.close();
   } else if (searchViewController.isOpen()) {
     e.preventDefault(); searchViewController.close();
   } else if (usageController.isOpen()) {
@@ -1395,6 +1422,7 @@ const mainPane = createMainPane({
     recovery: { close: () => recoveryController.close(), clearsSessionSurfaces: true },
     fleet: { close: () => fleetController.close(), hostsBounce: true },
     cuViewer: { close: () => cuViewerController.close() },
+    reviews: { close: () => reviewInbox.close() },
   },
   sessionSurfaces: {
     search: { close: () => sessionSearch.close() },
@@ -1424,6 +1452,8 @@ createAppBindings({ document, actions: {
   togglePrivateSessions: () => privateSessions.toggle(),
   openFleetView: () => fleetController.open(),
   toggleVaultPanel: () => vaultApprovals.togglePanel(),
+  openReviewInbox: () => reviewInbox.open(),
+  closeReviewInbox: () => reviewInbox.close(),
   refreshFleetView: () => fleetController.refresh(),
   closeFleetView: () => fleetController.close(),
   refreshSessions,

@@ -2,8 +2,9 @@
  * Web Push: each host pushes for its own live sessions and the browser
  * subscribes to every host. All hosts must share the VAPID key pair
  * (`~/.pi/dish/vapid.json`); a mismatched host refuses subscriptions it could
- * never deliver to. Triggers: a working session idle for two samples, or a
- * pending ask dialog. The first sample after subscribing is a silent baseline.
+ * never deliver to. Triggers: a working session idle for two samples, a
+ * pending ask dialog, or a new review (which silences that turn's `finished`).
+ * The first sample after subscribing is a silent baseline.
  */
 import crypto = require('crypto');
 import fs = require('fs');
@@ -24,6 +25,8 @@ const PREVIEW_CHARS = 180;
 export const GONE_GRACE_MS = 10 * 60 * 1000;
 const MAX_ENDPOINT_LENGTH = 2048;
 const BASE64URL = /^[A-Za-z0-9_-]+={0,2}$/;
+/** A `finished` this soon after the session posted a review is that same turn ending; the review push already rang. */
+export const REVIEW_FINISHED_WINDOW_MS = 30_000;
 
 export interface VapidKeys {
   readonly publicKey: string;
@@ -50,7 +53,7 @@ export interface PushSessionRow {
 export type PushEventKind = 'finished' | 'waiting';
 
 export interface PushPayload {
-  readonly kind: PushEventKind | 'test' | 'vault' | 'ci';
+  readonly kind: PushEventKind | 'test' | 'vault' | 'ci' | 'review';
   readonly title: string;
   readonly body: string;
   readonly hostId: string;
@@ -59,6 +62,16 @@ export interface PushPayload {
   readonly tag: string;
   /** Pending vault approval the notification opens (kind `vault` only). */
   readonly vaultRequestId?: string;
+  /** Open review the notification opens (kind `review`, non-private sessions only). */
+  readonly reviewId?: string;
+}
+
+export interface ReviewPush {
+  readonly sessionId: string;
+  readonly reviewId: string;
+  readonly title: string;
+  readonly sessionName: string | null;
+  readonly private: boolean;
 }
 
 interface SessionWatch { working: boolean; idleSamples: number; asking: boolean }
@@ -184,6 +197,8 @@ export interface PushNotifier {
   test(endpoint: unknown): Promise<boolean>;
   /** Delivers a host-level notification (not a session transition) to every registered device; `tag` is host-relative. */
   notify(payload: Omit<PushPayload, 'hostId'>): Promise<void>;
+  /** A session posted a review: one notification that replaces the session's previous one; that turn's `finished` stays silent. */
+  review(review: ReviewPush): Promise<void>;
   sample(): Promise<void>;
   start(): void;
   stop(): void;
@@ -197,6 +212,15 @@ export function createPushNotifier(ports: PushNotifierPorts): PushNotifier {
   let timer: NodeJS.Timeout | undefined;
   let flight: Promise<void> | null = null;
   let stopped = false;
+  // A session whose review push rang: when, and whether it rang mid-turn (that turn's `finished` is the same news).
+  const reviewRang = new Map<string, { at: number; duringTurn: boolean }>();
+
+  function sameTurnAsReview(sessionId: string): boolean {
+    const rang = reviewRang.get(sessionId);
+    if (!rang) return false;
+    reviewRang.delete(sessionId);
+    return rang.duringTurn || now() - rang.at <= REVIEW_FINISHED_WINDOW_MS;
+  }
 
   function subscriptions(): PushSubscriptionRecord[] {
     const list = dishStore.readStore(SUBSCRIPTIONS_STORE).subscriptions;
@@ -253,8 +277,10 @@ export function createPushNotifier(ports: PushNotifierPorts): PushNotifier {
     if (!targets.length) { watch = null; return; }
     const step = sessionTransitions(watch, ports.sessions());
     watch = step.state;
+    for (const [id, rang] of reviewRang) if (!watch.has(id) && now() - rang.at > REVIEW_FINISHED_WINDOW_MS) reviewRang.delete(id);
     for (const transition of step.transitions) {
       if (stopped) return;
+      if (transition.kind === 'finished' && sameTurnAsReview(transition.row.id)) continue;
       if (ports.agentLaunched(transition.row.id)) continue;
       await deliver(targets, payloadFor(transition));
     }
@@ -297,6 +323,19 @@ export function createPushNotifier(ports: PushNotifierPorts): PushNotifier {
       if (!targets.length || stopped) return;
       const { hostId } = ports.host();
       await deliver(targets, { ...payload, hostId, tag: `${hostId}:${payload.tag}` });
+    },
+    // Unlike `finished`, agent-launched sessions are not skipped: a worker asking the owner is still asking the owner.
+    async review(review) {
+      const targets = subscriptions();
+      if (!targets.length || stopped) return;
+      const { hostId, label } = ports.host();
+      reviewRang.set(review.sessionId, { at: now(), duringTurn: watch?.get(review.sessionId)?.working === true });
+      // A lock screen is outside the PIN gate: a private review names neither session nor review (not even in
+      // its tag, so private reviews share one notification) and opens the app for unlock.
+      await deliver(targets, review.private
+        ? { kind: 'review', hostId, sessionId: null, tag: `${hostId}:private-review`, title: `Private session · ${label}`, body: 'A private session needs a review' }
+        : { kind: 'review', hostId, sessionId: review.sessionId, reviewId: review.reviewId, tag: `${hostId}:${review.sessionId}`,
+          title: `${review.sessionName || 'pi-dish session'} · ${label}`, body: `Review: ${review.title}` });
     },
     sample: tick,
     start() {

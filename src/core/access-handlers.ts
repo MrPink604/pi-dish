@@ -11,7 +11,7 @@ import * as terminal from './terminal';
 import * as tmux from './tmux';
 import { PRIVATE_UNLOCK_HEADER } from './private-access';
 import { FORM_CLIENT_HEADER, PAGE_FORMS_CAPABILITY } from './page-forms';
-import { REVIEW_CLIENT_HEADER, REVIEWS_CAPABILITY, REVIEWS_DISMISS_CAPABILITY } from './reviews';
+import { REVIEW_CLIENT_HEADER, REVIEW_INBOX_CAPABILITY, REVIEWS_CAPABILITY, REVIEWS_DISMISS_CAPABILITY } from './reviews';
 import { SPAWN_WORKTREE_CAPABILITY } from './session-worktree';
 import { record as isRecord } from './helper-values';
 
@@ -242,6 +242,7 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
       // Review decks under /api/sessions/:id/reviews (src/core/reviews.ts).
       [REVIEWS_CAPABILITY]: true,
       [REVIEWS_DISMISS_CAPABILITY]: true,
+      [REVIEW_INBOX_CAPABILITY]: true,
     };
     if (terminal.isTerminalEnabled()) capabilities.terminal = true;
     if (tmux.isTmuxAvailable()) capabilities.tmux = true;
@@ -285,8 +286,8 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
     if (origin && allowedOrigins().includes(origin)) {
       res.header('Access-Control-Allow-Origin', origin);
       res.header('Vary', 'Origin');
-      res.header('Access-Control-Allow-Headers', `Authorization, Content-Type, Range, If-Range, ${PRIVATE_UNLOCK_HEADER}, ${REVIEW_CLIENT_HEADER}`);
-      res.header('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, Content-Length');
+      res.header('Access-Control-Allow-Headers', `Authorization, Content-Type, Range, If-Range, If-None-Match, ${PRIVATE_UNLOCK_HEADER}, ${REVIEW_CLIENT_HEADER}`);
+      res.header('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, Content-Length, ETag');
       res.header('Access-Control-Allow-Methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
       if (req.method === 'OPTIONS') { res.status(204).end(); return; }
     }

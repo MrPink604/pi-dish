@@ -7,6 +7,8 @@ export const APP_ACTION_NAMES = [
   'togglePrivateSessions',
   'openFleetView',
   'toggleVaultPanel',
+  'openReviewInbox',
+  'closeReviewInbox',
   'refreshFleetView',
   'closeFleetView',
   'refreshSessions',

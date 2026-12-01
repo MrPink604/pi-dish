@@ -14,7 +14,7 @@ import fs = require('node:fs');
 import http = require('node:http');
 import net = require('node:net');
 import path = require('node:path');
-import { record } from './test-types.js';
+import { record, records } from './test-types.js';
 import { createTestTempDir, sanitizeTestEnv } from './test-env.js';
 import { sseReader } from './sse-reader.js';
 import type { ApplicationRequest, ApplicationResponse } from '../lib/http-boundary';
@@ -1738,4 +1738,103 @@ test('CLI delivery note says "sent" only for delivered state, reporting recorded
   assert.equal(await uncertainRun.exited, 0, uncertainRun.stderr());
   assert.doesNotMatch(uncertainRun.stdout(), /also sent/);
   assert.match(uncertainRun.stdout(), /Session message delivery state: uncertain — bridge dropped\./);
+});
+
+test('open-review inbox: blocked first then oldest, ETag 304, private ETag isolation, and removeSession cleanup', async t => {
+  const prevHome = process.env.HOME;
+  const unitHome = createTestTempDir('pi-dish-reviews-inbox-');
+  process.env.HOME = unitHome;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-01T00:00:00Z') });
+  const PRIVATE_ID = '2026-11-23T09-00-00-review02';
+  const ports = {
+    sessionKnown: () => true,
+    sessionCwd: () => unitHome,
+    resolveSessionFile: async () => null,
+    pageExists: () => false,
+    lastMessageIndex: () => 0,
+    deliverMessage: async () => null,
+    log: () => {},
+    // Stand-in for the PIN gate: the private session shows only to an unlocked request.
+    privateRefused: (req: ApplicationRequest, id: string) => id === PRIVATE_ID && req.headers['x-test-unlocked'] !== '1',
+    hostId: () => 'host-a',
+    sessionName: (id: string) => id === PRIVATE_ID ? 'Private work' : 'Main',
+  };
+  const handlers = reviewHandlersModule.createReviewHandlers(ports);
+  const deck = { ...DECK, cards: DECK.cards.map(item => ({ ...item, media: [] })) };
+  function call(handler: typeof handlers.inbox, overrides: Record<string, unknown> = {}) {
+    const headers: Record<string, string> = {};
+    const out = { status: 200, headers, body: '' };
+    const res = {
+      status(code: number) { out.status = code; return res; },
+      setHeader(name: string, value: string) { headers[name.toLowerCase()] = value; return res; },
+      vary(name: string) { headers.vary = headers.vary ? `${headers.vary}, ${name}` : name; return res; },
+      type() { return res; },
+      json(value: unknown) { out.body = JSON.stringify(value); return res; },
+      send(value: string) { out.body = value; return res; },
+      end() { return res; },
+    };
+    const req = { method: 'GET', params: {}, query: {}, headers: { 'x-pi-dish-client': '1' }, body: {}, ...overrides };
+    return Promise.resolve(handler(req as unknown as ApplicationRequest, res as unknown as ApplicationResponse, () => {})).then(() => out);
+  }
+  async function create(sessionId: string, title: string): Promise<string> {
+    const created = await call(handlers.create, { method: 'POST', params: { id: sessionId }, body: { ...deck, title } });
+    assert.equal(created.status, 201, created.body);
+    const id = record(record(JSON.parse(created.body)).review).id;
+    assert.equal(typeof id, 'string');
+    t.mock.timers.tick(1000); // distinct createdAt
+    return String(id);
+  }
+  const titles = (out: { body: string }) => {
+    return records(record(JSON.parse(out.body)).reviews).map(item => item.title);
+  };
+  try {
+    const oldest = await create(SESSION_ID, 'Ship the parser');
+    await create(SESSION_ID, 'Blocked: need the API key');
+    await create(PRIVATE_ID, 'Private pick');
+    await create(SESSION_ID, 'Later question');
+
+    const unlocked = await call(handlers.inbox, { headers: { 'x-test-unlocked': '1' } });
+    assert.equal(unlocked.status, 200);
+    assert.deepEqual(titles(unlocked), ['Blocked: need the API key', 'Ship the parser', 'Private pick', 'Later question']);
+    const first = record(JSON.parse(unlocked.body));
+    const top = records(first.reviews)[0];
+    assert.equal(first.hostId, 'host-a');
+    assert.equal(top.blocked, true);
+    assert.equal(top.sessionName, 'Main');
+    assert.equal(top.cards, DECK.cards.length);
+    assert.equal(unlocked.headers['cache-control'], 'private, no-cache');
+    assert.match(unlocked.headers.vary, /Authorization/);
+    assert.match(unlocked.headers.vary, /X-Pi-Dish-Private-Unlock/i);
+
+    // A locked request neither lists the private deck nor shares the unlocked ETag.
+    const locked = await call(handlers.inbox);
+    assert.deepEqual(titles(locked), ['Blocked: need the API key', 'Ship the parser', 'Later question']);
+    assert.notEqual(locked.headers.etag, unlocked.headers.etag);
+    assert.equal((await call(handlers.inbox, { headers: { 'if-none-match': unlocked.headers.etag } })).status, 200);
+
+    const unchanged = await call(handlers.inbox, { headers: { 'if-none-match': locked.headers.etag } });
+    assert.equal(unchanged.status, 304);
+    assert.equal(unchanged.body, '');
+
+    // An answered deck leaves the index at once and changes the ETag.
+    const cancelled = await call(handlers.cancel, { method: 'POST', params: { id: SESSION_ID, reviewId: oldest } });
+    assert.equal(cancelled.status, 200, cancelled.body);
+    const afterCancel = await call(handlers.inbox, { headers: { 'if-none-match': locked.headers.etag } });
+    assert.equal(afterCancel.status, 200);
+    assert.deepEqual(titles(afterCancel), ['Blocked: need the API key', 'Later question']);
+
+    handlers.removeSession(PRIVATE_ID);
+    assert.deepEqual(titles(await call(handlers.inbox, { headers: { 'x-test-unlocked': '1' } })), ['Blocked: need the API key', 'Later question']);
+
+    // A restarted server rebuilds the same index from the store.
+    const restarted = reviewHandlersModule.createReviewHandlers(ports);
+    restarted.start();
+    try {
+      const rebuilt = await call(restarted.inbox, { headers: { 'x-test-unlocked': '1' } });
+      assert.deepEqual(titles(rebuilt), ['Blocked: need the API key', 'Later question']);
+    } finally { restarted.stop(); }
+  } finally {
+    handlers.stop();
+    process.env.HOME = prevHome;
+  }
 });

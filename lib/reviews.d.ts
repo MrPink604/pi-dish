@@ -1,6 +1,8 @@
 // Generated from src/core/reviews.ts; edit that source and run npm run build:core.
 export declare const REVIEWS_CAPABILITY = "reviewsV1";
 export declare const REVIEWS_DISMISS_CAPABILITY = "reviewsDismissV1";
+/** `GET /api/reviews`: the host-wide list of open reviews. */
+export declare const REVIEW_INBOX_CAPABILITY = "reviewInboxV1";
 export declare const REVIEW_CLIENT_HEADER = "x-pi-dish-client";
 export declare const REVIEW_CLIENT_VALUE = "1";
 export declare const MAX_CARDS = 6;
@@ -196,6 +198,21 @@ export declare function deleteReviews(sessionId: string): void;
 export declare function readAllReviews(log: (line: string) => void): ReviewRecord[];
 /** Look up one deck by its review id across stored sessions; unreadable files are reported and skipped. */
 export declare function findReviewById(reviewId: string, log: (line: string) => void): ReviewRecord | null;
+/** One open review as the host-wide inbox lists it: metadata only, never cards or answers. */
+export interface InboxReview {
+    id: string;
+    sessionId: string;
+    title: string;
+    createdAt: number;
+    cards: number;
+    questions: number;
+    blocked: boolean;
+    /** Browser features needed to answer it; a browser that lacks one shows "Reload pi-dish to open". */
+    requires: string[];
+}
+export declare function inboxReview(review: ReviewRecord): InboxReview;
+/** Inbox order: blocked first, then oldest. */
+export declare function compareInbox(a: InboxReview, b: InboxReview): number;
 /** A shot as the browser loads it: `asset` is a slot under the review's media route; otherwise `url`. */
 export interface ClientMedia {
     label: string | null;

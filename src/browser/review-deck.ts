@@ -102,6 +102,10 @@ export function createReviewDecks(options: {
   originFailure?: (failure: OriginFailure | null) => void;
   pinned?: (container: HTMLElement) => boolean;
   scroll?: (container: HTMLElement) => void;
+  /** A submit, reject or dismiss on this host's review finished (accepted, refused or failed). */
+  settled?: (hostId: string | null) => void;
+  /** The serving host's id, so a reveal target naming it matches a selection that names no host. */
+  selfHostId?: () => string | null;
 }) {
   const { document, sessionState } = options;
   const store = options.storage ?? (() => { try { return sessionStorage; } catch { return null; } })();
@@ -127,6 +131,8 @@ export function createReviewDecks(options: {
   let lightboxHistorySeq = 0;
   let pendingLightboxBack = false;
   let popstateBound = false;
+  // A deck to scroll to once its session's decks render (inbox and notification taps); expires unanswered.
+  let pendingReveal: { host: string | null; sessionId: string; reviewId: string; until: number } | null = null;
   const domEvents = new AbortController();
 
   function canDismissForOwner(owner: ActiveOwner | null): boolean {
@@ -902,6 +908,26 @@ export function createReviewDecks(options: {
     const ordered = [...reviewsById.values()].sort((a, b) => a.createdAt - b.createdAt);
     for (const review of ordered) renderOne(container, review);
     syncJumpBar();
+    revealPending(container);
+  }
+
+  function revealPending(container: HTMLElement): void {
+    const target = pendingReveal;
+    if (!target || !activeOwner) return;
+    if (Date.now() > target.until) { pendingReveal = null; return; }
+    const { selection } = activeOwner;
+    const self = options.selfHostId?.() ?? null;
+    if (selection.id !== target.sessionId || (selection.host || self) !== (target.host || self)) return;
+    const el = deckElement(container, target.reviewId);
+    if (!el) return;
+    pendingReveal = null;
+    el.scrollIntoView({ block: 'start' });
+  }
+
+  /** Scrolls to the deck once it renders for the selected session (a target host naming self matches a host-less selection). */
+  function reveal(target: { host: string | null; sessionId: string; reviewId: string }): void {
+    pendingReveal = { ...target, until: Date.now() + 30_000 };
+    sync();
   }
 
   async function submitReview(reviewId: string): Promise<void> {
@@ -986,6 +1012,7 @@ export function createReviewDecks(options: {
       }
     } finally {
       if (submitting.get(reviewId)?.token === token) submitting.delete(reviewId);
+      options.settled?.(captured.selection.host);
       if (owns(captured)) sync();
     }
   }
@@ -1075,6 +1102,7 @@ export function createReviewDecks(options: {
       }
     } finally {
       if (submitting.get(reviewId)?.token === token) submitting.delete(reviewId);
+      options.settled?.(captured.selection.host);
       if (owns(captured)) sync();
     }
   }
@@ -1473,5 +1501,5 @@ export function createReviewDecks(options: {
     clear();
   }
 
-  return { mount, clear, load, sync, applyUpdate, flushDrafts, closeLightbox: () => closeLightbox(), dispose };
+  return { mount, clear, load, sync, applyUpdate, flushDrafts, reveal, closeLightbox: () => closeLightbox(), dispose };
 }

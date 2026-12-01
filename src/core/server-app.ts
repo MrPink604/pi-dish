@@ -708,7 +708,21 @@ export function startServer(rootDirectory: string): Server {
     log: line => console.error(line),
     // A test seam, like PI_DISH_MEMINFO_FILE: suites wait out a short grace period instead of the default.
     graceMs: Number(process.env.PI_DISH_REVIEW_GRACE_MS) || undefined,
+    hostId: () => hostIdentity.getHostId(),
+    sessionName: reviewSessionName,
+    reviewCreated: review => {
+      void Promise.resolve().then(() => pushNotifier.review({
+        sessionId: review.sessionId, reviewId: review.id, title: review.spec.title,
+        sessionName: reviewSessionName(review.sessionId), private: sessionIsPrivate(review.sessionId),
+      })).catch(error => console.error(`[push] review ${review.id}: ${errorMessage(error)}`));
+    },
   });
+  function reviewSessionName(sessionId: string): string | null {
+    const route = routeIdentity(sessionId);
+    if (route?.harnessId === 'bot') return bots()?.get(route.nativeSessionId)?.name ?? null;
+    return catalog.getActiveSessions().find(row => row.id === sessionId)?.name || null;
+  }
+  app.get('/api/reviews', reviewHandlers.inbox);
   app.get('/api/reviews/:reviewId', reviewHandlers.lookup);
   app.post('/api/sessions/:id/reviews', reviewHandlers.create);
   app.get('/api/sessions/:id/reviews', reviewHandlers.list);

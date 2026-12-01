@@ -10,6 +10,7 @@
  * after a pi-dish restart, gets a short grace period first, so one answer is
  * not delivered both ways.
  */
+import crypto = require('crypto');
 import fs = require('fs');
 import os = require('os');
 import path = require('path');
@@ -19,8 +20,9 @@ import { record } from './helper-values';
 import { visibleText } from './page-forms';
 import { canonicalSessionId, resolveSessionRoute } from './session-key';
 import { sendRangedFile } from './range-response';
+import { PRIVATE_UNLOCK_HEADER } from './private-access';
 import * as reviews from './reviews';
-import type { MediaSource, ReviewAsset, ReviewRecord, ReviewSpec } from './reviews';
+import type { InboxReview, MediaSource, ReviewAsset, ReviewRecord, ReviewSpec } from './reviews';
 
 export interface ReviewHandlerPorts {
   sessionKnown(sessionId: string): boolean;
@@ -37,10 +39,18 @@ export interface ReviewHandlerPorts {
   log(line: string): void;
   /** How long a just-detached (or not yet reattached) waiting CLI keeps an answer from becoming a message. */
   graceMs?: number;
+  /** This host's id, named in the host-wide inbox. */
+  hostId?(): string | null;
+  /** The session's or bot's display name, when known cheaply. */
+  sessionName?(sessionId: string): string | null;
+  /** A review was just stored open (push notification). Must not throw. */
+  reviewCreated?(review: ReviewRecord): void;
 }
 
 export interface ReviewHandlers {
   create: RouteHandler;
+  /** `GET /api/reviews`: open reviews across this host's sessions, ETag-validated. */
+  inbox: RouteHandler;
   list: RouteHandler;
   get: RouteHandler;
   lookup: RouteHandler;
@@ -96,6 +106,13 @@ function parseOptionalObjectBody(req: ApplicationRequest): { body: Record<string
   return { body: req.body };
 }
 
+function etagMatches(header: unknown, etag: string): boolean {
+  return typeof header === 'string' && header.split(',').some(tag => {
+    const trimmed = tag.trim();
+    return trimmed === '*' || trimmed.replace(/^W\//, '') === etag;
+  });
+}
+
 export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers {
   const graceMs = ports.graceMs ?? DEFAULT_GRACE_MS;
   const maxWriteMs = Math.max(graceMs * 4, 30_000);
@@ -112,6 +129,32 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     for (const listener of listeners.get(review.sessionId) ?? []) {
       try { listener(data); } catch {}
     }
+  }
+
+  // Open reviews' metadata by session: built on first use (or by start), then kept
+  // current by every store write below and by removeSession. Never module state:
+  // the store directory belongs to the process environment, not to this module.
+  let openIndex: Map<string, Map<string, InboxReview>> | null = null;
+  function indexReview(review: ReviewRecord): void {
+    if (!openIndex) return;
+    const bucket = openIndex.get(review.sessionId);
+    if (review.status === 'open') {
+      if (bucket) bucket.set(review.id, reviews.inboxReview(review));
+      else openIndex.set(review.sessionId, new Map([[review.id, reviews.inboxReview(review)]]));
+    } else if (bucket?.delete(review.id) && !bucket.size) {
+      openIndex.delete(review.sessionId);
+    }
+  }
+  function buildIndex(all: readonly ReviewRecord[]): Map<string, Map<string, InboxReview>> {
+    const index = new Map<string, Map<string, InboxReview>>();
+    openIndex = index;
+    for (const review of all) indexReview(review);
+    return index;
+  }
+  function updateStored(sessionId: string, reviewId: string, change: (review: ReviewRecord) => void): ReviewRecord | null {
+    const updated = reviews.updateReview(sessionId, reviewId, change);
+    if (updated) indexReview(updated);
+    return updated;
   }
 
   function requireClient(req: ApplicationRequest, res: ApplicationResponse): boolean {
@@ -282,7 +325,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
 
   function setDelivery(sessionId: string, reviewId: string, delivery: reviews.ReviewDelivery): ReviewRecord | null {
     if (delivery.state !== 'pending') detachedAt.delete(reviewId);
-    const updated = reviews.updateReview(sessionId, reviewId, review => {
+    const updated = updateStored(sessionId, reviewId, review => {
       setReviewDelivery(review, delivery);
     });
     if (updated) emit(updated);
@@ -374,7 +417,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     if (stopped) return;
     try {
       let changed = false;
-      const updated = reviews.updateReview(sessionId, reviewId, review => {
+      const updated = updateStored(sessionId, reviewId, review => {
         if (reviews.reviewDelivery(review)?.state !== 'pending') return;
         setReviewDelivery(review, delivery);
         changed = true;
@@ -465,8 +508,30 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
       spec: checked.spec, media: resolved.media, assets: resolved.assets, status: 'open', submission: null,
     };
     reviews.writeReviews(sessionId, [...stored, review]);
+    indexReview(review);
     emit(review);
     res.status(201).json({ review: reviews.clientReview(review) });
+    ports.reviewCreated?.(review);
+  });
+
+  const inbox = guarded((req, res) => {
+    const entries: (InboxReview & { sessionName: string | null })[] = [];
+    for (const [sessionId, bucket] of openIndex ?? buildIndex(reviews.readAllReviews(ports.log))) {
+      // A locked private session contributes nothing, not even a count.
+      if (!ports.sessionKnown(sessionId) || ports.privateRefused?.(req, sessionId)) continue;
+      const sessionName = ports.sessionName?.(sessionId) ?? null;
+      for (const review of bucket.values()) entries.push({ ...review, sessionName });
+    }
+    entries.sort(reviews.compareInbox);
+    const body = JSON.stringify({ hostId: ports.hostId?.() ?? null, reviews: entries });
+    // Hashed over what this request may see, so a locked client never observes private changes.
+    const etag = `"${crypto.createHash('sha256').update(body).digest('base64url').slice(0, 32)}"`;
+    res.setHeader('Cache-Control', 'private, no-cache');
+    res.vary('Authorization');
+    res.vary(PRIVATE_UNLOCK_HEADER);
+    res.setHeader('ETag', etag);
+    if (etagMatches(req.headers['if-none-match'], etag)) return res.status(304).end();
+    res.type('application/json').send(body);
   });
 
   const list = guarded((req, res) => {
@@ -582,7 +647,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     if ('errors' in checked) return res.status(400).json({ error: checked.errors.join('; '), errors: checked.errors });
     let accepted: ReviewRecord | null = null;
     let raced: ReviewRecord | null = null;
-    reviews.updateReview(sessionId, review.id, current => {
+    updateStored(sessionId, review.id, current => {
       if (current.status !== 'open') { raced = current; return; }
       current.status = 'submitted';
       current.submission = {
@@ -641,7 +706,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
       const id = givenId ?? reviews.newResolutionId();
       let accepted: ReviewRecord | null = null;
       let raced: ReviewRecord | null = null;
-      reviews.updateReview(sessionId, review.id, current => {
+      updateStored(sessionId, review.id, current => {
         if (current.status !== 'open') { raced = current; return; }
         current.status = targetStatus;
         current.resolution = {
@@ -673,7 +738,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     if (review.status !== 'open') {
       return res.status(409).json(conflictResponse(review));
     }
-    const cancelled = reviews.updateReview(sessionId, review.id, current => {
+    const cancelled = updateStored(sessionId, review.id, current => {
       if (current.status === 'open') current.status = 'cancelled';
     });
     if (!cancelled) return res.status(404).json({ error: 'no such review' });
@@ -718,13 +783,16 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
       }
       if (!flights.size) inFlightWrites.delete(reviewId);
     }
+    openIndex?.delete(key);
     try { reviews.deleteReviews(key); } catch (error) {
       ports.log(`[reviews] could not remove reviews for ${key}: ${errorMessage(error)}`);
     }
   }
 
   function start(): void {
-    for (const review of reviews.readAllReviews(ports.log)) {
+    const all = reviews.readAllReviews(ports.log);
+    buildIndex(all);
+    for (const review of all) {
       const state = reviews.reviewDelivery(review)?.state;
       if (state === 'pending') schedule(review.sessionId, review.id, startedAt + graceMs - Date.now());
       if (state === 'delivering') {
@@ -747,5 +815,5 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     inFlightWrites.clear();
   }
 
-  return { create, list, get, lookup, wait, submit, reject, dismiss, cancel, media, subscribe, removeSession, start, stop };
+  return { create, inbox, list, get, lookup, wait, submit, reject, dismiss, cancel, media, subscribe, removeSession, start, stop };
 }

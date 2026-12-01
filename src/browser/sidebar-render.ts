@@ -27,6 +27,13 @@ export interface SidebarRenderOptions {
   unread: (row: SessionEntry) => boolean; hostChip: (id?: string | null) => string;
   /** Session-scoped or host-level computer-use seat cue while the host's seat is held. */
   cuSeat?: (hostId?: string | null, context?: CuSeatSessionContext) => CuSessionListCue | null;
+  /** Open reviews from hosts reporting `reviewInboxV1`, shown as child rows under their owning session or bot. */
+  reviews?: readonly SidebarReview[];
+}
+/** An open review as its owner's child row shows it; `openable` is false when this browser lacks a feature it requires. */
+export interface SidebarReview {
+  readonly hostId: string | null; readonly sessionId: string; readonly reviewId: string;
+  readonly title: string; readonly blocked: boolean; readonly openable: boolean;
 }
 export interface SidebarProjection {
   readonly layout: string;
@@ -40,7 +47,7 @@ const MAX_VISUAL_INDENT_DEPTH = 3;
 interface RowOptions {
   familyNode?: SessionFamily<SessionEntry>; familyRootKey?: string; familyDepth?: number; visualDepth?: number; familyPinned?: boolean;
   pinnedRow?: boolean; showCwd?: boolean; showHost?: boolean; bridge?: boolean; botActions?: string;
-  botToggle?: string; forceLeaf?: boolean; statusOverride?: readonly SessionEntry[]; timeOverride?: number; pinnable?: boolean;
+  botToggle?: string; forceLeaf?: boolean; statusOverride?: readonly SessionEntry[]; timeOverride?: number; pinnable?: boolean; nameChip?: string;
 }
 interface FamilyOptions { pinnedFamily?: boolean; showCwd?: boolean; forceLeaf?: boolean; baseDepth?: number; pinnable?: boolean }
 export function harnessBadgeInnerHtml(info: ReturnType<typeof harnessBadgeInfo>) {
@@ -84,6 +91,7 @@ function sidebarFingerprint(options: SidebarRenderOptions): readonly unknown[] {
     options.botsHostId ?? null,
     options.selfHostId ?? null,
     JSON.stringify(options.bots),
+    JSON.stringify(options.reviews ?? []),
     new Date(now).setHours(0, 0, 0, 0),
   ];
   parts.push(options.pending.length);
@@ -181,6 +189,29 @@ function buildSidebar(options: SidebarRenderOptions): SidebarProjection {
   const badges = new Map<string, string>(), hostChips = new Map<string | null, string>();
   const rows: { key: string; html: string }[] = [], occurrences = new Map<string, number>();
   const visibleHostSet = new Set<string | null>();
+  // Owner keys normalise the self host and case on both sides, so a peer's rows and local rows match alike.
+  const ownerKey = (hostId: string | null | undefined, sessionId: string) => `${(hostId || options.selfHostId || '').toLowerCase()}\0${sessionId}`;
+  const reviewsByOwner = new Map<string, SidebarReview[]>();
+  for (const review of options.reviews ?? []) {
+    const key = ownerKey(review.hostId, review.sessionId);
+    const list = reviewsByOwner.get(key);
+    if (list) list.push(review); else reviewsByOwner.set(key, [review]);
+  }
+  function reviewChipHtml(count: number): string {
+    return count ? `<span class="review-count-chip" title="${countLabel(count, 'review')} waiting">◆ ${count}</span>` : '';
+  }
+  /** Leaf rows (never `.session-item`), one level deeper than their owner. */
+  function reviewRowsHtml(hostId: string | null | undefined, sessionId: string, depth: number): string {
+    return (reviewsByOwner.get(ownerKey(hostId, sessionId)) ?? []).map(review => {
+      const host = review.hostId || options.selfHostId || '';
+      const badge = depth > MAX_VISUAL_INDENT_DEPTH ? `<span class="session-depth-badge" title="Nesting depth ${depth}">L${depth}</span>` : '';
+      const note = review.openable ? '' : '<span class="sidebar-review-note">Reload pi-dish to open</span>';
+      return `<div class="sidebar-review-row${review.blocked ? ' blocked' : ''}${review.openable ? '' : ' stale'}" role="button" tabindex="0"`
+        + ` data-review-host="${escapeHtml(host)}" data-review-session="${escapeHtml(review.sessionId)}" data-review-id="${escapeHtml(review.reviewId)}"`
+        + ` title="${escapeHtml(`Review waiting: ${review.title}`)}">${badge}<span class="sidebar-review-icon" aria-hidden="true">◆</span>`
+        + `<span class="sidebar-review-title">${escapeHtml(review.title)}</span>${note}</div>`;
+    }).join('');
+  }
 function renderSessionItem(session: SessionEntry, opts: RowOptions = {}) {
   const contextPercent = session.contextPercent ?? 0;
   const ctxClass = contextClass(contextPercent);
@@ -297,7 +328,7 @@ function renderSessionItem(session: SessionEntry, opts: RowOptions = {}) {
   const html = `
     <div class="session-item ${activeClass} ${inactiveClass}${closeBusy ? ' closing' : ''}${staleHost}${bridgeClass}" data-id="${escapeHtml(session.id)}"${session.host ? ` data-host="${escapeHtml(session.host)}"` : ''}>
       <div class="session-item-header">
-        ${dragHandle}${familyToggle}${depthBadge}${liveDot}<span class="session-item-name" title="${escapeHtml(session.id)}">${escapeHtml(displayName)}</span>
+        ${dragHandle}${familyToggle}${depthBadge}${liveDot}<span class="session-item-name" title="${escapeHtml(session.id)}">${escapeHtml(displayName)}</span>${opts.nameChip || ''}
         <span class="session-item-time">${timeAgo}</span>
         ${opts.botActions || ''}${pinBtn}${closeBtn}
       </div>
@@ -317,7 +348,7 @@ function renderSessionItem(session: SessionEntry, opts: RowOptions = {}) {
   const rowKey = JSON.stringify([key, occurrence]);
   rows.push({ key: rowKey, html });
   visibleHostSet.add(session.host || options.selfHostId || null);
-  return `<template data-sidebar-row="${escapeHtml(rowKey)}"></template>`;
+  return `<template data-sidebar-row="${escapeHtml(rowKey)}"></template>${reviewRowsHtml(session.host, session.id, visualDepth + 1)}`;
 }
 
 function renderSessionFamily(node: SessionFamily<SessionEntry>, opts: FamilyOptions = {}, depth = 0, rootId = node.session.id,
@@ -406,9 +437,10 @@ function groupHeaderStatusDot(sessions: readonly SessionEntry[]): string {
 }
 
 /** The Bots group: each bot under its parent, with its workers and sub-bots collapsible beneath it. */
-function renderBotsSegment(tree: BotSessionTree) {
+function renderBotsSegment(tree: BotSessionTree, botsHostId: string | null) {
   function renderBotBranch(node: BotTreeNode): string {
     const { bot, depth, session } = node;
+    const reviewCount = reviewsByOwner.get(ownerKey(session ? session.host : botsHostId, bot.sessionId))?.length ?? 0;
     const hasChildren = node.descendantCount > 0;
     const isCollapsed = hasChildren && options.collapsed.has(botCollapseKey(bot.id));
     const armed = options.botRetireArmed === bot.id;
@@ -434,8 +466,10 @@ function renderBotsSegment(tree: BotSessionTree) {
           statusOverride: isCollapsed ? node.allSessions : undefined,
           timeOverride: isCollapsed && node.activity > 0 ? node.activity : undefined,
           pinnable: false,
+          nameChip: reviewChipHtml(reviewCount),
         })
-      : `<div class="bot-item bot-stopped">${toggleHtml ?? (depth ? '<span class="session-family-leaf" aria-hidden="true">↳</span>' : '')}${depth > MAX_VISUAL_INDENT_DEPTH ? `<span class="session-depth-badge" title="Nesting depth ${depth}">L${depth}</span>` : ''}${isCollapsed ? aggregatedStatusDot(node.allSessions) : ''}<span class="bot-item-name">${escapeHtml(bot.name)}</span><span class="bot-item-state">not running</span>${actions}</div>`;
+      : `<div class="bot-item bot-stopped">${toggleHtml ?? (depth ? '<span class="session-family-leaf" aria-hidden="true">↳</span>' : '')}${depth > MAX_VISUAL_INDENT_DEPTH ? `<span class="session-depth-badge" title="Nesting depth ${depth}">L${depth}</span>` : ''}${isCollapsed ? aggregatedStatusDot(node.allSessions) : ''}<span class="bot-item-name">${escapeHtml(bot.name)}</span>${reviewChipHtml(reviewCount)}<span class="bot-item-state">not running</span>${actions}</div>`
+        + reviewRowsHtml(botsHostId, bot.sessionId, depth + 1);
 
     let childrenHtml = '';
     if (hasChildren && !isCollapsed) {
@@ -465,9 +499,11 @@ function renderBotsSegment(tree: BotSessionTree) {
     return `<div class="bot-branch" data-bot-branch="${escapeHtml(bot.id)}"><div class="bot-node" data-bot-id="${escapeHtml(bot.id)}" style="padding-left:${botIndent}px">${row}</div>${childrenHtml}</div>`;
   }
   // Its own classes: the workspace tree's headers collapse and count as path groups.
+  const botReviews = options.bots.reduce((sum, bot) => bot.status === 'retired' ? sum
+    : sum + (reviewsByOwner.get(ownerKey(botsHostId, bot.sessionId))?.length ?? 0), 0);
   return `<div class="bots-segment">
     <div class="bots-header">
-      <span class="bots-label">Bots</span><span class="bots-count">${tree.botCount}</span>
+      <span class="bots-label">Bots</span><span class="bots-count">${tree.botCount}</span>${reviewChipHtml(botReviews)}
       <button class="bot-new-btn" title="Create a bot">+ New bot</button>
     </div>
     ${tree.roots.map(renderBotBranch).join('')}
@@ -535,7 +571,7 @@ function renderSessions() {
   const sessionsShown = botSessionTree?.botCount
     ? filtered.filter(session => !botSessionTree.claimed.has(sessionRefKey(session)))
     : filtered;
-  if (botSessionTree?.botCount) html += renderBotsSegment(botSessionTree);
+  if (botSessionTree?.botCount) html += renderBotsSegment(botSessionTree, botsHostId);
   if (sessionsShown.length === 0 && pending.length === 0) {
     if (!botSessionTree?.botCount || options.query || options.scope) {
       // With a query, `active` is server-filtered: empty means "no matches".

@@ -16,6 +16,8 @@ export function createSidebarControls(options: {
   finishClose: (id: string, host: string | null, owner: SelectionOwner | null) => Promise<unknown>;
   ref: (session: SessionEntry) => string; copy: (text: string) => Promise<unknown>; status: (message: string, type?: string) => void;
   bots?: () => readonly SidebarBot[]; botsHostId?: () => string | null; selfHostId?: () => string | null;
+  /** A pending-review child row was tapped: open that review where it can be answered. */
+  openReview?: (target: { hostId: string | null; sessionId: string; reviewId: string }) => void;
 }) {
   const { document, storage, sessionState } = options, window = document.defaultView!;
   const list = document.getElementById('sessionList')!;
@@ -106,6 +108,10 @@ export function createSidebarControls(options: {
       return key ? { key: 'hdr:bot-closed:' + key, leaf: true } : null;
     }
     if (classes.contains('bot-closed-list')) return { key: 'bot-closed-list', leaf: false };
+    if (classes.contains('sidebar-review-row')) {
+      const id = el.getAttribute('data-review-id');
+      return id ? { key: `rev:${(el.getAttribute('data-review-host') || '').toLowerCase()}:${id}`, leaf: true } : null;
+    }
     if (classes.contains('bot-item')) return { key: 'bot-stopped', leaf: true };
     if (classes.contains('starting')) {
       const key = el.getAttribute('data-spawn-id');
@@ -503,9 +509,21 @@ export function createSidebarControls(options: {
       document.addEventListener('pointerup', up => { if (up.pointerId === entry.pointer) finishDrag(entry, true); }, { signal });
       document.addEventListener('pointercancel', cancel => { if (cancel.pointerId === entry.pointer) finishDrag(entry, true); }, { signal });
     }, { signal });
+    function openReviewRow(row: HTMLElement) {
+      const { reviewHost, reviewSession, reviewId } = row.dataset;
+      if (row.classList.contains('stale') || !reviewSession || !reviewId) return;
+      options.openReview?.({ hostId: reviewHost || null, sessionId: reviewSession, reviewId });
+      if (window.innerWidth <= 768) options.closeSidebar();
+    }
+    list.addEventListener('keydown', event => {
+      const row = event.target instanceof HTMLElement && event.target.matches('.sidebar-review-row') ? event.target : null;
+      if (row && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); openReviewRow(row); }
+    }, { signal });
     list.addEventListener('click', event => {
       if (!(event.target instanceof Element) || !list.contains(event.target)) return;
       const target = event.target, item = target.closest<HTMLElement>('.session-item'), id = item?.dataset.id, host = item?.dataset.host || null;
+      const reviewRow = target.closest<HTMLElement>('.sidebar-review-row');
+      if (reviewRow) { openReviewRow(reviewRow); return; }
       const botToggle = target.closest<HTMLElement>('.bot-tree-toggle');
       if (botToggle) {
         const value = botToggle.dataset.botToggle;

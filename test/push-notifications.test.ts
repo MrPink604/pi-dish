@@ -13,7 +13,7 @@ import assert = require('node:assert/strict');
 import fs = require('node:fs');
 import os = require('node:os');
 import path = require('node:path');
-import { FINISHED_IDLE_SAMPLES, GONE_GRACE_MS, createPushNotifier, readVapidKeys, sessionTransitions } from '../lib/push-notifications';
+import { FINISHED_IDLE_SAMPLES, GONE_GRACE_MS, REVIEW_FINISHED_WINDOW_MS, createPushNotifier, readVapidKeys, sessionTransitions } from '../lib/push-notifications';
 import type { PushPayload, PushSendResult, PushSessionRow, SessionWatchState } from '../lib/push-notifications';
 
 const originalHome = process.env.HOME;
@@ -162,4 +162,63 @@ test('work that finished while no device was subscribed never rings later', asyn
   assert.equal(await instance.test('https://push.example/unknown'), false);
   assert.equal(await instance.test('https://push.example/phone'), true);
   assert.equal(sent[0].payload.kind, 'test');
+});
+
+test('a review rings once per session tag, swallows its own turn\'s finished, and a later turn still rings', async () => {
+  const clock = { now: Date.parse('2026-12-01T00:00:00Z') };
+  const rows = { current: [working('a')] as readonly PushSessionRow[] };
+  const { instance, sent } = notifier(rows, { clock });
+  instance.subscribe(subscription('https://push.example/phone'), instance.publicKey());
+  await instance.sample();
+  await instance.review({ sessionId: 'a', reviewId: 'r1', title: 'Pick a parser', sessionName: 'Builder', private: false });
+  assert.deepEqual(sent.map(entry => entry.payload), [{
+    kind: 'review', hostId: 'host-1', sessionId: 'a', reviewId: 'r1', tag: 'host-1:a',
+    title: 'Builder · laptop', body: 'Review: Pick a parser',
+  }]);
+  // The turn that posted the review ends minutes later: still the same news.
+  clock.now += 5 * 60_000;
+  rows.current = [idle('a')];
+  await instance.sample();
+  await instance.sample();
+  assert.equal(sent.length, 1);
+  // The next turn (after the answer) finishes normally.
+  rows.current = [working('a')];
+  await instance.sample();
+  rows.current = [idle('a')];
+  await instance.sample();
+  await instance.sample();
+  assert.deepEqual(sent.map(entry => entry.payload.kind), ['review', 'finished']);
+});
+
+test('a review posted after its turn ended suppresses that turn\'s finished only within the window', async () => {
+  const clock = { now: Date.parse('2026-12-01T00:00:00Z') };
+  const rows = { current: [working('a')] as readonly PushSessionRow[] };
+  const { instance, sent } = notifier(rows, { clock });
+  instance.subscribe(subscription('https://push.example/phone'), instance.publicKey());
+  await instance.sample();
+  rows.current = [idle('a')];
+  await instance.sample();
+  await instance.review({ sessionId: 'a', reviewId: 'r1', title: 't', sessionName: 'a', private: false });
+  await instance.sample();
+  assert.deepEqual(sent.map(entry => entry.payload.kind), ['review']);
+  // Outside the window an unrelated finished rings.
+  await instance.review({ sessionId: 'b', reviewId: 'r2', title: 't', sessionName: 'b', private: false });
+  clock.now += REVIEW_FINISHED_WINDOW_MS + 1;
+  rows.current = [idle('a'), working('b')];
+  await instance.sample();
+  rows.current = [idle('a'), idle('b')];
+  await instance.sample();
+  await instance.sample();
+  assert.deepEqual(sent.map(entry => entry.payload.kind), ['review', 'review', 'finished']);
+});
+
+test('a private review push names no session, review, title or deck', async () => {
+  const { instance, sent } = notifier({ current: [] });
+  instance.subscribe(subscription('https://push.example/phone'), instance.publicKey());
+  await instance.review({ sessionId: 'secret-session', reviewId: 'r-secret', title: 'Salary numbers', sessionName: 'HR bot', private: true });
+  assert.deepEqual(sent[0].payload, {
+    kind: 'review', hostId: 'host-1', sessionId: null, tag: 'host-1:private-review',
+    title: 'Private session · laptop', body: 'A private session needs a review',
+  });
+  assert.doesNotMatch(JSON.stringify(sent[0].payload), /secret|Salary|HR bot/);
 });

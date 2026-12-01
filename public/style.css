@@ -4769,9 +4769,10 @@ body.sidebar-open .edge-handle:not(.edge-handle-preview) {
     white-space: nowrap;
   }
 
-  /* Row 1 keeps search and the control panel; everything else in the
-     actions group has a control-panel row. */
-  .session-actions > :not(#btnSearch):not(#btnPanel) {
+  /* Row 1 keeps search, the control panel and the review inbox badge (shown
+     only while something waits); everything else in the actions group has a
+     control-panel row. */
+  .session-actions > :not(#btnSearch):not(#btnPanel):not(.review-inbox-phone) {
     display: none !important;
   }
 
@@ -8053,7 +8054,7 @@ body.standalone-file-page {
 }
 
 @media (min-width: 1100px) {
-  .main:not(.usage-open):not(.recovery-open):not(.fleet-open):not(.cu-viewer-open):not(.search-open):not(.subagents-open):not(.new-session-open):not(.skills-open):not(.routines-open) > .session-view.cu-panel-open:not(.file-open):not(.diff-open) {
+  .main:not(.usage-open):not(.recovery-open):not(.fleet-open):not(.cu-viewer-open):not(.search-open):not(.subagents-open):not(.new-session-open):not(.skills-open):not(.routines-open):not(.reviews-open) > .session-view.cu-panel-open:not(.file-open):not(.diff-open) {
     display: grid !important;
     grid-template-columns: minmax(320px, 1fr) minmax(380px, 46%);
     grid-template-rows: auto auto minmax(0, 1fr) auto auto auto;
@@ -8186,6 +8187,62 @@ body.standalone-file-page {
 .main.search-open .search-view { display: flex; }
 .main.search-open .empty-state,
 .main.search-open .session-view { display: none !important; }
+
+/* --- Review inbox (main-pane takeover, .main.reviews-open) -----------------
+   Open review decks across reachable hosts, blocked first, then oldest. The
+   badge buttons stay hidden (attribute) until a host can report; the phone
+   ones only while something waits. */
+.review-inbox-view { display: none; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.main.reviews-open .review-inbox-view { display: flex; }
+.main.reviews-open .empty-state,
+.main.reviews-open .session-view { display: none !important; }
+.review-inbox-btn { position: relative; }
+.review-inbox-btn[hidden], .review-inbox-badge[hidden], .review-inbox-phone { display: none !important; }
+.review-inbox-badge {
+  position: absolute;
+  top: 0;
+  right: -2px;
+  min-width: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--text-on-accent);
+  font-size: 9px;
+  line-height: 14px;
+  text-align: center;
+}
+.empty-review-btn { position: absolute; top: calc(env(safe-area-inset-top) + 8px); right: 8px; }
+.review-inbox-total { color: var(--text-muted); font-size: 13px; }
+.review-inbox-close { margin-left: auto; }
+.review-inbox-row {
+  display: flex; flex-direction: column; gap: 4px; width: 100%; min-height: 44px;
+  margin-bottom: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-card); color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.review-inbox-row:hover, .review-inbox-row:focus-visible { border-color: var(--accent); outline: none; }
+.review-inbox-row.blocked { border-left: 3px solid var(--warning); }
+.review-inbox-row:disabled { opacity: 0.6; cursor: default; }
+.review-inbox-row-title { font-weight: 600; overflow-wrap: anywhere; }
+.review-inbox-row-meta { color: var(--text-muted); font-size: 12px; }
+.review-inbox-chip {
+  margin-right: 6px; padding: 0 5px; border: 1px solid var(--warning); border-radius: 4px;
+  color: var(--warning); font-size: 11px; font-weight: 500;
+}
+.review-inbox-empty, .review-inbox-note { color: var(--text-muted); font-size: 13px; }
+.review-count-chip { margin-left: 6px; color: var(--accent); font-size: 11px; white-space: nowrap; }
+.sidebar-review-row {
+  display: flex; align-items: center; gap: 6px; min-height: 28px;
+  margin: 0 12px 2px 26px; padding: 3px 8px; border-left: 2px solid var(--accent);
+  color: var(--text); font-size: 12px; cursor: pointer;
+}
+.sidebar-review-row:hover, .sidebar-review-row:focus-visible { background: var(--bg-hover); outline: none; }
+.sidebar-review-row.blocked { border-left-color: var(--warning); }
+.sidebar-review-row.stale { opacity: 0.6; cursor: default; }
+.sidebar-review-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-review-note { color: var(--text-muted); font-size: 11px; white-space: nowrap; }
+@media (max-width: 768px) {
+  .review-inbox-phone:not([hidden]) { display: inline-flex !important; }
+}
 
 /* --- Subagents view (main-pane takeover, .main.subagents-open) -------------
    Same shell as usage/search, one session-scoped level down: the family tree

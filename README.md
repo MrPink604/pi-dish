@@ -1233,6 +1233,16 @@ with the same submission id never sends again. The routes:
 advertise the `reviewsV1` capability. Pages with a form block (above) keep
 working, but the skills now steer agents to decks.
 
+Open decks across every reachable host show as a count on the sidebar's inbox
+button (and, on a phone, beside the session title or on the empty screen while
+anything waits), as `◆ N` chips on bots and as rows under the session or bot
+that asked. The inbox lists them blocked first (titles starting "Blocked"),
+then oldest; tapping a row opens its session at the deck, and Back closes the
+inbox without leaving the app. Each new deck sends one push notification per
+session (replacing the previous one), and that turn's "finished" push is
+skipped. Hosts serve the list at `GET /api/reviews` (`reviewInboxV1`); private
+sessions appear only after their PIN is entered.
+
 ### Anchored comments
 
 Select text in the file viewer, select lines in the uncommitted-diff view, or

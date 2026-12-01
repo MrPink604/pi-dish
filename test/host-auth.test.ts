@@ -401,6 +401,40 @@ test('CORS echoes allowlisted origins only, and only alongside the token', async
   assert.equal(rejected.headers.get('access-control-allow-origin'), null);
 });
 
+test('the open-review inbox revalidates cross-origin: If-None-Match allowed, ETag exposed, 304 when unchanged', async () => {
+  const home = makeHome();
+  fs.writeFileSync(path.join(home, '.pi', 'dish', 'token'), TOKEN);
+  fs.writeFileSync(path.join(home, '.pi', 'dish', 'settings.json'),
+    JSON.stringify({ allowedOrigins: ['https://dash.example'] }));
+  const { base } = await boot(home);
+
+  const hostRes = await fetch(`${base}/api/host`);
+  const host: unknown = await hostRes.json();
+  assertRecord(host);
+  assertRecord(host.capabilities);
+  assert.equal(host.capabilities.reviewInboxV1, true);
+
+  const preflight = await fetch(`${base}/api/reviews`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://dash.example', 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'if-none-match' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.match(preflight.headers.get('access-control-allow-headers') || '', /If-None-Match/);
+
+  const first = await fetch(`${base}/api/reviews`, authed(TOKEN, { headers: { Origin: 'https://dash.example' } }));
+  assert.equal(first.status, 200);
+  assert.deepEqual(await first.json(), { hostId: host.hostId, reviews: [] });
+  assert.match(first.headers.get('access-control-expose-headers') || '', /ETag/);
+  assert.equal(first.headers.get('cache-control'), 'private, no-cache');
+  assert.match(first.headers.get('vary') || '', /Authorization/);
+  const etag = first.headers.get('etag');
+  assert.ok(etag);
+
+  const again = await fetch(`${base}/api/reviews`, authed(TOKEN, { headers: { Origin: 'https://dash.example', 'If-None-Match': etag } }));
+  assert.equal(again.status, 304);
+  assert.equal(again.headers.get('access-control-allow-origin'), 'https://dash.example');
+});
+
 test('settings responses never carry the token or the origin allowlist', async () => {
   const home = makeHome();
   fs.writeFileSync(path.join(home, '.pi', 'dish', 'token'), TOKEN);
