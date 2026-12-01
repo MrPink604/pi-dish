@@ -7,11 +7,12 @@ import * as espree from 'espree';
 import type { Page, Route } from '@playwright/test';
 const root = path.resolve(__dirname, '../..');
 let pending: Promise<string> | undefined;
+let probeScript: string | undefined;
 
 function fixtureAppBundle(): Promise<string> {
   if (!pending) pending = esbuild.build({
     absWorkingDir: root, entryPoints: ['src/browser/app.ts'], bundle: true,
-    platform: 'browser', format: 'iife', target: 'es2022', write: false,
+    platform: 'browser', format: 'iife', target: 'es2022', write: false, minify: true,
     plugins: [{ name: 'observe-application-features', setup(build: esbuild.PluginBuild) {
       build.onLoad({ filter: /\/src\/browser\/app\.ts$/ }, async ({ path: file }) => {
         const source = esbuild.transformSync(fs.readFileSync(file, 'utf8'), { loader: 'ts', target: 'es2022' }).code;
@@ -46,7 +47,8 @@ function fixtureAppBundle(): Promise<string> {
 
 async function installFixtureApp(page: Page) {
   const bundle = await fixtureAppBundle();
-  await page.route(url => url.pathname === '/app.js', (route: Route) => route.fulfill({ contentType: 'application/javascript', body: bundle }));
+  // A URL predicate makes Playwright dispatch *every* request to this worker.
+  await page.route(/^https?:\/\/[^/]+\/app\.js(?:\?|$)/, (route: Route) => route.fulfill({ contentType: 'application/javascript', body: bundle }));
   await page.addInitScript(() => {
     Reflect.set(globalThis, 'fixtureElement', <T>(value: T | null | undefined, label: string): T => {
       if (value === null || value === undefined) throw new Error(`Missing fixture element: ${label}`);
@@ -82,7 +84,8 @@ async function installFixtureApp(page: Page) {
   });
   // Isolated factory probes and pure helper assertions use their existing test
   // entrypoints. Neither entrypoint is loaded by the production page.
-  await page.addInitScript({ content: ['browser.js', 'helpers.js'].map(file => fs.readFileSync(path.join(root, 'public', file), 'utf8')).join('\n') + '\nglobalThis.PiDishBrowser = PiDishBrowser;' });
+  probeScript ??= ['browser.js', 'helpers.js'].map(file => fs.readFileSync(path.join(root, 'public', file), 'utf8')).join('\n') + '\nglobalThis.PiDishBrowser = PiDishBrowser;';
+  await page.addInitScript({ content: probeScript });
 }
 
 export { fixtureAppBundle, installFixtureApp };

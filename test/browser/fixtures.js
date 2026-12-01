@@ -28,17 +28,15 @@ function heldRoute() {
     const received = new Promise(resolve => { settle = resolve; });
     return { received, hold: route => settle(route) };
 }
-async function startHost(label, logs, started, origin, liveSessions) {
+async function startHost(label, logs, started, liveSessions, compileCache) {
     const home = (0, test_env_js_1.createTestTempDir)('pi-dish-browser-');
     const token = `browser-fixture-${label}`;
     const stopping = { home };
     started.push(stopping); // Register before setup so partial failures also clean up.
     const dish = path.join(home, '.pi/dish');
     fs.mkdirSync(dish, { recursive: true });
-    if (origin) {
+    if (label === 'peer')
         fs.writeFileSync(path.join(dish, 'token'), token);
-        fs.writeFileSync(path.join(dish, 'settings.json'), JSON.stringify({ allowedOrigins: [origin] }));
-    }
     const dir = path.join(home, '.pi/agent/sessions/project');
     fs.mkdirSync(dir, { recursive: true });
     fs.mkdirSync(path.join(home, 'tmux'));
@@ -51,7 +49,7 @@ async function startHost(label, logs, started, origin, liveSessions) {
             { type: 'message', message: { role: 'user', content: `${label} ${id === ROOT ? 'root' : 'child'} transcript` } },
         ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
     }
-    const child = (0, node_child_process_1.fork)(path.join(__dirname, '../fixtures/browser-server.js'), [], {
+    const child = (0, node_child_process_1.fork)(path.join(__dirname, '../fixtures/browser-server.js'), [compileCache], {
         env: { ...(0, test_env_js_1.sanitizeTestEnv)(), HOME: home, TMUX_TMPDIR: path.join(home, 'tmux'),
             PI_DISH_INDEX_SYNC_BUDGET: '1000',
             ...(liveSessions ? { PI_DISH_TEST_LIVE_SESSION: ROOT } : {}),
@@ -111,17 +109,54 @@ async function stopHost(host) {
     }
     fs.rmSync(host.home, { recursive: true, force: true });
 }
+// A worker can boot the next pair while its current test drives the page.
+// Each pair is handed out once; there is no reset/reuse of a running server.
+function prepareFleet(liveSessions, compileCache) {
+    const hosts = [], logs = [];
+    const ready = Promise.all([
+        startHost('self', logs, hosts, liveSessions, compileCache),
+        startHost('peer', logs, hosts, liveSessions, compileCache),
+    ]).then(([self, peer]) => ({ self, peer }), (error) => ({ error }));
+    return { liveSessions, ready, logs, async close() { await Promise.all(hosts.map(stopHost)); } };
+}
 const test = test_1.test.extend({
+    freshFleet: [async ({}, use) => {
+            const compileCache = (0, test_env_js_1.createTestTempDir)('pi-dish-browser-');
+            let spare;
+            try {
+                await use(async (liveSessions) => {
+                    if (spare && spare.liveSessions !== liveSessions) {
+                        await spare.close();
+                        spare = undefined;
+                    }
+                    const current = spare ??= prepareFleet(liveSessions, compileCache);
+                    const pair = await current.ready;
+                    if ('error' in pair) {
+                        await current.close();
+                        spare = undefined;
+                        throw new Error(`Fleet startup failed:\n${current.logs.join('')}`, { cause: pair.error });
+                    }
+                    spare = prepareFleet(liveSessions, compileCache);
+                    return { ...pair, logs: current.logs, close: current.close };
+                });
+            }
+            finally {
+                await spare?.close();
+                fs.rmSync(compileCache, { recursive: true, force: true });
+            }
+        }, { scope: 'worker' }],
     liveSessions: [false, { option: true }],
     instrumentApp: [true, { option: true }],
-    fleet: async ({ page, liveSessions, instrumentApp }, use, testInfo) => {
-        const hosts = [], logs = [], errors = [];
+    fleet: async ({ freshFleet, page, liveSessions, instrumentApp }, use, testInfo) => {
+        const { self, peer, logs, close } = await freshFleet(liveSessions);
+        const errors = [];
         page.on('pageerror', (error) => errors.push(error.message));
         try {
             if (instrumentApp)
                 await (0, browser_app_js_1.installFixtureApp)(page);
-            const self = await startHost('self', logs, hosts, null, liveSessions);
-            const peer = await startHost('peer', logs, hosts, self.base, liveSessions);
+            // The peer reads its origin allowlist on request. Both ephemeral ports
+            // can be allocated by the servers themselves before either is visited.
+            fs.writeFileSync(path.join(peer.home, '.pi/dish/settings.json'), JSON.stringify({ allowedOrigins: [self.base] }));
             await page.addInitScript(({ entry, instrumentApp }) => {
                 // Tests that need registry/list facts replace the list snapshot through
                 // its actual writer; mutation/transcript patches deliberately cannot.
@@ -154,7 +189,7 @@ const test = test_1.test.extend({
             await use({ self, peer, select, row });
         }
         finally {
-            await Promise.all(hosts.map(stopHost));
+            await close();
             if (testInfo.status !== testInfo.expectedStatus) {
                 await testInfo.attach('server-output', { body: logs.join(''), contentType: 'text/plain' });
             }

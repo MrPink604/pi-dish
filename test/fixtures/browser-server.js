@@ -1,11 +1,16 @@
 // Generated test/tool from test/fixtures/browser-server.ts; edit that source and run npm run build:tests.
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+const node_module_1 = require("node:module");
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 const helper_values_js_1 = require("../../lib/helper-values.js");
 process.once('disconnect', () => process.exit(0));
+// Share compiled module bytecode, never module instances, across single-use hosts.
+const compileCache = process.argv[2];
+if (compileCache)
+    (0, node_module_1.enableCompileCache)(compileCache);
 (async () => {
     // Drop the phone-facing socket without ending the underlying agent session.
     const streamResponses = new Set();
@@ -80,6 +85,8 @@ process.once('disconnect', () => process.exit(0));
         });
     }
     const server = require('../../server');
+    if (compileCache)
+        (0, node_module_1.flushCompileCache)();
     if (process.env.PI_DISH_TEST_LIVE_SESSION) {
         server.on('request', (req, res) => {
             if (!req.url || !/\/api\/sessions\/[^/]+\/stream(?:\?|$)/.test(req.url))
