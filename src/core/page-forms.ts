@@ -870,6 +870,7 @@ body.pdf-app{margin:0 auto;padding:calc(env(safe-area-inset-top,0px) + 12px) cal
 .pdf-app-nav{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
 .pdf-app-nav h1{margin:0;font-size:1.25em;min-width:0;overflow-wrap:anywhere}
 .pdf-app-nav-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.pdf-back[hidden]{display:none}
 .pdf-actions{display:flex;flex-wrap:wrap;gap:8px;flex:1 1 100%}
 .pdf-actions:empty{display:none}
 .pdf-conflict{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 16px;padding:12px 16px;border:2px solid #dc322f;border-radius:10px;font-size:14px;scroll-margin-top:12px}

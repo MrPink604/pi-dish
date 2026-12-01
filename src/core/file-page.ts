@@ -14,8 +14,6 @@ export interface FilePageOptions {
   root: string;
   title?: unknown;
   file: FileViewerFile;
-  /** Owner app view (main listener, not anonymous public share): show Back-to-chat control. */
-  owner?: boolean;
 }
 
 interface HighlightedCode {
@@ -107,7 +105,7 @@ const markdown = new Marked({
   extensions: createMathExtensions(() => katex),
 });
 
-export function renderFilePage({ token, root, title, file, owner = false }: FilePageOptions): string {
+export function renderFilePage({ token, root, title, file }: FilePageOptions): string {
   const pageTitle = title || path.basename(root);
   let content: string;
   if (file.image) {
@@ -161,7 +159,6 @@ export function renderFilePage({ token, root, title, file, owner = false }: File
 <body class="standalone-file-page">
   <main class="file-view">
     <header class="file-view-header">
-      ${owner ? `<a class="btn-small file-view-back" href="/?fromPage=${encodeURIComponent(token)}" aria-label="Back to chat">← Back</a>` : ''}
       <span class="file-view-title">${escapeHtml(pageTitle)}</span>
       ${file.truncated ? '<span class="file-view-path">Truncated preview</span>' : ''}
     </header>

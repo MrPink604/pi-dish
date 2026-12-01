@@ -305,8 +305,6 @@ export interface RelayHandlers {
   pageComments(route: 'list' | 'item' | 'delete'): TransportHandler;
   /** Page-form relays: the state (optionally one `?submission=`) or one receipt. */
   pageForms(route: 'state' | 'receipt'): TransportHandler;
-  /** Resolves a fronted page's owning session so mobile/PWA exit returns to chat. */
-  pageReturn: TransportHandler;
   publicArtifacts: PublicArtifactRelay;
   upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, url: URL): boolean;
 }
@@ -1114,8 +1112,6 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     const submission = segment(req.query.submission, SUBMISSION_ID_RE);
     return submission && `${base}?submission=${submission}`;
   }, FORM_BODY_LIMIT, PAGE_FORMS_CAPABILITY);
-  const pageReturn: TransportHandler = ownerPageRelay((_req, token) =>
-    `/api/pages/${encodeURIComponent(token)}/return`, COMMENT_BODY_LIMIT);
 
   // Small JSON both ways with the body already parsed by express: the same
   // buffered exception as artifact creation replies. A body cut short is a 502,
@@ -1291,5 +1287,5 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
         teardown();
       });
   }
-  return { rawApi, registerArtifact, listArtifacts, removeArtifact, hosts, pageComments, pageForms, pageReturn, publicArtifacts: { serve: serveFleetArtifact }, upgrade };
+  return { rawApi, registerArtifact, listArtifacts, removeArtifact, hosts, pageComments, pageForms, publicArtifacts: { serve: serveFleetArtifact }, upgrade };
 }

@@ -2,6 +2,7 @@ import { decodePageComments } from './artifact-comment-data';
 import type { PageComment, TextAnchor } from './artifact-comment-data';
 import { errorMessage, responseError } from './api-client';
 import { clearCommentMarks, markCommentQuote, positionCommentCard } from './comment-anchors';
+import { exitToApp, isMobileOrStandalonePwa, onMobileOrPwaChange } from './pwa-navigation';
 
 /* Lives in a shadow root so artifacts and controls cannot restyle each other.
  * The page runs in an opaque sandboxed origin, so every call goes to the
@@ -45,6 +46,7 @@ import { clearCommentMarks, markCommentQuote, positionCommentCard } from './comm
         box-shadow:0 4px 16px #0006; cursor:pointer; -webkit-tap-highlight-color:transparent }
       #back:hover { border-color:#268bd2 }
       #back:focus-visible { outline:2px solid #268bd2; outline-offset:2px }
+      #back[hidden] { display:none }
       #card { display:none; position:fixed; z-index:2; width:min(380px,calc(100vw - 16px));
         max-height:calc(100dvh - 16px); overflow-y:auto; pointer-events:auto;
         color:CanvasText; background:Canvas; border:1px solid GrayText;
@@ -66,7 +68,7 @@ import { clearCommentMarks, markCommentQuote, positionCommentCard } from './comm
         color:white; background:#073642; padding:8px 12px; border-radius:7px; box-shadow:0 3px 16px #0007;
         font-size:12px }
     </style>
-    <a id="back" aria-label="Back to chat">← Back</a>
+    <button id="back" type="button" aria-label="Back to chat" hidden>← Back</button>
     <div id="card" role="dialog" aria-label="Add anchored comment">
       <div id="quote"></div>
       <textarea id="body" placeholder="What should the agent change?" maxlength="10000"></textarea>
@@ -83,30 +85,20 @@ import { clearCommentMarks, markCommentQuote, positionCommentCard } from './comm
   const $ = (id: string) => element(id, HTMLElement);
   const sendButton = element('send', HTMLButtonElement);
   const deleteButton = element('del', HTMLButtonElement);
-  const backLink = element('back', HTMLAnchorElement);
+  const backButton = element('back', HTMLButtonElement);
   const card = $('card');
   const body = element('body', HTMLTextAreaElement);
   const quote = $('quote');
   const status = $('status');
 
-  // Resolve against location.href directly so an untrusted <base> tag cannot redirect Back.
-  const returnPath = `/?fromPage=${encodeURIComponent(pageToken)}`;
-  try { backLink.href = new URL(returnPath, window.location.href).href; }
-  catch { backLink.href = returnPath; }
-  let navigatedInPage = Boolean(window.location.hash);
-  window.addEventListener('hashchange', () => { navigatedInPage = true; });
-  window.addEventListener('popstate', () => { navigatedInPage = true; });
-  backLink.addEventListener('click', (event) => {
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
-    try {
-      const current = new URL(window.location.href);
-      const ref = document.referrer ? new URL(document.referrer) : null;
-      if (!navigatedInPage && ref && ref.origin === current.origin && ref.pathname === '/' && window.history.length > 1) {
-        event.preventDefault();
-        window.history.back();
-      }
-    } catch { /* fall through to plain href navigation */ }
-  });
+  // Show the Back pill only on mobile viewports or standalone PWAs (desktop
+  // opens published pages in a regular tab with browser navigation). Note that
+  // artifact scripts run before this overlay is injected and can patch DOM APIs;
+  // isolation rests on the sandbox CSP, not on the closed shadow root.
+  const syncBackVisibility = () => { backButton.hidden = !isMobileOrStandalonePwa(window); };
+  syncBackVisibility();
+  onMobileOrPwaChange(window, syncBackVisibility);
+  backButton.addEventListener('click', () => exitToApp(window));
 
   // Composer clicks must not look like a completed selection gesture. In
   // particular, Cancel should not immediately reopen for the old selection.

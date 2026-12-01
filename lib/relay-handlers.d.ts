@@ -84,8 +84,6 @@ export interface RelayHandlers {
     pageComments(route: 'list' | 'item' | 'delete'): TransportHandler;
     /** Page-form relays: the state (optionally one `?submission=`) or one receipt. */
     pageForms(route: 'state' | 'receipt'): TransportHandler;
-    /** Resolves a fronted page's owning session so mobile/PWA exit returns to chat. */
-    pageReturn: TransportHandler;
     publicArtifacts: PublicArtifactRelay;
     upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, url: URL): boolean;
 }

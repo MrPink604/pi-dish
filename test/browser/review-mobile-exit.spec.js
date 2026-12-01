@@ -95,39 +95,39 @@ async function publishPage(base, payload, headers = {}) {
     }
     return { path: body.path, token: body.token };
 }
-async function emulateStandaloneAndOpenShadow(page) {
-    await page.addInitScript(() => {
-        const origMatchMedia = window.matchMedia.bind(window);
-        window.matchMedia = (query) => {
-            if (query === '(display-mode: standalone)') {
-                return {
-                    matches: true,
-                    media: query,
-                    onchange: null,
-                    addListener() { },
-                    removeListener() { },
-                    addEventListener() { },
-                    removeEventListener() { },
-                    dispatchEvent() { return false; },
-                };
-            }
-            return origMatchMedia(query);
-        };
-        const origShadow = Element.prototype.attachShadow;
-        Element.prototype.attachShadow = function (init) {
-            return origShadow.call(this, { ...init, mode: 'open' });
-        };
-    });
+const STANDALONE_AND_SHADOW_INIT = () => {
+    const origMatchMedia = window.matchMedia.bind(window);
+    window.matchMedia = (query) => {
+        if (query === '(display-mode: standalone)') {
+            return {
+                matches: true,
+                media: query,
+                onchange: null,
+                addListener() { },
+                removeListener() { },
+                addEventListener() { },
+                removeEventListener() { },
+                dispatchEvent() { return false; },
+            };
+        }
+        return origMatchMedia(query);
+    };
+    const origShadow = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init) {
+        return origShadow.call(this, { ...init, mode: 'open' });
+    };
+};
+/** Opens a fresh browsing context with history.length === 1 (matching a PWA launch / deep link). */
+async function openStandaloneWindow(opener, url) {
+    const context = opener.context();
+    const opened = context.waitForEvent('page');
+    await opener.evaluate(target => { window.open(target, '_blank', 'noopener'); }, url);
+    const tab = await opened;
+    await tab.setViewportSize({ width: 390, height: 844 });
+    await tab.waitForLoadState('load');
+    return tab;
 }
-async function openShadowOnly(page) {
-    await page.addInitScript(() => {
-        const origShadow = Element.prototype.attachShadow;
-        Element.prototype.attachShadow = function (init) {
-            return origShadow.call(this, { ...init, mode: 'open' });
-        };
-    });
-}
-(0, fixtures_js_1.test)('mobile PWA review exit: companion page and shot lightbox close control, history back, in-page anchor escape, and desktop parity', async ({ page, fleet }) => {
+(0, fixtures_js_1.test)('mobile PWA review exit: lightbox history & rapid-reopen race, companion/form Back never pushes, pagehide flushes drafts, and desktop hides Back', async ({ page, fleet }) => {
     const { self } = fleet;
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -137,7 +137,11 @@ async function openShadowOnly(page) {
     fs.writeFileSync(path.join(compDir, 'index.html'), `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
     <style>body{font-family:sans-serif;background:#002b36;color:#93a1a1;padding:16px}a{color:#268bd2}</style></head>
     <body><h1>Companion Review Sheet</h1><p><a id="jumpSection" href="#section-2">Jump to section 2</a></p>
-    <div style="height:600px"></div><h2 id="section-2">Section 2</h2><p>Details for review.</p></body></html>`);
+    <div style="height:600px"></div><h2 id="section-2">Section 2</h2><p>Details for review.</p>
+    <script type="application/pi-dish-form">${JSON.stringify({
+        title: 'Companion sign-off',
+        fields: [{ id: 'ok', type: 'choice', label: 'Ship?', default: 'yes', options: ['yes', 'no'] }],
+    })}</script></body></html>`);
     const companion = await publishPage(self.base, { path: compDir, sessionId: fixtures_js_1.ROOT, title: 'Companion Review Sheet' });
     const deck = await createReview(self.base, fixtures_js_1.ROOT, {
         title: 'Mobile exit check',
@@ -150,39 +154,48 @@ async function openShadowOnly(page) {
                     { src: path.join(shotsDir, 'shot-a.png'), label: 'Shot A' },
                     { src: path.join(shotsDir, 'shot-b.png'), label: 'Shot B' },
                 ],
-                questions: [{
+                questions: [
+                    {
                         id: 'pick',
                         type: 'choice',
                         prompt: 'Pick one',
                         default: 'a',
                         options: [{ value: 'a', label: 'Option A' }, { value: 'b', label: 'Option B' }],
-                    }],
+                    },
+                    {
+                        id: 'note_q',
+                        type: 'text',
+                        prompt: 'Quick note',
+                    },
+                ],
             }],
     });
-    // Use a clean mobile standalone PWA tab at 390x844.
-    const tab = await page.context().newPage();
-    tab.on('pageerror', error => errors.push(error.message));
+    // Launch a true standalone PWA context (viewport 390x844, history.length === 1).
+    const pwaContext = await page.context().browser().newContext({ viewport: { width: 390, height: 844 } });
+    await pwaContext.addInitScript(STANDALONE_AND_SHADOW_INIT);
+    const launcher = await pwaContext.newPage();
     const shotDir = process.env.REVIEW_EXIT_SCREENSHOT_DIR;
     try {
-        await emulateStandaloneAndOpenShadow(tab);
-        await tab.setViewportSize({ width: 390, height: 844 });
-        await tab.goto(self.base);
+        await launcher.goto(self.base);
+        const tab = await openStandaloneWindow(launcher, self.base);
+        tab.on('pageerror', error => errors.push(error.message));
+        (0, fixtures_js_1.expect)(await tab.evaluate(() => history.length)).toBe(1);
         await tab.getByRole('button', { name: 'Open session list' }).click();
         await tab.locator(`.session-item[data-id="${fixtures_js_1.ROOT}"][data-host="${self.hostId}"]`).click();
         const deckEl = tab.locator(`.review-deck[data-review-id="${deck.id}"]`);
         await (0, fixtures_js_1.expect)(deckEl).toBeVisible();
         await (0, fixtures_js_1.expect)(deckEl).toHaveClass(/\bis-open\b/);
-        // Edit draft so we verify exit never answers/dismisses or loses draft.
+        // Edit review choice & note.
         await deckEl.locator('.review-option[data-question-id="pick"][data-value="b"]').click();
-        await (0, fixtures_js_1.expect)(deckEl.locator('.review-option[data-question-id="pick"][data-value="b"]')).toHaveAttribute('aria-pressed', 'true');
-        // 1. Review shot lightbox: close control is >=44px and returns to chat with review still pending.
+        await deckEl.locator('textarea[data-question-id="note_q"]').fill('keep my review draft');
+        // 1. Lightbox: >=44x44 close button, history back closes without leaving `/`, and rapid close+reopen race stays open.
         await deckEl.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
         const lightbox = tab.locator('.lightbox-overlay.review-lightbox');
         await (0, fixtures_js_1.expect)(lightbox).toBeVisible();
         const lbClose = lightbox.getByRole('button', { name: 'Close image' });
         const lbBox = await lbClose.boundingBox();
-        (0, fixtures_js_1.expect)(lbBox && lbBox.width >= 44 && lbBox.height >= 44, 'lightbox close button >= 44x44 at 390px').toBe(true);
-        (0, fixtures_js_1.expect)(lbBox && lbBox.y + lbBox.height <= 844 && lbBox.x + lbBox.width <= 390, 'lightbox close inside viewport').toBe(true);
+        (0, fixtures_js_1.expect)(lbBox && lbBox.width >= 44 && lbBox.height >= 44, 'lightbox close >= 44x44').toBe(true);
+        (0, fixtures_js_1.expect)(lbBox && lbBox.y + lbBox.height <= 844 && lbBox.x + lbBox.width <= 390, 'lightbox close in viewport').toBe(true);
         if (shotDir) {
             fs.mkdirSync(shotDir, { recursive: true });
             await tab.screenshot({ path: path.join(shotDir, 'fixed-lightbox-390x844.png') });
@@ -190,62 +203,120 @@ async function openShadowOnly(page) {
         await lbClose.click();
         await (0, fixtures_js_1.expect)(lightbox).toHaveCount(0);
         await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/`);
-        await (0, fixtures_js_1.expect)(deckEl).toHaveClass(/\bis-open\b/);
-        await (0, fixtures_js_1.expect)(deckEl.locator('.review-option[data-question-id="pick"][data-value="b"]')).toHaveAttribute('aria-pressed', 'true');
-        // 2. Review shot lightbox -> history back (Android back) closes lightbox and stays in the app at `/`.
+        // Lightbox history back closes overlay and stays on `/`.
         await deckEl.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
         await (0, fixtures_js_1.expect)(lightbox).toBeVisible();
         await tab.goBack();
         await (0, fixtures_js_1.expect)(lightbox).toHaveCount(0);
         await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/`);
-        await (0, fixtures_js_1.expect)(deckEl).toBeVisible();
         await (0, fixtures_js_1.expect)(deckEl).toHaveClass(/\bis-open\b/);
-        // 3. Companion page (`Full ↗`) opens in-window on mobile PWA, shows a thumb-reachable `← Back` control,
-        // and tapping it returns to the chat with the review still pending and draft intact.
+        // Lightbox rapid close+reopen race: clicking ✕ and reopening another shot in the SAME tick
+        // (before async history.back() popstate arrives) must NOT immediately close the reopened lightbox.
+        await deckEl.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+        await (0, fixtures_js_1.expect)(lightbox).toBeVisible();
+        await tab.evaluate(() => {
+            const close = document.querySelector('.review-lightbox-close');
+            const shot2 = document.querySelector('.review-shot-btn[data-card-index="0"][data-shot-index="1"]');
+            if (!close || !shot2)
+                throw new Error('Missing lightbox close or shot 2 button');
+            close.click();
+            shot2.click();
+        });
+        // Wait for the deferred pushState to settle after the stale popstate.
+        await fixtures_js_1.expect.poll(() => tab.evaluate(() => {
+            const s = history.state;
+            return typeof s?.piDishReviewLightbox === 'number';
+        })).toBe(true);
+        await (0, fixtures_js_1.expect)(lightbox).toBeVisible();
+        await (0, fixtures_js_1.expect)(lightbox.locator('.review-lightbox-counter')).toHaveText('2 / 2');
+        await tab.goBack();
+        await (0, fixtures_js_1.expect)(lightbox).toHaveCount(0);
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/`);
+        // 2. Composer draft typed immediately (< 300ms debounce) before tapping `Full ↗` is flushed and survives return.
+        await tab.locator('#promptInput').fill('unsaved composer text right before tap');
         let popupOpened = false;
         const onPopup = () => { popupOpened = true; };
-        tab.context().on('page', onPopup);
+        pwaContext.on('page', onPopup);
         await deckEl.locator('.review-page-link').click();
         await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/`);
-        tab.context().off('page', onPopup);
-        (0, fixtures_js_1.expect)(popupOpened, 'mobile PWA opens same-origin companion page in-window, not target=_blank').toBe(false);
+        pwaContext.off('page', onPopup);
+        (0, fixtures_js_1.expect)(popupOpened, 'mobile PWA opens non-private companion page in-window').toBe(false);
+        const historyAfterOpen = await tab.evaluate(() => history.length);
+        (0, fixtures_js_1.expect)(historyAfterOpen).toBe(2);
         const backBtn = tab.locator('#pi-dish-comment-layer #back');
         await (0, fixtures_js_1.expect)(backBtn).toBeVisible();
-        await (0, fixtures_js_1.expect)(backBtn).toHaveAttribute('aria-label', 'Back to chat');
         const backBox = await backBtn.boundingBox();
-        (0, fixtures_js_1.expect)(backBox && backBox.height >= 44 && backBox.width >= 44, 'companion back control >= 44px').toBe(true);
-        (0, fixtures_js_1.expect)(backBox && backBox.x >= 0 && backBox.y >= 0 && backBox.x + backBox.width <= 390 && backBox.y + backBox.height <= 844, 'back control inside 390x844 viewport').toBe(true);
+        (0, fixtures_js_1.expect)(backBox && backBox.height >= 44 && backBox.width >= 44, 'companion back button >= 44px').toBe(true);
         if (shotDir) {
             await tab.screenshot({ path: path.join(shotDir, 'fixed-companion-page-390x844.png') });
         }
+        // Tap `← Back`: calls history.back() (never pushes), restores chat with both composer & review drafts intact.
         await backBtn.click();
         await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/`);
         await (0, fixtures_js_1.expect)(deckEl).toBeVisible();
         await (0, fixtures_js_1.expect)(deckEl).toHaveClass(/\bis-open\b/);
         await (0, fixtures_js_1.expect)(deckEl.locator('.review-option[data-question-id="pick"][data-value="b"]')).toHaveAttribute('aria-pressed', 'true');
-        // 4. Companion page -> Android history back (`page.goBack()`) returns to `/` (still in the app!).
+        await (0, fixtures_js_1.expect)(deckEl.locator('textarea[data-question-id="note_q"]')).toHaveValue('keep my review draft');
+        await (0, fixtures_js_1.expect)(tab.locator('#promptInput')).toHaveValue('unsaved composer text right before tap');
+        // Second round trip: history.length must NOT grow, and a following goBack() must NOT return to /page.
+        await deckEl.locator('.review-page-link').click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/`);
+        (0, fixtures_js_1.expect)(await tab.evaluate(() => history.length)).toBe(historyAfterOpen);
+        await backBtn.click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/`);
+        (0, fixtures_js_1.expect)(await tab.evaluate(() => history.length)).toBe(historyAfterOpen);
+        const backAfterReturn = await tab.goBack();
+        (0, fixtures_js_1.expect)(backAfterReturn).toBeNull();
+        (0, fixtures_js_1.expect)(tab.url()).toBe(`${self.base}/`);
+        // 3. Companion page -> #hash -> Back -> Back returns to `/`, history does not grow, following goBack() stays off /page.
+        await deckEl.locator('.review-page-link').click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/`);
+        await tab.locator('#jumpSection').click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/#section-2`);
+        await backBtn.click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/`);
+        await backBtn.click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/`);
+        (0, fixtures_js_1.expect)(await tab.goBack()).toBeNull();
+        (0, fixtures_js_1.expect)(tab.url()).toBe(`${self.base}/`);
+        // 4. Companion page -> "Answer in pi-dish" (/forms) -> Back -> /page -> Back -> `/`, following goBack() never returns to /forms or /page.
+        await deckEl.locator('.review-page-link').click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/`);
+        await tab.locator('a[data-pi-dish-answer]').click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/forms/${companion.token}`);
+        const formBack = tab.locator('.pdf-app-nav .pdf-back');
+        await (0, fixtures_js_1.expect)(formBack).toBeVisible();
+        const formBackBox = await formBack.boundingBox();
+        (0, fixtures_js_1.expect)(formBackBox && formBackBox.height >= 44, 'forms back button >= 44px').toBe(true);
+        if (shotDir) {
+            await tab.screenshot({ path: path.join(shotDir, 'fixed-forms-390x844.png') });
+        }
+        await formBack.click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/`);
+        await backBtn.click();
+        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/`);
+        (0, fixtures_js_1.expect)(await tab.goBack()).toBeNull();
+        (0, fixtures_js_1.expect)(tab.url()).toBe(`${self.base}/`);
+        // 5. Android Back (`goBack()`) directly from companion page returns to `/` with review still open.
         await deckEl.locator('.review-page-link').click();
         await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/`);
         await tab.goBack();
         await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/`);
         await (0, fixtures_js_1.expect)(deckEl).toBeVisible();
         await (0, fixtures_js_1.expect)(deckEl).toHaveClass(/\bis-open\b/);
-        await (0, fixtures_js_1.expect)(deckEl.locator('.review-option[data-question-id="pick"][data-value="b"]')).toHaveAttribute('aria-pressed', 'true');
-        // 5. Clicking an in-page hash anchor on the companion page does not trap `← Back` in an in-page step.
-        await deckEl.locator('.review-page-link').click();
-        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/`);
-        await tab.locator('#jumpSection').click();
-        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}${companion.path}/#section-2`);
-        await backBtn.click();
-        await (0, fixtures_js_1.expect)(tab).toHaveURL(`${self.base}/`);
-        await (0, fixtures_js_1.expect)(deckEl).toBeVisible();
-        await (0, fixtures_js_1.expect)(deckEl).toHaveClass(/\bis-open\b/);
-    }
-    finally {
         await tab.close();
     }
-    // 6. Desktop parity: `Full ↗` still opens a new tab at desktop width, and Escape closes lightbox cleanly.
+    finally {
+        await pwaContext.close();
+    }
+    // 6. Desktop parity: `Full ↗` opens a new tab, `#back` and `.pdf-back` are HIDDEN on desktop, and Escape closes lightbox cleanly.
     await page.setViewportSize({ width: 1280, height: 800 });
+    await page.addInitScript(() => {
+        const origShadow = Element.prototype.attachShadow;
+        Element.prototype.attachShadow = function (init) {
+            return origShadow.call(this, { ...init, mode: 'open' });
+        };
+    });
     await fleet.row(self, fixtures_js_1.ROOT).click();
     const desktopDeck = page.locator(`.review-deck[data-review-id="${deck.id}"]`);
     await (0, fixtures_js_1.expect)(desktopDeck).toBeVisible();
@@ -253,7 +324,12 @@ async function openShadowOnly(page) {
         page.context().waitForEvent('page'),
         desktopDeck.locator('.review-page-link').click(),
     ]);
+    await desktopPopup.waitForLoadState('load');
     await (0, fixtures_js_1.expect)(desktopPopup).toHaveURL(`${self.base}${companion.path}/`);
+    await (0, fixtures_js_1.expect)(desktopPopup.locator('#pi-dish-comment-layer #back')).toBeHidden();
+    await desktopPopup.locator('a[data-pi-dish-answer]').click();
+    await (0, fixtures_js_1.expect)(desktopPopup).toHaveURL(`${self.base}/forms/${companion.token}`);
+    await (0, fixtures_js_1.expect)(desktopPopup.locator('.pdf-app-nav .pdf-back')).toBeHidden();
     await desktopPopup.close();
     await desktopDeck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
     await (0, fixtures_js_1.expect)(page.locator('.lightbox-overlay.review-lightbox')).toBeVisible();
@@ -265,11 +341,10 @@ async function openShadowOnly(page) {
     })).toBeFalsy();
     (0, fixtures_js_1.expect)(errors).toEqual([]);
 });
-(0, fixtures_js_1.test)('cold deep links, forms, rendered file pages, peer /hosts/<name> relay, private PIN fail-closed, and version skew', async ({ page, fleet }) => {
+(0, fixtures_js_1.test)('cold deep links replace to `/` without pushing, peer /hosts/<name> companion back works, and private sessions keep target=_blank', async ({ page, fleet }) => {
     const { self, peer } = fleet;
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
-    // Register `peer` as hub-proxied `/hosts/remote` on `self`.
     fs.writeFileSync(path.join(self.home, '.pi/dish/settings.json'), JSON.stringify({
         remotes: [{ name: 'remote', url: peer.base, token: peer.token }],
     }));
@@ -277,26 +352,19 @@ async function openShadowOnly(page) {
     const { workDir: peerWork } = seedSession(peer);
     const compDir = path.join(workDir, 'cold-companion');
     fs.mkdirSync(compDir, { recursive: true });
-    fs.writeFileSync(path.join(compDir, 'index.html'), '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><h1>Cold companion</h1></body></html>');
-    const coldComp = await publishPage(self.base, { path: compDir, sessionId: fixtures_js_1.ROOT, title: 'Cold companion' });
-    const formDir = path.join(workDir, 'form-review');
-    fs.mkdirSync(formDir, { recursive: true });
-    fs.writeFileSync(path.join(formDir, 'index.html'), `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>
-    <h1>Form review</h1><script type="application/pi-dish-form">${JSON.stringify({
-        title: 'Quick sign-off',
-        fields: [{ id: 'ok', type: 'choice', label: 'Ship?', default: 'yes', options: ['yes', 'no'] }],
+    fs.writeFileSync(path.join(compDir, 'index.html'), `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>
+    <h1>Cold companion</h1><script type="application/pi-dish-form">${JSON.stringify({
+        title: 'Cold form',
+        fields: [{ id: 'ok', type: 'choice', label: 'Ok?', default: 'yes', options: ['yes', 'no'] }],
     })}</script></body></html>`);
-    const formPage = await publishPage(self.base, { path: formDir, sessionId: fixtures_js_1.ROOT, title: 'Form review' });
-    const mdFile = path.join(workDir, 'review-report.md');
-    fs.writeFileSync(mdFile, '# Review Report\n\nRendered file page for mobile check.');
-    const filePage = await publishPage(self.base, { path: mdFile, sessionId: fixtures_js_1.ROOT, title: 'Review Report', renderer: 'file' });
+    const coldComp = await publishPage(self.base, { path: compDir, sessionId: fixtures_js_1.ROOT, title: 'Cold companion' });
     const selfDeck = await createReview(self.base, fixtures_js_1.ROOT, {
         title: 'Local pending deck',
         companionPage: coldComp.path,
         cards: [{
                 id: 'c1',
                 title: 'Step 1',
-                context: 'Pending review in local session.',
+                context: 'Pending review.',
                 questions: [{ id: 'ok', type: 'approve', prompt: 'Approve?', default: 'approve' }],
             }],
     });
@@ -314,145 +382,111 @@ async function openShadowOnly(page) {
                 questions: [{ id: 'ok', type: 'approve', prompt: 'Approve peer?', default: 'approve' }],
             }],
     }, { Authorization: `Bearer ${peer.token}` });
-    // Clear saved session & direct-peer list so fresh tabs start truly cold and use hub `/hosts/remote`.
-    await page.evaluate(() => {
-        localStorage.removeItem('pi-dish-hosts');
-        localStorage.removeItem('pi-dish-session');
-    });
-    const shotDir = process.env.REVIEW_EXIT_SCREENSHOT_DIR;
-    // 1. Cold deep link straight to `/page/<token>/` (no prior history, empty localStorage) -> `← Back` opens owning session.
-    const coldTab = await page.context().newPage();
-    coldTab.on('pageerror', error => errors.push(error.message));
+    // Use a clean standalone context (no direct-peer localStorage entry, so peer goes through `/hosts/remote`).
+    const pwaContext = await page.context().browser().newContext({ viewport: { width: 390, height: 844 } });
+    await pwaContext.addInitScript(STANDALONE_AND_SHADOW_INIT);
+    const launcher = await pwaContext.newPage();
     try {
-        await openShadowOnly(coldTab);
-        await coldTab.setViewportSize({ width: 390, height: 844 });
-        await coldTab.goto(`${self.base}${coldComp.path}/`);
-        const backBtn = coldTab.locator('#pi-dish-comment-layer #back');
-        await (0, fixtures_js_1.expect)(backBtn).toBeVisible();
-        await backBtn.click();
-        await (0, fixtures_js_1.expect)(coldTab).toHaveURL(`${self.base}/`);
-        await (0, fixtures_js_1.expect)(coldTab.locator(`.review-deck[data-review-id="${selfDeck.id}"]`)).toBeVisible();
-        await (0, fixtures_js_1.expect)(coldTab.locator(`.review-deck[data-review-id="${selfDeck.id}"]`)).toHaveClass(/\bis-open\b/);
-    }
-    finally {
-        await coldTab.close();
-    }
-    // 2. Cold deep link to `/forms/<token>` AND `/page` -> `Answer in pi-dish` -> `/forms` -> `← Back` goes directly to chat (no loop).
-    await page.evaluate(() => localStorage.removeItem('pi-dish-session'));
-    const formTab = await page.context().newPage();
-    formTab.on('pageerror', error => errors.push(error.message));
-    try {
-        await formTab.setViewportSize({ width: 390, height: 844 });
-        await formTab.goto(`${self.base}/forms/${formPage.token}`);
-        const formBack = formTab.locator('.pdf-app-nav .pdf-back');
-        await (0, fixtures_js_1.expect)(formBack).toBeVisible();
-        const formBackBox = await formBack.boundingBox();
-        (0, fixtures_js_1.expect)(formBackBox && formBackBox.height >= 44, 'forms back button >= 44px').toBe(true);
-        if (shotDir) {
-            fs.mkdirSync(shotDir, { recursive: true });
-            await formTab.screenshot({ path: path.join(shotDir, 'fixed-forms-390x844.png') });
-        }
-        await formBack.click();
-        await (0, fixtures_js_1.expect)(formTab).toHaveURL(`${self.base}/`);
-        await (0, fixtures_js_1.expect)(formTab.locator(`.review-deck[data-review-id="${selfDeck.id}"]`)).toBeVisible();
-        // Also test `/page/<token>/` -> `Answer in pi-dish` -> `/forms/<token>` -> `← Back` escapes straight to `/`.
-        await formTab.goto(`${self.base}${formPage.path}/`);
-        await formTab.locator('a[data-pi-dish-answer]').click();
-        await (0, fixtures_js_1.expect)(formTab).toHaveURL(`${self.base}/forms/${formPage.token}`);
-        await formTab.locator('.pdf-app-nav .pdf-back').click();
-        await (0, fixtures_js_1.expect)(formTab).toHaveURL(`${self.base}/`);
-        // Error state on `/forms/<missing>` still provides a working `← Back` control.
-        await formTab.goto(`${self.base}/forms/missing-token-12345`);
-        await (0, fixtures_js_1.expect)(formTab.locator('.pdf-error')).toBeVisible();
-        await (0, fixtures_js_1.expect)(formTab.locator('.pdf-app-nav .pdf-back')).toBeVisible();
-    }
-    finally {
-        await formTab.close();
-    }
-    // 3. Rendered file page `/page/<fileToken>` shows `← Back` for owner (and omits it for public anonymous view).
-    await page.evaluate(() => localStorage.removeItem('pi-dish-session'));
-    const fileTab = await page.context().newPage();
-    fileTab.on('pageerror', error => errors.push(error.message));
-    try {
-        await fileTab.setViewportSize({ width: 390, height: 844 });
-        await fileTab.goto(`${self.base}${filePage.path}`);
-        const fileBack = fileTab.locator('.file-view-header .file-view-back');
-        await (0, fixtures_js_1.expect)(fileBack).toBeVisible();
-        const fileBackBox = await fileBack.boundingBox();
-        (0, fixtures_js_1.expect)(fileBackBox && fileBackBox.height >= 44, 'file page back button >= 44px').toBe(true);
-        if (shotDir) {
-            fs.mkdirSync(shotDir, { recursive: true });
-            await fileTab.screenshot({ path: path.join(shotDir, 'fixed-file-page-390x844.png') });
-        }
-        await fileBack.click();
-        await (0, fixtures_js_1.expect)(fileTab).toHaveURL(`${self.base}/`);
-        await (0, fixtures_js_1.expect)(fileTab.locator(`.review-deck[data-review-id="${selfDeck.id}"]`)).toBeVisible();
-    }
-    finally {
-        await fileTab.close();
-    }
-    const publicFileHtml = await (await fetch(`${self.base}${filePage.path}`, {
-        headers: { 'x-pi-dish-page-comments': 'off' },
-    })).text();
-    (0, fixtures_js_1.expect)(publicFileHtml).not.toContain('file-view-back');
-    // 4. Peer `/hosts/remote` proxied review companion page: mobile in-window Back AND cold deep-link resolution.
-    await page.evaluate(() => localStorage.removeItem('pi-dish-session'));
-    const peerTab = await page.context().newPage();
-    peerTab.on('pageerror', error => errors.push(error.message));
-    try {
-        await emulateStandaloneAndOpenShadow(peerTab);
-        await peerTab.setViewportSize({ width: 390, height: 844 });
-        // Cold deep-link to peer page served through hub -> `← Back` resolves peer session via hub relay!
-        await peerTab.goto(`${self.base}${peerComp.path}/`);
-        const peerBack = peerTab.locator('#pi-dish-comment-layer #back');
-        await (0, fixtures_js_1.expect)(peerBack).toBeVisible();
-        await peerBack.click();
-        await (0, fixtures_js_1.expect)(peerTab).toHaveURL(`${self.base}/`);
+        await launcher.goto(self.base);
+        // 1. Cold deep link straight to `/page/<token>/` (history.length === 1, empty localStorage) -> `← Back` replaces with `/` (home).
+        const coldPageTab = await openStandaloneWindow(launcher, `${self.base}${coldComp.path}/`);
+        coldPageTab.on('pageerror', error => errors.push(error.message));
+        (0, fixtures_js_1.expect)(await coldPageTab.evaluate(() => history.length)).toBe(1);
+        const coldBack = coldPageTab.locator('#pi-dish-comment-layer #back');
+        await (0, fixtures_js_1.expect)(coldBack).toBeVisible();
+        await coldBack.click();
+        await (0, fixtures_js_1.expect)(coldPageTab).toHaveURL(`${self.base}/`);
+        await (0, fixtures_js_1.expect)(coldPageTab.locator('#emptyState')).toBeVisible();
+        (0, fixtures_js_1.expect)(await coldPageTab.evaluate(() => history.length)).toBe(1);
+        (0, fixtures_js_1.expect)(await coldPageTab.goBack()).toBeNull();
+        await coldPageTab.close();
+        // 2. Cold deep link to `/forms/<token>` (history.length === 1) with saved session in localStorage -> `← Back` replaces with `/` and restores chat.
+        await launcher.evaluate(({ hostId, id }) => localStorage.setItem('pi-dish-session', `${hostId} ${id}`), { hostId: self.hostId, id: fixtures_js_1.ROOT });
+        const coldFormTab = await openStandaloneWindow(launcher, `${self.base}/forms/${coldComp.token}`);
+        coldFormTab.on('pageerror', error => errors.push(error.message));
+        (0, fixtures_js_1.expect)(await coldFormTab.evaluate(() => history.length)).toBe(1);
+        await (0, fixtures_js_1.expect)(coldFormTab.locator('.pdf-app-nav .pdf-back')).toBeVisible();
+        await coldFormTab.locator('.pdf-app-nav .pdf-back').click();
+        await (0, fixtures_js_1.expect)(coldFormTab).toHaveURL(`${self.base}/`);
+        await (0, fixtures_js_1.expect)(coldFormTab.locator(`.review-deck[data-review-id="${selfDeck.id}"]`)).toBeVisible();
+        (0, fixtures_js_1.expect)(await coldFormTab.evaluate(() => history.length)).toBe(1);
+        (0, fixtures_js_1.expect)(await coldFormTab.goBack()).toBeNull();
+        // Error state on `/forms/<missing>` still offers `← Back`.
+        const errFormTab = await openStandaloneWindow(launcher, `${self.base}/forms/missing-token-12345`);
+        await (0, fixtures_js_1.expect)(errFormTab.locator('.pdf-error')).toBeVisible();
+        await (0, fixtures_js_1.expect)(errFormTab.locator('.pdf-app-nav .pdf-back')).toBeVisible();
+        await errFormTab.close();
+        await coldFormTab.close();
+        // 3. Peer `/hosts/remote` proxied review companion page: in-window open + Back/goBack returns to hub chat with review open.
+        await launcher.evaluate(() => localStorage.removeItem('pi-dish-session'));
+        const peerTab = await openStandaloneWindow(launcher, self.base);
+        peerTab.on('pageerror', error => errors.push(error.message));
+        await peerTab.getByRole('button', { name: 'Open session list' }).click();
+        await peerTab.locator('#tabAll').click();
+        const peerRow = peerTab.locator(`.session-item[data-id="${fixtures_js_1.ROOT}"][data-host="${peer.hostId}"]`);
+        await (0, fixtures_js_1.expect)(peerRow).toBeVisible();
+        await peerRow.click();
         const peerDeckEl = peerTab.locator(`.review-deck[data-review-id="${peerDeck.id}"]`);
         await (0, fixtures_js_1.expect)(peerDeckEl).toBeVisible();
-        await (0, fixtures_js_1.expect)(peerDeckEl).toHaveClass(/\bis-open\b/);
-        // From peer chat, tapping `Full ↗` opens in-window and `goBack()` returns to hub chat with peer review still open.
         await peerDeckEl.locator('.review-page-link').click();
         await (0, fixtures_js_1.expect)(peerTab).toHaveURL(`${self.base}${peerComp.path}/`);
-        await peerTab.goBack();
+        await peerTab.locator('#pi-dish-comment-layer #back').click();
         await (0, fixtures_js_1.expect)(peerTab).toHaveURL(`${self.base}/`);
         await (0, fixtures_js_1.expect)(peerDeckEl).toBeVisible();
         await (0, fixtures_js_1.expect)(peerDeckEl).toHaveClass(/\bis-open\b/);
-    }
-    finally {
+        (0, fixtures_js_1.expect)(await peerTab.goBack()).toBeNull();
         await peerTab.close();
-    }
-    // 5. Private session fail-closed: locked private page returns 404 on `/api/pages/:token/return`.
-    await fetch(`${self.base}/api/private-sessions/pin`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }),
-    });
-    const unlockBody = await (await fetch(`${self.base}/api/private-sessions/unlock`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }),
-    })).json();
-    const unlockToken = (0, helper_values_js_1.record)(unlockBody) && typeof unlockBody.token === 'string' ? unlockBody.token : '';
-    const privId = '2026-09-09T00-06-00-privpage1';
-    const privDir = path.join(self.home, '.local', 'state', 'pi-dish', 'private-sessions', 'pi');
-    fs.mkdirSync(privDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(privDir, `${privId}.jsonl`), JSON.stringify({ type: 'session', cwd: workDir, timestamp: '2026-09-09T00:06:00.000Z' }) + '\n');
-    const privCompDir = path.join(workDir, 'priv-comp');
-    fs.mkdirSync(privCompDir, { recursive: true });
-    fs.writeFileSync(path.join(privCompDir, 'index.html'), '<!doctype html><html><body>Private companion</body></html>');
-    const privPage = await publishPage(self.base, { path: privCompDir, sessionId: privId, title: 'Private companion' }, { 'x-pi-dish-private-unlock': unlockToken });
-    const lockedReturn = await fetch(`${self.base}/api/pages/${privPage.token}/return`);
-    (0, fixtures_js_1.expect)(lockedReturn.status).toBe(404);
-    // 6. Version skew: new browser `/?fromPage=...` against an older server answering 404 degrades safely to home.
-    await page.evaluate(() => localStorage.removeItem('pi-dish-session'));
-    const skewTab = await page.context().newPage();
-    skewTab.on('pageerror', error => errors.push(error.message));
-    try {
-        await skewTab.setViewportSize({ width: 390, height: 844 });
-        await skewTab.route('**/api/pages/*/return', route => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'Not found' }) }));
-        await skewTab.goto(`${self.base}/?fromPage=${coldComp.token}`);
-        await (0, fixtures_js_1.expect)(skewTab).toHaveURL(`${self.base}/`);
-        await (0, fixtures_js_1.expect)(skewTab.locator('#emptyState')).toBeVisible();
+        // 4. Private session keeps `target="_blank"` on mobile so in-memory PIN unlock and private review draft are not unloaded.
+        await fetch(`${self.base}/api/private-sessions/pin`, {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }),
+        });
+        const unlockBody = await (await fetch(`${self.base}/api/private-sessions/unlock`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }),
+        })).json();
+        const unlockToken = (0, helper_values_js_1.record)(unlockBody) && typeof unlockBody.token === 'string' ? unlockBody.token : '';
+        const privId = '2026-09-09T00-06-00-privpage1';
+        const privDir = path.join(self.home, '.local', 'state', 'pi-dish', 'private-sessions', 'pi');
+        fs.mkdirSync(privDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(privDir, `${privId}.jsonl`), JSON.stringify({ type: 'session', cwd: workDir, timestamp: '2026-09-09T00:06:00.000Z' }) + '\n');
+        const privCompDir = path.join(workDir, 'priv-comp');
+        fs.mkdirSync(privCompDir, { recursive: true });
+        fs.writeFileSync(path.join(privCompDir, 'index.html'), '<!doctype html><html><body>Private companion</body></html>');
+        const privComp = await publishPage(self.base, { path: privCompDir, sessionId: privId, title: 'Private companion' }, { 'x-pi-dish-private-unlock': unlockToken });
+        const privDeck = await createReview(self.base, privId, {
+            title: 'Private pending deck',
+            companionPage: privComp.path,
+            cards: [{
+                    id: 'c1',
+                    title: 'Private step',
+                    context: 'Draft stays in memory.',
+                    questions: [{ id: 'p', type: 'choice', prompt: 'Pick', default: 'a', options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }] }],
+                }],
+        }, { 'x-pi-dish-private-unlock': unlockToken });
+        await launcher.evaluate(() => localStorage.removeItem('pi-dish-session'));
+        const privTab = await openStandaloneWindow(launcher, self.base);
+        privTab.on('pageerror', error => errors.push(error.message));
+        await privTab.locator('.empty-menu-btn').click();
+        await privTab.locator('#btnPrivateSessions').click();
+        await privTab.locator('#privateUnlockPin').fill('4321');
+        await privTab.locator('#privateUnlockForm button[type="submit"]').click();
+        await privTab.locator('#tabAll').click();
+        await privTab.locator(`.session-item[data-id="${privId}"]`).click();
+        const privDeckEl = privTab.locator(`.review-deck[data-review-id="${privDeck.id}"]`);
+        await (0, fixtures_js_1.expect)(privDeckEl).toBeVisible();
+        await privDeckEl.locator('.review-option[data-question-id="p"][data-value="b"]').click();
+        const [privPopup] = await Promise.all([
+            pwaContext.waitForEvent('page'),
+            privDeckEl.locator('.review-page-link').click(),
+        ]);
+        await (0, fixtures_js_1.expect)(privPopup).toHaveURL(`${self.base}${privComp.path}/`);
+        await privPopup.close();
+        // Parent tab stayed alive on `/` with private session unlocked and in-memory draft intact.
+        await (0, fixtures_js_1.expect)(privTab).toHaveURL(`${self.base}/`);
+        await (0, fixtures_js_1.expect)(privDeckEl.locator('.review-option[data-question-id="p"][data-value="b"]')).toHaveAttribute('aria-pressed', 'true');
+        await privTab.close();
     }
     finally {
-        await skewTab.close();
+        await pwaContext.close();
     }
     (0, fixtures_js_1.expect)(errors).toEqual([]);
 });

@@ -69,7 +69,8 @@ import { groupToolActivity } from './message-groups';
 import { createStreamingRenderer } from './streaming-render';
 import { createMood } from './mood';
 import { createExtensionUI } from './extension-ui';
-import { createReviewDecks, sameWindowArtifactUrl } from './review-deck';
+import { createReviewDecks } from './review-deck';
+import { sameWindowArtifactUrl } from './pwa-navigation';
 import { createBrowserAssets } from './browser-assets';
 import { createDiagrams } from './diagrams';
 import { createRichText } from './rich-text';
@@ -475,16 +476,20 @@ async function startApp(): Promise<void> {
 
   // On mobile viewports / standalone PWAs, keep same-origin published pages and
   // forms in the current browsing context so Android Back returns to chat instead
-  // of exiting the PWA. Desktop keeps target="_blank".
+  // of exiting the PWA. Desktop and private sessions (whose drafts and PIN unlock
+  // token live in memory only) keep target="_blank".
   document.addEventListener('click', (e) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (sessionState.currentSession?.private === true) return;
     const link = e.target instanceof Element
-      ? e.target.closest<HTMLAnchorElement>('a.published-link, a.artifact-link')
+      ? e.target.closest<HTMLAnchorElement>('a.review-page-link, a.published-link, a.artifact-link')
       : null;
     if (!link) return;
     const nextUrl = sameWindowArtifactUrl(window, link.getAttribute('href'));
     if (!nextUrl) return;
     e.preventDefault();
+    composerDrafts.flush();
+    reviewDecks.flushDrafts();
     window.location.assign(nextUrl);
   });
 
@@ -552,6 +557,10 @@ async function startApp(): Promise<void> {
     sidebarLists.refresh();
   });
   document.addEventListener('resume', messageStreamController.resume);
+  window.addEventListener('pagehide', () => {
+    composerDrafts.flush();
+    reviewDecks.flushDrafts();
+  });
   window.addEventListener('pageshow', event => {
     if (event.persisted || !document.hidden) messageStreamController.resume();
   });
@@ -590,17 +599,11 @@ async function startApp(): Promise<void> {
     vaultApprovals.open(opened.get('openVault'));
     history.replaceState(null, '', location.pathname);
   }
-  const fromPageRaw = opened.get('fromPage');
-  const fromPage = fromPageRaw && /^[A-Za-z0-9_-]{8,128}$/.test(fromPageRaw) ? fromPageRaw : null;
-  if (opened.has('fromPage')) {
-    history.replaceState(null, '', location.pathname);
-  }
-  let saved = parseSessionKey(localStorage.getItem('pi-dish-session') || '');
-  let fromPagePending = !!fromPage;
+  const saved = parseSessionKey(localStorage.getItem('pi-dish-session') || '');
   let restoring = false;
   let restored = false;
   async function restoreSavedSession() {
-    if (fromPagePending || restoring || restored || !saved.sessionId || startupSelection !== sessionState.selectionGeneration) return;
+    if (restoring || restored || !saved.sessionId || startupSelection !== sessionState.selectionGeneration) return;
     const endpoint = hostEntryFor(saved.hostId);
     if (!endpoint || (!endpoint.self && !endpoint.hostId)) return;
     restoring = true;
@@ -633,25 +636,6 @@ async function startApp(): Promise<void> {
     void restoreSavedSession();
   };
   startDiscoveredHosts();
-  if (fromPage) {
-    void (async () => {
-      try {
-        const res = await readHostApi(null, `/api/pages/${encodeURIComponent(fromPage)}/return`, { timeoutMs: 3000 });
-        if (res.ok) {
-          const data: unknown = await res.json();
-          if (record(data) && typeof data.sessionId === 'string' && data.sessionId && startupSelection === sessionState.selectionGeneration) {
-            const targetHost = typeof data.hostId === 'string' && data.hostId ? data.hostId : hostDirectory.self.hostId;
-            saved = { hostId: targetHost || null, sessionId: data.sessionId };
-            try { localStorage.setItem('pi-dish-session', sessionKey(saved.hostId, saved.sessionId)); } catch {}
-          }
-        }
-      } catch { /* fall back to saved session or home */ }
-      finally {
-        fromPagePending = false;
-        void restoreSavedSession();
-      }
-    })();
-  }
   void hostDiscovery.identify();
   // Periodic refresh must preserve an in-flight server search, or the list
   // resets to unfiltered mid-search.

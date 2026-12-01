@@ -144,6 +144,12 @@ export function createComposerDrafts(options: {
     input().placeholder = value ? 'Write your prompt while Pi starts…' : 'Send a message...';
     syncSendDisabled();
   }
+  function flush() {
+    if (disposed || !key || !dirty) return;
+    cancelTimer();
+    write(key, input().value);
+    dirty = false;
+  }
   function saveSoon() {
     if (disposed) return; cancelTimer(); const owner = key, version = generation; dirty = true;
     timer = setTimeout(() => { timer = null; if (disposed || !owner || key !== owner || generation !== version) return; write(owner, input().value); dirty = false; }, 300);
@@ -228,7 +234,7 @@ export function createComposerDrafts(options: {
     else { historyIndex++; if (historyIndex >= history.length) historyIndex = -1; }
     const value = historyIndex === -1 ? historyStash : history[historyIndex]!; target.value = value; target.setSelectionRange(value.length, value.length); options.autosize(target); return true;
   }
-  return { images, ownerKey, draftKey, draftRefsKey, historyKey, write, stash, clear, waiting, saveSoon, clearDraft, restore, record, unrecord, prompts, clearHistory, migrate, restorePayload, navigate,
+  return { images, ownerKey, draftKey, draftRefsKey, historyKey, write, stash, flush, clear, waiting, saveSoon, clearDraft, restore, record, unrecord, prompts, clearHistory, migrate, restorePayload, navigate,
     exitHistory() { historyIndex = -1; }, get key() { return key; }, get historyIndex() { return historyIndex; },
     dispose() { stash(); disposed = true; images.dispose(); },
   };

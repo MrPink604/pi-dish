@@ -1,5 +1,6 @@
 import { record } from '../core/helper-values';
 import { errorMessage, readJson, responseError } from './api-client';
+import { exitToApp, isMobileOrStandalonePwa, onMobileOrPwaChange } from './pwa-navigation';
 
 /* pi-dish's own view for answering a published page's form (`/forms/:token`).
  * It runs on the app origin, cannot be framed, and reads and submits through
@@ -175,29 +176,19 @@ function start(root: HTMLElement, token: string): void {
   const pendingKey = `pi-dish-form-pending:${token}`;
   dropLegacyKeys();
 
-  const returnPath = `/?fromPage=${encodeURIComponent(token)}`;
-  let returnHref = returnPath;
-  try { returnHref = new URL(returnPath, window.location.href).href; } catch {}
-  let navigatedInPage = Boolean(window.location.hash);
-  window.addEventListener('hashchange', () => { navigatedInPage = true; });
-  window.addEventListener('popstate', () => { navigatedInPage = true; });
+  const syncBackButtons = () => {
+    const hide = !isMobileOrStandalonePwa(window);
+    for (const button of root.querySelectorAll<HTMLButtonElement>('.pdf-back')) button.hidden = hide;
+  };
+  onMobileOrPwaChange(window, syncBackButtons);
 
-  function createBackLink(): HTMLAnchorElement {
-    const link = element('a', 'pdf-button pdf-back', '← Back');
-    link.href = returnHref;
-    link.setAttribute('aria-label', 'Back to chat');
-    link.addEventListener('click', (event) => {
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
-      try {
-        const current = new URL(window.location.href);
-        const ref = document.referrer ? new URL(document.referrer) : null;
-        if (!navigatedInPage && ref && ref.origin === current.origin && ref.pathname === '/' && window.history.length > 1) {
-          event.preventDefault();
-          window.history.back();
-        }
-      } catch { /* fall through to plain href navigation */ }
-    });
-    return link;
+  function createBackButton(): HTMLButtonElement {
+    const button = element('button', 'pdf-button pdf-back', '← Back');
+    button.type = 'button';
+    button.setAttribute('aria-label', 'Back to chat');
+    button.hidden = !isMobileOrStandalonePwa(window);
+    button.addEventListener('click', () => exitToApp(window));
+    return button;
   }
 
   function clearPending(id: string): void {
@@ -206,7 +197,7 @@ function start(root: HTMLElement, token: string): void {
 
   function notice(message: string, tone: 'error' | '' = ''): void {
     const nav = element('div', 'pdf-app-nav');
-    nav.append(createBackLink());
+    nav.append(createBackButton());
     const paragraph = element('p', tone ? 'pdf-error' : 'pdf-notice', message);
     root.replaceChildren(nav, paragraph);
   }
@@ -232,7 +223,7 @@ function start(root: HTMLElement, token: string): void {
     const nav = element('div', 'pdf-app-nav');
     nav.append(element('h1', '', state.title || state.form?.title || 'Form'));
     const navActions = element('div', 'pdf-app-nav-actions');
-    navActions.append(createBackLink());
+    navActions.append(createBackButton());
     const view = element('a', 'pdf-button', 'View the page');
     view.href = state.pagePath;
     navActions.append(view);

@@ -576,7 +576,6 @@ export function startServer(rootDirectory: string): Server {
     deliverMessage: (sessionId, text) => sessionCommandHandlers.deliverText(sessionId, text),
     sessionIsPrivate,
     privateRefused: privateSessions.refused,
-    hostId: () => hostIdentity.getHostId(),
   });
   const sessionLaunch = createSessionLaunch({ runHarnessModelCommand, cuLeases: cuAgentLeases });
   const sessionOperations = createSessionOperations({
@@ -762,7 +761,6 @@ export function startServer(rootDirectory: string): Server {
 
   app.post('/api/pages', publicationHandlers.createPage);
   app.get('/api/pages', publicationHandlers.listPages);
-  app.get('/api/pages/:token/return', relayHandlers.pageReturn, publicationHandlers.pageReturn);
   app.delete('/api/pages/:token', publicationHandlers.revokePage);
   // Public serving routes; every failure is a bare 404.
   app.get('/page/:token', publicationHandlers.page);

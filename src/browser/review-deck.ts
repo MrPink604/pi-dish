@@ -28,37 +28,7 @@ interface LightboxState {
   readonly reviewId: string;
   readonly overlay: HTMLElement;
   readonly events: AbortController;
-  readonly historyToken: number | null;
-}
-
-const IN_APP_PAGE_RE = /^\/(?:page|forms|share)\//;
-
-export function isMobileOrStandalonePwa(win: Window | null | undefined): boolean {
-  if (!win) return false;
-  const matches = typeof win.matchMedia === 'function' ? (query: string) => win.matchMedia(query).matches : () => false;
-  if (matches('(display-mode: standalone)') || matches('(display-mode: fullscreen)') || matches('(display-mode: minimal-ui)')) {
-    return true;
-  }
-  if ((win.navigator as { standalone?: boolean } | undefined)?.standalone === true) return true;
-  return matches('(max-width: 768px)') || win.innerWidth <= 768;
-}
-
-/**
- * In a standalone PWA or mobile viewport, opening a same-origin `/page/...` or
- * `/forms/...` link via `target="_blank"` spawns an in-scope window with no
- * history, so Android Back exits the PWA. Keeping same-origin artifact routes in
- * the current browsing context preserves `/` in history while desktop keeps tabs.
- */
-export function sameWindowArtifactUrl(win: Window | null | undefined, href: string | null | undefined): string | null {
-  if (!win || !href || !isMobileOrStandalonePwa(win)) return null;
-  try {
-    const target = new URL(href, win.location.href);
-    if (target.origin !== win.location.origin) return null;
-    if (!IN_APP_PAGE_RE.test(target.pathname)) return null;
-    return target.href;
-  } catch {
-    return null;
-  }
+  historyToken: number | null;
 }
 
 const DISMISS_ARM_MS = 4000;
@@ -155,6 +125,8 @@ export function createReviewDecks(options: {
   let scrollFrame: number | null = null;
   let lightbox: LightboxState | null = null;
   let lightboxHistorySeq = 0;
+  let pendingLightboxBack = false;
+  let popstateBound = false;
   const domEvents = new AbortController();
 
   function canDismissForOwner(owner: ActiveOwner | null): boolean {
@@ -321,6 +293,40 @@ export function createReviewDecks(options: {
     return null;
   }
 
+  function pushLightboxHistory(win: Window): number | null {
+    const token = ++lightboxHistorySeq;
+    try {
+      const prev = record(win.history.state) ? win.history.state : {};
+      win.history.pushState({ ...prev, piDishReviewLightbox: token }, '', win.location.href);
+      return token;
+    } catch {
+      return null;
+    }
+  }
+
+  function ensurePopstateListener(): void {
+    if (popstateBound) return;
+    const win = document.defaultView;
+    if (!win) return;
+    popstateBound = true;
+    win.addEventListener('popstate', () => {
+      if (disposed) return;
+      if (pendingLightboxBack) {
+        pendingLightboxBack = false;
+        // A reopened lightbox waited for the prior close's async history.back() to settle.
+        if (lightbox && lightbox.historyToken === null) {
+          lightbox.historyToken = pushLightboxHistory(win);
+        }
+        return;
+      }
+      if (!lightbox || lightbox.historyToken === null) return;
+      const state = win.history.state;
+      if (!record(state) || state.piDishReviewLightbox !== lightbox.historyToken) {
+        closeLightbox({ fromPopState: true });
+      }
+    }, { signal: domEvents.signal });
+  }
+
   function closeLightbox(opts: { fromPopState?: boolean; preserveHistory?: boolean } = {}): boolean {
     if (!lightbox) return false;
     const current = lightbox;
@@ -331,7 +337,8 @@ export function createReviewDecks(options: {
     if (!disposed && !opts.fromPopState && !opts.preserveHistory && current.historyToken !== null && win) {
       const state = win.history.state;
       if (record(state) && state.piDishReviewLightbox === current.historyToken) {
-        try { win.history.back(); } catch {}
+        pendingLightboxBack = true;
+        try { win.history.back(); } catch { pendingLightboxBack = false; }
       }
     }
     return true;
@@ -340,17 +347,16 @@ export function createReviewDecks(options: {
   function openLightbox(reviewId: string, shots: readonly LightboxShot[], startIndex: number): void {
     if (disposed || !shots.length) return;
     const win = document.defaultView;
+    ensurePopstateListener();
     const existingToken = lightbox?.historyToken ?? null;
     if (lightbox) closeLightbox({ preserveHistory: existingToken !== null });
     let historyToken = existingToken;
     if (historyToken === null && win) {
-      const token = ++lightboxHistorySeq;
-      try {
-        const prev = record(win.history.state) ? win.history.state : {};
-        win.history.pushState({ ...prev, piDishReviewLightbox: token }, '', win.location.href);
-        historyToken = token;
-      } catch {
-        historyToken = null;
+      if (pendingLightboxBack && (!record(win.history.state) || typeof win.history.state.piDishReviewLightbox !== 'number')) {
+        pendingLightboxBack = false;
+      }
+      if (!pendingLightboxBack) {
+        historyToken = pushLightboxHistory(win);
       }
     }
     let index = Math.max(0, Math.min(startIndex, shots.length - 1));
@@ -432,16 +438,6 @@ export function createReviewDecks(options: {
       else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
       else if (e.key === 'ArrowRight') { e.preventDefault(); step(1); }
     }, { signal: events.signal });
-    if (win && historyToken !== null) {
-      const expected = historyToken;
-      win.addEventListener('popstate', () => {
-        if (!lightbox || lightbox.historyToken !== expected) return;
-        const state = win.history.state;
-        if (!record(state) || state.piDishReviewLightbox !== expected) {
-          closeLightbox({ fromPopState: true });
-        }
-      }, { signal: events.signal });
-    }
 
     // Horizontal swipe on touch screens.
     let touchX: number | null = null;
@@ -1073,19 +1069,8 @@ export function createReviewDecks(options: {
   function handleContainerClick(event: MouseEvent): void {
     if (disposed || !activeOwner || !owns(activeOwner)) return;
     const target = event.target instanceof Element ? event.target : null;
-    const deck = target?.closest<HTMLElement>('.review-deck');
-    const pageLink = target?.closest<HTMLAnchorElement>('a.review-page-link');
-    if (pageLink && deck) {
-      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      const win = document.defaultView;
-      const nextUrl = sameWindowArtifactUrl(win, pageLink.getAttribute('href'));
-      if (nextUrl && win) {
-        event.preventDefault();
-        win.location.assign(nextUrl);
-      }
-      return;
-    }
     const actionEl = target?.closest<HTMLElement>('[data-review-action]');
+    const deck = target?.closest<HTMLElement>('.review-deck');
     if (!actionEl || !deck) return;
     const reviewId = deck.dataset.reviewId || '';
     const review = reviewsById.get(reviewId);
@@ -1443,6 +1428,29 @@ export function createReviewDecks(options: {
     }
   }
 
+  function flushDrafts(): void {
+    if (disposed || !activeOwner || !owns(activeOwner)) return;
+    const hostId = activeOwner.selection.host;
+    const container = document.getElementById('messages');
+    for (const [reviewId, draft] of drafts) {
+      const review = reviewsById.get(reviewId);
+      if (!review || review.status !== 'open' || isPrivateSession(hostId, review.sessionId)) continue;
+      const deck = container ? deckElement(container, reviewId) : null;
+      if (deck) {
+        for (const input of deck.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-review-input]')) {
+          const kind = input.dataset.reviewInput;
+          const qid = input.dataset.questionId || '';
+          const entry = qid ? draft.answers[qid] : undefined;
+          if (!entry) continue;
+          if (kind === 'text') entry.value = input.value;
+          else if (kind === 'note') entry.note = input.value;
+          else if (kind === 'other') entry.other = input.value;
+        }
+      }
+      saveDraft(hostId, review, draft);
+    }
+  }
+
   function dispose(): void {
     if (disposed) return;
     disposed = true;
@@ -1451,5 +1459,5 @@ export function createReviewDecks(options: {
     clear();
   }
 
-  return { mount, clear, load, sync, applyUpdate, closeLightbox: () => closeLightbox(), dispose };
+  return { mount, clear, load, sync, applyUpdate, flushDrafts, closeLightbox: () => closeLightbox(), dispose };
 }

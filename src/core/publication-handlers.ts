@@ -45,8 +45,6 @@ export interface PublicationPorts {
   sessionIsPrivate(sessionId: string): boolean;
   /** The private-session PIN gate: true when the request may not see that session. */
   privateRefused(req: PublicationRequest, sessionId: string): boolean;
-  /** This host's stable id, used when resolving a page's owning session for return links. */
-  hostId?: () => string | null;
 }
 
 export interface PublicationHandlers {
@@ -65,7 +63,6 @@ export interface PublicationHandlers {
   createPage: PublicationHandler;
   listPages: PublicationHandler;
   revokePage: PublicationHandler;
-  pageReturn: PublicationHandler;
   page: PublicationHandler;
   pageAsset: PublicationHandler;
   listPageComments: PublicationHandler;
@@ -639,27 +636,6 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     res.json({ revoked });
   };
 
-  // Resolves a published page's owning session for the app's Back-to-chat control
-  // (including cold deep-links). Never reveals a PIN-locked private session.
-  const pageReturn: PublicationHandler = (req, res) => {
-    const entry = pages.getPage(req.params.token);
-    if (!entry || typeof entry.root !== 'string') return res.status(404).json({ error: 'page not found' });
-    const recorded = entry.formRecipient || entry.sessionId || inferSessionForPath(entry.root);
-    const binding = typeof recorded === 'string' ? recorded : null;
-    if (binding && ports.privateRefused(req, binding)) {
-      return res.status(404).json({ error: 'page not found' });
-    }
-    const sessionId = (binding && canonicalKnownSessionId(binding)) || null;
-    if (sessionId && ports.privateRefused(req, sessionId)) {
-      return res.status(404).json({ error: 'page not found' });
-    }
-    res.set('Cache-Control', 'private, no-store');
-    res.json({
-      hostId: sessionId ? (ports.hostId?.() ?? null) : null,
-      sessionId,
-    });
-  };
-
   // Form routes live under /api (bearer- or auth-proxy-gated, same-origin
   // only, no-store; see accessHandlers.sameOriginOnly), relayed by a hub to
   // the owner host, never mounted on the public listener. Only pi-dish's own
@@ -936,7 +912,7 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     res.type('html').send('<!doctype html><html lang="en"><head><meta charset="utf-8">'
       + '<meta name="viewport" content="width=device-width, initial-scale=1"><title>Answer · pi-dish</title>'
       + `<link rel="stylesheet" href="/forms.css?v=${formStylesVersion}"></head>`
-      + `<body class="pdf-app"><main id="pdfApp" data-token="${token}"><div class="pdf-app-nav"><a class="pdf-button pdf-back" href="/?fromPage=${token}" aria-label="Back to chat">← Back</a></div><p>Loading the form…</p></main>`
+      + `<body class="pdf-app"><main id="pdfApp" data-token="${token}"><p>Loading the form…</p></main>`
       + `<script src="/forms.js?v=${assetVersion('forms.js')}" defer></script></body></html>`);
   };
   const formStyles: PublicationHandler = (_req, res) => {
@@ -990,7 +966,7 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     });
   }
 
-  function sendRenderedFilePage(entry: pages.PageDto, root: string, req: PublicationRequest, res: PublicationResponse, notFound: () => void, owner = false) {
+  function sendRenderedFilePage(entry: pages.PageDto, root: string, req: PublicationRequest, res: PublicationResponse, notFound: () => void) {
     let file;
     try { file = readFileForViewer(root, { imageData: false }); } catch { return notFound(); }
     if ('error' in file) {
@@ -1029,7 +1005,6 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
       root,
       title: entry.title,
       file,
-      owner,
     }));
   }
 
@@ -1051,7 +1026,7 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
 
     if (stat.isFile()) {
       if (rest) return notFound(); // a file page has no sub-paths
-      if (entry.renderer === 'file') return sendRenderedFilePage(entry, root, req, res, notFound, annotate);
+      if (entry.renderer === 'file') return sendRenderedFilePage(entry, root, req, res, notFound);
       return sendPageFile(root, req, res, annotate);
     }
     if (!rest) return res.redirect(302, `/page/${req.params.token}/`);
@@ -1071,7 +1046,7 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
   return {
     importShare, createShare, revokeShare, getShare, serveSharedSession,
     createComment, commentIndex, commentCount, getComments, updateComment,
-    deleteComment, acknowledgeComment, createPage, listPages, revokePage, pageReturn,
+    deleteComment, acknowledgeComment, createPage, listPages, revokePage,
     page, pageAsset, listPageComments, createPageComment,
     updatePageComment, deletePageComment, pageForm, pageFormReceipt, submitPageForm, formView, formStyles,
     publicPage: (req, res) => servePage(req, res),
