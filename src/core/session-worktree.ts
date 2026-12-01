@@ -479,7 +479,7 @@ async function inspectCheckout(tree: Checkout, rollback: boolean) {
   return { head: entry.head, mainHead: main.branch ? main.head : undefined };
 }
 
-async function removeCheckedCheckout(tree: Checkout, expectedHead: string, force: boolean): Promise<void> {
+async function removeCheckedCheckout(tree: Checkout, expectedHead: string): Promise<void> {
   if (await checkedGit(tree.path, ['rev-parse', 'HEAD']) !== `${expectedHead}\n` ||
       !tree.gitFileId || gitFileId(tree.path) !== tree.gitFileId) throw new WorktreeError('checkout identity or HEAD changed');
   // Check observable process cwds immediately before removal. Processes can exit during the scan;
@@ -494,7 +494,7 @@ async function removeCheckedCheckout(tree: Checkout, expectedHead: string, force
     }
     if (sameOrInside(cwd, tree.path)) throw new WorktreeError(`checkout is in use by process ${pid}`);
   }
-  await checkedGit(tree.repoRoot, ['worktree', 'remove', ...(force ? ['--force'] : []), '--', tree.path]);
+  await checkedGit(tree.repoRoot, ['worktree', 'remove', '--', tree.path]);
 }
 
 /** Keep the branch. A refusal (including any git/FS error) is a diagnostic, never a force retry. */
@@ -509,7 +509,7 @@ export async function removeWorkerWorktree(tree: Checkout): Promise<string | nul
         { timeout: DEFAULT_ROLLBACK_TIMEOUT_MS, env: gitEnv() });
       if (merged.code === 1) continue; // Not an ancestor. Other errors are not negative ancestry evidence.
       if (!merged.ok) throw new WorktreeError(summarizeFailure(merged, DEFAULT_ROLLBACK_TIMEOUT_MS));
-      await removeCheckedCheckout(tree, head, false);
+      await removeCheckedCheckout(tree, head);
       return null;
     }
     return 'cannot prove worker HEAD is merged into main checkout or recorded remote base';
@@ -525,7 +525,7 @@ export async function rollbackSessionWorktree({ worktree, baseSha }: PreparedWor
   try {
     const { head } = await inspectCheckout(worktree, true);
     if (head !== baseSha) return 'worker branch advanced since creation';
-    await removeCheckedCheckout(worktree, baseSha, true);
+    await removeCheckedCheckout(worktree, baseSha);
     await checkedGit(worktree.repoRoot, ['update-ref', '--no-deref', '-d', `refs/heads/${worktree.branch}`, baseSha]);
     return null;
   } catch (error) { return error instanceof Error ? error.message : String(error); }
