@@ -175,13 +175,40 @@ function start(root: HTMLElement, token: string): void {
   const pendingKey = `pi-dish-form-pending:${token}`;
   dropLegacyKeys();
 
+  const returnPath = `/?fromPage=${encodeURIComponent(token)}`;
+  let returnHref = returnPath;
+  try { returnHref = new URL(returnPath, window.location.href).href; } catch {}
+  let navigatedInPage = Boolean(window.location.hash);
+  window.addEventListener('hashchange', () => { navigatedInPage = true; });
+  window.addEventListener('popstate', () => { navigatedInPage = true; });
+
+  function createBackLink(): HTMLAnchorElement {
+    const link = element('a', 'pdf-button pdf-back', '← Back');
+    link.href = returnHref;
+    link.setAttribute('aria-label', 'Back to chat');
+    link.addEventListener('click', (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+      try {
+        const current = new URL(window.location.href);
+        const ref = document.referrer ? new URL(document.referrer) : null;
+        if (!navigatedInPage && ref && ref.origin === current.origin && ref.pathname === '/' && window.history.length > 1) {
+          event.preventDefault();
+          window.history.back();
+        }
+      } catch { /* fall through to plain href navigation */ }
+    });
+    return link;
+  }
+
   function clearPending(id: string): void {
     if (readStored(pendingKey, 'session')?.submissionId === id) store(pendingKey, null, 'session');
   }
 
   function notice(message: string, tone: 'error' | '' = ''): void {
+    const nav = element('div', 'pdf-app-nav');
+    nav.append(createBackLink());
     const paragraph = element('p', tone ? 'pdf-error' : 'pdf-notice', message);
-    root.replaceChildren(paragraph);
+    root.replaceChildren(nav, paragraph);
   }
 
   async function load(): Promise<void> {
@@ -204,9 +231,12 @@ function start(root: HTMLElement, token: string): void {
   function render(state: FormState): void {
     const nav = element('div', 'pdf-app-nav');
     nav.append(element('h1', '', state.title || state.form?.title || 'Form'));
+    const navActions = element('div', 'pdf-app-nav-actions');
+    navActions.append(createBackLink());
     const view = element('a', 'pdf-button', 'View the page');
     view.href = state.pagePath;
-    nav.append(view);
+    navActions.append(view);
+    nav.append(navActions);
     root.replaceChildren(nav);
     if (state.formErrors.length) {
       const box = element('div', 'pdf-error');

@@ -35,7 +35,17 @@ import { clearCommentMarks, markCommentQuote, positionCommentCard } from './comm
     <style>
       * { box-sizing:border-box; font-family:ui-sans-serif,system-ui,sans-serif }
       button,textarea { font:inherit }
-      #card { display:none; position:fixed; width:min(380px,calc(100vw - 16px));
+      #back { position:fixed; left:calc(env(safe-area-inset-left, 0px) + 12px);
+        bottom:calc(env(safe-area-inset-bottom, 0px) + 14px); z-index:1; pointer-events:auto;
+        display:inline-flex; align-items:center; gap:6px; min-height:44px; padding:0 14px;
+        border-radius:999px; border:1px solid color-mix(in srgb, CanvasText 28%, Canvas);
+        background:color-mix(in srgb, Canvas 92%, transparent);
+        backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px);
+        color:CanvasText; font-size:14px; font-weight:600; line-height:1; text-decoration:none;
+        box-shadow:0 4px 16px #0006; cursor:pointer; -webkit-tap-highlight-color:transparent }
+      #back:hover { border-color:#268bd2 }
+      #back:focus-visible { outline:2px solid #268bd2; outline-offset:2px }
+      #card { display:none; position:fixed; z-index:2; width:min(380px,calc(100vw - 16px));
         max-height:calc(100dvh - 16px); overflow-y:auto; pointer-events:auto;
         color:CanvasText; background:Canvas; border:1px solid GrayText;
         border-radius:10px; padding:10px; box-shadow:0 10px 32px #0008 }
@@ -51,10 +61,12 @@ import { clearCommentMarks, markCommentQuote, positionCommentCard } from './comm
       #status { min-height:18px; margin-right:auto; align-self:center; font-size:12px; color:GrayText }
       #del { color:GrayText }
       #del.armed { color:#dc322f!important; border-color:#dc322f!important }
-      #toast { display:none; position:fixed; left:50%; bottom:22px; transform:translateX(-50%);
+      #toast { display:none; position:fixed; z-index:3; left:50%;
+        bottom:calc(env(safe-area-inset-bottom, 0px) + 68px); transform:translateX(-50%);
         color:white; background:#073642; padding:8px 12px; border-radius:7px; box-shadow:0 3px 16px #0007;
         font-size:12px }
     </style>
+    <a id="back" aria-label="Back to chat">← Back</a>
     <div id="card" role="dialog" aria-label="Add anchored comment">
       <div id="quote"></div>
       <textarea id="body" placeholder="What should the agent change?" maxlength="10000"></textarea>
@@ -71,10 +83,30 @@ import { clearCommentMarks, markCommentQuote, positionCommentCard } from './comm
   const $ = (id: string) => element(id, HTMLElement);
   const sendButton = element('send', HTMLButtonElement);
   const deleteButton = element('del', HTMLButtonElement);
+  const backLink = element('back', HTMLAnchorElement);
   const card = $('card');
   const body = element('body', HTMLTextAreaElement);
   const quote = $('quote');
   const status = $('status');
+
+  // Resolve against location.href directly so an untrusted <base> tag cannot redirect Back.
+  const returnPath = `/?fromPage=${encodeURIComponent(pageToken)}`;
+  try { backLink.href = new URL(returnPath, window.location.href).href; }
+  catch { backLink.href = returnPath; }
+  let navigatedInPage = Boolean(window.location.hash);
+  window.addEventListener('hashchange', () => { navigatedInPage = true; });
+  window.addEventListener('popstate', () => { navigatedInPage = true; });
+  backLink.addEventListener('click', (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    try {
+      const current = new URL(window.location.href);
+      const ref = document.referrer ? new URL(document.referrer) : null;
+      if (!navigatedInPage && ref && ref.origin === current.origin && ref.pathname === '/' && window.history.length > 1) {
+        event.preventDefault();
+        window.history.back();
+      }
+    } catch { /* fall through to plain href navigation */ }
+  });
 
   // Composer clicks must not look like a completed selection gesture. In
   // particular, Cancel should not immediately reopen for the old selection.

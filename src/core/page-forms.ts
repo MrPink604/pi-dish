@@ -837,7 +837,7 @@ export const FORM_STYLE = `
 .pdf-text{display:block;width:100%;min-height:44px;margin-top:8px;padding:10px;font:inherit;color:CanvasText;background:Canvas;
   border:1px solid color-mix(in srgb,CanvasText 30%,Canvas);border-radius:8px}
 textarea.pdf-text{min-height:96px;resize:vertical}
-.pdf-bar{position:sticky;bottom:0;z-index:2;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 16px;
+.pdf-bar{position:sticky;bottom:0;z-index:2;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 16px calc(env(safe-area-inset-bottom,0px) + 10px);
   border-top:1px solid color-mix(in srgb,CanvasText 18%,Canvas);border-radius:0 0 12px 12px;background:Canvas;box-shadow:0 -6px 16px #0002}
 .pdf-summary{flex:1 1 200px;font-size:14px;min-width:0;overflow-wrap:anywhere}
 .pdf-status{flex:1 1 100%;font-size:13px;color:color-mix(in srgb,CanvasText 70%,Canvas)}
@@ -866,9 +866,10 @@ textarea.pdf-text{min-height:96px;resize:vertical}
 .pdf fieldset:disabled .pdf-opt:has(input:checked) .pdf-opt-label::before{background:radial-gradient(color-mix(in srgb,CanvasText 45%,Canvas) 45%,transparent 50%);
   border-color:color-mix(in srgb,CanvasText 45%,Canvas)}
 .pdf-error{margin:16px 0;padding:12px 16px;border:2px solid #dc322f;border-radius:10px;font:14px/1.4 ui-sans-serif,system-ui,sans-serif}
-body.pdf-app{margin:0 auto;padding:12px;max-width:860px;font:16px/1.45 ui-sans-serif,system-ui,sans-serif;color-scheme:light dark}
+body.pdf-app{margin:0 auto;padding:calc(env(safe-area-inset-top,0px) + 12px) calc(env(safe-area-inset-right,0px) + 12px) calc(env(safe-area-inset-bottom,0px) + 12px) calc(env(safe-area-inset-left,0px) + 12px);max-width:860px;font:16px/1.45 ui-sans-serif,system-ui,sans-serif;color-scheme:light dark}
 .pdf-app-nav{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
-.pdf-app-nav h1{margin:0;font-size:1.25em}
+.pdf-app-nav h1{margin:0;font-size:1.25em;min-width:0;overflow-wrap:anywhere}
+.pdf-app-nav-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .pdf-actions{display:flex;flex-wrap:wrap;gap:8px;flex:1 1 100%}
 .pdf-actions:empty{display:none}
 .pdf-conflict{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 16px;padding:12px 16px;border:2px solid #dc322f;border-radius:10px;font-size:14px;scroll-margin-top:12px}

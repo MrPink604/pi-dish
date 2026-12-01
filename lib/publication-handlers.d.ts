@@ -24,6 +24,8 @@ export interface PublicationPorts {
     sessionIsPrivate(sessionId: string): boolean;
     /** The private-session PIN gate: true when the request may not see that session. */
     privateRefused(req: PublicationRequest, sessionId: string): boolean;
+    /** This host's stable id, used when resolving a page's owning session for return links. */
+    hostId?: () => string | null;
 }
 export interface PublicationHandlers {
     importShare: PublicationHandler;
@@ -41,6 +43,7 @@ export interface PublicationHandlers {
     createPage: PublicationHandler;
     listPages: PublicationHandler;
     revokePage: PublicationHandler;
+    pageReturn: PublicationHandler;
     page: PublicationHandler;
     pageAsset: PublicationHandler;
     listPageComments: PublicationHandler;
