@@ -1086,7 +1086,7 @@ export function createReviewDecks(options: {
       if (response.status === 409 && record(data)) {
         const serverReview = decodeClientReview(data.review);
         if (serverReview && serverReview.status !== 'open') {
-          closedHere(captured, review, serverReview);
+          closedHere(captured, review, serverReview, true);
           return;
         }
       }

@@ -257,6 +257,20 @@ async function openStandalone(opener, url) {
     await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/?review=${self.hostId}~${idle}`);
     await page.reload();
     await (0, fixtures_js_1.expect)(notes).toHaveValue('kept across a reload');
+    // An edit made before a delayed public verdict is the draft that persists, not the older saved one.
+    let hold = deferred();
+    await page.route(url => url.pathname === '/api/reviews', async (poll) => { const gate = hold; if (gate)
+        await gate.promise; await poll.continue(); });
+    await page.reload();
+    await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
+    await (0, fixtures_js_1.expect)(notes).toBeVisible();
+    await notes.fill('edited before the verdict');
+    const released = hold;
+    hold = null;
+    released.resolve();
+    await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/?review=${self.hostId}~${idle}`);
+    await page.reload();
+    await (0, fixtures_js_1.expect)(notes).toHaveValue('edited before the verdict');
     await deck.locator('[data-review-action="open-reject"]').click();
     await deck.locator('textarea[data-review-input="reject-reason"]').fill('not this week');
     await view.locator('[data-review-view="next"]').click();
@@ -324,7 +338,7 @@ async function openStandalone(opener, url) {
     await landRefresh('1');
     await (0, fixtures_js_1.expect)(view).toBeHidden();
 });
-(0, fixtures_js_1.test)('a stylesheet without the review takeover opens the deck inline instead', async ({ page, fleet }) => {
+(0, fixtures_js_1.test)('without the takeover stylesheet a review opens inline, and a cold link opens the inbox with a note', async ({ page, fleet }) => {
     const { self } = fleet;
     const id = await createReview(self, fixtures_js_1.ROOT, { title: 'Inline fallback', cards: [choiceCard('i1', 'Fallback card')] });
     await page.goto(self.base);
@@ -334,4 +348,35 @@ async function openStandalone(opener, url) {
     await (0, fixtures_js_1.expect)(page.locator(`#messages .review-deck[data-review-id="${id}"]`)).toBeVisible();
     await (0, fixtures_js_1.expect)(page.locator('.review-view')).toBeHidden();
     await (0, fixtures_js_1.expect)(page.locator('#reviewInboxView')).toBeHidden();
+    // A cold link with such a stylesheet says why it shows no review, never nothing (the inbox opens, unless the
+    // saved session's restore replaces it).
+    await page.route(url => url.pathname === '/style.css', async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, body: `${await response.text()}\n.main.review-view-open .review-view { display: block; }` });
+    });
+    await page.goto(`${self.base}/?review=${self.hostId}~${id}`);
+    await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast').filter({ hasText: 'Reload pi-dish to open this review' })).toBeVisible();
+    await (0, fixtures_js_1.expect)(page.locator('.review-view')).toBeHidden();
+});
+(0, fixtures_js_1.test)('a send-back the server finds already answered says so instead of claiming it was sent', async ({ page, fleet }) => {
+    const { self } = fleet;
+    const id = await createReview(self, fixtures_js_1.ROOT, { title: 'Raced deck', cards: [choiceCard('r1', 'Raced card')] });
+    await page.goto(self.base);
+    await page.locator('#btnReviewInbox').click();
+    await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Raced deck' }).click();
+    const deck = page.locator(`.review-view .review-deck[data-review-id="${id}"]`);
+    await deck.locator('[data-review-action="open-reject"]').click();
+    // Another surface dismisses it just before this send-back reaches the host.
+    await page.route(url => url.pathname.endsWith(`/reviews/${id}/reject`), async (route) => {
+        const dismissed = await fetch(`${self.base}/api/sessions/${fixtures_js_1.ROOT}/reviews/${id}/dismiss`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1', Authorization: `Bearer ${self.token}` },
+            body: JSON.stringify({ resolutionId: 'res_elsewhere01' }),
+        });
+        (0, fixtures_js_1.expect)(dismissed.ok).toBe(true);
+        await route.continue();
+    });
+    await deck.locator('[data-review-action="confirm-reject"]').click();
+    await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast').filter({ hasText: 'Already answered elsewhere' })).toBeVisible();
+    await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast').filter({ hasText: 'Sent back' })).toHaveCount(0);
 });

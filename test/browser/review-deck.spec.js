@@ -989,6 +989,8 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     // Navigate away to peer and back to self: the first request still owns the deck.
     await page.getByRole('button', { name: 'Open session list' }).click();
     await fleet.row(peer, fixtures_js_1.ROOT).click();
+    // The peer's transcript has rendered (it has no such deck): the deck shown next is self's again.
+    await (0, fixtures_js_1.expect)(raceEl).toHaveCount(0);
     await page.getByRole('button', { name: 'Open session list' }).click();
     await fleet.row(self, fixtures_js_1.ROOT).click();
     await (0, fixtures_js_1.expect)(raceEl).toBeVisible();

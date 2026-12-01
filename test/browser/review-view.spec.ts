@@ -282,6 +282,20 @@ test('an inactive public session keeps its draft across a reload, and a send-bac
   await page.reload();
   await expect(notes).toHaveValue('kept across a reload');
 
+  // An edit made before a delayed public verdict is the draft that persists, not the older saved one.
+  let hold: Deferred<void> | null = deferred<void>();
+  await page.route(url => url.pathname === '/api/reviews', async poll => { const gate = hold; if (gate) await gate.promise; await poll.continue(); });
+  await page.reload();
+  await expect(page).toHaveURL(`${self.base}/`);
+  await expect(notes).toBeVisible();
+  await notes.fill('edited before the verdict');
+  const released = hold;
+  hold = null;
+  released.resolve();
+  await expect(page).toHaveURL(`${self.base}/?review=${self.hostId}~${idle}`);
+  await page.reload();
+  await expect(notes).toHaveValue('edited before the verdict');
+
   await deck.locator('[data-review-action="open-reject"]').click();
   await deck.locator('textarea[data-review-input="reject-reason"]').fill('not this week');
   await view.locator('[data-review-view="next"]').click();
@@ -353,7 +367,7 @@ test('a send in flight leaves the other surface read-only, even after a close an
   await expect(view).toBeHidden();
 });
 
-test('a stylesheet without the review takeover opens the deck inline instead', async ({ page, fleet }) => {
+test('without the takeover stylesheet a review opens inline, and a cold link opens the inbox with a note', async ({ page, fleet }) => {
   const { self } = fleet;
   const id = await createReview(self, ROOT, { title: 'Inline fallback', cards: [choiceCard('i1', 'Fallback card')] });
   await page.goto(self.base);
@@ -363,6 +377,39 @@ test('a stylesheet without the review takeover opens the deck inline instead', a
   await expect(page.locator(`#messages .review-deck[data-review-id="${id}"]`)).toBeVisible();
   await expect(page.locator('.review-view')).toBeHidden();
   await expect(page.locator('#reviewInboxView')).toBeHidden();
+
+  // A cold link with such a stylesheet says why it shows no review, never nothing (the inbox opens, unless the
+  // saved session's restore replaces it).
+  await page.route(url => url.pathname === '/style.css', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: `${await response.text()}\n.main.review-view-open .review-view { display: block; }` });
+  });
+  await page.goto(`${self.base}/?review=${self.hostId}~${id}`);
+  await expect(page.locator('.ext-ui-toast').filter({ hasText: 'Reload pi-dish to open this review' })).toBeVisible();
+  await expect(page.locator('.review-view')).toBeHidden();
+});
+
+test('a send-back the server finds already answered says so instead of claiming it was sent', async ({ page, fleet }) => {
+  const { self } = fleet;
+  const id = await createReview(self, ROOT, { title: 'Raced deck', cards: [choiceCard('r1', 'Raced card')] });
+  await page.goto(self.base);
+  await page.locator('#btnReviewInbox').click();
+  await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Raced deck' }).click();
+  const deck = page.locator(`.review-view .review-deck[data-review-id="${id}"]`);
+  await deck.locator('[data-review-action="open-reject"]').click();
+  // Another surface dismisses it just before this send-back reaches the host.
+  await page.route(url => url.pathname.endsWith(`/reviews/${id}/reject`), async route => {
+    const dismissed = await fetch(`${self.base}/api/sessions/${ROOT}/reviews/${id}/dismiss`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1', Authorization: `Bearer ${self.token}` },
+      body: JSON.stringify({ resolutionId: 'res_elsewhere01' }),
+    });
+    expect(dismissed.ok).toBe(true);
+    await route.continue();
+  });
+  await deck.locator('[data-review-action="confirm-reject"]').click();
+  await expect(page.locator('.ext-ui-toast').filter({ hasText: 'Already answered elsewhere' })).toBeVisible();
+  await expect(page.locator('.ext-ui-toast').filter({ hasText: 'Sent back' })).toHaveCount(0);
 });
 
 export {};

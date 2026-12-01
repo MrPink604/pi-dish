@@ -55,4 +55,6 @@ test('a draft made before its session is known public gives way to the saved one
     other.save(owner(false), review, edited);
     assert.equal(other.load(owner(true), review), edited);
     assert.equal(edited.answers.q.value, 'a');
+    // The first load that knows the owner public writes that newer draft, so a reload restores it.
+    assert.equal(createReviewDraftStore(storage).load(owner(true), review).answers.q.value, 'a');
 });

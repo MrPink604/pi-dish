@@ -1310,6 +1310,12 @@ const reviewView: ReturnType<typeof createReviewView> = createReviewView({
   unlock: () => privateSessions.toggle(),
   // The requester's chat replaces the whole takeover, list included.
   openSession: (hostId, sessionId, reviewId) => { reviewInbox.close(); void openSessionTarget(hostId, sessionId, reviewId); },
+  // Inline at its session when that is reachable now; otherwise (a cold link, a peer not yet known) the inbox and a note.
+  fallback: ({ host, sessionId, reviewId }) => {
+    if (sessionId && hostEntryFor(host)) { reviewInbox.close(); void openSessionTarget(host, sessionId, reviewId); return; }
+    reviewInbox.open();
+    extensionUI.toast('Reload pi-dish to open this review', 'warning');
+  },
   closeOtherViews: () => mainPane.beforeTakeover('reviews'),
   closed: () => reviewDecks.rerender(),
   toast: message => extensionUI.toast(message, 'info'),

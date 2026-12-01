@@ -1739,7 +1739,8 @@ build the draft key from the same host-qualified session, so a draft (send-back 
 included, until cancelled or settled) moves between them; closing the view re-renders the
 inline decks from the store. A draft persists when its session is known public from the
 selection, the sidebar or the inbox's listing; one made while that was unresolved still
-gives way to the saved draft once it resolves, unless edited first. Instances share the
+gives way to the saved draft once it resolves; one edited meanwhile is newer, and that first
+public load writes it. Instances share the
 in-flight sends (`pending`, keyed `<host>~<reviewId>`): while one surface sends a review,
 every other shows it read-only, across closes and reopens. A review whose
 `requires` names a feature this build lacks renders "Reload pi-dish to open". A
@@ -1796,7 +1797,8 @@ before any queue, draft or stream match. A boot at that URL (reload, Back from a
 page) or with `openHost/openSession/openReview` (a notification) replaces the entry with
 the bare path, opens the view above it and skips the saved-session restore, so Back lands
 in the app. Without the takeover stylesheet (a script newer than its CSS) a review opens
-inline at its session instead.
+inline at its session when that host is known, else the inbox opens with a "Reload pi-dish"
+toast.
 History: the `.main.reviews-open` takeover pushes one entry so Back closes it in
 place; the review view pushes one more (Next/Previous rewrite its URL in place), so Back
 from a review opened from the list returns to it. Every in-app history entry (the

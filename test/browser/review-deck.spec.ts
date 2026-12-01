@@ -1096,6 +1096,8 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
   // Navigate away to peer and back to self: the first request still owns the deck.
   await page.getByRole('button', { name: 'Open session list' }).click();
   await fleet.row(peer, ROOT).click();
+  // The peer's transcript has rendered (it has no such deck): the deck shown next is self's again.
+  await expect(raceEl).toHaveCount(0);
   await page.getByRole('button', { name: 'Open session list' }).click();
   await fleet.row(self, ROOT).click();
   await expect(raceEl).toBeVisible();

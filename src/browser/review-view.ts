@@ -51,6 +51,8 @@ export function createReviewView(options: {
   unlocked: (host: string | null) => boolean;
   unlock: () => void;
   openSession: (host: string | null, sessionId: string, reviewId: string) => void;
+  /** No takeover stylesheet (a script newer than its CSS): show the review some other way, never nothing. */
+  fallback: (target: ReviewOwner) => void;
   closeOtherViews: () => void;
   /** The view closed: other deck instances render again from the shared drafts. */
   closed: () => void;
@@ -158,11 +160,11 @@ export function createReviewView(options: {
     if (!isOpen()) {
       options.main.classList.add('review-view-open');
       view.hidden = false;
-      // A stylesheet older than this script has no takeover: show the deck inline instead.
+      // A stylesheet older than this script has no takeover: the app shows the review another way.
       if (win.getComputedStyle(view).display !== 'flex') {
         options.main.classList.remove('review-view-open');
         view.hidden = true;
-        if (shown.sessionId) options.openSession(shown.host, shown.sessionId, shown.reviewId);
+        options.fallback(shown);
         return;
       }
       options.main.classList.remove('review-view-open');
