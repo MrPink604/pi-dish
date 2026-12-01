@@ -1,7 +1,7 @@
 import { escapeHtml } from '../core/helper-format';
 import { record } from '../core/helper-values';
 import { countLabel, formatRelativeTime } from './helper-format';
-import { afterBacks, onUserPopState, traversalBack } from './history-traversal';
+import { viewHistory } from './view-history';
 import type { ApiRequest } from './api-client';
 import type { BrowserHost } from './host-view';
 import type { SidebarReview } from './sidebar-render';
@@ -9,7 +9,6 @@ import type { SidebarReview } from './sidebar-render';
 const POLL_MS = 10_000;
 /** Features this browser can answer reviews with; an entry requiring another shows "Reload pi-dish to open". */
 const KNOWN_REQUIREMENTS: ReadonlySet<string> = new Set();
-const HISTORY_KEY = 'piDishReviewInbox';
 
 /** An open review with the identity captured from the host that listed it. */
 export interface InboxEntry {
@@ -61,9 +60,10 @@ export function createReviewInbox(options: {
   open: (target: ReviewTarget, current: () => boolean) => void;
 }) {
   const { document, window } = options;
+  const history = viewHistory(window);
+  const entry = history.layer('piDishReviewInbox');
   const byHost = new Map<string, HostInbox>();
   const rowHtml = new WeakMap<Element, string>();
-  const bootId = Math.random().toString(36).slice(2);
   let entries: InboxEntry[] = [];
   let signature = '';
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -72,8 +72,6 @@ export function createReviewInbox(options: {
   let started = false;
   // Bumped when this tab's unlock credentials change: answers to earlier requests are discarded.
   let credentials = 0;
-  let historyToken: string | null = null;
-  let historySeq = 0;
   let launcherCount = -1;
   // Bumped by every row tap and every user navigation: a row's lookup that finishes later than either is stale.
   let rowNavigation = 0;
@@ -208,19 +206,6 @@ export function createReviewInbox(options: {
     }
   }
 
-  function stateToken(): string | null {
-    const state: unknown = window.history.state;
-    return record(state) && typeof state[HISTORY_KEY] === 'string' ? state[HISTORY_KEY] : null;
-  }
-
-  function stateWithoutToken(): Record<string, unknown> | null {
-    const state: unknown = window.history.state;
-    if (!record(state)) return null;
-    const next: Record<string, unknown> = { ...state };
-    delete next[HISTORY_KEY];
-    return Object.keys(next).length ? next : null;
-  }
-
   function show(): void {
     rowNavigation += 1;
     options.closeOtherViews();
@@ -232,38 +217,23 @@ export function createReviewInbox(options: {
   function open(): void {
     if (isOpen()) return;
     show();
-    historyToken = null;
     // Pushed once any earlier programmatic Back (a closed lightbox's, a closed inbox's) has landed, or it would pop this entry.
-    afterBacks(window, () => {
-      if (!isOpen() || historyToken) return;
-      const token = `${bootId}:${++historySeq}`;
-      try {
-        const prev = record(window.history.state) ? window.history.state : {};
-        window.history.pushState({ ...prev, [HISTORY_KEY]: token }, '', window.location.href);
-        historyToken = token;
-      } catch {}
-    });
+    entry.push(isOpen);
   }
 
   /** Programmatic closes pop the takeover's own history entry, so Back never needs a second press. */
   function close(fromPopState = false): void {
     if (!isOpen()) return;
     options.root.classList.remove('reviews-open');
-    const token = historyToken;
-    historyToken = null;
-    if (!fromPopState && token && stateToken() === token) traversalBack(window);
+    if (fromPopState) entry.release(); else entry.pop();
   }
 
   /** A row leaves the inbox entry beneath the deck: Back from the deck returns to the list, Back again closes it. */
-  function openRow(entry: InboxEntry): void {
-    const token = historyToken;
+  function openRow(target: InboxEntry): void {
     options.root.classList.remove('reviews-open');
-    historyToken = null;
-    if (token && stateToken() === token) {
-      try { window.history.pushState(stateWithoutToken(), '', window.location.href); } catch {}
-    }
+    entry.cover();
     const navigation = ++rowNavigation;
-    options.open(entry, () => navigation === rowNavigation);
+    options.open(target, () => navigation === rowNavigation);
   }
 
   function onBodyClick(event: Event): void {
@@ -274,17 +244,11 @@ export function createReviewInbox(options: {
   }
 
   function mount(): void {
-    // A reload while open leaves the previous boot's entry behind: it is no longer a takeover.
-    if (stateToken() !== null) {
-      try { window.history.replaceState(stateWithoutToken(), '', window.location.href); } catch {}
-    }
     // A programmatic Back (the inbox's own close, a lightbox's) landing is not the user's navigation.
-    onUserPopState(window, () => {
+    history.onUserPopState(() => {
       rowNavigation += 1;
-      const token = stateToken();
       // Back from a deck opened here (or Forward onto the list): the inbox again.
-      if (token?.startsWith(`${bootId}:`)) {
-        historyToken = token;
+      if (entry.adopt()) {
         if (!isOpen()) show();
         return;
       }

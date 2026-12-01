@@ -70,6 +70,7 @@ import { createStreamingRenderer } from './streaming-render';
 import { createMood } from './mood';
 import { createExtensionUI } from './extension-ui';
 import { createReviewDecks } from './review-deck';
+import { createReviewDraftStore } from './review-drafts';
 import { createReviewInbox } from './review-inbox';
 import { sameWindowArtifactUrl } from './pwa-navigation';
 import { createBrowserAssets } from './browser-assets';
@@ -1246,7 +1247,7 @@ const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
 });
 
 const reviewDecks: ReturnType<typeof createReviewDecks> = createReviewDecks({
-  document, sessionState, request: readHostApi, host: hostEntryFor,
+  document, sessionState, drafts: createReviewDraftStore(), request: readHostApi, host: hostEntryFor,
   settled: () => { void reviewInbox.refresh(); }, selfHostId: () => hostDirectory.self.hostId, unpin: () => appChrome.stopFollowing(),
   supports: endpoint => {
     const entry = effectiveHosts().find(candidate => candidate.base === endpoint.base);

@@ -337,6 +337,15 @@ test('inline review deck at 390x844 in Solarized Dark and Graphite: stepping, li
   await expect(deck.locator('.review-option[data-question-id="hero_pick"][data-value="B"]')).toHaveAttribute('aria-pressed', 'true');
   await expect(deck.locator('input[data-review-input="note"][data-question-id="hero_pick"]')).toHaveValue('Prefer cooler cyan tint');
 
+  // The draft lives in localStorage, so a new window (a relaunched PWA, restoring the saved session) shows it too.
+  const relaunched = await page.context().newPage();
+  await relaunched.setViewportSize({ width: 390, height: 844 });
+  await relaunched.goto(self.base);
+  const relaunchedDeck = relaunched.locator(`.review-deck[data-review-id="${created.id}"]`);
+  await expect(relaunchedDeck.locator('.review-option[data-question-id="hero_pick"][data-value="B"]')).toHaveAttribute('aria-pressed', 'true');
+  await expect(relaunchedDeck.locator('input[data-review-input="note"][data-question-id="hero_pick"]')).toHaveValue('Prefer cooler cyan tint');
+  await relaunched.close();
+
   // Focus mode hides tool calls/results while keeping the review deck visible.
   await page.locator('#btnPanel').click();
   await page.locator('#btnFocusMobile').click();
@@ -643,10 +652,10 @@ test('reconnect reconciles missed decks, delayed lists never regress receipts, u
   await expect(deck3El.locator('.review-error')).toContainText('Retry me');
   expect(sentIds).toHaveLength(1);
   const storedSubId = await page.evaluate(reviewId => {
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i);
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
       if (k && k.endsWith(`:${reviewId}`)) {
-        const parsed: unknown = JSON.parse(sessionStorage.getItem(k) || 'null');
+        const parsed: unknown = JSON.parse(localStorage.getItem(k) || 'null');
         return parsed && typeof parsed === 'object' && 'submissionId' in parsed ? parsed.submissionId : null;
       }
     }
@@ -732,7 +741,7 @@ test('direct bearer-protected peer loads shots via revocable blob URLs and priva
   const revokedOnSubmit = await page.evaluate(() => Reflect.get(window, '__revokedBlobUrls') as string[]);
   for (const src of secondBlobSrcs) expect(revokedOnSubmit).toContain(src);
 
-  // Part B: private session keeps review drafts in memory only — zero sessionStorage persistence across PIN lock.
+  // Part B: private session keeps review drafts in memory only — zero localStorage or sessionStorage persistence across PIN lock.
   const pinRes = await fetch(`${self.base}/api/private-sessions/pin`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }),
   });
@@ -758,7 +767,7 @@ test('direct bearer-protected peer loads shots via revocable blob URLs and priva
       {
         id: 'c1',
         title: 'Secret choices',
-        context: 'Must never land in sessionStorage.',
+        context: 'Must never land in localStorage or sessionStorage.',
         questions: [{
           id: 'secret_pick',
           type: 'choice',
@@ -798,33 +807,26 @@ test('direct bearer-protected peer loads shots via revocable blob URLs and priva
   await expect(privDeckEl.locator('.review-option[data-question-id="secret_pick"][data-value="b"]')).toHaveAttribute('aria-pressed', 'true');
   await expect(privDeckEl.locator('input[data-review-input="note"][data-question-id="secret_pick"]')).toHaveValue('top secret answer');
 
-  // ...and NEVER writes to sessionStorage.
-  const leakedBeforeLock = await page.evaluate(id => {
+  // ...and NEVER writes to localStorage or sessionStorage.
+  const leaked = (id: string) => page.evaluate(privateId => {
     const out: string[] = [];
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i) || '';
-      const v = sessionStorage.getItem(k) || '';
-      if (k.includes(id) || v.includes('top secret answer')) out.push(`${k}=${v}`);
+    for (const store of [localStorage, sessionStorage]) {
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i) || '';
+        const v = store.getItem(k) || '';
+        if (k.includes(privateId) || v.includes('top secret answer')) out.push(`${k}=${v}`);
+      }
     }
     return out;
-  }, privId);
-  expect(leakedBeforeLock).toEqual([]);
+  }, id);
+  expect(await leaked(privId)).toEqual([]);
 
-  // Locking private sessions reloads and leaves zero trace in sessionStorage.
+  // Locking private sessions reloads and leaves zero trace in either storage.
   await Promise.all([
     page.waitForNavigation(),
     page.locator('#btnPrivateSessions').click(),
   ]);
-  const leakedAfterLock = await page.evaluate(id => {
-    const out: string[] = [];
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i) || '';
-      const v = sessionStorage.getItem(k) || '';
-      if (k.includes(id) || v.includes('top secret answer')) out.push(`${k}=${v}`);
-    }
-    return out;
-  }, privId);
-  expect(leakedAfterLock).toEqual([]);
+  expect(await leaked(privId)).toEqual([]);
   expect(errors).toEqual([]);
 });
 
@@ -913,12 +915,12 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
   await expect(dismissBtn).toHaveText('Dismiss');
   await expect(page.locator('[data-review-action="dismiss"].armed')).toHaveCount(1);
 
-  // Save a draft edit on the deck to verify Reject clears sessionStorage draft too, even with an unanswered required text field.
+  // Save a draft edit on the deck to verify Reject clears the stored draft too, even with an unanswered required text field.
   await rejectEl.locator('.review-option[data-question-id="approach"][data-value="b"]').click();
   await expect(dismissDeckBtn).not.toHaveClass(/\barmed\b/);
   const hasDraft = async (reviewId: string) => page.evaluate(id => {
-    for (let i = 0; i < sessionStorage.length; i++) {
-      if ((sessionStorage.key(i) || '').endsWith(`:${id}`)) return true;
+    for (let i = 0; i < localStorage.length; i++) {
+      if ((localStorage.key(i) || '').endsWith(`:${id}`)) return true;
     }
     return false;
   }, reviewId);

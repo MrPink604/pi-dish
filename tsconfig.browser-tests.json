@@ -39,6 +39,8 @@
     "test/browser-file-views.test.ts",
     "test/browser-anchored-comments.test.ts",
     "test/browser-composer-drafts.test.ts",
+    "test/browser-review-drafts.test.ts",
+    "test/browser-view-history.test.ts",
     "test/browser-composer-refs.test.ts",
     "test/browser-composer-autocomplete.test.ts",
     "test/browser-sidebar-render.test.ts",

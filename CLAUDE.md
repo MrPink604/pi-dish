@@ -1718,10 +1718,18 @@ mounts top-level `.review-deck` cards inline in `#messages` (never swept into
 native `hidden` attributes so version skew degrades safely, preselected defaults,
 lazy-loaded media shots (plain URLs on same-origin/cookie/proxy hosts; authenticated
 fetch + revocable `blob:` URLs on bearer-protected peers, never putting tokens in
-URLs) opened in `.lightbox-overlay`, host-scoped `sessionStorage` drafts for
-non-private sessions (in-memory only for private sessions, persisting `submissionId`
-before submit including untouched quick-submit), an off-screen `.review-jump-bar`
+URLs) opened in `.lightbox-overlay`, an off-screen `.review-jump-bar`
 in `.input-area`, and in-place collapse to a 1-line receipt on submission.
+Drafts live in one `createReviewDraftStore` (`src/browser/review-drafts.ts`) shared
+by every deck instance, which edit the same draft object, so one instance's
+`pagehide` flush cannot write back an older copy. Non-private drafts persist in
+`localStorage` under `pi-dish-review-draft:<sessionKey>:<reviewId>` (stamped
+`savedAt`; pruned after 30 days untouched); a copy older builds left in
+`sessionStorage` under that key is still read and moved on the next save. A
+private session's draft stays in memory and never touches either storage.
+`submissionId` is persisted before submit, including untouched quick-submit.
+`createReviewDecks` takes `root`, `owns` (default: the selected session) and
+`layout: 'inline' | 'page'`; the app uses only the inline layout.
 Each stream `init` (connect/reconnect) fetches and forward-merges the review list
 without polling or regressing newer receipts, and unchanged decks keep their DOM
 nodes across transcript re-renders so focus, caret and typed text survive.
@@ -1759,11 +1767,14 @@ History: the `.main.reviews-open` takeover pushes one entry so Back closes it in
 place. A row tap hides the takeover, keeps its entry and pushes a plain entry for
 the deck, so Back returns to the list and Back again closes it. The row's session
 lookup carries a navigation check: any user popstate or reopening the inbox
-invalidates it, so a lookup finishing after Back selects nothing. Programmatic Backs
-(the inbox's and the review lightbox's) go through `src/browser/history-traversal.ts`:
-its popstate is reported as landed (surfaces ignore it) and a push waits in
-`afterBacks` until pending Backs land, so closing one surface and opening another
-in the same tick cannot pop the new entry. Row, sidebar and notification taps call
+invalidates it, so a lookup finishing after Back selects nothing. Every in-app
+history entry (the inbox, the plain entry a row tap pushes above it, and the review
+lightbox) belongs to `src/browser/view-history.ts`: one owner per window whose
+layers tag entries `state.piDishReviewInbox` (`<boot>:<n>`) and
+`state.piDishReviewLightbox` (`<n>`), shapes older builds also read. It strips a
+previous boot's tags on start, reports a programmatic Back's popstate as landed
+(surfaces ignore it) and holds pushes until pending Backs land, so closing one
+surface and opening another in the same tick cannot pop the new entry. Row, sidebar and notification taps call
 `reviewDecks.reveal` with the selection generation the tap started: only that
 selection's render reveals the deck (an older transcript of the same session
 never consumes it), the reveal unpins the tail and suppresses `scrollToOpenDeck`.
