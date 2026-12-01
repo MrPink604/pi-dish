@@ -10,6 +10,7 @@ import assert = require('node:assert');
 import fs = require('node:fs');
 import os = require('node:os');
 import path = require('node:path');
+import { observeCacheLifetimeFromEntries } from '../lib/cache-lifetime.js';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-sf-'));
 test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
@@ -205,6 +206,122 @@ test('shared raw parses retain profile and branch semantics and revalidate repla
   fs.writeFileSync(file, JSON.stringify(header) + '\n' + JSON.stringify(a) + '\n');
   assert.deepEqual(SF.readSessionSearchText(omp).texts, ['alpha']);
   assert.equal(SF.getSessionStats(omp).userMessages, 1);
+});
+
+test('warm transcript projections match cold reads through appends, tree edits and rewrites', () => {
+  const row = (id: string, parentId: string | null, text = id) => ({ ...userMsg(text), id, parentId });
+  const line = (entry: unknown) => JSON.stringify(entry) + '\n';
+  const file = writeSession([row('a', null, 'first')]);
+  const retained = SF.readSessionSearchText(file);
+  const compare = (why: string) => {
+    const copy = path.join(tmpDir, `fresh-${fileSeq++}.jsonl`);
+    fs.copyFileSync(file, copy);
+    assert.deepStrictEqual(SF.readSessionSearchText(file), SF.readSessionSearchText(copy), why);
+    assert.deepStrictEqual(SF.readSessionMessageById(file, 'b'), SF.readSessionMessageById(copy, 'b'), why);
+    assert.deepStrictEqual(SF.getSessionStats(file), SF.getSessionStats(copy), why);
+    assert.deepStrictEqual(retained.texts, ['first']);
+    assert.deepStrictEqual(retained.messages.map(messageText), ['first']);
+  };
+  const append = (why: string, ...rows: unknown[]) => {
+    fs.appendFileSync(file, rows.map(line).join(''));
+    compare(why);
+  };
+  append('linear', row('b', 'a'));
+  append('multiple', row('c', 'b'), row('d', 'c', '雪'));
+  append('branch switch', row('fork', 'a'));
+  append('compaction', { type: 'compaction', id: 'compact', parentId: 'fork', summary: 'summary' });
+  append('label and reset', { type: 'label', id: 'label', parentId: 'compact' }, { type: 'reset_boundary', id: 'reset', parentId: 'label' });
+  append('reused off-branch id', row('b', 'reset'));
+  append('new header', { type: 'session', id: 'header' });
+  const torn = line(row('next', 'b'));
+  fs.appendFileSync(file, torn.slice(0, -12));
+  compare('partial line');
+  fs.appendFileSync(file, torn.slice(-12));
+  compare('completed line');
+  fs.appendFileSync(file, 'broken json\n' + line(row('after', 'next')));
+  compare('malformed record before valid row');
+  fs.writeFileSync(file, line(row('a', null, 'fresh')));
+  compare('truncated');
+  fs.writeFileSync(file, line(row('a', null, 'other')) + line(row('b', 'a')));
+  compare('rewritten prefix, same inode, valid append at old offset');
+  fs.writeFileSync(file + '.new', line(row('a', null, 'inode')) + line(row('b', 'a')) + line(row('c', 'b')));
+  fs.renameSync(file + '.new', file);
+  compare('replaced inode');
+});
+
+test('display extension retains model, tier and cache-expiry continuity', () => {
+  const file = writeSession([
+    { type: 'model_change', modelId: 'claude-sonnet-4-5', provider: 'anthropic' },
+    { type: 'service_tier_change', serviceTier: { anthropic: 'priority' } },
+    { ...assistantMsg('first', { cacheWrite: 100, cacheWrite1h: 100 }), timestamp: '2026-07-01T10:00:00Z' },
+  ]);
+  SF.readSessionMessages(file);
+  fs.appendFileSync(file, JSON.stringify({ ...assistantMsg('second', { cacheRead: 90, cost: { total: 2 } }),
+    timestamp: '2026-07-01T10:10:00Z' }) + '\n');
+  fs.copyFileSync(file, file + '.cold');
+  assert.deepStrictEqual(SF.readSessionMessages(file), SF.readSessionMessages(file + '.cold'));
+});
+
+test('OMP reads the transcript once and reuses prefix rows only on a linear append', t => {
+  const row = { ...userMsg('first'), id: 'a', parentId: null };
+  const file = writeSession([row]);
+  const source = { file, profileId: 'omp-v1', harnessId: 'omp' };
+  const open = t.mock.method(fs, 'openSync'), read = t.mock.method(fs, 'readSync');
+  const readOnce = () => {
+    open.mock.resetCalls(); read.mock.resetCalls();
+    const rows = SF.readSessionMessages(source);
+    const opens = open.mock.calls.filter(call => call.arguments[0] === file);
+    assert.equal(opens.length, 1);
+    assert.equal(read.mock.calls.filter(call => call.arguments[0] === opens[0]!.result).length, 1);
+    return rows;
+  };
+  const cold = readOnce();
+  fs.appendFileSync(file, JSON.stringify({ ...userMsg('second'), id: 'b', parentId: 'a' }) + '\n');
+  const extended = readOnce();
+  assert.strictEqual(extended[0], cold[0], 'a full reparse would replace the prefix row');
+  assert.deepStrictEqual(extended.map(messageText), ['first', 'second']);
+  fs.appendFileSync(file, JSON.stringify({ type: 'custom_message', id: 'n', parentId: 'b', content: 'notice' }) + '\n');
+  const fallback = readOnce();
+  fs.copyFileSync(file, file + '.cold');
+  assert.deepStrictEqual(fallback, SF.readSessionMessages({ ...source, file: file + '.cold' }));
+});
+
+test('a learned policy change between appends reprojects previously served expiry', () => {
+  let timestamp = Date.now() - 2 * 24 * 60 * 60_000;
+  const probe = (warm: boolean) => ({ type: 'message', timestamp, message: {
+    role: 'assistant', api: 'openai-responses', provider: 'openai', model: 'append-policy-test',
+    content: [], usage: { cacheRead: warm ? 90 : 0, cacheWrite: warm ? 10 : 100 },
+  } });
+  const probes = [probe(false)];
+  const file = writeSession(probes);
+  const first = SF.readSessionMessages(file)[0]!;
+  fs.appendFileSync(file, JSON.stringify(userMsg('before learning')) + '\n');
+  assert.strictEqual(SF.readSessionMessages(file)[0], first);
+  assert.equal(first.cacheExpiry?.basis, 'estimate');
+  for (let i = 0; i < 40; i++) {
+    timestamp += [8, 32, 14, 50][i % 4]! * 60_000;
+    probes.push(probe(i % 2 === 0));
+  }
+  observeCacheLifetimeFromEntries(probes, file + '.training');
+  fs.appendFileSync(file, JSON.stringify(userMsg('after learning')) + '\n');
+  const refreshed = SF.readSessionMessages(file);
+  assert.equal(refreshed[0]!.cacheExpiry?.basis, 'learned');
+  assert.equal(first.cacheExpiry?.basis, 'estimate', 'retained row is immutable');
+  fs.copyFileSync(file, file + '.cold');
+  assert.deepStrictEqual(refreshed, SF.readSessionMessages(file + '.cold'));
+});
+
+test('growing brain transcripts still use the brain projection', () => {
+  const step = (i: number) => ({ step_index: i, source: 'USER_EXPLICIT', type: 'USER_INPUT',
+    status: 'DONE', created_at: '2026-11-19T10:00:00Z', content: `step ${i}` });
+  const file = writeSession([step(0)]);
+  const brain = { file, profileId: 'agy-brain-v1', harnessId: 'agy' };
+  SF.readSessionMessages(brain);
+  fs.appendFileSync(file, JSON.stringify(step(1)) + '\n');
+  fs.copyFileSync(file, file + '.cold');
+  const actual = SF.readSessionMessages(brain);
+  assert.deepStrictEqual(actual, SF.readSessionMessages({ ...brain, file: file + '.cold' }));
+  assert.equal(actual.filter(m => m.role === 'user').length, 2);
 });
 
 test('OMP entry tolerance renders async/interruption/unknown custom rows without leaking hidden state', () => {

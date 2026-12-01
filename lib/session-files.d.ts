@@ -1,9 +1,4 @@
 // Generated from src/core/session-files.ts; edit that source and run npm run build:core.
-/**
- * Session JSONL readers. Files run to tens of MB, so each reader caches its
- * projection by file stamp. `getSessionInfo` returns a fresh shallow copy (callers
- * overlay live usage); other readers return cached arrays — treat as immutable.
- */
 import fs from 'node:fs';
 import type { CacheExpiry, SessionEntries, SessionInfo } from './session-metadata.js';
 import type { IndexedUsage, UsageCosts, UsageTokens } from './session-index-data.js';
