@@ -16,6 +16,7 @@ import sessionProvenance = require('./session-provenance');
 import recoveryStore = require('./session-recovery');
 import * as piSDK from './pi-sdk';
 import { readSessionMessages, readSessionCwd, readSessionTailEntry } from './session-files';
+import { stopWorktreeInstalls } from './session-worktree';
 import { knownWorkspaceCwds } from './skill-feature-handlers';
 import { getHarness, listHarnesses } from './harnesses';
 import { dishDir, readDishSettings, readStore, replaceFile } from './dish-store';
@@ -1529,6 +1530,7 @@ export function startServer(rootDirectory: string): Server {
   let stopTmuxSpawnWatch: (() => void) | undefined;
   function closeResources(shareServer: Server | null): void {
     recoveryStopped = true;
+    stopWorktreeInstalls();
     recoveryRunner.stop();
     routineRunner?.stop();
     ciWatcher?.stop();

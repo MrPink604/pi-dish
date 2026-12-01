@@ -29,6 +29,7 @@ import type { RosterBot } from './bot-handlers';
 import type { BotMirror } from './bot-mirror';
 import { record as isRecord } from './helper-values';
 import { turnEnd, type TurnEnd } from './session-api';
+import { removeWorkerWorktree } from './session-worktree';
 import {
   MISSING_SCOPE_ERROR,
   type KnowledgeHit,
@@ -301,6 +302,7 @@ export interface WorkerRecord {
   reports: number;
   /** Report delivery mode; absent on older records (treated as 'all'). */
   reportMode?: WorkerReportMode;
+  worktree?: { path: string; branch: string; repoRoot?: string; gitFileId?: string };
   /** Set by the bot's own close: once the session stops, the watch ends without a report. */
   closing?: true;
   /** Messages a script already took with `sessions wait`: the watch does not report an answer within them. */
@@ -739,6 +741,7 @@ export interface BotMemory {
   limitRescueIn?: number;
   idleAttempt?: IdleAttempt;
   windows: ClosedWindow[];
+  silentWatchesInstalled?: true;
   workers: Record<string, WorkerRecord>;
 }
 
@@ -1434,7 +1437,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
 
   // Workers -----------------------------------------------------------------
 
-  type WatchInput = { dispatchId: string; ref: string; name: string; since: number; startedAt: number };
+  type WatchInput = { dispatchId: string; ref: string; name: string; since: number; startedAt: number; silent?: boolean };
   /** `since`: the transcript length the last report saw; `reports`: how many were delivered. */
   type PollState = { phase: 'poll'; delayMs: number; since: number; reports: number };
   type ReportState = {
@@ -1460,32 +1463,49 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     },
     phases: {
       poll: async (task, runtime, taskContext) => {
-        const { dispatchId, ref, name, startedAt } = task.input;
+        const { dispatchId, ref, name, startedAt, silent } = task.input;
         const { delayMs, since, reports } = task.state.checkpoint as PollState;
         let settled: SettledWorker | null = null;
         let active: boolean | null = null;
+        let localCheckout: string | undefined;
         try {
-          const resolved: unknown = JSON.parse(await sessions(['resolve', ref, '--json', '--fields', 'all']));
-          const window: unknown = JSON.parse(await sessions(['show', ref, '--limit', '1', '--json']));
+          const resolved: unknown = JSON.parse(await sessions(['resolve', ref, '--json', '--fields', 'all'], runtime.signal));
           const row = isRecord(resolved) ? resolved.session : null;
-          settled = settledWorker(row, window, since);
-          active = isRecord(row) && row.isActive === true;
+          if (!isRecord(row) || typeof row.isActive !== 'boolean' || row.id !== splitWorkerRef(ref).id) {
+            throw new Error('unconfirmed worker identity or activity');
+          }
+          if (isRecord(resolved) && (resolved.host === null || resolved.host === 'self') && typeof row.cwd === 'string') localCheckout = row.cwd;
+          if (!silent) {
+            const window: unknown = JSON.parse(await sessions(['show', ref, '--limit', '1', '--json'], runtime.signal));
+            settled = settledWorker(row, window, since);
+          }
+          active = row.isActive;
         } catch (error) {
           // The hub may be restarting; a failed poll is retried, never reported.
           log(`watch ${name} (${ref}): ${error instanceof Error ? error.message : String(error)}`);
         }
-        const expired = runtime.now() - startedAt > WATCH_GIVE_UP_MS;
-        if (!settled && !expired) {
+        const expired = !silent && runtime.now() - startedAt > WATCH_GIVE_UP_MS;
+        if (silent ? active !== false : !settled && !expired) {
           const next = { phase: 'poll', delayMs: Math.min(Math.round(delayMs * 1.5), pollMs.max), since, reports } as const;
           return runtime.sleepUntil(runtime.now() + delayMs, next, taskContext);
         }
         const stopped = active === false;
+        if (stopped) {
+          const worker = (await runtime.snapshot(MemoryDoc, runtime.conversationId, taskContext))?.workers[dispatchId];
+          const tree = worker?.worktree;
+          if (tree) {
+            const reason = canonicalRouteHost(worker.host) !== null ? `cleanup belongs on ${worker.host}`
+              : !tree.repoRoot || !tree.gitFileId || localCheckout !== tree.path ? 'local checkout ownership not confirmed'
+              : await removeWorkerWorktree({ ...tree, repoRoot: tree.repoRoot, gitFileId: tree.gitFileId });
+            if (reason) log(`Worker ${ref}: kept worktree ${tree.path}: ${reason}`);
+          }
+        }
         const number = reports + 1;
         const now = new Date().toISOString();
         await runtime.commit(async (tx) => {
           const worker = (await tx.doc(MemoryDoc, runtime.conversationId)).workers[dispatchId];
-          // The bot closed this worker itself, so it already has what it needs.
-          if (stopped && worker?.closing) {
+          // Closing or silent workers only need the durable stop, not a report.
+          if (stopped && worker && (silent || worker.closing)) {
             worker.closedAt ??= now;
             worker.watchEndedAt = now;
             return { status: 'terminal', outcome: { status: 'completed', result: null } };
@@ -1541,6 +1561,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
             worker.reports = reports;
             if (stopped) worker.closedAt ??= now;
             if (final) worker.watchEndedAt = now;
+            if (final && !stopped && worker.worktree) await watchWorker(tx, dispatchId, worker, runtime.now(), true);
           }
           if (final) return { status: 'terminal', outcome: { status: 'completed', result: null } };
           // Back to watching: a later turn that adds messages is the next report.
@@ -1551,6 +1572,11 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     abort: (_task, runtime, taskContext) =>
       runtime.commit(() => ({ status: 'terminal', outcome: { status: 'aborted' } }), taskContext),
   });
+
+  async function watchWorker(tx: Durable.Tx, dispatchId: string, worker: WorkerRecord, startedAt: number, silent: boolean) {
+    await tx.createTask(WorkerWatch, { dispatchId, ref: worker.ref, name: worker.name, since: 0, startedAt, silent },
+      { ownership: { kind: 'conversation' }, background: true });
+  }
 
   const text = (value: string) => ({ output: [{ type: 'text' as const, text: value }] });
   const refusal = (value: string) => ({ ...text(value), isError: true });
@@ -1601,7 +1627,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       const dispatchId = await api.memo('dispatch', crypto.randomUUID(), callContext);
       const reportMode = normalizeWorkerReportMode(args.report);
       type SpawnedWorktree = { path: string; branch: string; warnings?: string[] };
-      type Spawned = { sessionId: string; harness: string; worktree?: SpawnedWorktree };
+      type Spawned = { sessionId: string; harness: string; worktree?: SpawnedWorktree; repoRoot?: string; gitFileId?: string };
       let spawned = await api.memo<Spawned>('spawned', callContext);
       if (!spawned) {
         if (await api.memo<boolean>('attempted', callContext)) {
@@ -1645,6 +1671,8 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           sessionId: result.sessionId,
           harness: String(result.harness ?? args.harness ?? 'pi'),
           ...(worktree ? { worktree } : {}),
+          ...(args.worktree && isRecord(result.worktree) && typeof result.worktree.repoRoot === 'string' && typeof result.worktree.gitFileId === 'string'
+            ? { repoRoot: result.worktree.repoRoot, gitFileId: result.worktree.gitFileId } : {}),
         }, callContext);
       }
       const { sessionId, harness, worktree } = spawned;
@@ -1657,12 +1685,10 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         memory.workers[dispatchId] = {
           name: args.name, ref, sessionId, harness, host: args.host ?? null, startedAt: new Date().toISOString(), reports: 0,
           ...(reportMode !== 'all' ? { reportMode } : {}),
+          ...(args.worktree && worktree ? { worktree: { path: worktree.path, branch: worktree.branch,
+            ...(spawned.repoRoot && spawned.gitFileId ? { repoRoot: spawned.repoRoot, gitFileId: spawned.gitFileId } : {}) } } : {}),
         };
-        if (reportMode !== 'none') {
-          // A fresh spawn's transcript is empty, so any answer is its own.
-          await tx.createTask(WorkerWatch, { dispatchId, ref, name: args.name, since: 0, startedAt: api.now() },
-            { ownership: { kind: 'conversation' }, background: true });
-        }
+        await watchWorker(tx, dispatchId, memory.workers[dispatchId], api.now(), reportMode === 'none');
       }, callContext);
       const reportNote = reportMode === 'none'
         ? 'Automatic "[worker report]" messages are off; use sessions wait or read to check it.'
@@ -2901,7 +2927,14 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   }
   // A draft the last relay left running is abandoned as this one opens: only the relay that started a draft applies it.
   const abandoned = await root.commit(async (tx) => {
-    const stored = (await tx.doc(MemoryDoc, root!.id)).idleAttempt;
+    const memory = await tx.doc(MemoryDoc, root!.id);
+    if (!memory.silentWatchesInstalled) {
+      for (const [id, worker] of Object.entries(memory.workers)) {
+        if (worker.reportMode === 'none' && !worker.closedAt) await watchWorker(tx, id, worker, Date.now(), true);
+      }
+      memory.silentWatchesInstalled = true;
+    }
+    const stored = memory.idleAttempt;
     return stored ? JSON.parse(JSON.stringify(stored)) as IdleAttempt : null;
   }, ctx);
   const leftFork = abandoned && !abandoned.result ? await harness.conversation(abandoned.fork, ctx) : undefined;

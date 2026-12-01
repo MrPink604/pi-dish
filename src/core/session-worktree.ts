@@ -4,6 +4,7 @@ import os = require('os');
 import path = require('path');
 import { execFile, spawn } from 'child_process';
 import { record as isRecord } from './helper-values';
+import { getHostId } from './host-identity';
 
 /** Host capability advertised via GET /api/host when server-side spawn worktrees are supported. */
 export const SPAWN_WORKTREE_CAPABILITY = 'spawnWorktree';
@@ -53,6 +54,9 @@ export interface WorktreeRequest {
 }
 
 export interface PreparedWorktree {
+  repoRoot: string;
+  /** Identity of this checkout's gitfile; path and branch names alone can be reused. */
+  gitFileId: string;
   path: string;
   branch: string;
   base: string;
@@ -148,6 +152,20 @@ function runExecFile(
   });
 }
 
+const npmGroups = new Set<number>();
+let shutdownGeneration = 0;
+
+function signalNpmGroup(pid: number, signal: NodeJS.Signals): void {
+  try { process.kill(-pid, signal); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
+}
+
+export function stopWorktreeInstalls(): void {
+  shutdownGeneration++;
+  for (const pid of npmGroups) signalNpmGroup(pid, 'SIGKILL');
+}
+
 /**
  * Run `npm ci --allow-remote=root` without a shell, placing it in its own POSIX
  * process group (`detached: true`) so a timeout terminates npm and any child
@@ -175,12 +193,15 @@ function runNpmCi(
     let settled = false;
     let killEscalation: NodeJS.Timeout | undefined;
 
+    const pgid = detached ? child.pid : undefined;
+    if (pgid !== undefined) {
+      // The signal-driven server exit need not close its HTTP listener.
+      if (!npmGroups.size) process.once('exit', stopWorktreeInstalls);
+      npmGroups.add(pgid);
+    }
     const killGroup = (signal: NodeJS.Signals) => {
-      if (child.pid === undefined) return;
-      if (detached) {
-        try { process.kill(-child.pid, signal); return; } catch {}
-      }
-      try { child.kill(signal); } catch {}
+      if (pgid !== undefined) signalNpmGroup(pgid, signal);
+      else child.kill(signal);
     };
 
     const timer = setTimeout(() => {
@@ -196,6 +217,13 @@ function runNpmCi(
       settled = true;
       clearTimeout(timer);
       if (killEscalation) clearTimeout(killEscalation);
+      if (pgid !== undefined) {
+        signalNpmGroup(pgid, 'SIGKILL');
+        npmGroups.delete(pgid);
+        if (!npmGroups.size) process.off('exit', stopWorktreeInstalls);
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
       resolve(outcome);
     };
 
@@ -222,7 +250,7 @@ function runNpmCi(
         message: error.message || String(error),
       });
     });
-    child.once('close', (code, signal) => {
+    child.once('exit', (code, signal) => {
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
       if (code === 0 && !timedOut) {
@@ -392,7 +420,8 @@ function resolveTargetRealPath(targetPath: string): string {
     try {
       const real = fs.realpathSync(cursor);
       return tail.length ? path.join(real, ...tail.reverse()) : real;
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || fs.lstatSync(cursor, { throwIfNoEntry: false })) throw error;
       const parent = path.dirname(cursor);
       if (parent === cursor) return abs;
       tail.push(path.basename(cursor));
@@ -403,6 +432,64 @@ function resolveTargetRealPath(targetPath: string): string {
 
 function sameOrInside(candidate: string, root: string): boolean {
   return candidate === root || candidate.startsWith(root + path.sep);
+}
+
+async function checkedGit(root: string, args: string[], gitBin = 'git', timeout = DEFAULT_ROLLBACK_TIMEOUT_MS): Promise<string> {
+  const result = await runExecFile(gitBin, ['-C', root, ...args], { timeout, env: gitEnv() });
+  if (!result.ok) throw new WorktreeError(`git ${args[0]} failed: ${summarizeFailure(result, timeout)}`);
+  return result.stdout;
+}
+
+async function listedWorktrees(root: string, gitBin: string, timeout: number) {
+  const list = await checkedGit(root, ['worktree', 'list', '--porcelain', '-z'], gitBin, timeout);
+  return list.split('\0\0').filter(Boolean).map(entry => {
+    const [first, ...fields] = entry.split('\0');
+    if (!first.startsWith('worktree /')) throw new WorktreeError('Unrecognized git worktree list');
+    return { path: first.slice(9), head: fields.find(f => f.startsWith('HEAD '))?.slice(5),
+      branch: fields.find(f => f.startsWith('branch '))?.slice(7) };
+  });
+}
+
+function gitFileId(target: string): string {
+  const stat = fs.lstatSync(path.join(target, '.git'), { bigint: true });
+  if (!stat.isFile()) throw new WorktreeError('Expected a linked checkout gitfile');
+  return stat.birthtimeNs > 0n ? `${getHostId()}:${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : '';
+}
+
+/** Keep the branch. A refusal (including any git/FS error) is a diagnostic, never a force retry. */
+export async function removeWorkerWorktree(tree: Pick<PreparedWorktree, 'repoRoot' | 'path' | 'branch' | 'gitFileId'>): Promise<string | null> {
+  try {
+    if (!tree.gitFileId?.startsWith(`${getHostId()}:`)) return 'owner host or gitfile identity unconfirmed';
+    await removeMergedWorktree(tree.repoRoot, tree.path, tree.branch, 'git', DEFAULT_ROLLBACK_TIMEOUT_MS, tree.gitFileId);
+    return null;
+  } catch (error) { return error instanceof Error ? error.message : String(error); }
+}
+
+async function removeMergedWorktree(root: string, target: string, branch: string, gitBin: string, timeout: number, expectedId?: string): Promise<void> {
+  if (fs.realpathSync(root) !== root || fs.realpathSync(target) !== target || root === target) {
+    throw new WorktreeError('source or checkout path changed');
+  }
+  const trees = await listedWorktrees(root, gitBin, timeout);
+  const tree = trees.find(w => w.path === target);
+  const main = trees[0];
+  if (!main?.head || !main.branch || !tree?.head || tree === main || tree.branch !== `refs/heads/${branch}` ||
+      !trees.some(w => w.path === root) || trees.some(w => w !== tree && (sameOrInside(w.path, target) || sameOrInside(target, w.path)))) {
+    throw new WorktreeError('not the recorded linked worktree and branch');
+  }
+  const git = (cwd: string, args: string[]) => checkedGit(cwd, args, gitBin, timeout);
+  if (await git(target, ['rev-parse', '--show-toplevel']) !== `${target}\n` ||
+      await git(target, ['symbolic-ref', 'HEAD']) !== `${tree.branch}\n`) throw new WorktreeError('checkout changed');
+  // Ignored files and index flags can hide user data even from ordinary porcelain status.
+  if (/(?:^|\0)[a-zS] /.test(await git(target, ['ls-files', '-v', '-z'])) ||
+      await git(target, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'])) {
+    throw new WorktreeError('checkout has local files, edits or hidden index entries');
+  }
+  const merged = await runExecFile(gitBin, ['-C', root, 'merge-base', '--is-ancestor', tree.head, main.head], { timeout, env: gitEnv() });
+  if (!merged.ok) throw new WorktreeError('cannot prove worker HEAD is merged into main checkout HEAD');
+  if (await git(target, ['rev-parse', 'HEAD']) !== `${tree.head}\n` || (expectedId && gitFileId(target) !== expectedId)) {
+    throw new WorktreeError('checkout identity or HEAD changed');
+  }
+  await git(root, ['worktree', 'remove', '--', target]);
 }
 
 /**
@@ -418,28 +505,11 @@ export async function rollbackSessionWorktree(
 ): Promise<string | null> {
   const gitBin = options.gitBin || 'git';
   const timeoutMs = options.timeoutMs ?? DEFAULT_ROLLBACK_TIMEOUT_MS;
-  const env = gitEnv();
-  const failures: string[] = [];
-
-  const removeOutcome = await runExecFile(
-    gitBin,
-    ['-C', repoRoot, 'worktree', 'remove', '--force', '--', worktreePath],
-    { timeout: timeoutMs, env },
-  );
-  if (!removeOutcome.ok) {
-    failures.push(`git worktree remove --force failed (${summarizeFailure(removeOutcome, timeoutMs)})`);
-  }
-
-  const branchOutcome = await runExecFile(
-    gitBin,
-    ['-C', repoRoot, 'branch', '-D', '--', branch],
-    { timeout: timeoutMs, env },
-  );
-  if (!branchOutcome.ok) {
-    failures.push(`git branch -D failed (${summarizeFailure(branchOutcome, timeoutMs)})`);
-  }
-
-  return failures.length ? failures.join('; ') : null;
+  try {
+    await removeMergedWorktree(repoRoot, worktreePath, branch, gitBin, timeoutMs);
+    await checkedGit(repoRoot, ['branch', '-d', '--', branch], gitBin, timeoutMs);
+    return null;
+  } catch (error) { return error instanceof Error ? error.message : String(error); }
 }
 
 /**
@@ -452,6 +522,7 @@ export async function prepareSessionWorktreeForLaunch(
   rawRequest: WorktreeRequest,
   options: PrepareWorktreeOptions = {},
 ): Promise<PreparedWorktreeForLaunch> {
+  const generation = shutdownGeneration;
   const request = validateWorktreeRequest(rawRequest);
   const resolvedCwd = validateWorktreeCwdInput(rawCwd);
   const gitBin = options.gitBin || 'git';
@@ -487,7 +558,7 @@ export async function prepareSessionWorktreeForLaunch(
   if (!top.ok || !top.stdout.trim()) {
     throw new WorktreeError(`Refused: cwd is not inside a git repository: ${resolvedCwd}`, 400);
   }
-  const repoRoot = path.resolve(top.stdout.trim());
+  const repoRoot = fs.realpathSync(top.stdout.replace(/\n$/, ''));
   if (repoRoot === '/') {
     throw new WorktreeError('Refused: cannot create a worktree from a repository rooted at /', 400);
   }
@@ -537,25 +608,17 @@ export async function prepareSessionWorktreeForLaunch(
     throw new WorktreeError(`Refused: worktree path already exists: ${targetPath}`, 409);
   }
 
-  // Refuse targeting the repository root, anywhere inside it (or the main checkout), or inside .git.
-  const commonDirOutcome = await runExecFile(gitBin, ['-C', repoRoot, 'rev-parse', '--git-common-dir'], {
-    timeout: 10_000,
-    env,
-  });
-  const gitCommonDir = commonDirOutcome.ok && commonDirOutcome.stdout.trim()
-    ? path.resolve(repoRoot, commonDirOutcome.stdout.trim())
-    : path.join(repoRoot, '.git');
-  const realRepo = resolveTargetRealPath(repoRoot);
-  const realGitCommon = resolveTargetRealPath(gitCommonDir);
-  const realDotGit = resolveTargetRealPath(path.join(repoRoot, '.git'));
-  const realMainCheckout = path.basename(realGitCommon) === '.git' ? path.dirname(realGitCommon) : null;
-  const realTarget = resolveTargetRealPath(targetPath);
-  if (
-    sameOrInside(realTarget, realRepo)
-    || (realMainCheckout !== null && sameOrInside(realTarget, realMainCheckout))
-    || sameOrInside(realTarget, realGitCommon)
-    || sameOrInside(realTarget, realDotGit)
-  ) {
+  const common = await checkedGit(repoRoot, ['rev-parse', '--git-common-dir'], gitBin, 10_000);
+  const realGitCommon = fs.realpathSync(path.resolve(repoRoot, common.replace(/\n$/, '')));
+  const trees = await listedWorktrees(repoRoot, gitBin, 10_000);
+  targetPath = resolveTargetRealPath(targetPath);
+  // Git can list the admin directory rather than the main checkout for --separate-git-dir.
+  let insideCheckout = false;
+  for (let dir = path.dirname(targetPath); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false })) { insideCheckout = true; break; }
+  }
+  if (!trees.length || insideCheckout || sameOrInside(targetPath, realGitCommon) ||
+      trees.some(tree => sameOrInside(targetPath, resolveTargetRealPath(tree.path)))) {
     throw new WorktreeError(`Refused: worktree path cannot be inside the repository root or .git: ${targetPath}`, 400);
   }
 
@@ -594,6 +657,11 @@ export async function prepareSessionWorktreeForLaunch(
     throw new WorktreeError(`Refused: git worktree add failed: ${detail}`, status);
   }
 
+  const checkoutId = gitFileId(targetPath);
+  if (generation !== shutdownGeneration) {
+    const kept = await rollbackSessionWorktree(repoRoot, targetPath, request.branch, { gitBin });
+    throw new WorktreeError(`Server shutting down${kept ? `; retained ${targetPath}: ${kept}` : ''}`);
+  }
   // Step 3: if package-lock.json exists in the new worktree, run npm ci --allow-remote=root (non-fatal; warn).
   const lockfilePath = path.join(targetPath, 'package-lock.json');
   let hasLockfile = false;
@@ -610,6 +678,7 @@ export async function prepareSessionWorktreeForLaunch(
   return {
     repoRoot,
     worktree: {
+      repoRoot, gitFileId: checkoutId,
       path: targetPath,
       branch: request.branch,
       base,

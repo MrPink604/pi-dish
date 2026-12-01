@@ -32,8 +32,11 @@ const FAKE_RPC_PI = path.join(__dirname, 'fixtures', 'fake-rpc-pi.js');
 
 const ownedDirs = new Set<string>();
 const children = new Map<ChildProcess, Promise<void>>();
+const originalHome = process.env.HOME;
+test.before(() => { process.env.HOME = makeTempDir('pi-dish-wt-home-'); });
 
 test.after(async () => {
+  if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome;
   for (const child of children.keys()) {
     if (child.pid !== undefined && child.exitCode === null && child.signalCode === null && !child.killed) {
       child.kill('SIGTERM');
@@ -294,6 +297,91 @@ test('refusals create nothing: non-git cwd, missing cwd, existing branch, existi
   assert.equal(worktreesBefore(), initWorktrees);
 });
 
+test('creation rejects nested registered checkouts, symlink aliases and a separate-git-dir main checkout', async () => {
+  const { root, repoDir } = createFixtureRepo();
+  runGit(repoDir, ['init', '-q', '--separate-git-dir', path.join(root, 'admin')]);
+  const linked = path.join(root, 'linked');
+  const other = path.join(root, 'other');
+  runGit(repoDir, ['worktree', 'add', '-q', '--detach', linked]);
+  runGit(repoDir, ['worktree', 'add', '-q', '--detach', other]);
+  fs.symlinkSync(other, path.join(root, 'alias'));
+  // Registration still protects a linked checkout whose gitfile went missing.
+  fs.renameSync(path.join(other, '.git'), path.join(other, 'saved-gitfile'));
+  for (const dir of [repoDir, other, path.join(root, 'alias')]) {
+    const target = path.join(dir, 'new-worker');
+    await assert.rejects(prepareSessionWorktree(linked, { branch: 'nested', path: target }), /inside the repository root/);
+    assert.ok(!fs.existsSync(target));
+  }
+  assert.equal(runGit(linked, ['branch', '--list', 'nested']), '');
+});
+
+test('worker cleanup retains dirty, untracked, ignored, unmerged, locked or mismatched checkouts; removes only clean merged checkout', async () => {
+  const { root, repoDir } = createFixtureRepo({ '.gitignore': 'ignored\n' });
+  const tree = await prepareSessionWorktree(repoDir, { branch: 'worker' });
+  const cleanup = worktreeMod.removeWorkerWorktree;
+  for (const file of ['README.md', 'untracked', 'ignored']) {
+    const target = path.join(tree.path, file);
+    fs.writeFileSync(target, `keep ${file}`);
+    assert.match(String(await cleanup(tree)), /local files/);
+    assert.equal(fs.readFileSync(target, 'utf8'), `keep ${file}`);
+    if (file === 'README.md') runGit(tree.path, ['restore', file]);
+    else fs.unlinkSync(target);
+  }
+  runGit(tree.path, ['commit', '-q', '--allow-empty', '-m', 'worker-only']);
+  const head = runGit(tree.path, ['rev-parse', 'HEAD']);
+  assert.match(String(await cleanup(tree)), /merged/);
+  assert.equal(runGit(tree.path, ['rev-parse', 'HEAD']), head);
+  runGit(repoDir, ['merge', '--ff-only', tree.branch]);
+  const alias = path.join(root, 'alias');
+  fs.symlinkSync(tree.path, alias);
+  for (const override of [{ path: alias }, { path: repoDir, branch: 'main' }, { branch: 'other' }, { gitFileId: 'replaced' }]) {
+    assert.notEqual(await cleanup({ ...tree, ...override }), null);
+    assert.equal(runGit(tree.path, ['rev-parse', 'HEAD']), head);
+    assert.ok(fs.existsSync(path.join(repoDir, 'README.md')));
+  }
+  runGit(repoDir, ['worktree', 'lock', tree.path]);
+  assert.match(String(await cleanup(tree)), /locked/i);
+  assert.equal(runGit(tree.path, ['rev-parse', 'HEAD']), head);
+  runGit(repoDir, ['worktree', 'unlock', tree.path]);
+  assert.equal(await cleanup(tree), null);
+  assert.ok(!fs.existsSync(tree.path));
+  assert.ok(!runGit(repoDir, ['worktree', 'list', '--porcelain']).includes(tree.path));
+  assert.equal(runGit(repoDir, ['rev-parse', tree.branch]), head, 'cleanup does not delete branch history');
+});
+
+test('npm leader exit with inherited stdout and server shutdown both reap the entire install group', async () => {
+  for (const shutdown of [false, true]) {
+    const { root, repoDir } = createFixtureRepo({ 'package-lock.json': '{}' });
+    const ready = path.join(root, 'install.pids');
+    const npmBin = path.join(root, 'npm');
+    fs.writeFileSync(npmBin, `#!/bin/sh\nsleep 30 &\necho "$$ $!" > "${ready}"\n${shutdown ? 'wait' : 'exit 0'}\n`, { mode: 0o755 });
+    if (shutdown) {
+      const { base, child } = await bootServer({ PATH: `${root}:${process.env.PATH}` });
+      const res = await fetch(`${base}/api/sessions/new`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ async: true, cwd: repoDir, worktree: { branch: 'stopping' } }) });
+      assert.equal(res.status, 202);
+      const deadline = Date.now() + 5000;
+      while (!fs.existsSync(ready) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      assert.ok(fs.existsSync(ready), 'server started detached install');
+      child.kill('SIGTERM');
+      await children.get(child);
+    } else {
+      const tree = await prepareSessionWorktree(repoDir, { branch: 'finished' }, { npmBin, npmCiTimeoutMs: 1000 });
+      assert.equal(tree.warnings, undefined, 'grandchild holding stdout did not turn success into a timeout');
+    }
+    const [pgid, grandchild] = fs.readFileSync(ready, 'utf8').trim().split(' ').map(Number);
+    for (const pid of [-pgid, grandchild]) {
+      assert.ok(Number.isSafeInteger(pid) && Math.abs(pid) > 1);
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        try { process.kill(pid, 0); } catch { break; }
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, `no surviving pid/group ${pid}`);
+    }
+  }
+});
+
 test('non-fatal warnings: git fetch origin failure and npm ci --allow-remote=root failure/timeout do not abort worktree creation', async () => {
   // Broken package-lock.json triggers real offline npm ci --allow-remote=root failure.
   const fixture = createFixtureRepo({
@@ -389,7 +477,7 @@ test('launch failure rolls back freshly created worktree and branch so retry suc
           };
         }
         if (mode === 'corrupt-rollback') {
-          // Move .git away mid-launch so git worktree remove --force and git branch -D fail during rollback.
+          // Removing the Git directory prevents rollback from proving ownership.
           fs.renameSync(path.join(fixture.repoDir, '.git'), movedGit);
           return { kind: 'fallback-forbidden', error: new LaunchError('simulated second launch failure', 500), status: 500 };
         }

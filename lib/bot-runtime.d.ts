@@ -108,6 +108,12 @@ export interface WorkerRecord {
     reports: number;
     /** Report delivery mode; absent on older records (treated as 'all'). */
     reportMode?: WorkerReportMode;
+    worktree?: {
+        path: string;
+        branch: string;
+        repoRoot?: string;
+        gitFileId?: string;
+    };
     /** Set by the bot's own close: once the session stops, the watch ends without a report. */
     closing?: true;
     /** Messages a script already took with `sessions wait`: the watch does not report an answer within them. */
@@ -230,6 +236,7 @@ export interface BotMemory {
     limitRescueIn?: number;
     idleAttempt?: IdleAttempt;
     windows: ClosedWindow[];
+    silentWatchesInstalled?: true;
     workers: Record<string, WorkerRecord>;
 }
 /** Why `new_context` is refused, or null when it may run. */

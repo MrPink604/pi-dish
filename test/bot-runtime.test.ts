@@ -8,6 +8,8 @@ import nodeModule = require('node:module');
 import path = require('node:path');
 import url = require('node:url');
 import esbuild = require('esbuild');
+import { execFileSync } from 'node:child_process';
+import { prepareSessionWorktree } from '../lib/session-worktree';
 import type { BotRegistry, BotRow } from '../lib/bot-registry';
 import type { BotControl, BotHandlers } from '../lib/bot-handlers';
 import type { RouteHandler } from '../lib/http-boundary';
@@ -58,6 +60,7 @@ async function until(predicate: () => boolean, message: string, timeout = 10_000
 }
 
 interface TestBotOptions {
+  log?: (message: string) => void;
   contextWindow?: number;
   api?: HubApi;
   /** A bots directory shared with other bots, as a parent and its sub-bot share one; the caller removes it. */
@@ -84,7 +87,7 @@ const noIdleRollover: IdleRolloverPorts = { settings: () => ({}), cacheRetention
 
 async function openTestBot(t: test.TestContext, sessions: SessionsPort,
   { contextWindow = 200_000, api = noApi, botsDir, row = () => BOT, responses, pollMs = { first: 20, max: 40 }, scriptTimeoutMs, from,
-    idleRollover = noIdleRollover, input, faux2ContextWindow }: TestBotOptions = {}): Promise<Harness> {
+    idleRollover = noIdleRollover, input, faux2ContextWindow, log = () => {} }: TestBotOptions = {}): Promise<Harness> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-bot-'));
   const faux: Faux = await import('@earendil-works/pi-ai/providers/faux');
   const { createModels } = await import('@earendil-works/pi-ai/models');
@@ -108,7 +111,7 @@ async function openTestBot(t: test.TestContext, sessions: SessionsPort,
     mirror: new BotMirror(mirrorFile, { id: bot.id, cwd: dir, name: bot.name }),
     models, sessions, api, loadBot: row,
     emit: (event, data) => events.push({ event, data }),
-    changed: () => {}, log: () => {}, pollMs, scriptTimeoutMs, idleRollover,
+    changed: () => {}, log, pollMs, scriptTimeoutMs, idleRollover,
   });
   const recorded = (step: Step): Step => (context, ...rest) => {
     requests.push([...context.messages]);
@@ -666,6 +669,7 @@ test('spawn_worker report:"none" delivers no reports before or after restart whi
   const worker = scriptedWorker();
   const port: SessionsPort = async (args, signal) => {
     if (args[0] === 'wait') return settledJson('MANUAL-READ-OK', 2);
+    if (args[0] === 'send') return JSON.stringify({ target: args[1] });
     return worker.port(args, signal);
   };
   const bot = await openTestBot(t, port);
@@ -679,20 +683,25 @@ test('spawn_worker report:"none" delivers no reports before or after restart whi
   assert.match(textOf(started?.message), new RegExp(`^Started worker "silent" \\(pi\\)\\. Ref: ${WORKER_ID.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\. Automatic "\\[worker report\\]" messages are off`));
 
   worker.answer('Turn 1 silent');
-  await severalPolls();
-  assert.equal(worker.polls(), 0, 'no watch polls for report:"none"');
+  await until(() => worker.polls() > 0, 'silent worker lifecycle is observed');
+  assert.ok(!worker.calls.some(args => args[0] === 'show'), 'silent watch never reads the transcript');
   assert.deepEqual(reportsOf(bot), [], 'no report delivered for turn 1');
 
-  // Persists across restart: still zero watches and zero reports, and sessions wait/close still recognize the owned worker.
+  // Stop while the relay is down. The resumed watch records the stop without waking the model.
+  const beforeRestart = worker.polls();
   await bot.reopen(() => {
     worker.answer('Turn 2 silent');
     worker.state.active = false;
   });
+  await until(() => worker.polls() > beforeRestart, 'stop observed after restart');
+  const atStop = worker.polls();
   await severalPolls();
-  assert.equal(worker.polls(), 0, 'no watch polls after restart');
+  assert.equal(worker.polls(), atStop, 'silent watch ended');
+  assert.ok(!worker.calls.some(args => args[0] === 'show'), 'no transcript polls after restart');
   assert.deepEqual(reportsOf(bot), [], 'no report delivered after restart or stop');
 
   bot.respond(
+    toolCall(bot, 'sessions', { action: 'send', ref: '01a1f86c', message: 'Open worker?' }),
     toolCall(bot, 'sessions', { action: 'wait', ref: '01a1f86c' }),
     toolCall(bot, 'sessions', { action: 'close', ref: '01a1f86c' }),
     bot.faux.fauxAssistantMessage('Checked and closed silent.'),
@@ -701,8 +710,9 @@ test('spawn_worker report:"none" delivers no reports before or after restart whi
   await until(() => said(bot, 'Checked and closed silent.'), 'wait and close finish');
   const results = bot.mirrorLines().filter(line => line.type === 'message' && (line.message as Record<string, unknown>).role === 'toolResult')
     .map(line => line.message as Record<string, unknown>);
-  assert.match(textOf(results[1]), /MANUAL-READ-OK/);
-  assert.equal(results[2].isError, false, 'report:"none" worker stays owned for close after restart');
+  assert.match(textOf(results[1]), /"target":"01a1f86c"/, 'closed worker is not expanded as an open worker');
+  assert.match(textOf(results[2]), /MANUAL-READ-OK/);
+  assert.equal(results[3].isError, false, 'report:"none" worker stays owned for close after restart');
 });
 
 test('spawn_worker explicit report:"all" delivers every turn-end answer', async t => {
@@ -3632,6 +3642,47 @@ test('context_notes refuses mismatched action/field combinations and write witho
   assert.equal(textOf(results[7]), keep, 'none of the refused calls wiped or altered the notebook');
 });
 
+test('worker close cleans only the owning local checkout across restart and leaves the same path alone for a peer', async t => {
+  const originalHome = process.env.HOME;
+  t.after(() => { if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome; });
+  for (const host of [null, 'peer']) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-wt-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    process.env.HOME = dir;
+    const repo = path.join(dir, 'repo');
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base', '--allow-empty']);
+    const tree = await prepareSessionWorktree(repo, { branch: 'worker', base: 'main' });
+    let active = true;
+    let resolves = 0;
+    const logs: string[] = [];
+    const bot = await openTestBot(t, async args => {
+      if (args[0] === 'spawn') return JSON.stringify({ sessionId: WORKER_ID, worktree: tree });
+      if (args[0] === 'close') { active = false; return '{"ok":true}'; }
+      if (args[0] === 'resolve') {
+        resolves++;
+        return JSON.stringify({ host, session: { id: WORKER_ID, cwd: tree.path, isActive: active } });
+      }
+      throw new Error(`unexpected ${args[0]}`);
+    }, { log: message => logs.push(message) });
+    bot.respond(toolCall(bot, 'spawn_worker', { name: 'builder', brief: 'Build.', ...(host ? { host } : {}), cwd: repo,
+      worktree: { branch: tree.branch }, report: 'none' }), bot.faux.fauxAssistantMessage('Spawned.'));
+    await bot.runtime.prompt('Start builder', 'followUp');
+    await until(() => said(bot, 'Spawned.'), 'worker recorded');
+    await bot.reopen();
+    const before = resolves;
+    bot.respond(toolCall(bot, 'sessions', { action: 'close', ref: host ? `${host}/${WORKER_ID}` : WORKER_ID }),
+      bot.faux.fauxAssistantMessage('Closed.'));
+    await bot.runtime.prompt('Close builder', 'followUp');
+    await until(() => said(bot, 'Closed.') && resolves > before && !active, 'worker closed');
+    if (host) {
+      await until(() => logs.some(line => line.includes(`kept worktree ${tree.path}: cleanup belongs on ${host}`)), 'owner-host refusal logged');
+      assert.ok(fs.existsSync(tree.path), 'peer metadata cannot authorize deletion on the bot host');
+    } else await until(() => !fs.existsSync(tree.path), 'persisted checkout removed');
+    assert.deepEqual(reportsOf(bot), []);
+  }
+});
+
 test('spawn_worker worktree passes CLI flags, preserves result prefix with path/branch/warnings, stays within codemode budget, and refuses missing cwd or old peer', async t => {
   const spawnCalls: string[][] = [];
   let failOldPeer = false;
@@ -3689,6 +3740,12 @@ test('spawn_worker worktree passes CLI flags, preserves result prefix with path/
   );
   const cmBlock = systemMsgs.map(message => message.sections?.codemode).find((section): section is string => typeof section === 'string') ?? '';
   assert.doesNotMatch(cmBlock, /Some tools are not listed/, 'all built-in bot tools remain inline in codemode');
+  // pi-durable charges each rendered ### tool section separately at four characters/token.
+  const sections = cmBlock.split(/\n\n(?=#{2,3} )/).filter(section => section.startsWith('### '));
+  assert.ok(sections.length > 0, 'found rendered tool declarations');
+  const catalogTokens = sections.reduce((n, section) => n + Math.ceil(section.length / 4), 0);
+  assert.ok(catalogTokens <= 2896, `inline catalog uses ${catalogTokens}/3000 tokens; reserve at least 104`);
+  t.diagnostic(`Inline tool catalog: ${catalogTokens}/3000 estimated tokens`);
   assert.match(cmBlock, /worktree\?: \{ base\?: string; branch: string; path\?: string; \};/);
 
   // 1. Direct call argv and result text keep exact "Started worker ... Ref: ..." prefix + append worktree & warning.

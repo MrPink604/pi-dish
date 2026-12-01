@@ -19,6 +19,9 @@ export interface WorktreeRequest {
     path?: string;
 }
 export interface PreparedWorktree {
+    repoRoot: string;
+    /** Identity of this checkout's gitfile; path and branch names alone can be reused. */
+    gitFileId: string;
     path: string;
     branch: string;
     base: string;
@@ -41,6 +44,7 @@ export declare class WorktreeError extends Error {
 }
 /** Read a positive ms env override, capped at `maxMs` so server budgets never outgrow CLI/relay timeouts. */
 export declare function resolveCappedTimeoutMs(envName: string, fallback: number, maxMs: number): number;
+export declare function stopWorktreeInstalls(): void;
 /** Expand leading `~` or `~/...` against HOME; never expands `~otheruser`. */
 export declare function expandHomeDir(raw: string): string;
 /** Validate the request `cwd` string before touching the filesystem or running git. */
@@ -56,6 +60,8 @@ export declare function validateWorktreeRequest(raw: unknown): WorktreeRequest;
  * `<repo-basename>-<branch slug>` sibling worktree path.
  */
 export declare function branchSlug(branch: string): string;
+/** Keep the branch. A refusal (including any git/FS error) is a diagnostic, never a force retry. */
+export declare function removeWorkerWorktree(tree: Pick<PreparedWorktree, 'repoRoot' | 'path' | 'branch' | 'gitFileId'>): Promise<string | null>;
 /**
  * Remove a freshly created worktree and delete its newly created branch after a
  * failed session launch so retries do not hit 409. Returns null on full success,
