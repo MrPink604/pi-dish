@@ -97,6 +97,13 @@ export function createVaultApprovals(options: {
       badge.textContent = count ? String(count) : '';
       badge.style.display = count ? '' : 'none';
     }
+    // Phone top-bar buttons: only while a request waits, like the Reviews button.
+    const pending = view?.pending.length ?? 0;
+    for (const phone of Array.from(document.querySelectorAll<HTMLElement>('[data-vault-button="waiting"]'))) {
+      phone.hidden = pending === 0;
+      const count = phone.querySelector('.vault-badge');
+      if (count) count.textContent = pending ? String(pending) : '';
+    }
     renderDock();
     if (!panel) return;
     panel.hidden = !panelOpen || !view;

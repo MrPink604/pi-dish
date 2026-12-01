@@ -490,6 +490,7 @@ test/browser/session-navigation.spec.js linguist-generated=true
 test/browser/session-spawns.spec.js linguist-generated=true
 test/browser/session-view.spec.js linguist-generated=true
 test/browser/sidebar-controls.spec.js linguist-generated=true
+test/browser/sidebar-header.spec.js linguist-generated=true
 test/browser/sidebar-lists.spec.js linguist-generated=true
 test/browser/skills.spec.js linguist-generated=true
 test/browser/spawn-targets.spec.js linguist-generated=true

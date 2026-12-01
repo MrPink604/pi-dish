@@ -102,7 +102,7 @@ Rules of thumb:
   touch screens). Optional branch summaries (pi's `/tree` summarize flow)
   inject an LLM summary of the branch you're abandoning, so explored
   dead-ends still inform the conversation.
-- **Fleet view** — the boat button in the sidebar header opens one card per
+- **Fleet view** — the Fleet button at the bottom of the sidebar opens one card per
   host: live, working and waiting session counts plus coarse CPU, memory and
   home-disk use, refreshed every 10s only while the view is open. It also
   holds the fleet-wide controls: adding hosts, Bounce agents and session
@@ -1271,7 +1271,7 @@ no replies, threads, assignments, or resolution workflow.
 
 ### Routines
 
-The clock icon in the sidebar header opens Routines: named session templates
+The Routines button at the bottom of the sidebar opens Routines: named session templates
 (agent, working directory, model, prompt) that run on a cron schedule, on
 demand, or from any script that can reach the server:
 
@@ -1672,7 +1672,8 @@ dialog; while you view another session, a toast says that session is waiting
 for vault approval and opens it. The card shows the item, fields, requesting
 host (verified by pairing) and the reason the agent reports. **Approve 15 min**
 also approves the same host, item, fields and session until the window ends.
-The lock button in the sidebar header (shown once the host's listener reports)
+The lock button in the sidebar header (shown once the host's listener reports;
+on a phone the top bar also shows it while a request waits)
 opens the vault panel: listener status, every pending request with a link to
 its session, and open windows with **Revoke**; its badge counts pending
 requests, else open windows. Pending requests and windows live in memory and

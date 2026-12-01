@@ -510,7 +510,7 @@ without the complete file stamp rebuild through the same bounded backlog.
 ## Performance and usage telemetry (public/app.js, /api/usage-summary)
 
 Assistant response metadata is intentionally quiet and configurable from the
-global gear. The display mode is device-local (`pi-dish-response-metadata` in
+global settings button (sliders icon, in the sidebar's views dock). The display mode is device-local (`pi-dish-response-metadata` in
 localStorage), as are the theme and the sidebar's context readout
 (`pi-dish-sidebar-context-metric`); the monthly budget warning is server-global in
 `~/.pi/dish/settings.json`. Compact is the default and shows effective output
@@ -522,7 +522,7 @@ and append overhead are included. Never present cost as billed spend: it is an
 estimate from Pi's model catalog, and absent pricing must remain distinct from
 an explicitly free model.
 
-The usage view (bar-chart button in the sidebar header; a main-pane takeover,
+The usage view (bar-chart button in the sidebar's views dock; a main-pane takeover,
 see the takeover section) has Usage, Prompt cache timings, and Limits subtabs.
 Only the active pane renders; limit responses never rebuild the spend chart.
 Usage aggregates the compact summaries stored in the session index by day,
@@ -1435,8 +1435,8 @@ descriptors and `liveSessionSupports` only. Gotcha found while building it:
 unsubscribed inside its callback skipped its neighbour — it now iterates a
 copy, like EventEmitter.
 
-Client: the Routines main-pane takeover (`.main.routines-open`, fifth
-sidebar-header icon, hidden when no host advertises `routines`) — routine
+Client: the Routines main-pane takeover (`.main.routines-open`, a
+sidebar views-dock button, hidden when no host advertises `routines`) — routine
 list | editor + invoke curl + versions + invocations table, fan-out per
 capable host per the fleet rules. Sessions carrying `routine` wear a `⏱ name`
 chip in the sidebar row — but only where the sidebar shows them at all: inactive
@@ -2071,7 +2071,7 @@ WebWorker. `manifest.webmanifest` and the PNG icons are static assets.
 
 ## Fleet view and host health (src/browser/fleet-view.ts, GET /api/host/health)
 
-The Fleet takeover (`.main.fleet-open`, boat icon in the sidebar header)
+The Fleet takeover (`.main.fleet-open`, boat button in the sidebar's views dock)
 shows one card per effective host — live/working/waiting session and
 subagent counts over capacity meters: CPU, memory, GPUs (utilization and
 VRAM when present), and mounted local disk partitions — above
@@ -2643,11 +2643,19 @@ gone: the card is scanned, not read. The host chip and cwd keep their existing
 gating (pinned/Recent/search rows only — inside the workspace tree the group and
 host-section headers already carry both).
 
-The sidebar header carries usage, skills, routines (capability-gated), fleet
-(the boat), settings and refresh.
-The theme picker moved into the settings modal and the all-sessions search
-moved into the filter row next to the input it extends (the `.searching`
-spinner's `right` offset has to clear both trailing buttons). The right edge is
+The sidebar header carries only the wordmark and the controls that carry
+state: Reviews (count badge), Vault (pending/grant badge) and Private sessions
+(eye, cyan while shown); the wordmark must stay on one line at the 220 px
+minimum. Places — usage, fleet, routines (capability-gated), skills and
+settings — sit in the labelled `.sidebar-dock` above "+ New session"; its open
+view is highlighted from `.main`'s `*-open` class via `:has()`. Five fit at
+220 px; a sixth needs a "More" overflow. Button ids and `data-app-click` hooks
+are unchanged, so markup and script can skew. On a phone the session header
+and empty state also show Vault while a request waits, and ☰ carries a cyan
+pip while private sessions are shown.
+The theme picker moved into the settings modal; the all-sessions search and
+Refresh sit in the filter row next to the input they act on (the `.searching`
+spinner's `right` offset has to clear the three trailing buttons). The right edge is
 a drag handle (`initSidebarResize`, `#sidebarResizeHandle`): pointer capture
 like the terminal handle, width persisted in **px** in
 `pi-dish-sidebar-width` (px not %, since useful sidebar width is a function of

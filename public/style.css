@@ -227,6 +227,7 @@ body.sidebar-open {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
 }
 
 .sidebar-header-actions {
@@ -247,6 +248,7 @@ body.sidebar-open {
   font-size: 18px;
   font-weight: 600;
   color: var(--accent);
+  white-space: nowrap;
 }
 
 /* Sidebar tabs */
@@ -342,6 +344,7 @@ body.sidebar-open {
 
 .filter-input {
   width: 100%;
+  min-width: 0;
   padding: 6px 10px;
   font-size: 12px;
   font-family: inherit;
@@ -369,7 +372,7 @@ body.sidebar-open {
 .sidebar-filter.searching::after {
   content: '';
   position: absolute;
-  right: 84px; /* inside the input — clear of the search + view-toggle buttons */
+  right: 120px; /* inside the input — clear of the search, refresh and view-toggle buttons */
   top: 50%;
   width: 12px;
   height: 12px;
@@ -421,15 +424,17 @@ body.sidebar-open {
 }
 
 .view-toggle,
-.filter-search-btn {
+.filter-search-btn,
+.filter-refresh-btn {
   flex-shrink: 0;
   border: 1px solid var(--border);
   border-radius: 6px;
 }
 
 /* The all-sessions search moved out of the header icon row and next to the
-   thing it extends: the filter box. */
-.filter-search-btn {
+   thing it extends: the filter box. Refresh acts on the list too. */
+.filter-search-btn,
+.filter-refresh-btn {
   display: flex;
   align-items: center;
 }
@@ -1168,6 +1173,45 @@ body.sidebar-open {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* Views dock: one labelled button per place, above "+ New session". The
+   open view is read from .main's *-open class, so it needs no JS. Five fit at
+   the 220 px minimum width; a sixth would need a "More" overflow. */
+.sidebar-dock {
+  display: flex;
+  justify-content: space-around;
+  margin: -6px -8px 0;
+}
+
+.sidebar-dock .btn-icon {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 96px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 5px 0 4px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.sidebar-dock .btn-icon > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app:has(> .main.usage-open) .sidebar-dock [data-app-click="openUsageView"],
+.app:has(> .main.fleet-open) #btnFleet,
+.app:has(> .main.routines-open) #btnRoutines,
+.app:has(> .main.skills-open) .sidebar-dock [data-app-click="openSkillsView"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent); /* --accent */
 }
 
 .new-session-cwd {
@@ -4449,6 +4493,23 @@ pre.tool-code code.hljs {
   left: 8px;
 }
 
+.header-menu-btn {
+  position: relative;
+}
+
+/* Private sessions shown: a cyan pip on ☰, so the state reads without the drawer. */
+body:has(#btnPrivateSessions.unlocked) .menu-btn::after {
+  content: '';
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--cyan);
+  box-shadow: 0 0 0 2px var(--bg-dark);
+}
+
 .sidebar-overlay {
   display: none;
   position: absolute;
@@ -4578,12 +4639,32 @@ body.sidebar-open .edge-handle:not(.edge-handle-preview) {
     transition: none;
   }
 
+  /* Drawer header: room for 44 px targets now that places moved to the dock. */
   .sidebar-header {
-    padding: 16px;
+    padding: calc(env(safe-area-inset-top) + 8px) 8px 8px 16px;
   }
 
   .sidebar-header h1 {
     font-size: 20px;
+  }
+
+  .sidebar-header-actions .btn-icon {
+    width: 44px;
+    height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sidebar-header-actions .btn-icon svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .sidebar-header-actions .vault-badge,
+  .sidebar-header-actions .review-inbox-badge {
+    top: 5px;
+    right: 3px;
   }
 
   .session-item {
@@ -4863,6 +4944,16 @@ body.sidebar-open .edge-handle:not(.edge-handle-preview) {
     width: 100%;
     padding: 12px;
     font-size: 15px;
+  }
+
+  .sidebar-dock .btn-icon {
+    min-height: 48px;
+    font-size: 12px;
+  }
+
+  .sidebar-dock .btn-icon svg {
+    width: 20px;
+    height: 20px;
   }
 
   /* Model and thinking dropdowns on mobile: full-width sheet under the
@@ -7129,7 +7220,6 @@ img.msg-image {
     max-width: none;
     max-height: 90dvh;
   }
-  .global-settings-btn { display: inline-flex; }
   .settings-modal { width: 100vw; max-width: none; max-height: 95dvh; }
   .preference-row { align-items: flex-start; flex-direction: column; gap: 8px; }
   .edge-handle-settings { align-items: stretch; }
@@ -8196,7 +8286,7 @@ body.standalone-file-page {
 .main.reviews-open .empty-state,
 .main.reviews-open .session-view { display: none !important; }
 .review-inbox-btn { position: relative; }
-.review-inbox-btn[hidden], .review-inbox-badge[hidden], .review-inbox-phone { display: none !important; }
+.review-inbox-btn[hidden], .review-inbox-badge[hidden], .review-inbox-phone, .vault-phone { display: none !important; }
 .review-inbox-badge {
   position: absolute;
   top: 0;
@@ -8210,7 +8300,7 @@ body.standalone-file-page {
   line-height: 14px;
   text-align: center;
 }
-.empty-review-btn { position: absolute; top: calc(env(safe-area-inset-top) + 8px); right: 8px; }
+.empty-alerts { position: absolute; top: calc(env(safe-area-inset-top) + 8px); right: 8px; display: flex; gap: 4px; }
 .review-inbox-total { color: var(--text-muted); font-size: 13px; }
 .review-inbox-close { margin-left: auto; }
 .review-inbox-row {
@@ -8240,7 +8330,7 @@ body.standalone-file-page {
 .sidebar-review-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-review-note { color: var(--text-muted); font-size: 11px; white-space: nowrap; }
 @media (max-width: 768px) {
-  .review-inbox-phone:not([hidden]) { display: inline-flex !important; }
+  .review-inbox-phone:not([hidden]), .vault-phone:not([hidden]) { display: inline-flex !important; }
 }
 
 /* --- Review view (main-pane takeover, .main.review-view-open) ---------------
