@@ -198,7 +198,7 @@ export function createReviewDecks(options: {
     return { hostId, sessionId, isPublic: () => isPublicSession(hostId, sessionId) };
   }
 
-  /** The value each review field held when the draft last took it (rendered or typed); later DOM changes are the user's. */
+  /** The value each review field held when the draft last took it (snapshotted after render, or typed); later DOM changes are the user's. */
   const syncedFields = new WeakMap<Element, string>();
 
   /** Copies one field into the draft; false when it names no answer. */
@@ -787,6 +787,7 @@ export function createReviewDecks(options: {
       return;
     }
     el.innerHTML = renderDeckInnerHtml(hostId, review);
+    for (const input of el.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-question-id][data-review-input]')) syncedFields.set(input, input.value);
     renderedKeys.set(review.id, key);
     if (owner && review.status === 'open') {
       const draft = loadDraft(hostId, review);
@@ -1448,7 +1449,7 @@ export function createReviewDecks(options: {
     for (const review of reviewsById.values()) {
       const deck = review.status === 'open' ? deckElement(container, review.id) : null;
       const edited = deck ? Array.from(deck.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-question-id][data-review-input]'))
-        .filter(input => input.value !== (syncedFields.get(input) ?? input.defaultValue)) : [];
+        .filter(input => syncedFields.has(input) && input.value !== syncedFields.get(input)) : [];
       if (!edited.length) continue;
       const draft = loadDraft(hostId, review);
       if (edited.map(input => writeField(draft, input)).includes(true)) saveDraft(hostId, review, draft);

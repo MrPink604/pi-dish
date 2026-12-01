@@ -1015,7 +1015,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     const result = await page.evaluate(async () => {
         const raw = {
             id: 'rv_harness', sessionId: 'harness', title: 'Harness', status: 'open', createdAt: 1,
-            cards: [{ id: 'c1', title: 'C', context: 'Two decks.', questions: [{ id: 'note', type: 'text', prompt: 'Note' }] }],
+            cards: [{ id: 'c1', title: 'C', context: 'Two decks.', questions: [{ id: 'a', type: 'text', prompt: 'A' }, { id: 'b', type: 'text', prompt: 'B' }] }],
         };
         const state = PiDishBrowser.createSessionState({ getSelfHostId: () => 'self', getHostLabel: id => id, onListsChanged() { }, onCurrentChanged() { } });
         state.setSessionLists([{ hostId: 'self', active: [{ id: 'harness' }] }]);
@@ -1032,22 +1032,22 @@ async function createDeck(base, sessionId, spec, headers = {}) {
             deck.mount();
             await deck.load();
         }
-        const field = (index) => {
-            const found = roots[index]?.querySelector('textarea[data-question-id="note"]');
+        const field = (index, question) => {
+            const found = roots[index]?.querySelector(`textarea[data-question-id="${question}"]`);
             if (!found)
-                throw new Error(`deck ${index} did not render`);
+                throw new Error(`deck ${index} did not render ${question}`);
             return found;
         };
         const key = 'pi-dish-review-draft:self harness:rv_harness';
         const stored = () => {
             const saved = JSON.parse(sessionStorage.getItem(key) || 'null');
-            if (!saved || typeof saved !== 'object' || !('answers' in saved))
+            if (!saved || typeof saved !== 'object' || !('answers' in saved) || !saved.answers || typeof saved.answers !== 'object')
                 return null;
-            return JSON.stringify(saved.answers);
+            return Object.fromEntries(Object.entries(saved.answers).map(([id, answer]) => [id, answer && typeof answer === 'object' && 'value' in answer ? answer.value : undefined]));
         };
-        // The second deck takes a real edit; the first, idle, is flushed as on pagehide.
-        field(1).value = 'page answer';
-        field(1).dispatchEvent(new Event('input', { bubbles: true }));
+        // The second deck takes a real edit of A; the first, idle, is flushed as on pagehide.
+        field(1, 'a').value = 'page answer';
+        field(1, 'a').dispatchEvent(new Event('input', { bubbles: true }));
         decks[0].flushDrafts();
         decks[1].flushDrafts();
         const afterIdleFlush = stored();
@@ -1055,8 +1055,8 @@ async function createDeck(base, sessionId, spec, headers = {}) {
         decks[0].flushDrafts();
         decks[1].flushDrafts();
         const recreated = sessionStorage.getItem(key) !== null;
-        // A value no input event reported (IME, autofill, dictation) is what the flush saves.
-        field(0).value = 'unreported answer';
+        // B changes in the first deck with no input event (IME, autofill, dictation): its flush saves B alone, not its stale A.
+        field(0, 'b').value = 'unreported answer';
         decks[0].flushDrafts();
         const flushed = stored();
         for (const deck of decks)
@@ -1066,7 +1066,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
         sessionStorage.removeItem(key);
         return { afterIdleFlush, recreated, flushed };
     });
-    (0, fixtures_js_1.expect)(result.afterIdleFlush).toContain('"value":"page answer"');
+    (0, fixtures_js_1.expect)(result.afterIdleFlush).toEqual({ a: 'page answer', b: null });
     (0, fixtures_js_1.expect)(result.recreated).toBe(false);
-    (0, fixtures_js_1.expect)(result.flushed).toContain('"value":"unreported answer"');
+    (0, fixtures_js_1.expect)(result.flushed).toEqual({ a: 'page answer', b: 'unreported answer' });
 });
