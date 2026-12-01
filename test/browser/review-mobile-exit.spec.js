@@ -331,6 +331,22 @@ async function openStandaloneWindow(opener, url) {
     await (0, fixtures_js_1.expect)(desktopPopup).toHaveURL(`${self.base}/forms/${companion.token}`);
     await (0, fixtures_js_1.expect)(desktopPopup.locator('.pdf-app-nav .pdf-back')).toBeHidden();
     await desktopPopup.close();
+    // Reloading while the lightbox is open strips stale piDishReviewLightbox state so
+    // reopening after reload (lightboxHistorySeq === 1) + Back does not collide on token 1.
+    await desktopDeck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+    await (0, fixtures_js_1.expect)(page.locator('.lightbox-overlay.review-lightbox')).toBeVisible();
+    (0, fixtures_js_1.expect)(await page.evaluate(() => history.state?.piDishReviewLightbox)).toBe(1);
+    await page.reload();
+    await (0, fixtures_js_1.expect)(desktopDeck).toBeVisible();
+    await (0, fixtures_js_1.expect)(page.locator('.lightbox-overlay.review-lightbox')).toHaveCount(0);
+    (0, fixtures_js_1.expect)(await page.evaluate(() => {
+        const s = history.state;
+        return s && 'piDishReviewLightbox' in s;
+    })).toBeFalsy();
+    await desktopDeck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+    await (0, fixtures_js_1.expect)(page.locator('.lightbox-overlay.review-lightbox')).toBeVisible();
+    await page.goBack();
+    await (0, fixtures_js_1.expect)(page.locator('.lightbox-overlay.review-lightbox')).toHaveCount(0);
     await desktopDeck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
     await (0, fixtures_js_1.expect)(page.locator('.lightbox-overlay.review-lightbox')).toBeVisible();
     await page.keyboard.press('Escape');

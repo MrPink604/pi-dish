@@ -367,6 +367,23 @@ test('mobile PWA review exit: lightbox history & rapid-reopen race, companion/fo
   await expect(desktopPopup.locator('.pdf-app-nav .pdf-back')).toBeHidden();
   await desktopPopup.close();
 
+  // Reloading while the lightbox is open strips stale piDishReviewLightbox state so
+  // reopening after reload (lightboxHistorySeq === 1) + Back does not collide on token 1.
+  await desktopDeck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+  await expect(page.locator('.lightbox-overlay.review-lightbox')).toBeVisible();
+  expect(await page.evaluate(() => (history.state as Record<string, unknown> | null)?.piDishReviewLightbox)).toBe(1);
+  await page.reload();
+  await expect(desktopDeck).toBeVisible();
+  await expect(page.locator('.lightbox-overlay.review-lightbox')).toHaveCount(0);
+  expect(await page.evaluate(() => {
+    const s = history.state as Record<string, unknown> | null;
+    return s && 'piDishReviewLightbox' in s;
+  })).toBeFalsy();
+  await desktopDeck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+  await expect(page.locator('.lightbox-overlay.review-lightbox')).toBeVisible();
+  await page.goBack();
+  await expect(page.locator('.lightbox-overlay.review-lightbox')).toHaveCount(0);
+
   await desktopDeck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
   await expect(page.locator('.lightbox-overlay.review-lightbox')).toBeVisible();
   await page.keyboard.press('Escape');

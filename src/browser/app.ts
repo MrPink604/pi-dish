@@ -476,8 +476,9 @@ async function startApp(): Promise<void> {
 
   // On mobile viewports / standalone PWAs, keep same-origin published pages and
   // forms in the current browsing context so Android Back returns to chat instead
-  // of exiting the PWA. Desktop and private sessions (whose drafts and PIN unlock
-  // token live in memory only) keep target="_blank".
+  // of exiting the PWA. Desktop and private sessions keep target="_blank" (the
+  // private-session early return protects the in-memory PIN unlock token and the
+  // private review drafts).
   document.addEventListener('click', (e) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     if (sessionState.currentSession?.private === true) return;

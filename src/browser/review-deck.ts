@@ -293,6 +293,19 @@ export function createReviewDecks(options: {
     return null;
   }
 
+  function clearStaleLightboxHistory(): void {
+    if (lightbox) return;
+    const win = document.defaultView;
+    if (!win) return;
+    const state = win.history.state;
+    if (!record(state) || typeof state.piDishReviewLightbox !== 'number') return;
+    const next: Record<string, unknown> = { ...state };
+    delete next.piDishReviewLightbox;
+    try {
+      win.history.replaceState(Object.keys(next).length ? next : null, '', win.location.href);
+    } catch {}
+  }
+
   function pushLightboxHistory(win: Window): number | null {
     const token = ++lightboxHistorySeq;
     try {
@@ -1296,6 +1309,7 @@ export function createReviewDecks(options: {
   }
 
   function mount(): void {
+    clearStaleLightboxHistory();
     const container = document.getElementById('messages');
     if (!container) return;
     container.addEventListener('click', handleContainerClick, { signal: domEvents.signal });
