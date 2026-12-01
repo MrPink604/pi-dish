@@ -8,7 +8,7 @@ import type { SelectionOwner, SessionState } from './session-state';
 import {
   buildSubmitAnswers, decodeClientReview, decodeReviewList, firstMissingRequired,
   MAX_REJECT_REASON, REVIEW_CLIENT_HEADER, REVIEW_CLIENT_VALUE, reviewDelivery, reviewReceiptSummary,
-  type ClientReview, type DraftAnswer, type ReviewCard, type ReviewMedia, type ReviewQuestion, type ReviewDraft, type ReviewStatus,
+  type ClientReview, type DraftAnswer, type ReviewCard, type ReviewMedia, type ReviewQuestion, type ReviewDraft, type ReviewStatus, reviewFeaturesKnown,
 } from './review-deck-data';
 
 export interface ReviewSessionRef { readonly id: string; readonly host: string | null }
@@ -18,6 +18,11 @@ export interface ReviewSessionRef { readonly id: string; readonly host: string |
  * selects later, names only the session.
  */
 export interface ReviewRevealTarget { readonly host: string | null; readonly sessionId: string; readonly reviewId: string; readonly generation?: number }
+/**
+ * The captured owner an `explicit` instance shows, whichever session is selected: one review on one host.
+ * `sessionId` is null when only the review id is known (a cold-open URL); the review's own session then applies.
+ */
+export interface ReviewOwner { readonly host: string | null; readonly sessionId: string | null; readonly reviewId: string }
 
 interface ActiveOwner {
   readonly selection: SelectionOwner;
@@ -85,11 +90,11 @@ function sameOwner(left: ActiveOwner | null, right: ActiveOwner): boolean {
 }
 
 /**
- * Inline staged review decks rendered in the transcript (`#messages` by default).
- * One card at a time, preselected recommended defaults, lazy shots with lightbox
- * navigation, Focus-mode visibility, and automatic collapse to a 1-line receipt on
- * submission. Drafts live in the shared `drafts` store; the lightbox's history
- * entry in `view-history.ts`.
+ * Staged review decks: the selected session's, inline in the transcript (`#messages` by
+ * default), or one explicit owner's review on a page (the review view). One card at a time
+ * inline, preselected recommended defaults, lazy shots with lightbox navigation, Focus-mode
+ * visibility, and automatic collapse to a 1-line receipt on submission. Drafts live in the
+ * shared `drafts` store; the lightbox's history entry in `view-history.ts`.
  */
 export function createReviewDecks(options: {
   document: Document;
@@ -98,8 +103,14 @@ export function createReviewDecks(options: {
   drafts: ReviewDraftStore;
   /** Where the decks render; the transcript by default. */
   root?: () => HTMLElement | null;
-  /** Stamped on each deck as `data-layout`; the app renders only `inline` for now. */
+  /** `page`: every card on one scrolling page with a sticky Submit bar (the review view). */
   layout?: 'inline' | 'page';
+  /** Shows the `ReviewOwner` passed to `load`, never the selected session; `applyUpdate` accepts only that review. */
+  explicit?: boolean;
+  /** Inline only: the deck's "Open ⤤" opens the review view on it; `private` is false only for a session known public. */
+  openView?: (target: ReviewOwner & { readonly private: boolean }) => void;
+  /** A submit, reject or dismiss from this instance closed the review (accepted, or already closed elsewhere). */
+  answered?: (review: ClientReview) => void;
   request: ApiRequest;
   host: (id: string | null) => HostEndpoint | null;
   /** Whether the host is known to lack `reviewsV1` (returns false only when definitely absent). */
@@ -124,6 +135,10 @@ export function createReviewDecks(options: {
   const { document, sessionState } = options;
   const root = options.root ?? (() => document.getElementById('messages'));
   const layout = options.layout ?? 'inline';
+  const explicit = options.explicit === true;
+  // Explicit owners are this instance's own selections: each load of a new review is a new generation.
+  let explicitGeneration = 0;
+  let focusId: string | null = null;
   const win = document.defaultView;
   const history = win ? viewHistory(win) : null;
   const lightboxEntry = history?.layer('piDishReviewLightbox') ?? null;
@@ -226,8 +241,9 @@ export function createReviewDecks(options: {
     options.drafts.clear(draftOwner(hostId, sessionId), reviewId);
   }
 
+  /** A selected-session owner lives while its selection does; an explicit one while it is this instance's latest load. */
   function owns(owner: ActiveOwner): boolean {
-    if (disposed || !sessionState.ownsSelection(owner.selection)) return false;
+    if (disposed || !(explicit ? activeOwner?.selection === owner.selection : sessionState.ownsSelection(owner.selection))) return false;
     return sameEndpoint(options.host(owner.selection.host), owner.endpoint);
   }
 
@@ -300,11 +316,19 @@ export function createReviewDecks(options: {
 
   function hydrateAuthMedia(owner: ActiveOwner, review: ClientReview, cardIndex: number): void {
     if (!needsAuthMedia(owner.endpoint) || review.status !== 'open') return;
-    const card = review.cards[cardIndex];
-    if (!card) return;
-    for (const item of card.media) {
-      if (item.asset !== null) void ensureAuthMedia(owner, review.id, review.sessionId, item.asset);
+    // A page shows every card at once.
+    for (const card of layout === 'page' ? review.cards : review.cards.slice(cardIndex, cardIndex + 1)) {
+      for (const item of card.media) {
+        if (item.asset !== null) void ensureAuthMedia(owner, review.id, review.sessionId, item.asset);
+      }
     }
+  }
+
+  /** A private (or unknown) session's reference page keeps `target=_blank`: leaving the app would drop its unlock and drafts. */
+  function pageLinkHtml(hostId: string | null, review: ClientReview): string {
+    if (!review.companionPage) return '';
+    const hidden = isPublicSession(hostId, review.sessionId) ? '' : ' data-review-private="1"';
+    return `<a class="review-page-link" href="${escapeHtml(options.pageUrl(hostId, review.companionPage))}" target="_blank" rel="noopener noreferrer"${hidden}>Page ↗</a>`;
   }
 
   function shotUrl(hostId: string | null, review: ClientReview, media: ReviewMedia): string | null {
@@ -579,8 +603,7 @@ export function createReviewDecks(options: {
       const isRejected = review.status === 'rejected';
       const reason = isRejected ? (review.resolution?.reason || '') : '';
       const deliveryError = review.resolution?.delivery.error || '';
-      const pageLink = review.companionPage
-        ? `<a class="review-page-link" href="${escapeHtml(options.pageUrl(hostId, review.companionPage))}" target="_blank" rel="noopener noreferrer">Full ↗</a>` : '';
+      const pageLink = pageLinkHtml(hostId, review);
       return `<div class="review-receipt-line">
         <span class="review-icon ${isRejected ? 'rejected' : 'muted'}" aria-hidden="true">${isRejected ? '✕' : '–'}</span>
         <span class="review-receipt-copy">
@@ -597,8 +620,7 @@ export function createReviewDecks(options: {
 
     if (review.status === 'submitted') {
       const open = expandedReceipts.has(review.id);
-      const pageLink = review.companionPage
-        ? `<a class="review-page-link" href="${escapeHtml(options.pageUrl(hostId, review.companionPage))}" target="_blank" rel="noopener noreferrer">Full ↗</a>` : '';
+      const pageLink = pageLinkHtml(hostId, review);
       return `<div class="review-receipt-line">
         <span class="review-icon done" aria-hidden="true">✓</span>
         <span class="review-receipt-copy">
@@ -612,6 +634,14 @@ export function createReviewDecks(options: {
       ${open ? renderReceiptBodyHtml(review) : ''}`;
     }
 
+    if (!reviewFeaturesKnown(review.requires)) {
+      return `<div class="review-receipt-line">
+        <span class="review-icon open" aria-hidden="true">◆</span>
+        <span class="review-receipt-copy"><span class="review-receipt-title">${escapeHtml(review.title)}</span>
+        <span class="review-receipt-meta">Reload pi-dish to open this review</span></span>
+      </div>`;
+    }
+    const page = layout === 'page';
     const draft = loadDraft(hostId, review);
     const pendingAction = submitting.get(review.id)?.action ?? null;
     const busy = pendingAction !== null;
@@ -624,25 +654,28 @@ export function createReviewDecks(options: {
     const isRejectOpen = canDismiss && rejectOpen.has(review.id);
     const isDismissArmed = canDismiss && dismissArmedId === review.id;
     const rejectReason = rejectReasons.get(review.id) ?? '';
-    const pageLink = review.companionPage
-      ? `<a class="review-page-link" href="${escapeHtml(options.pageUrl(hostId, review.companionPage))}" target="_blank" rel="noopener noreferrer">Full ↗</a>` : '';
-    const dots = total > 1
+    const pageLink = pageLinkHtml(hostId, review);
+    const openView = options.openView && !page
+      ? `<button type="button" class="btn btn-sm review-open-view" data-review-action="open-view" title="Open full screen">Open ⤤</button>` : '';
+    const dots = total > 1 && !page
       ? `<div class="review-dots" role="tablist" aria-label="Review cards">${review.cards.map((item, idx) =>
         `<button type="button" class="review-dot${idx === current ? ' active' : idx < current ? ' visited' : ''}" role="tab" aria-selected="${idx === current ? 'true' : 'false'}" data-review-action="jump-card" data-card-index="${idx}" title="${escapeHtml(`Card ${idx + 1}: ${item.title}`)}" aria-label="${escapeHtml(`Card ${idx + 1} of ${total}: ${item.title}`)}"${busy ? ' disabled' : ''}></button>`).join('')}</div>`
       : '';
 
     const cardsHtml = review.cards.map((item, idx) => {
-      const hiddenAttr = idx === current ? '' : ' hidden';
+      const hiddenAttr = page || idx === current ? '' : ' hidden';
       const questionsHtml = item.questions.map(q => renderQuestionHtml(q, draft.answers[q.id]!, busy)).join('');
       return `<div class="review-card" data-card-index="${idx}"${hiddenAttr}>
+        ${page ? `<h3 class="review-card-title">${escapeHtml(item.title)}</h3>` : ''}
         <div class="review-context markdown-body">${options.markdown(item.context)}</div>
         ${renderMediaHtml(hostId, review, item, idx)}
         <div class="review-questions">${questionsHtml}</div>
       </div>`;
     }).join('');
 
-    const isFirst = current === 0;
-    const isLast = current === total - 1;
+    // A page has no stepping: every card shows and Submit is always there.
+    const isFirst = page || current === 0;
+    const isLast = page || current === total - 1;
     const canQuickSubmit = !isLast && !firstMissingRequired(review, draft);
 
     return `<div class="review-head">
@@ -650,11 +683,12 @@ export function createReviewDecks(options: {
         <span class="review-icon open" aria-hidden="true">◆</span>
         <span class="review-title">${escapeHtml(review.title)}</span>
         ${pageLink}
+        ${openView}
       </div>
-      <div class="review-step-row">
+      ${page ? '' : `<div class="review-step-row">
         ${dots}
         <span class="review-step-label">${total > 1 ? `Card ${current + 1} of ${total}: ` : ''}${escapeHtml(card.title)}</span>
-      </div>
+      </div>`}
     </div>
     <div class="review-body">${cardsHtml}</div>
     ${error ? `<div class="review-error" role="alert">${escapeHtml(error)}</div>` : ''}
@@ -796,7 +830,7 @@ export function createReviewDecks(options: {
   }
 
   function syncJumpBar(): void {
-    if (disposed) return;
+    if (disposed || layout === 'page') return;
     const container = root();
     const openReviews = [...reviewsById.values()].filter(review => review.status === 'open');
     if (!container || !openReviews.length || !activeOwner || !owns(activeOwner)) {
@@ -899,6 +933,15 @@ export function createReviewDecks(options: {
     sync();
   }
 
+  /** A submit, reject or dismiss closed the review (accepted, or already closed elsewhere). */
+  function closedHere(captured: ActiveOwner, review: ClientReview, updated: ClientReview): void {
+    clearDraft(captured.selection.host, review.id, review.sessionId);
+    clearTransientDeckState(review.id);
+    errors.delete(review.id);
+    if (isForwardReviewUpdate(reviewsById.get(updated.id), updated)) reviewsById.set(updated.id, updated);
+    options.answered?.(updated);
+  }
+
   async function submitReview(reviewId: string): Promise<void> {
     if (disposed || !activeOwner || !owns(activeOwner) || submitting.has(reviewId)) return;
     const review = reviewsById.get(reviewId);
@@ -911,6 +954,8 @@ export function createReviewDecks(options: {
       saveDraft(captured.selection.host, review, draft);
       errors.set(reviewId, missing.message);
       sync();
+      // A page shows every card: bring the unanswered one into view.
+      if (layout === 'page') root()?.querySelector(`.review-deck[data-review-id="${CSS.escape(reviewId)}"] .review-card[data-card-index="${missing.cardIndex}"]`)?.scrollIntoView({ block: 'start' });
       return;
     }
 
@@ -939,23 +984,13 @@ export function createReviewDecks(options: {
           errors.set(reviewId, 'Unexpected response from server — your draft is saved; retry or reload.');
           return;
         }
-        clearDraft(captured.selection.host, review.id, review.sessionId);
-        clearTransientDeckState(review.id);
-        errors.delete(reviewId);
-        if (isForwardReviewUpdate(reviewsById.get(updated.id), updated)) {
-          reviewsById.set(updated.id, updated);
-        }
+        closedHere(captured, review, updated);
         return;
       }
       if (response.status === 409 && record(data)) {
         const serverReview = decodeClientReview(data.review);
         if (serverReview && serverReview.status !== 'open') {
-          clearDraft(captured.selection.host, review.id, review.sessionId);
-          clearTransientDeckState(review.id);
-          errors.delete(reviewId);
-          if (isForwardReviewUpdate(reviewsById.get(serverReview.id), serverReview)) {
-            reviewsById.set(serverReview.id, serverReview);
-          }
+          closedHere(captured, review, serverReview);
           return;
         }
       }
@@ -1029,23 +1064,13 @@ export function createReviewDecks(options: {
           errors.set(reviewId, 'Unexpected response from server — retry or reload.');
           return;
         }
-        clearDraft(captured.selection.host, review.id, review.sessionId);
-        clearTransientDeckState(review.id);
-        errors.delete(reviewId);
-        if (isForwardReviewUpdate(reviewsById.get(updated.id), updated)) {
-          reviewsById.set(updated.id, updated);
-        }
+        closedHere(captured, review, updated);
         return;
       }
       if (response.status === 409 && record(data)) {
         const serverReview = decodeClientReview(data.review);
         if (serverReview && serverReview.status !== 'open') {
-          clearDraft(captured.selection.host, review.id, review.sessionId);
-          clearTransientDeckState(review.id);
-          errors.delete(reviewId);
-          if (isForwardReviewUpdate(reviewsById.get(serverReview.id), serverReview)) {
-            reviewsById.set(serverReview.id, serverReview);
-          }
+          closedHere(captured, review, serverReview);
           return;
         }
       }
@@ -1117,6 +1142,14 @@ export function createReviewDecks(options: {
         return src ? [{ src, label, alt }] : [];
       });
       if (shots.length) openLightbox(review.id, shots, Number.isFinite(shotIndex) ? shotIndex : 0);
+      return;
+    }
+
+    if (action === 'open-view') {
+      if (review.status !== 'open' || !options.openView) return;
+      flushDrafts();
+      const { host } = activeOwner.selection;
+      options.openView({ host, sessionId: review.sessionId, reviewId, private: !isPublicSession(host, review.sessionId) });
       return;
     }
 
@@ -1332,10 +1365,26 @@ export function createReviewDecks(options: {
     resetSessionState();
   }
 
-  async function load(selection = sessionState.captureSelection()): Promise<void> {
-    if (disposed || !selection || !sessionState.ownsSelection(selection)) return;
+  /**
+   * Fetches and forward-merges the owner's reviews: the selected session's list or, for an explicit
+   * instance, the one review a `ReviewOwner` names (by id, on its host). True once that answer merged;
+   * false when superseded, absent, refused (a locked private session's review is a 404) or failed.
+   */
+  async function load(target: SelectionOwner | ReviewOwner | null = explicit ? null : sessionState.captureSelection()): Promise<boolean> {
+    if (disposed || !target) return false;
+    let selection: SelectionOwner;
+    if ('reviewId' in target) {
+      if (!explicit) return false;
+      // Reloading the shown review keeps its owner (and an in-flight submit); another review is a new owner.
+      const same = activeOwner && focusId === target.reviewId && activeOwner.selection.host === target.host;
+      selection = same ? activeOwner!.selection : Object.freeze({ id: target.sessionId ?? '', host: target.host, generation: ++explicitGeneration });
+      focusId = target.reviewId;
+    } else {
+      if (explicit || !sessionState.ownsSelection(target)) return false;
+      selection = target;
+    }
     const endpoint = options.host(selection.host);
-    if (!endpoint) return;
+    if (!endpoint) return false;
     const frozen = Object.freeze({ ...endpoint });
     const incomingOwner: ActiveOwner = { selection, endpoint: frozen };
     const isSameSession = sameOwner(activeOwner, incomingOwner);
@@ -1351,25 +1400,30 @@ export function createReviewDecks(options: {
 
     if (options.supports && !options.supports(frozen)) {
       sync();
-      return;
+      return false;
     }
 
     try {
-      const response = await options.request(
-        frozen,
-        `/api/sessions/${encodeURIComponent(selection.id)}/reviews`,
-        { signal },
-      );
-      if (!owns(owner) || !sameOwner(activeOwner, owner)) return;
-      // Older pi-dish host without reviewsV1 answers 404: degrade silently.
-      if (response.status === 404) { sync(); return; }
+      const path = explicit ? `/api/reviews/${encodeURIComponent(focusId ?? '')}` : `/api/sessions/${encodeURIComponent(selection.id)}/reviews`;
+      const response = await options.request(frozen, path, { signal });
+      if (!owns(owner) || !sameOwner(activeOwner, owner)) return false;
+      // Older pi-dish host without reviewsV1 answers 404: degrade silently. An explicit review is gone or locked.
+      if (response.status === 404) {
+        if (explicit) reviewsById.clear();
+        sync();
+        return false;
+      }
       const data = await readJson(response);
-      if (!owns(owner) || !sameOwner(activeOwner, owner)) return;
-      if (!response.ok) return;
+      if (!owns(owner) || !sameOwner(activeOwner, owner) || !response.ok) return false;
+      const fetched = explicit
+        ? [decodeClientReview(record(data) ? data.review : null)].filter((review): review is ClientReview =>
+          !!review && review.id === focusId && (!selection.id || review.sessionId === selection.id))
+        : decodeReviewList(data);
+      if (explicit && !fetched.length) return false;
       const container = root();
       const wasPinned = container && options.pinned ? options.pinned(container) : false;
       let hasNewOpen = false;
-      for (const review of decodeReviewList(data)) {
+      for (const review of fetched) {
         const existing = reviewsById.get(review.id);
         if (!isForwardReviewUpdate(existing, review)) continue;
         const wasNew = !existing;
@@ -1388,10 +1442,12 @@ export function createReviewDecks(options: {
         scrollToOpenDeck(container);
         syncJumpBar();
       }
+      return true;
     } catch (error) {
-      if (!owns(owner) || !sameOwner(activeOwner, owner)) return;
+      if (!owns(owner) || !sameOwner(activeOwner, owner)) return false;
       const failure = frozen.base === '' ? classifyOriginError(error) : null;
       if (failure === 'auth') options.originFailure?.('auth');
+      return false;
     }
   }
 
@@ -1409,8 +1465,13 @@ export function createReviewDecks(options: {
     if (disposed) return;
     const review = decodeClientReview(record(payload) ? payload.review : null);
     if (!review) return;
-    const current = sessionState.currentSession;
-    if (!current || current.id !== session.id || (current.host || null) !== session.host) return;
+    if (explicit) {
+      // Only the shown review, from its own host and session.
+      if (!activeOwner || !owns(activeOwner) || review.id !== focusId || activeOwner.selection.host !== session.host || review.sessionId !== session.id) return;
+    } else {
+      const current = sessionState.currentSession;
+      if (!current || current.id !== session.id || (current.host || null) !== session.host) return;
+    }
     if (!activeOwner || !owns(activeOwner)) {
       const endpoint = options.host(session.host);
       const captured = sessionState.captureSelection();
@@ -1464,5 +1525,10 @@ export function createReviewDecks(options: {
     clear();
   }
 
-  return { mount, clear, load, sync, applyUpdate, flushDrafts, reveal, closeLightbox: () => closeLightbox(), dispose };
+  return {
+    mount, clear, load, sync, applyUpdate, flushDrafts, reveal, closeLightbox: () => closeLightbox(), dispose,
+    get: (reviewId: string): ClientReview | undefined => reviewsById.get(reviewId),
+    /** Renders every deck again from the shared drafts (another instance edited them). */
+    rerender(): void { renderedKeys.clear(); sync(); },
+  };
 }

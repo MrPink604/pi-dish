@@ -2,29 +2,29 @@ import { record } from '../core/helper-values';
 
 /**
  * The one owner of the app's own history entries: the review inbox takeover,
- * the deck a tapped inbox row covers it with, and the review lightbox. A surface
- * holds a layer; its entry carries `state[key] = token`. Keys and token shapes
- * are shared with older app.js builds across reloads, so they never change.
+ * the full-screen review view and the review lightbox. A surface holds a layer;
+ * its entry carries `state[key] = token`. Keys and token shapes are shared with
+ * older app.js builds across reloads, so they never change.
  *
  * `history.back()` is asynchronous: an entry pushed before an earlier
- * programmatic Back lands is popped instead. A layer's push waits for every
- * pending programmatic Back, and the popstate those Backs cause never reaches
- * `onUserPopState` listeners.
+ * programmatic Back lands is popped instead. A layer's push and pop wait for
+ * every pending programmatic Back, and the popstate those Backs cause never
+ * reaches `onUserPopState` listeners.
  */
-export type ViewLayerKey = 'piDishReviewInbox' | 'piDishReviewLightbox';
+export type ViewLayerKey = 'piDishReviewInbox' | 'piDishReviewView' | 'piDishReviewLightbox';
 type Token = string | number;
 
 export interface ViewLayer {
   /** The entry this layer pushed and still holds. */
   readonly token: Token | null;
-  /** Pushes this layer's entry once pending Backs land, if `wanted()` still holds and none is held. */
-  push(wanted: () => boolean): void;
-  /** A programmatic close: pops the held entry when it is the current one. */
+  /** Pushes this layer's entry (at `url()`, else the current URL) once pending Backs land, if `wanted()` still holds and none is held. */
+  push(wanted: () => boolean, url?: () => string): void;
+  /** Rewrites the held entry's URL in place when it is the current one. */
+  replace(url: string): void;
+  /** A programmatic close: once pending Backs land, pops the held entry when it is the current one. */
   pop(): void;
   /** The held entry is already gone (the user went Back): forget it. */
   release(): void;
-  /** Pushes an untagged entry above the held one and forgets it: Back returns to it, and `adopt` takes it again. */
-  cover(): void;
   /** Whether the current entry is the held one. */
   current(): boolean;
   /** Back or Forward onto an entry this layer pushed during this boot: hold it again. */
@@ -37,7 +37,7 @@ export interface ViewHistory {
   onUserPopState(listener: (event: PopStateEvent) => void, options?: AddEventListenerOptions): void;
 }
 
-const KEYS: readonly ViewLayerKey[] = ['piDishReviewInbox', 'piDishReviewLightbox'];
+const KEYS: readonly ViewLayerKey[] = ['piDishReviewInbox', 'piDishReviewView', 'piDishReviewLightbox'];
 /** A Back that never produces a popstate (nothing to go back to) must not hold pushes forever. */
 const SETTLE_MS = 1000;
 const histories = new WeakMap<Window, ViewHistory>();
@@ -63,14 +63,14 @@ function createViewHistory(win: Window): ViewHistory {
     for (const key of keys) delete next[key];
     return Object.keys(next).length ? next : null;
   }
-  function pushEntry(next: Record<string, unknown> | null): boolean {
-    try { win.history.pushState(next, '', win.location.href); return true; } catch { return false; }
+  function pushEntry(next: Record<string, unknown> | null, url = win.location.href): boolean {
+    try { win.history.pushState(next, '', url); return true; } catch { return false; }
   }
   function settle(next: number): void {
     pending = next;
     clearTimeout(timer);
     if (pending) { timer = setTimeout(() => settle(0), SETTLE_MS); return; }
-    for (const run of waiting.splice(0)) run();
+    while (!pending && waiting.length) waiting.shift()!();
   }
   function back(): void {
     settle(pending + 1);
@@ -95,24 +95,27 @@ function createViewHistory(win: Window): ViewHistory {
     const tagged = () => state()?.[key];
     return {
       get token() { return held; },
-      push(wanted) {
+      push(wanted, url) {
         const run = () => {
           if (held !== null || !wanted()) return;
-          const token: Token = key === 'piDishReviewInbox' ? `${bootId}:${++seq}` : ++seq;
-          if (pushEntry({ ...state(), [key]: token })) { held = token; issued.add(token); }
+          const token: Token = key === 'piDishReviewLightbox' ? ++seq : `${bootId}:${++seq}`;
+          if (pushEntry({ ...state(), [key]: token }, url?.())) { held = token; issued.add(token); }
         };
         if (pending) waiting.push(run); else run();
+      },
+      replace(url) {
+        if (held === null || tagged() !== held) return;
+        try { win.history.replaceState(win.history.state, '', url); } catch {}
       },
       pop() {
         const token = held;
         held = null;
-        if (token !== null && tagged() === token) back();
+        if (token === null) return;
+        // An entry above (the view's above the inbox's) copies this tag: check once its own Back has landed.
+        const run = () => { if (tagged() === token) back(); };
+        if (pending) waiting.push(run); else run();
       },
       release() { held = null; },
-      cover() {
-        if (held !== null && tagged() === held) pushEntry(without(key));
-        held = null;
-      },
       current() { return held !== null && tagged() === held; },
       adopt() {
         const token = tagged();

@@ -4,7 +4,7 @@ import { sessionRef } from '../core/helper-refs';
 import { harnessBadgeInfo, hostDisplayLabel, hostSupportsCapability, hostSupportsTerminal, parseSessionKey, sessionKey, sessionRefKey } from './helper-identity';
 import { createHostView } from './host-view';
 import { createHostDirectory } from './host-directory';
-import { createHostTransport, createSessionApi, sendJson, type ApiRequest, type ApiUpload, type HostTarget } from './api-client';
+import { createHostTransport, createSessionApi, sendJson, type ApiRequest, type ApiUpload, type HostEndpoint, type HostTarget } from './api-client';
 import { createOriginRequest, probeOriginFailure, type OriginFailure } from './origin-reachability';
 import { createHostConnections, hostKeyOf } from './host-connections';
 import { createHostDiscovery } from './host-discovery';
@@ -72,6 +72,7 @@ import { createExtensionUI } from './extension-ui';
 import { createReviewDecks } from './review-deck';
 import { createReviewDraftStore } from './review-drafts';
 import { createReviewInbox } from './review-inbox';
+import { createReviewView, parseReviewRoute, type ReviewViewTarget } from './review-view';
 import { sameWindowArtifactUrl } from './pwa-navigation';
 import { createBrowserAssets } from './browser-assets';
 import { createDiagrams } from './diagrams';
@@ -143,7 +144,7 @@ const upload: ApiUpload = (host, path, body, onProgress) => apiTransport.upload(
 const privateSessions: PrivateSessions = createPrivateSessions({
   document, request, label: host => hostDisplayLabel(host),
   hosts: () => effectiveHosts().filter(host => hostSupportsCapability(host, 'privateUnlock', appConfig)),
-  refresh: () => { reviewInbox.reset(); return sidebarLists.load(sidebarQuery.query || undefined); },
+  refresh: () => { reviewInbox.reset(); reviewView.reload(); return sidebarLists.load(sidebarQuery.query || undefined); },
   reload: () => location.reload(),
 });
 function resolveHost(host?: HostTarget) { return hostDirectory.resolveHost(host); }
@@ -488,7 +489,7 @@ async function startApp(): Promise<void> {
     const link = e.target instanceof Element
       ? e.target.closest<HTMLAnchorElement>('a.review-page-link, a.published-link, a.artifact-link')
       : null;
-    if (!link) return;
+    if (!link || link.dataset.reviewPrivate === '1') return;
     const nextUrl = sameWindowArtifactUrl(window, link.getAttribute('href'));
     if (!nextUrl) return;
     e.preventDefault();
@@ -597,10 +598,16 @@ async function startApp(): Promise<void> {
   const opened = new URLSearchParams(location.search);
   const openHost = opened.get('openHost'), openSession = opened.get('openSession');
   if (openHost && openSession) {
-    try { localStorage.setItem('pi-dish-session', sessionKey(openHost, openSession)); } catch {}
     const openReview = opened.get('openReview');
-    if (openReview) reviewDecks.reveal({ host: openHost, sessionId: openSession, reviewId: openReview });
     history.replaceState(null, '', location.pathname);
+    if (openReview) openReviewView(openHost, openSession, openReview);
+    else try { localStorage.setItem('pi-dish-session', sessionKey(openHost, openSession)); } catch {}
+  }
+  // A review's own URL (reload, Back from its reference page): the bare app entry first, then the review above it.
+  const route = parseReviewRoute(location.search);
+  if (route) {
+    history.replaceState(null, '', location.pathname);
+    reviewView.open(route);
   }
   if (opened.has('openVault')) {
     vaultApprovals.open(opened.get('openVault'));
@@ -608,7 +615,9 @@ async function startApp(): Promise<void> {
   }
   const saved = parseSessionKey(localStorage.getItem('pi-dish-session') || '');
   let restoring = false;
-  let restored = false;
+  // A review opened at boot (its URL, a notification) stays up: restoring a session would close it,
+  // so Back from it lands on the bare app.
+  let restored = reviewView.isOpen();
   async function restoreSavedSession() {
     if (restoring || restored || !saved.sessionId || startupSelection !== sessionState.selectionGeneration) return;
     const endpoint = hostEntryFor(saved.hostId);
@@ -721,7 +730,7 @@ const sidebarControls: ReturnType<typeof createSidebarControls> = createSidebarC
   finishClose: (id, host, owner) => sessionInfo.finishClose(id, host, owner), refresh: loadPrevious,
   ref: session => sessionRefFor(session), copy: copyTextToClipboard, status: setStatus,
   bots: () => bots.list, botsHostId: () => bots.hostId,
-  openReview: target => { void openSessionTarget(target.hostId, target.sessionId, target.reviewId); },
+  openReview: target => openReviewView(target.hostId, target.sessionId, target.reviewId),
 });
 
 const bots = createBots({
@@ -851,7 +860,7 @@ const pushNotifications: PushNotifications = createPushNotifications({
   window, storage: localStorage, request, hosts: effectiveHosts,
   supports: host => hostSupportsCapability(host, 'push', appConfig), label: host => hostDisplayLabel(host),
   changed: () => { void displayPreferences.render(); },
-  open: (hostId, sessionId, reviewId) => openSessionTarget(hostId, sessionId, reviewId),
+  open: (hostId, sessionId, reviewId) => { if (reviewId) openReviewView(hostId, sessionId, reviewId); else void openSessionTarget(hostId, sessionId, null); },
   openVault: requestId => vaultApprovals.open(requestId),
 });
 
@@ -871,23 +880,29 @@ function revealSession(id: string, host: string | null) {
   return sessionView.select(id, { host });
 }
 /**
- * A notification, inbox or sidebar review tap: a fresh user selection, so
- * anything selected while the host's lists load wins. A named review scrolls
- * into view once its deck renders.
+ * A requester tap in the review view, or a notification naming no review: a fresh user
+ * selection, so anything selected while the host's lists load wins. A named review
+ * scrolls into view once its deck renders.
  */
-async function openSessionTarget(hostId: string | null, sessionId: string, reviewId: string | null, current: () => boolean = () => true) {
+async function openSessionTarget(hostId: string | null, sessionId: string, reviewId: string | null) {
   const generation = sessionState.selectionGeneration;
   if (!hostEntryFor(hostId)) return;
   await sidebarLists.loadHost(hostId);
   if (!sessionState.findSession(sessionId, hostId)) await sidebarLists.loadHost(hostId, true);
   const found = sessionState.findSession(sessionId, hostId);
-  // A user navigation during the lookup (Back to the inbox, another tap) supersedes this one.
-  if (!found || generation !== sessionState.selectionGeneration || !current()) return;
+  // Another selection during the lookup supersedes this one.
+  if (!found || generation !== sessionState.selectionGeneration) return;
   // The select's synchronous prefix starts a new selection; the reveal belongs to that one, never to the
   // transcript it replaces (a warm tap on the session already shown).
   const selecting = revealSession(sessionId, found.host || null);
   if (reviewId) reviewDecks.reveal({ host: hostId, sessionId, reviewId, generation: sessionState.selectionGeneration });
   await selecting;
+}
+
+/** Opens a review full screen; its URL may name it only when the inbox lists it as public. */
+function openReviewView(host: string | null, sessionId: string | null, reviewId: string) {
+  const listed = reviewInbox.list().find(entry => entry.reviewId === reviewId && entry.hostId === host);
+  reviewView.open({ host, sessionId, reviewId, private: listed ? listed.private : true });
 }
 
 const recoveryController: ReturnType<typeof createRecovery> = createRecovery({
@@ -1052,7 +1067,7 @@ const messageStreamController: ReturnType<typeof createMessageStream> = createMe
   originFailure: failure => noteReachability('stream', failure),
   probeOrigin: () => probeOriginFailure(requestOrigin),
   get activity() { return sessionActivity; }, renderer: messageRenderer, get streaming() { return streamingRenderer; }, tools: liveToolsController, get delivery() { return promptDelivery; }, get extensionUI() { return extensionUI; }, get sideChat() { return sideChat; },
-  reviewUpdate: (payload, session) => { reviewDecks.applyUpdate(payload, session); void reviewInbox.refresh(); },
+  reviewUpdate: (payload, session) => { reviewDecks.applyUpdate(payload, session); reviewView.applyUpdate(payload, session); void reviewInbox.refresh(); },
   reviews: owner => reviewDecks.load(owner),
   status: setStatus, catchup: (owner, preserveLive) => transcriptController.catchup(owner, preserveLive), refresh: refreshSessions, artifacts: owner => sessionInfo.refreshArtifacts(owner),
   ...chromeScroll, follow: () => appChrome.following, highlight: root => richText.highlight(root),
@@ -1242,35 +1257,56 @@ const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
   sessionName: (hostId, sessionId) => sessionState.findSession(sessionId, hostId)?.name || null,
   hostLabel: hostId => hostLabelFor(hostId) || hostId || 'this host', multiHost: isMultiHost,
   closeOtherViews: () => mainPane.beforeTakeover('reviews'),
-  open: (target, current) => { void openSessionTarget(target.hostId, target.sessionId, target.reviewId, current); },
-  changed: () => renderSessions(),
+  open: entry => openReviewView(entry.hostId, entry.sessionId, entry.reviewId),
+  changed: () => { renderSessions(); reviewView.queueChanged(); },
 });
 
-const reviewDecks: ReturnType<typeof createReviewDecks> = createReviewDecks({
+// The inline decks and the review view's deck share one draft store, transport and URL policy.
+const reviewDeckOptions = {
   document, sessionState, drafts: createReviewDraftStore(), request: readHostApi, host: hostEntryFor,
-  settled: () => { void reviewInbox.refresh(); }, selfHostId: () => hostDirectory.self.hostId, unpin: () => appChrome.stopFollowing(),
-  supports: endpoint => {
+  settled: () => { void reviewInbox.refresh(); },
+  supports: (endpoint: HostEndpoint) => {
     const entry = effectiveHosts().find(candidate => candidate.base === endpoint.base);
     if (!entry?.capabilities) return true;
     return hostSupportsCapability(entry, 'reviewsV1', appConfig);
   },
-  supportsDismiss: endpoint => {
+  supportsDismiss: (endpoint: HostEndpoint) => {
     const entry = effectiveHosts().find(candidate => candidate.base === endpoint.base);
     return hostSupportsCapability(entry, 'reviewsDismissV1', appConfig);
   },
-  mediaUrl: (hostId, apiPath) => {
+  mediaUrl: (hostId: string | null, apiPath: string) => {
     const base = resolveHost(hostId).base;
     return privateSessions.withUnlock(hostAssetUrl(hostId, apiPath), base);
   },
-  pageUrl: (hostId, rawUrl) => {
+  pageUrl: (hostId: string | null, rawUrl: string) => {
     if (/^https:\/\//i.test(rawUrl)) return rawUrl;
     const base = resolveHost(hostId).base;
     return /^https?:\/\//i.test(base) ? base + rawUrl : rawUrl;
   },
-  markdown: text => richText.format(text),
-  originFailure: failure => noteReachability('transcript', failure),
+  markdown: (text: string) => richText.format(text),
+  originFailure: (failure: OriginFailure | null) => noteReachability('transcript', failure),
+};
+
+const reviewDecks: ReturnType<typeof createReviewDecks> = createReviewDecks({
+  ...reviewDeckOptions,
+  selfHostId: () => hostDirectory.self.hostId, unpin: () => appChrome.stopFollowing(),
   pinned: chromeScroll.pinned,
   scroll: chromeScroll.scroll,
+  openView: (target: ReviewViewTarget) => reviewView.open(target),
+});
+
+const reviewView: ReturnType<typeof createReviewView> = createReviewView({
+  document, window, main: document.querySelector<HTMLElement>('.main')!,
+  decks: (root, answered) => createReviewDecks({ ...reviewDeckOptions, root: () => root, layout: 'page', explicit: true, answered }),
+  queue: () => reviewInbox.list(), refreshQueue: () => reviewInbox.refresh(), fleetReady: () => hostFleetReady,
+  requester: (hostId, sessionId) => sessionState.findSession(sessionId, hostId)?.name || null,
+  unlocked: hostId => !!privateSessions.token(resolveHost(hostId).base),
+  unlock: () => privateSessions.toggle(),
+  // The requester's chat replaces the whole takeover, list included.
+  openSession: (hostId, sessionId, reviewId) => { reviewInbox.close(); void openSessionTarget(hostId, sessionId, reviewId); },
+  closeOtherViews: () => mainPane.beforeTakeover('reviews'),
+  closed: () => reviewDecks.rerender(),
+  toast: message => extensionUI.toast(message, 'info'),
 });
 
 const browserAssets: ReturnType<typeof createBrowserAssets> = createBrowserAssets(document);
@@ -1307,7 +1343,7 @@ document.addEventListener('keydown', function(e) {
   if (composerSpeech.isRecording()) { e.preventDefault(); composerSpeech.cancel(); composerSpeech.updateButton(); return; }
   // A lightbox (image or diagram zoom) floats above every modal — it goes
   // first, and it alone, so Escape never dismisses it *and* what's underneath.
-  if (reviewDecks.closeLightbox()) {
+  if (reviewDecks.closeLightbox() || reviewView.closeLightbox()) {
     e.preventDefault();
     return;
   }
@@ -1354,6 +1390,8 @@ document.addEventListener('keydown', function(e) {
     e.preventDefault(); skillsController.escape();
   } else if (newSessionController.isOpen()) {
     e.preventDefault(); newSessionController.close();
+  } else if (reviewView.isOpen()) {
+    e.preventDefault(); reviewView.close();
   } else if (reviewInbox.isOpen()) {
     e.preventDefault(); reviewInbox.close();
   } else if (searchViewController.isOpen()) {
@@ -1427,7 +1465,7 @@ const mainPane = createMainPane({
     recovery: { close: () => recoveryController.close(), clearsSessionSurfaces: true },
     fleet: { close: () => fleetController.close(), hostsBounce: true },
     cuViewer: { close: () => cuViewerController.close() },
-    reviews: { close: () => reviewInbox.close() },
+    reviews: { close: () => { reviewView.close(); reviewInbox.close(); } },
   },
   sessionSurfaces: {
     search: { close: () => sessionSearch.close() },
@@ -1457,7 +1495,8 @@ createAppBindings({ document, actions: {
   togglePrivateSessions: () => privateSessions.toggle(),
   openFleetView: () => fleetController.open(),
   toggleVaultPanel: () => vaultApprovals.togglePanel(),
-  openReviewInbox: () => reviewInbox.open(),
+  // The inbox replaces an open review rather than stacking under it.
+  openReviewInbox: () => { reviewView.close(); reviewInbox.open(); },
   closeReviewInbox: () => reviewInbox.close(),
   refreshFleetView: () => fleetController.refresh(),
   closeFleetView: () => fleetController.close(),

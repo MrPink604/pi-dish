@@ -1730,7 +1730,16 @@ whose DOM value changed since the draft last took them, so an idle deck never
 overwrites an answer or recreates a cleared key.
 `submissionId` is persisted before submit, including untouched quick-submit.
 `createReviewDecks` takes the shared `drafts`, a `root` (default `#messages`) and a
-`layout` stamped as `data-layout`; the app renders only `inline`.
+`layout` stamped as `data-layout` (`page`: every card at once, no stepping, a sticky
+Submit bar). An `explicit` instance shows the `ReviewOwner` (`{host, sessionId | null,
+reviewId}`) passed to `load`, fetched by id from `GET /api/reviews/:reviewId` on that
+host, whichever session is selected; its owner lives until its next load, and
+`applyUpdate` accepts only that review from that host and session. Both instances
+build the draft key from the same host-qualified session, so a draft moves between
+them; closing the view re-renders the inline decks from the store. A review whose
+`requires` names a feature this build lacks renders "Reload pi-dish to open". A
+private (or unknown) session's "Page ↗" link carries `data-review-private`, which
+keeps it in a new tab.
 Each stream `init` (connect/reconnect) fetches and forward-merges the review list
 without polling or regressing newer receipts, and unchanged decks keep their DOM
 nodes across transcript re-renders so focus, caret and typed text survive.
@@ -1764,19 +1773,31 @@ older generations are dropped. A PIN change the host accepted revokes this tab's
 unlock and resets the inbox even if Settings closed before the answer; only the
 Settings DOM updates depend on the modal. The list renders keyed in place, so an unchanged
 row keeps its node and focus across polls.
+Review view (`src/browser/review-view.ts`, `.main.review-view-open`): one review full
+screen above the inbox or the chat, rendered by its own explicit-owner deck. Inbox rows,
+sidebar child rows, notification clicks and the inline deck's "Open ⤤" open it; the
+header walks the inbox's queue (unopenable entries skipped), names the requester (a tap
+opens that session at its deck and closes the takeover) and, after a submit, reject or
+dismiss here, toasts and moves to the next review still listed, else "All caught up."
+An inbox change renumbers it and refetches a shown review no longer listed. A refused
+load (gone, or a locked private session's 404) shows a note, with an Unlock button while
+this tab holds no unlock; unlocking reloads it. The URL names a review only when known
+public (`?review=<hostId>~<rv_id>`); a private or unlisted one keeps the bare path, and
+history state holds only layer tokens. A boot at that URL (reload, Back from a reference
+page) or with `openHost/openSession/openReview` (a notification) replaces the entry with
+the bare path, opens the view above it and skips the saved-session restore, so Back lands
+in the app.
 History: the `.main.reviews-open` takeover pushes one entry so Back closes it in
-place. A row tap hides the takeover, keeps its entry and pushes a plain entry for
-the deck, so Back returns to the list and Back again closes it. The row's session
-lookup carries a navigation check: any user popstate or reopening the inbox
-invalidates it, so a lookup finishing after Back selects nothing. Every in-app
-history entry (the inbox, the plain entry a row tap pushes above it, and the review
-lightbox) belongs to `src/browser/view-history.ts`: one owner per window whose
-layers tag entries `state.piDishReviewInbox` (`<boot>:<n>`) and
-`state.piDishReviewLightbox` (`<n>`), shapes older builds also read. It strips a
-previous boot's tags on start, reports a programmatic Back's popstate as landed
-(surfaces ignore it) and holds pushes until pending Backs land, so closing one
-surface and opening another in the same tick cannot pop the new entry. Row, sidebar and notification taps call
-`reviewDecks.reveal` with the selection generation the tap started: only that
+place; the review view pushes one more (Next/Previous rewrite its URL in place), so Back
+from a review opened from the list returns to it. Every in-app history entry (the
+inbox, the review view and the review lightbox) belongs to `src/browser/view-history.ts`:
+one owner per window whose layers tag entries `state.piDishReviewInbox` and
+`state.piDishReviewView` (`<boot>:<n>`) and `state.piDishReviewLightbox` (`<n>`), shapes
+older builds also read. It strips a previous boot's tags on start, reports a programmatic
+Back's popstate as landed (surfaces ignore it) and holds pushes and pops until pending Backs
+land, so closing one surface and opening another in the same tick cannot pop the new entry,
+and closing the view and the inbox together goes Back twice in turn. The requester tap calls
+`reviewDecks.reveal` with the selection generation it started: only that
 selection's render reveals the deck (an older transcript of the same session
 never consumes it), the reveal unpins the tail and suppresses `scrollToOpenDeck`.
 
@@ -2029,8 +2050,9 @@ on self/peer identification and registers with hosts not yet `on` this page
 load. Device opt-in is `localStorage['pi-dish-push']`. The worker suppresses
 non-test notifications while any pi-dish window is focused and visible; a click
 focuses an existing window (posting the session and any `reviewId`) or opens
-`./?openHost=…&openSession=…[&openReview=…]`, which startup writes into the saved-session key
-before `restoreSavedSession`. The worker has **no fetch handler and no cache**
+`./?openHost=…&openSession=…[&openReview=…]`. A named review opens the review view
+(either way); otherwise startup writes the session into the saved-session key before
+`restoreSavedSession`. The worker has **no fetch handler and no cache**
 on purpose — regenerated scripts must never be served stale. It is typed with
 local worker interfaces because the browser program's lib is DOM, not
 WebWorker. `manifest.webmanifest` and the PNG icons are static assets.

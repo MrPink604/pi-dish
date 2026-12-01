@@ -106,6 +106,14 @@ export interface ClientReview {
   readonly cards: readonly ReviewCard[];
   readonly submission: ReviewSubmission | null;
   readonly resolution: ReviewResolution | null;
+  /** Browser features needed to answer it (later servers); one this build lacks shows "Reload pi-dish to open". */
+  readonly requires: readonly string[];
+}
+
+/** Features this browser can answer reviews with. */
+const KNOWN_REVIEW_FEATURES: ReadonlySet<string> = new Set();
+export function reviewFeaturesKnown(requires: readonly string[]): boolean {
+  return requires.every(item => KNOWN_REVIEW_FEATURES.has(item));
 }
 
 export interface DraftAnswer {
@@ -255,8 +263,10 @@ export function decodeClientReview(raw: unknown): ClientReview | null {
     || typeof raw.status !== 'string' || !STATUSES.includes(raw.status) || !Array.isArray(raw.cards)) {
     return null;
   }
+  const requires = Array.isArray(raw.requires) ? raw.requires.filter((item): item is string => typeof item === 'string') : [];
   const cards = raw.cards.map(decodeCard).filter((item): item is ReviewCard => item !== null);
-  if (!cards.length) return null;
+  // A review needing an unknown feature is kept so its deck can ask for a reload; its cards are never rendered.
+  if (!cards.length && reviewFeaturesKnown(requires)) return null;
   const resolution = raw.resolution ? decodeResolution(raw.resolution) : null;
   const outcome = decodeOutcome(raw.outcome) ?? decodeOutcome(resolution?.outcome);
   const status: ReviewStatus = raw.status === 'cancelled' && outcome ? outcome : raw.status as ReviewStatus;
@@ -273,6 +283,7 @@ export function decodeClientReview(raw: unknown): ClientReview | null {
     cards,
     submission: raw.submission ? decodeSubmission(raw.submission) : null,
     resolution,
+    requires,
   };
 }
 

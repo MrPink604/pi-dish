@@ -71,7 +71,7 @@ function deckOffset(page, reviewId) {
         return deck && messages ? Math.round(deck.getBoundingClientRect().top - messages.getBoundingClientRect().top) : null;
     }, reviewId);
 }
-(0, fixtures_js_1.test)('phone inbox: Back from a tapped deck returns to the list, a lightbox close cannot pop it, and the header badge survives inactive sessions', async ({ page, fleet }) => {
+(0, fixtures_js_1.test)('phone inbox: a row opens the review view and Back returns to the list, the requester opens the deck, a lightbox close cannot pop the inbox, and the header badge survives inactive sessions', async ({ page, fleet }) => {
     const { self, peer } = fleet;
     writeSession(self, EXTRA, self.home);
     const local = await createReview(self, fixtures_js_1.ROOT, { title: 'Local: pick a shot', cards: [card('Look at the shot.', 1, seedShots(self, 1))] });
@@ -81,6 +81,7 @@ function deckOffset(page, reviewId) {
     await page.goto(`${self.base}/manifest.webmanifest`);
     await page.goto(self.base);
     const inbox = page.locator('#reviewInboxView');
+    const view = page.locator('.review-view');
     const rows = inbox.locator('.review-inbox-row');
     const emptyBadge = page.locator('#emptyState .review-inbox-btn .review-inbox-badge');
     await (0, fixtures_js_1.expect)(emptyBadge).toHaveText('2');
@@ -88,18 +89,27 @@ function deckOffset(page, reviewId) {
     await (0, fixtures_js_1.expect)(inbox).toBeVisible();
     await (0, fixtures_js_1.expect)(rows.locator('.review-inbox-row-title')).toHaveText(['Local: pick a shot', 'Peer: confirm deploy']);
     await (0, fixtures_js_1.expect)(page.locator(`[data-review-inbox-key^="${peer.hostId}:"]`)).toBeVisible();
-    // Row → deck → Back → the list again → Back → the app, never the sentinel.
+    // Row → review view → Back → the list again → Back → the app, never the sentinel.
     await rows.filter({ hasText: 'Local: pick a shot' }).click();
-    const deck = page.locator(`.review-deck[data-review-id="${local}"]`);
     await (0, fixtures_js_1.expect)(inbox).toBeHidden();
-    await (0, fixtures_js_1.expect)(deck).toBeInViewport();
+    await (0, fixtures_js_1.expect)(view.locator(`.review-deck[data-review-id="${local}"]`)).toBeVisible();
+    await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/?review=${self.hostId}~${local}`);
     await page.goBack();
+    await (0, fixtures_js_1.expect)(view).toBeHidden();
     await (0, fixtures_js_1.expect)(inbox).toBeVisible();
     await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
     await page.goBack();
     await (0, fixtures_js_1.expect)(inbox).toBeHidden();
     await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
-    await (0, fixtures_js_1.expect)(deck).toBeVisible();
+    // The requester opens its chat at the deck and closes the whole takeover.
+    await page.locator('#emptyState .review-inbox-btn').click();
+    await rows.filter({ hasText: 'Local: pick a shot' }).click();
+    await view.locator('[data-review-view="requester"]').click();
+    const deck = page.locator(`#messages .review-deck[data-review-id="${local}"]`);
+    await (0, fixtures_js_1.expect)(deck).toBeInViewport();
+    await (0, fixtures_js_1.expect)(view).toBeHidden();
+    await (0, fixtures_js_1.expect)(inbox).toBeHidden();
+    await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
     // Closing the lightbox and opening the inbox in one tick: the lightbox's Back lands first and leaves the inbox open.
     await deck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
     const lightbox = page.locator('.lightbox-overlay.review-lightbox');
@@ -115,36 +125,6 @@ function deckOffset(page, reviewId) {
     });
     await fixtures_js_1.expect.poll(() => page.evaluate(() => typeof history.state?.piDishReviewInbox)).toBe('string');
     await (0, fixtures_js_1.expect)(lightbox).toHaveCount(0);
-    await (0, fixtures_js_1.expect)(inbox).toBeVisible();
-    await page.goBack();
-    await (0, fixtures_js_1.expect)(inbox).toBeHidden();
-    await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
-    // A warm row tap whose host lookup is still out when the user goes Back: the restored inbox stays,
-    // the late lookup selects nothing, and the next Back closes the inbox inside the app.
-    let lookup = null;
-    const lookupHeld = new Promise(resolve => { lookup = resolve; });
-    const listUrl = (url) => url.href.startsWith(self.base) && url.pathname === '/api/sessions';
-    const holdList = (route) => {
-        const hold = lookup;
-        lookup = null;
-        if (hold)
-            hold(route);
-        else
-            void route.continue();
-    };
-    await page.locator('.session-header > .review-inbox-phone').click();
-    await (0, fixtures_js_1.expect)(inbox).toBeVisible();
-    await page.route(listUrl, holdList);
-    await rows.filter({ hasText: 'Local: pick a shot' }).click();
-    await (0, fixtures_js_1.expect)(inbox).toBeHidden();
-    const held = await lookupHeld;
-    await page.goBack();
-    await (0, fixtures_js_1.expect)(inbox).toBeVisible();
-    const answered = page.waitForResponse(response => response.request() === held.request());
-    await held.continue();
-    await answered;
-    await page.unroute(listUrl, holdList);
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 100))));
     await (0, fixtures_js_1.expect)(inbox).toBeVisible();
     await page.goBack();
     await (0, fixtures_js_1.expect)(inbox).toBeHidden();
@@ -167,7 +147,7 @@ function deckOffset(page, reviewId) {
     await (0, fixtures_js_1.expect)(headerBadge).toBeVisible();
     await (0, fixtures_js_1.expect)(headerBadge).toHaveText('1');
 });
-(0, fixtures_js_1.test)('inbox taps reveal the tapped deck (cold, warm, pinned tail), and polls keep row focus', async ({ page, fleet }) => {
+(0, fixtures_js_1.test)('requester taps in the review view reveal the deck (cold, warm, pinned tail), and polls keep row focus', async ({ page, fleet }) => {
     const { self, peer } = fleet;
     await page.setViewportSize({ width: 1100, height: 600 });
     const context = 'Enough context to make this deck taller than half of the transcript viewport. '.repeat(6).trim();
@@ -181,6 +161,8 @@ function deckOffset(page, reviewId) {
         await page.locator('#btnReviewInbox').click();
         await (0, fixtures_js_1.expect)(inbox).toBeVisible();
         await rowFor(title).click();
+        await page.locator('.review-view [data-review-view="requester"]').click();
+        await (0, fixtures_js_1.expect)(page.locator('.review-view')).toBeHidden();
         await (0, fixtures_js_1.expect)(inbox).toBeHidden();
     };
     const atTop = async (id) => {

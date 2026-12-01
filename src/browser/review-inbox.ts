@@ -2,13 +2,12 @@ import { escapeHtml } from '../core/helper-format';
 import { record } from '../core/helper-values';
 import { countLabel, formatRelativeTime } from './helper-format';
 import { viewHistory } from './view-history';
+import { reviewFeaturesKnown } from './review-deck-data';
 import type { ApiRequest } from './api-client';
 import type { BrowserHost } from './host-view';
 import type { SidebarReview } from './sidebar-render';
 
 const POLL_MS = 10_000;
-/** Features this browser can answer reviews with; an entry requiring another shows "Reload pi-dish to open". */
-const KNOWN_REQUIREMENTS: ReadonlySet<string> = new Set();
 
 /** An open review with the identity captured from the host that listed it. */
 export interface InboxEntry {
@@ -30,7 +29,7 @@ export function decodeInbox(value: unknown, hostId: string | null): InboxEntry[]
       sessionName: typeof row.sessionName === 'string' && row.sessionName ? row.sessionName : null,
       createdAt: typeof row.createdAt === 'number' ? row.createdAt : 0,
       cards: typeof row.cards === 'number' ? row.cards : 0, questions: typeof row.questions === 'number' ? row.questions : 0,
-      blocked: row.blocked === true, openable: requires.every(item => KNOWN_REQUIREMENTS.has(item)),
+      blocked: row.blocked === true, openable: reviewFeaturesKnown(requires),
       private: row.private !== false,
     }];
   });
@@ -47,8 +46,8 @@ interface HostInbox { readonly identity: string; etag: string | null; entries: I
 /**
  * Polls `GET /api/reviews` on every pollable host advertising `reviewInboxV1`
  * and owns the counts, the badges and the inbox takeover (`.main.reviews-open`).
- * The takeover holds one history entry: Back closes it in place, and a row
- * opened from it leaves that entry beneath the deck so Back returns to the list.
+ * The takeover holds one history entry: Back closes it in place. A row opens the
+ * review view above it, so Back from the review returns to the list.
  */
 export function createReviewInbox(options: {
   document: Document; window: Window; request: ApiRequest; root: HTMLElement;
@@ -56,8 +55,8 @@ export function createReviewInbox(options: {
   sessionName: (hostId: string | null, sessionId: string) => string | null;
   hostLabel: (hostId: string | null) => string; multiHost: () => boolean;
   closeOtherViews: () => void; changed: () => void;
-  /** Opens a tapped row's session; `current()` turns false once the user navigates (Back, the inbox again), so a late lookup must not select. */
-  open: (target: ReviewTarget, current: () => boolean) => void;
+  /** Opens a tapped row's review in the review view, above the list. */
+  open: (target: InboxEntry) => void;
 }) {
   const { document, window } = options;
   const history = viewHistory(window);
@@ -73,8 +72,6 @@ export function createReviewInbox(options: {
   // Bumped when this tab's unlock credentials change: answers to earlier requests are discarded.
   let credentials = 0;
   let launcherCount = -1;
-  // Bumped by every row tap and every user navigation: a row's lookup that finishes later than either is stale.
-  let rowNavigation = 0;
   // Until a poll answers (at boot, and after credentials change) the list says nothing about public reviews: the OS badge waits.
   let launcherHeld = true;
 
@@ -207,7 +204,6 @@ export function createReviewInbox(options: {
   }
 
   function show(): void {
-    rowNavigation += 1;
     options.closeOtherViews();
     options.root.classList.add('reviews-open');
     renderList();
@@ -228,26 +224,17 @@ export function createReviewInbox(options: {
     if (fromPopState) entry.release(); else entry.pop();
   }
 
-  /** A row leaves the inbox entry beneath the deck: Back from the deck returns to the list, Back again closes it. */
-  function openRow(target: InboxEntry): void {
-    options.root.classList.remove('reviews-open');
-    entry.cover();
-    const navigation = ++rowNavigation;
-    options.open(target, () => navigation === rowNavigation);
-  }
-
   function onBodyClick(event: Event): void {
     const row = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button[data-review-inbox-key]') : null;
     const key = row && !row.disabled ? row.dataset.reviewInboxKey : undefined;
     const entry = key ? entries.find(item => keyOf(item) === key) : undefined;
-    if (entry) openRow(entry);
+    if (entry) options.open(entry);
   }
 
   function mount(): void {
     // A programmatic Back (the inbox's own close, a lightbox's) landing is not the user's navigation.
     history.onUserPopState(() => {
-      rowNavigation += 1;
-      // Back from a deck opened here (or Forward onto the list): the inbox again.
+      // Back from a review opened here (or Forward onto the list): the inbox again.
       if (entry.adopt()) {
         if (!isOpen()) show();
         return;
@@ -262,6 +249,8 @@ export function createReviewInbox(options: {
 
   return {
     mount, open, close, isOpen, refresh,
+    /** Open reviews in queue order (blocked first, then oldest), each with its captured host. */
+    list: (): readonly InboxEntry[] => entries,
     /**
      * This tab's unlock credentials changed (PIN unlock or PIN change): forget every
      * listed review and ETag at once, discard answers to earlier requests, and poll again.

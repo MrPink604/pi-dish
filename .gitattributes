@@ -476,6 +476,7 @@ test/browser/recovery.spec.js linguist-generated=true
 test/browser/review-inbox.spec.js linguist-generated=true
 test/browser/review-deck.spec.js linguist-generated=true
 test/browser/review-mobile-exit.spec.js linguist-generated=true
+test/browser/review-view.spec.js linguist-generated=true
 test/browser/rich-text.spec.js linguist-generated=true
 test/browser/routines.spec.js linguist-generated=true
 test/browser/search-view.spec.js linguist-generated=true
