@@ -113,6 +113,8 @@ export interface WorkerRecord {
         branch: string;
         repoRoot?: string;
         gitFileId?: string;
+        remoteBase?: string;
+        ranNpmCi?: true;
     };
     /** Set by the bot's own close: once the session stops, the watch ends without a report. */
     closing?: true;

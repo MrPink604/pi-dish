@@ -60,12 +60,14 @@ export interface PreparedWorktree {
   path: string;
   branch: string;
   base: string;
+  remoteBase?: string;
+  ranNpmCi?: true;
   warnings?: string[];
 }
 
 export interface PreparedWorktreeForLaunch {
   worktree: PreparedWorktree;
-  repoRoot: string;
+  baseSha: string;
 }
 
 export interface PrepareWorktreeOptions {
@@ -153,16 +155,14 @@ function runExecFile(
 }
 
 const npmGroups = new Set<number>();
-let shutdownGeneration = 0;
 
 function signalNpmGroup(pid: number, signal: NodeJS.Signals): void {
   try { process.kill(-pid, signal); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') console.warn(`Could not send ${signal} to npm group ${pid}:`, error);
   }
 }
 
-export function stopWorktreeInstalls(): void {
-  shutdownGeneration++;
+function stopWorktreeInstalls(): void {
   for (const pid of npmGroups) signalNpmGroup(pid, 'SIGKILL');
 }
 
@@ -440,7 +440,7 @@ async function checkedGit(root: string, args: string[], gitBin = 'git', timeout 
   return result.stdout;
 }
 
-async function listedWorktrees(root: string, gitBin: string, timeout: number) {
+async function listedWorktrees(root: string, gitBin = 'git', timeout = DEFAULT_ROLLBACK_TIMEOUT_MS) {
   const list = await checkedGit(root, ['worktree', 'list', '--porcelain', '-z'], gitBin, timeout);
   return list.split('\0\0').filter(Boolean).map(entry => {
     const [first, ...fields] = entry.split('\0');
@@ -456,40 +456,64 @@ function gitFileId(target: string): string {
   return stat.birthtimeNs > 0n ? `${getHostId()}:${stat.dev}:${stat.ino}:${stat.birthtimeNs}` : '';
 }
 
-/** Keep the branch. A refusal (including any git/FS error) is a diagnostic, never a force retry. */
-export async function removeWorkerWorktree(tree: Pick<PreparedWorktree, 'repoRoot' | 'path' | 'branch' | 'gitFileId'>): Promise<string | null> {
-  try {
-    if (!tree.gitFileId?.startsWith(`${getHostId()}:`)) return 'owner host or gitfile identity unconfirmed';
-    await removeMergedWorktree(tree.repoRoot, tree.path, tree.branch, 'git', DEFAULT_ROLLBACK_TIMEOUT_MS, tree.gitFileId);
-    return null;
-  } catch (error) { return error instanceof Error ? error.message : String(error); }
-}
+type Checkout = Pick<PreparedWorktree, 'repoRoot' | 'path' | 'branch' | 'gitFileId' | 'ranNpmCi' | 'remoteBase'>;
 
-async function removeMergedWorktree(root: string, target: string, branch: string, gitBin: string, timeout: number, expectedId?: string): Promise<void> {
-  if (fs.realpathSync(root) !== root || fs.realpathSync(target) !== target || root === target) {
-    throw new WorktreeError('source or checkout path changed');
-  }
-  const trees = await listedWorktrees(root, gitBin, timeout);
-  const tree = trees.find(w => w.path === target);
+async function inspectCheckout(tree: Checkout, rollback: boolean) {
+  const { repoRoot, path: target, branch } = tree;
+  const trees = await listedWorktrees(repoRoot);
   const main = trees[0];
-  if (!main?.head || !main.branch || !tree?.head || tree === main || tree.branch !== `refs/heads/${branch}` ||
-      !trees.some(w => w.path === root) || trees.some(w => w !== tree && (sameOrInside(w.path, target) || sameOrInside(target, w.path)))) {
+  const entry = trees.find(w => w.path === target);
+  if (!main || !entry?.head || entry === main || entry.branch !== `refs/heads/${branch}` || repoRoot === target ||
+      !trees.some(w => w.path === repoRoot) ||
+      trees.some(w => w !== entry && (sameOrInside(w.path, target) || sameOrInside(target, w.path)))) {
     throw new WorktreeError('not the recorded linked worktree and branch');
   }
-  const git = (cwd: string, args: string[]) => checkedGit(cwd, args, gitBin, timeout);
-  if (await git(target, ['rev-parse', '--show-toplevel']) !== `${target}\n` ||
-      await git(target, ['symbolic-ref', 'HEAD']) !== `${tree.branch}\n`) throw new WorktreeError('checkout changed');
-  // Ignored files and index flags can hide user data even from ordinary porcelain status.
-  if (/(?:^|\0)[a-zS] /.test(await git(target, ['ls-files', '-v', '-z'])) ||
-      await git(target, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'])) {
+  if (await checkedGit(target, ['rev-parse', '--show-toplevel']) !== `${target}\n` ||
+      await checkedGit(target, ['symbolic-ref', 'HEAD']) !== `${entry.branch}\n`) throw new WorktreeError('checkout changed');
+  const status = await checkedGit(target, ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '-z', '--untracked-files=all',
+    '--ignore-submodules=none', ...(rollback ? [] : ['--ignored=matching'])]);
+  if ((status && !(tree.ranNpmCi && status === '!! node_modules/\0')) ||
+      /(?:^|\0)[a-zS] /.test(await checkedGit(target, ['ls-files', '-v', '-z']))) {
     throw new WorktreeError('checkout has local files, edits or hidden index entries');
   }
-  const merged = await runExecFile(gitBin, ['-C', root, 'merge-base', '--is-ancestor', tree.head, main.head], { timeout, env: gitEnv() });
-  if (!merged.ok) throw new WorktreeError('cannot prove worker HEAD is merged into main checkout HEAD');
-  if (await git(target, ['rev-parse', 'HEAD']) !== `${tree.head}\n` || (expectedId && gitFileId(target) !== expectedId)) {
-    throw new WorktreeError('checkout identity or HEAD changed');
+  return { head: entry.head, mainHead: main.branch ? main.head : undefined };
+}
+
+async function removeCheckedCheckout(tree: Checkout, expectedHead: string, force: boolean): Promise<void> {
+  if (await checkedGit(tree.path, ['rev-parse', 'HEAD']) !== `${expectedHead}\n` ||
+      !tree.gitFileId || gitFileId(tree.path) !== tree.gitFileId) throw new WorktreeError('checkout identity or HEAD changed');
+  // Check observable process cwds immediately before removal. Processes can exit during the scan;
+  // procfs also withholds cwd from unprivileged callers for protected processes.
+  for (const pid of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid)) continue;
+    let cwd: string;
+    try { cwd = fs.readlinkSync(`/proc/${pid}/cwd`); } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ESRCH' || code === 'EACCES' || code === 'EPERM') continue;
+      throw error;
+    }
+    if (sameOrInside(cwd, tree.path)) throw new WorktreeError(`checkout is in use by process ${pid}`);
   }
-  await git(root, ['worktree', 'remove', '--', target]);
+  await checkedGit(tree.repoRoot, ['worktree', 'remove', ...(force ? ['--force'] : []), '--', tree.path]);
+}
+
+/** Keep the branch. A refusal (including any git/FS error) is a diagnostic, never a force retry. */
+export async function removeWorkerWorktree(tree: Checkout): Promise<string | null> {
+  try {
+    if (!tree.gitFileId?.startsWith(`${getHostId()}:`)) return 'owner host or gitfile identity unconfirmed';
+    const { head, mainHead } = await inspectCheckout(tree, false);
+    const bases = [mainHead, tree.remoteBase?.startsWith('refs/remotes/') ? tree.remoteBase : undefined];
+    for (const base of bases) {
+      if (!base) continue;
+      const merged = await runExecFile('git', ['-C', tree.repoRoot, 'merge-base', '--is-ancestor', head, base],
+        { timeout: DEFAULT_ROLLBACK_TIMEOUT_MS, env: gitEnv() });
+      if (merged.code === 1) continue; // Not an ancestor. Other errors are not negative ancestry evidence.
+      if (!merged.ok) throw new WorktreeError(summarizeFailure(merged, DEFAULT_ROLLBACK_TIMEOUT_MS));
+      await removeCheckedCheckout(tree, head, false);
+      return null;
+    }
+    return 'cannot prove worker HEAD is merged into main checkout or recorded remote base';
+  } catch (error) { return error instanceof Error ? error.message : String(error); }
 }
 
 /**
@@ -497,32 +521,24 @@ async function removeMergedWorktree(root: string, target: string, branch: string
  * failed session launch so retries do not hit 409. Returns null on full success,
  * or a diagnostic string describing what failed to roll back.
  */
-export async function rollbackSessionWorktree(
-  repoRoot: string,
-  worktreePath: string,
-  branch: string,
-  options: { gitBin?: string; timeoutMs?: number } = {},
-): Promise<string | null> {
-  const gitBin = options.gitBin || 'git';
-  const timeoutMs = options.timeoutMs ?? DEFAULT_ROLLBACK_TIMEOUT_MS;
+export async function rollbackSessionWorktree({ worktree, baseSha }: PreparedWorktreeForLaunch): Promise<string | null> {
   try {
-    await removeMergedWorktree(repoRoot, worktreePath, branch, gitBin, timeoutMs);
-    await checkedGit(repoRoot, ['branch', '-d', '--', branch], gitBin, timeoutMs);
+    const { head } = await inspectCheckout(worktree, true);
+    if (head !== baseSha) return 'worker branch advanced since creation';
+    await removeCheckedCheckout(worktree, baseSha, true);
+    await checkedGit(worktree.repoRoot, ['update-ref', '--no-deref', '-d', `refs/heads/${worktree.branch}`, baseSha]);
     return null;
   } catch (error) { return error instanceof Error ? error.message : String(error); }
 }
 
 /**
- * Prepare a git worktree on this host for a new session, returning both the
- * wire-visible worktree metadata and `repoRoot` so callers can roll back on
- * launch failure.
+ * Prepare a git worktree and retain its starting commit privately for failed-launch rollback.
  */
 export async function prepareSessionWorktreeForLaunch(
   rawCwd: unknown,
   rawRequest: WorktreeRequest,
   options: PrepareWorktreeOptions = {},
 ): Promise<PreparedWorktreeForLaunch> {
-  const generation = shutdownGeneration;
   const request = validateWorktreeRequest(rawRequest);
   const resolvedCwd = validateWorktreeCwdInput(rawCwd);
   const gitBin = options.gitBin || 'git';
@@ -643,12 +659,17 @@ export async function prepareSessionWorktreeForLaunch(
     const fetchHint = warnings.length ? ` (${warnings[0]})` : '';
     throw new WorktreeError(`Refused: base ref "${base}" does not resolve to a commit in ${repoRoot}${fetchHint}`, 400);
   }
+  const baseSha = baseCheck.stdout.trim();
+  // Capture the actual remote-tracking ref, not a shorthand to reinterpret at cleanup time.
+  const symbolic = (await checkedGit(repoRoot, ['rev-parse', '--symbolic-full-name', '--verify', '--end-of-options', base], gitBin)).trim();
+  const remoteBase = symbolic.startsWith('refs/heads/')
+    ? (await checkedGit(repoRoot, ['for-each-ref', '--format=%(upstream)', '--', symbolic], gitBin)).trim() : symbolic;
 
   // Step 2: git worktree add --no-track -b <branch> -- <path> <base>.
   // `--no-track` ensures the new feature branch never inherits origin/main as its upstream.
   const addOutcome = await runExecFile(
     gitBin,
-    ['-C', repoRoot, 'worktree', 'add', '--no-track', '-b', request.branch, '--', targetPath, base],
+    ['-C', repoRoot, 'worktree', 'add', '--no-track', '-b', request.branch, '--', targetPath, baseSha],
     { timeout: worktreeTimeoutMs, env },
   );
   if (!addOutcome.ok) {
@@ -658,10 +679,6 @@ export async function prepareSessionWorktreeForLaunch(
   }
 
   const checkoutId = gitFileId(targetPath);
-  if (generation !== shutdownGeneration) {
-    const kept = await rollbackSessionWorktree(repoRoot, targetPath, request.branch, { gitBin });
-    throw new WorktreeError(`Server shutting down${kept ? `; retained ${targetPath}: ${kept}` : ''}`);
-  }
   // Step 3: if package-lock.json exists in the new worktree, run npm ci --allow-remote=root (non-fatal; warn).
   const lockfilePath = path.join(targetPath, 'package-lock.json');
   let hasLockfile = false;
@@ -676,12 +693,14 @@ export async function prepareSessionWorktreeForLaunch(
   }
 
   return {
-    repoRoot,
+    baseSha,
     worktree: {
       repoRoot, gitFileId: checkoutId,
       path: targetPath,
       branch: request.branch,
       base,
+      ...(remoteBase.startsWith('refs/remotes/') ? { remoteBase } : {}),
+      ...(hasLockfile ? { ranNpmCi: true } : {}),
       ...(warnings.length ? { warnings } : {}),
     },
   };

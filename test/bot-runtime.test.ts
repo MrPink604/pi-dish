@@ -715,6 +715,36 @@ test('spawn_worker report:"none" delivers no reports before or after restart whi
   assert.equal(results[3].isError, false, 'report:"none" worker stays owned for close after restart');
 });
 
+for (const deleted of [true, false]) test(`silent watch ends on ${deleted ? 'session not found' : '24h expiry without assuming closure'}`, async t => {
+  let probes = 0;
+  let resumed = false;
+  let offset = 0;
+  const now = Date.now;
+  t.mock.method(Date, 'now', () => now() + offset);
+  const bot = await openTestBot(t, async args => {
+    if (args[0] === 'spawn') return JSON.stringify({ sessionId: WORKER_ID });
+    if (args[0] === 'send') return JSON.stringify({ target: args[1] });
+    if (args[0] === 'resolve') {
+      if (resumed) probes++;
+      if (resumed && deleted) throw new Error('Session not found');
+      return JSON.stringify({ session: { id: WORKER_ID, isActive: true } });
+    }
+    throw new Error(`unexpected ${args[0]}`);
+  });
+  bot.respond(toolCall(bot, 'spawn_worker', { name: 'silent', brief: 'Work.', report: 'none' }), bot.faux.fauxAssistantMessage('Started.'));
+  await bot.runtime.prompt('Start worker', 'followUp');
+  await until(() => said(bot, 'Started.'), 'worker recorded');
+  await bot.reopen(() => { resumed = true; if (!deleted) offset = 24 * 60 * 60_000; });
+  await until(() => probes > 0, 'resumed watch checked worker');
+  await severalPolls();
+  assert.equal(probes, 1, 'terminal watch did not schedule another poll');
+  assert.deepEqual(reportsOf(bot), []);
+  bot.respond(toolCall(bot, 'sessions', { action: 'send', ref: '01a1f86c', message: 'Check' }), bot.faux.fauxAssistantMessage('Checked.'));
+  await bot.runtime.prompt('Check worker', 'followUp');
+  await until(() => said(bot, 'Checked.'), 'ownership checked');
+  assert.equal(JSON.parse(textOf(toolResults(bot).at(-1))).target, deleted ? '01a1f86c' : WORKER_ID);
+});
+
 test('spawn_worker explicit report:"all" delivers every turn-end answer', async t => {
   const worker = scriptedWorker();
   const bot = await openTestBot(t, worker.port);
@@ -3642,10 +3672,11 @@ test('context_notes refuses mismatched action/field combinations and write witho
   assert.equal(textOf(results[7]), keep, 'none of the refused calls wiped or altered the notebook');
 });
 
-test('worker close cleans only the owning local checkout across restart and leaves the same path alone for a peer', async t => {
+test('worker close cleans only the owning local checkout across restart; remote, mismatched or ambiguous resolution keeps it', async t => {
   const originalHome = process.env.HOME;
   t.after(() => { if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome; });
-  for (const host of [null, 'peer']) {
+  for (const resolution of ['local', 'peer', 'wrong cwd', 'wrong id', 'unknown activity']) {
+    const host = resolution === 'peer' ? 'peer' : null;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-wt-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     process.env.HOME = dir;
@@ -3661,7 +3692,9 @@ test('worker close cleans only the owning local checkout across restart and leav
       if (args[0] === 'close') { active = false; return '{"ok":true}'; }
       if (args[0] === 'resolve') {
         resolves++;
-        return JSON.stringify({ host, session: { id: WORKER_ID, cwd: tree.path, isActive: active } });
+        return JSON.stringify({ host, session: { id: !active && resolution === 'wrong id' ? 'other' : WORKER_ID,
+          cwd: !active && resolution === 'wrong cwd' ? repo : tree.path,
+          isActive: !active && resolution === 'unknown activity' ? undefined : active } });
       }
       throw new Error(`unexpected ${args[0]}`);
     }, { log: message => logs.push(message) });
@@ -3675,9 +3708,10 @@ test('worker close cleans only the owning local checkout across restart and leav
       bot.faux.fauxAssistantMessage('Closed.'));
     await bot.runtime.prompt('Close builder', 'followUp');
     await until(() => said(bot, 'Closed.') && resolves > before && !active, 'worker closed');
-    if (host) {
-      await until(() => logs.some(line => line.includes(`kept worktree ${tree.path}: cleanup belongs on ${host}`)), 'owner-host refusal logged');
-      assert.ok(fs.existsSync(tree.path), 'peer metadata cannot authorize deletion on the bot host');
+    if (resolution !== 'local') {
+      const diagnostic = host ? `cleanup belongs on ${host}` : resolution === 'wrong cwd' ? 'local checkout ownership not confirmed' : 'unconfirmed worker identity or activity';
+      await until(() => logs.some(line => line.includes(diagnostic)), `observed refusal for ${resolution}`);
+      assert.ok(fs.existsSync(tree.path), `${resolution} cannot authorize deletion`);
     } else await until(() => !fs.existsSync(tree.path), 'persisted checkout removed');
     assert.deepEqual(reportsOf(bot), []);
   }

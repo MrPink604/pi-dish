@@ -25,11 +25,13 @@ export interface PreparedWorktree {
     path: string;
     branch: string;
     base: string;
+    remoteBase?: string;
+    ranNpmCi?: true;
     warnings?: string[];
 }
 export interface PreparedWorktreeForLaunch {
     worktree: PreparedWorktree;
-    repoRoot: string;
+    baseSha: string;
 }
 export interface PrepareWorktreeOptions {
     gitBin?: string;
@@ -44,7 +46,6 @@ export declare class WorktreeError extends Error {
 }
 /** Read a positive ms env override, capped at `maxMs` so server budgets never outgrow CLI/relay timeouts. */
 export declare function resolveCappedTimeoutMs(envName: string, fallback: number, maxMs: number): number;
-export declare function stopWorktreeInstalls(): void;
 /** Expand leading `~` or `~/...` against HOME; never expands `~otheruser`. */
 export declare function expandHomeDir(raw: string): string;
 /** Validate the request `cwd` string before touching the filesystem or running git. */
@@ -60,22 +61,19 @@ export declare function validateWorktreeRequest(raw: unknown): WorktreeRequest;
  * `<repo-basename>-<branch slug>` sibling worktree path.
  */
 export declare function branchSlug(branch: string): string;
+type Checkout = Pick<PreparedWorktree, 'repoRoot' | 'path' | 'branch' | 'gitFileId' | 'ranNpmCi' | 'remoteBase'>;
 /** Keep the branch. A refusal (including any git/FS error) is a diagnostic, never a force retry. */
-export declare function removeWorkerWorktree(tree: Pick<PreparedWorktree, 'repoRoot' | 'path' | 'branch' | 'gitFileId'>): Promise<string | null>;
+export declare function removeWorkerWorktree(tree: Checkout): Promise<string | null>;
 /**
  * Remove a freshly created worktree and delete its newly created branch after a
  * failed session launch so retries do not hit 409. Returns null on full success,
  * or a diagnostic string describing what failed to roll back.
  */
-export declare function rollbackSessionWorktree(repoRoot: string, worktreePath: string, branch: string, options?: {
-    gitBin?: string;
-    timeoutMs?: number;
-}): Promise<string | null>;
+export declare function rollbackSessionWorktree({ worktree, baseSha }: PreparedWorktreeForLaunch): Promise<string | null>;
 /**
- * Prepare a git worktree on this host for a new session, returning both the
- * wire-visible worktree metadata and `repoRoot` so callers can roll back on
- * launch failure.
+ * Prepare a git worktree and retain its starting commit privately for failed-launch rollback.
  */
 export declare function prepareSessionWorktreeForLaunch(rawCwd: unknown, rawRequest: WorktreeRequest, options?: PrepareWorktreeOptions): Promise<PreparedWorktreeForLaunch>;
 /** Convenience wrapper returning the wire-visible prepared worktree metadata. */
 export declare function prepareSessionWorktree(rawCwd: unknown, rawRequest: WorktreeRequest, options?: PrepareWorktreeOptions): Promise<PreparedWorktree>;
+export {};

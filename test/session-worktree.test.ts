@@ -5,6 +5,7 @@
 import test = require('node:test');
 import assert = require('node:assert');
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import fs = require('node:fs');
 import net = require('node:net');
 import os = require('node:os');
@@ -327,6 +328,12 @@ test('worker cleanup retains dirty, untracked, ignored, unmerged, locked or mism
     if (file === 'README.md') runGit(tree.path, ['restore', file]);
     else fs.unlinkSync(target);
   }
+  runGit(tree.path, ['update-index', '--skip-worktree', 'README.md']);
+  fs.writeFileSync(path.join(tree.path, 'README.md'), 'hidden edit');
+  assert.match(String(await cleanup(tree)), /hidden index/);
+  assert.equal(fs.readFileSync(path.join(tree.path, 'README.md'), 'utf8'), 'hidden edit');
+  runGit(tree.path, ['update-index', '--no-skip-worktree', 'README.md']);
+  runGit(tree.path, ['restore', 'README.md']);
   runGit(tree.path, ['commit', '-q', '--allow-empty', '-m', 'worker-only']);
   const head = runGit(tree.path, ['rev-parse', 'HEAD']);
   assert.match(String(await cleanup(tree)), /merged/);
@@ -347,6 +354,76 @@ test('worker cleanup retains dirty, untracked, ignored, unmerged, locked or mism
   assert.ok(!fs.existsSync(tree.path));
   assert.ok(!runGit(repoDir, ['worktree', 'list', '--porcelain']).includes(tree.path));
   assert.equal(runGit(repoDir, ['rev-parse', tree.branch]), head, 'cleanup does not delete branch history');
+});
+
+test('stale checkout identity refuses a replacement at the same path and branch; nested process cwd blocks removal', async () => {
+  const { repoDir } = createFixtureRepo();
+  const first = await worktreeMod.prepareSessionWorktreeForLaunch(repoDir, { branch: 'worker' });
+  assert.equal(await worktreeMod.rollbackSessionWorktree(first), null);
+  const next = await prepareSessionWorktree(repoDir, { branch: first.worktree.branch, path: first.worktree.path });
+  assert.notEqual(first.worktree.gitFileId, next.gitFileId);
+  assert.match(String(await worktreeMod.removeWorkerWorktree(first.worktree)), /identity or HEAD changed/);
+  assert.match(String(await worktreeMod.rollbackSessionWorktree(first)), /identity or HEAD changed/);
+  const holder = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { cwd: path.join(next.path, 'src/nested'), stdio: ['pipe', 'ignore', 'ignore'] });
+  const exit = once(holder, 'exit');
+  try {
+    await once(holder, 'spawn');
+    assert.match(String(await worktreeMod.removeWorkerWorktree(next)), new RegExp(`in use by process ${holder.pid}`));
+    assert.equal(runGit(next.path, ['symbolic-ref', '--short', 'HEAD']), next.branch);
+  } finally { holder.stdin.end(); await exit; }
+  assert.equal(await worktreeMod.removeWorkerWorktree(next), null);
+});
+
+test('failed-launch rollback permits retry with ignored npm output and main behind origin; worker cleanup accepts only the install and merged remote base', async () => {
+  const { root, repoDir, initialCommit } = createFixtureRepo({ '.gitignore': 'node_modules/\n', 'package-lock.json': '{}' });
+  runGit(repoDir, ['switch', '-qc', 'ahead']);
+  runGit(repoDir, ['commit', '--allow-empty', '-qm', 'upstream-only']);
+  runGit(repoDir, ['push', '-q', 'origin', 'HEAD:main']);
+  runGit(repoDir, ['switch', '-q', 'main']);
+  const npmBin = path.join(root, 'npm');
+  fs.writeFileSync(npmBin, '#!/bin/sh\nmkdir -p node_modules/demo && echo installed > node_modules/demo/index.js\n', { mode: 0o755 });
+  const create = () => worktreeMod.prepareSessionWorktreeForLaunch(repoDir, { branch: 'worker' }, { npmBin });
+  const first = await create();
+  assert.ok(fs.existsSync(path.join(first.worktree.path, 'node_modules/demo/index.js')));
+  assert.notEqual(first.baseSha, initialCommit);
+  const keep = path.join(first.worktree.path, 'do-not-lose');
+  fs.writeFileSync(keep, 'untracked work');
+  assert.match(String(await worktreeMod.rollbackSessionWorktree(first)), /local files/);
+  assert.equal(fs.readFileSync(keep, 'utf8'), 'untracked work');
+  fs.unlinkSync(keep);
+  assert.equal(await worktreeMod.rollbackSessionWorktree(first), null);
+  const retry = await create();
+  const tree = retry.worktree;
+  assert.equal(tree.path, first.worktree.path);
+  assert.equal(runGit(repoDir, ['rev-parse', 'HEAD']), initialCommit);
+  runGit(tree.path, ['commit', '--allow-empty', '-qm', 'worker changes']);
+  assert.match(String(await worktreeMod.rollbackSessionWorktree(retry)), /advanced/);
+  assert.match(String(await worktreeMod.removeWorkerWorktree(tree)), /merged/);
+  runGit(tree.path, ['push', '-q', 'origin', 'HEAD:main']);
+  assert.match(String(await worktreeMod.removeWorkerWorktree({ ...tree, ranNpmCi: undefined })), /local files/);
+  fs.mkdirSync(path.join(tree.path, 'src/node_modules'));
+  fs.writeFileSync(path.join(tree.path, 'src/node_modules/keep'), 'mine');
+  assert.match(String(await worktreeMod.removeWorkerWorktree(tree)), /local files/);
+  assert.equal(fs.readFileSync(path.join(tree.path, 'src/node_modules/keep'), 'utf8'), 'mine');
+  fs.unlinkSync(path.join(tree.path, 'src/node_modules/keep'));
+  fs.rmdirSync(path.join(tree.path, 'src/node_modules'));
+  assert.equal(await worktreeMod.removeWorkerWorktree(tree), null);
+  assert.ok(!fs.existsSync(tree.path));
+  assert.equal(runGit(repoDir, ['rev-parse', tree.branch]), runGit(repoDir, ['rev-parse', 'origin/main']));
+});
+
+test('npm group signal errors are logged without aborting settlement', async t => {
+  const { repoDir } = createFixtureRepo({ 'package-lock.json': '{}' });
+  const kill = process.kill;
+  const warnings: string[] = [];
+  t.mock.method(console, 'warn', (message: string) => warnings.push(message));
+  t.mock.method(process, 'kill', (pid: number, signal: NodeJS.Signals) => {
+    if (pid < 0 && signal === 'SIGKILL') throw Object.assign(new Error('permission denied'), { code: 'EPERM' });
+    return kill(pid, signal);
+  });
+  const tree = await prepareSessionWorktree(repoDir, { branch: 'worker' }, { npmBin: '/bin/true' });
+  assert.equal(tree.warnings, undefined);
+  assert.ok(warnings.some(w => /send SIGKILL to npm group/.test(w)));
 });
 
 test('npm leader exit with inherited stdout and server shutdown both reap the entire install group', async () => {

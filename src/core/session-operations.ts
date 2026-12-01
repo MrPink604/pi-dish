@@ -258,7 +258,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
   }
 
   async function rollbackFailedWorktreeLaunch(prepared: PreparedWorktreeForLaunch, cause: unknown): Promise<never> {
-    const rollbackError = await rollbackSessionWorktree(prepared.repoRoot, prepared.worktree.path, prepared.worktree.branch);
+    const rollbackError = await rollbackSessionWorktree(prepared);
     if (rollbackError) {
       throw new SessionOperationError(
         errorStatus(cause, 500),
