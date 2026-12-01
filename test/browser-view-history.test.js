@@ -106,8 +106,8 @@ test('a review URL names only a review known public, and a cold open reads back 
     assert.equal(reviewRouteUrl('/', null), '/');
     const url = reviewRouteUrl('/', { host: 'beelink', sessionId: 's1', reviewId: id, private: false });
     assert.equal(url, `/?review=beelink~${id}`);
-    assert.equal(JSON.stringify(parseReviewRoute(url.slice(1))), JSON.stringify({ host: 'beelink', sessionId: null, reviewId: id, private: false }));
-    assert.equal(JSON.stringify(parseReviewRoute(`?review=${id}`)), JSON.stringify({ host: null, sessionId: null, reviewId: id, private: false }));
+    assert.equal(JSON.stringify(parseReviewRoute(url.slice(1))), JSON.stringify({ host: 'beelink', sessionId: null, reviewId: id }));
+    assert.equal(JSON.stringify(parseReviewRoute(`?review=${id}`)), JSON.stringify({ host: null, sessionId: null, reviewId: id }));
     assert.equal(parseReviewRoute('?review=beelink~../api/x'), null);
     assert.equal(parseReviewRoute('?openSession=x'), null);
 });

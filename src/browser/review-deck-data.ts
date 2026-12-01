@@ -128,6 +128,8 @@ export interface ReviewDraft {
   submissionId: string;
   resolutionId: string;
   answers: Record<string, DraftAnswer>;
+  /** A send-back reason typed but not yet sent; kept until cancelled or the review settles. */
+  rejectReason?: string;
 }
 
 const DELIVERY_STATES: readonly string[] = ['pending', 'delivering', 'delivered', 'failed', 'uncertain'];
@@ -333,6 +335,7 @@ export function hydrateDraft(review: ClientReview, raw: unknown): ReviewDraft {
   if (idx !== null && Number.isInteger(idx) && idx >= 0 && idx < review.cards.length) base.cardIndex = idx;
   if (typeof raw.submissionId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(raw.submissionId)) base.submissionId = raw.submissionId;
   if (typeof raw.resolutionId === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(raw.resolutionId)) base.resolutionId = raw.resolutionId;
+  if (typeof raw.rejectReason === 'string') base.rejectReason = raw.rejectReason;
   if (record(raw.answers)) {
     for (const card of review.cards) {
       for (const question of card.questions) {

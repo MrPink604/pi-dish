@@ -1069,7 +1069,8 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
     await tab.close();
   }
 
-  // Stale delayed resolution request from an earlier selection never clears a newer in-flight request's busy marker.
+  // A dismiss still in flight from an earlier selection keeps the deck busy when its session shows again
+  // (pending sends are shared by owner, not by selection); its failure frees the deck for a second one.
   const raceDeck = await createDeck(self.base, ROOT, {
     title: 'Busy token deck',
     wait: false,
@@ -1092,22 +1093,22 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
   await raceDismissBtn.click();
   const held1 = requiredRoute(await firstDismiss.received);
 
-  // Navigate away to peer and back to self, then start a second dismiss request on the same deck.
+  // Navigate away to peer and back to self: the first request still owns the deck.
   await page.getByRole('button', { name: 'Open session list' }).click();
   await fleet.row(peer, ROOT).click();
   await page.getByRole('button', { name: 'Open session list' }).click();
   await fleet.row(self, ROOT).click();
   await expect(raceEl).toBeVisible();
+  await expect(raceDismissBtn).toBeDisabled();
+  await expect(raceDismissBtn).toHaveText('Dismissing…');
+
+  // The stale first request failing frees the deck; a second dismiss starts and settles it.
+  await held1.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'stale failure' }) });
+  await expect(raceDismissBtn).toBeEnabled();
   await raceDismissBtn.click();
   await expect(raceDismissBtn).toHaveClass(/\barmed\b/);
   await raceDismissBtn.click();
   const held2 = requiredRoute(await secondDismiss.received);
-  await expect(raceDismissBtn).toBeDisabled();
-  await expect(raceDismissBtn).toHaveText('Dismissing…');
-
-  // Finishing the stale first request must NOT clear the second request's busy marker.
-  await held1.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'stale failure' }) });
-  await page.waitForTimeout(100);
   await expect(raceDismissBtn).toBeDisabled();
   await expect(raceDismissBtn).toHaveText('Dismissing…');
 

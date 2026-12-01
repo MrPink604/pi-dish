@@ -43,3 +43,16 @@ test('a private or unresolved session draft stays in memory: storage is never re
     assert.equal(store.load(owner(false), review).answers.q.value, 'b');
     assert.deepEqual(storage.calls, []);
 });
+test('a draft made before its session is known public gives way to the saved one once it is, unless edited first', () => {
+    const storage = fakeStorage();
+    storage.data.set('pi-dish-review-draft:host-a sess-1:rv_1', JSON.stringify({ answers: { q: { value: 'b' } } }));
+    const store = createReviewDraftStore(storage);
+    assert.equal(store.load(owner(false), review).answers.q.value, 'a');
+    assert.equal(store.load(owner(true), review).answers.q.value, 'b');
+    // Edited while unresolved: the user's newer answer wins over the stored one.
+    const other = createReviewDraftStore(storage);
+    const edited = other.load(owner(false), review);
+    other.save(owner(false), review, edited);
+    assert.equal(other.load(owner(true), review), edited);
+    assert.equal(edited.answers.q.value, 'a');
+});

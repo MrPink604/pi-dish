@@ -43,6 +43,9 @@ interface LightboxState {
 }
 
 const DISMISS_ARM_MS = 4000;
+let deckInstances = 0;
+/** A submit, reject or dismiss in flight; shared by every deck instance under `${host}~${reviewId}`. */
+export type ReviewPending = Map<string, { readonly action: 'submit' | 'reject' | 'dismiss' }>;
 const STATUS_RANK: Record<ReviewStatus, number> = {
   open: 0,
   cancelled: 1,
@@ -107,10 +110,14 @@ export function createReviewDecks(options: {
   layout?: 'inline' | 'page';
   /** Shows the `ReviewOwner` passed to `load`, never the selected session; `applyUpdate` accepts only that review. */
   explicit?: boolean;
-  /** Inline only: the deck's "Open ⤤" opens the review view on it; `private` is false only for a session known public. */
-  openView?: (target: ReviewOwner & { readonly private: boolean }) => void;
-  /** A submit, reject or dismiss from this instance closed the review (accepted, or already closed elsewhere). */
-  answered?: (review: ClientReview) => void;
+  /** Inline only: the deck's "Open ⤤" opens the review view on it (which decides what its URL may name). */
+  openView?: (target: ReviewOwner) => void;
+  /** A submit, reject or dismiss from this instance closed the review; `elsewhere` when another surface already had. */
+  answered?: (review: ClientReview, elsewhere: boolean) => void;
+  /** Shared by every instance: while one surface sends a review, every other shows it read-only. */
+  pending?: ReviewPending;
+  /** Whether a listing names this host's session public (the inbox), when the sidebar does not know it. */
+  publicSession?: (hostId: string | null, sessionId: string) => boolean;
   request: ApiRequest;
   host: (id: string | null) => HostEndpoint | null;
   /** Whether the host is known to lack `reviewsV1` (returns false only when definitely absent). */
@@ -150,10 +157,12 @@ export function createReviewDecks(options: {
   const mediaBlobs = new Map<string, { url: string; reviewId: string }>();
   const mediaLoads = new Map<string, Promise<string | null>>();
   const expandedReceipts = new Set<string>();
-  const submitting = new Map<string, { action: 'submit' | 'reject' | 'dismiss'; token: number }>();
-  let nextRequestToken = 1;
+  const submitting: ReviewPending = options.pending ?? new Map();
+  const busyKey = (hostId: string | null, reviewId: string) => `${hostId ?? ''}~${reviewId}`;
+  const busyAction = (reviewId: string, hostId = activeOwner?.selection.host ?? null) => submitting.get(busyKey(hostId, reviewId))?.action ?? null;
+  // Field ids are this instance's own: a label never targets a hidden deck's field.
+  const idScope = `review${++deckInstances}`;
   const rejectOpen = new Set<string>();
-  const rejectReasons = new Map<string, string>();
   let dismissArmedId: string | null = null;
   let dismissArmTimer: ReturnType<typeof setTimeout> | null = null;
   const errors = new Map<string, string>();
@@ -175,7 +184,7 @@ export function createReviewDecks(options: {
     if (btn) {
       btn.classList.toggle('armed', armed);
       btn.setAttribute('aria-pressed', armed ? 'true' : 'false');
-      if (submitting.get(reviewId)?.action !== 'dismiss') {
+      if (busyAction(reviewId) !== 'dismiss') {
         btn.textContent = armed ? 'Dismiss? Tap again' : 'Dismiss';
       }
     }
@@ -197,16 +206,16 @@ export function createReviewDecks(options: {
 
   function clearTransientDeckState(reviewId: string): void {
     rejectOpen.delete(reviewId);
-    rejectReasons.delete(reviewId);
     if (dismissArmedId === reviewId) disarmDismiss(false);
   }
 
-  /** Persisted only when known public: the session is selected or listed and neither says private. */
+  /** Persisted only when known public: selected, listed or in the inbox, and nothing says private. */
   function isPublicSession(hostId: string | null, sessionId: string): boolean {
     const current = sessionState.currentSession;
     const selected = current && current.id === sessionId && (current.host || null) === hostId ? current : undefined;
     const listed = sessionState.findSession(sessionId, hostId);
-    return (!!selected || !!listed) && selected?.private !== true && listed?.private !== true;
+    if (selected?.private === true || listed?.private === true) return false;
+    return !!selected || !!listed || !!options.publicSession?.(hostId, sessionId);
   }
 
   function draftOwner(hostId: string | null, sessionId: string): DraftOwner {
@@ -215,13 +224,16 @@ export function createReviewDecks(options: {
 
   /** The value each review field held when the draft last took it (snapshotted after render, or typed); later DOM changes are the user's. */
   const syncedFields = new WeakMap<Element, string>();
+  const draftIds = new WeakMap<ReviewDraft, number>();
+  let draftSerial = 0;
 
   /** Copies one field into the draft; false when it names no answer. */
   function writeField(draft: ReviewDraft, input: HTMLInputElement | HTMLTextAreaElement): boolean {
-    const entry = draft.answers[input.dataset.questionId || ''];
     const kind = input.dataset.reviewInput;
-    if (!entry) return false;
-    if (kind === 'text') entry.value = input.value;
+    const entry = draft.answers[input.dataset.questionId || ''];
+    if (kind === 'reject-reason') draft.rejectReason = input.value;
+    else if (!entry) return false;
+    else if (kind === 'text') entry.value = input.value;
     else if (kind === 'note') entry.note = input.value;
     else if (kind === 'other') entry.other = input.value;
     else return false;
@@ -481,7 +493,7 @@ export function createReviewDecks(options: {
     return `<div class="${single ? 'review-media review-media-single' : 'review-media review-media-strip'}">${shots}</div>`;
   }
 
-  function renderQuestionHtml(question: ReviewQuestion, answer: DraftAnswer, disabled: boolean): string {
+  function renderQuestionHtml(reviewId: string, question: ReviewQuestion, answer: DraftAnswer, disabled: boolean): string {
     const dis = disabled ? ' disabled' : '';
     const whyHtml = 'why' in question && question.why
       ? `<div class="review-question-why">${escapeHtml(question.why)}</div>` : '';
@@ -552,8 +564,8 @@ export function createReviewDecks(options: {
     // Text question
     const value = typeof answer.value === 'string' ? answer.value : '';
     return `<div class="review-question" data-question-id="${escapeHtml(question.id)}">
-      <label class="review-question-prompt" for="review-q-${escapeHtml(question.id)}">${escapeHtml(question.prompt)}${question.required ? ' <span class="review-required-tag">required</span>' : ''}</label>
-      <textarea id="review-q-${escapeHtml(question.id)}" class="review-textarea" rows="2" data-review-input="text" data-question-id="${escapeHtml(question.id)}" placeholder="${escapeHtml(question.placeholder || 'Write a short answer…')}"${dis}>${escapeHtml(value)}</textarea>
+      <label class="review-question-prompt" for="${idScope}-${escapeHtml(reviewId)}-${escapeHtml(question.id)}">${escapeHtml(question.prompt)}${question.required ? ' <span class="review-required-tag">required</span>' : ''}</label>
+      <textarea id="${idScope}-${escapeHtml(reviewId)}-${escapeHtml(question.id)}" class="review-textarea" rows="2" data-review-input="text" data-question-id="${escapeHtml(question.id)}" placeholder="${escapeHtml(question.placeholder || 'Write a short answer…')}"${dis}>${escapeHtml(value)}</textarea>
     </div>`;
   }
 
@@ -643,7 +655,7 @@ export function createReviewDecks(options: {
     }
     const page = layout === 'page';
     const draft = loadDraft(hostId, review);
-    const pendingAction = submitting.get(review.id)?.action ?? null;
+    const pendingAction = busyAction(review.id, hostId);
     const busy = pendingAction !== null;
     const error = errors.get(review.id) || '';
     const total = review.cards.length;
@@ -653,7 +665,7 @@ export function createReviewDecks(options: {
     const canDismiss = canDismissForOwner(activeOwner);
     const isRejectOpen = canDismiss && rejectOpen.has(review.id);
     const isDismissArmed = canDismiss && dismissArmedId === review.id;
-    const rejectReason = rejectReasons.get(review.id) ?? '';
+    const rejectReason = draft.rejectReason ?? '';
     const pageLink = pageLinkHtml(hostId, review);
     const openView = options.openView && !page
       ? `<button type="button" class="btn btn-sm review-open-view" data-review-action="open-view" title="Open full screen">Open ⤤</button>` : '';
@@ -664,7 +676,7 @@ export function createReviewDecks(options: {
 
     const cardsHtml = review.cards.map((item, idx) => {
       const hiddenAttr = page || idx === current ? '' : ' hidden';
-      const questionsHtml = item.questions.map(q => renderQuestionHtml(q, draft.answers[q.id]!, busy)).join('');
+      const questionsHtml = item.questions.map(q => renderQuestionHtml(review.id, q, draft.answers[q.id]!, busy)).join('');
       return `<div class="review-card" data-card-index="${idx}"${hiddenAttr}>
         ${page ? `<h3 class="review-card-title">${escapeHtml(item.title)}</h3>` : ''}
         <div class="review-context markdown-body">${options.markdown(item.context)}</div>
@@ -707,11 +719,11 @@ export function createReviewDecks(options: {
         <button type="button" class="btn btn-sm review-secondary-btn review-reject-btn${isRejectOpen ? ' active' : ''}" data-review-action="open-reject" aria-expanded="${isRejectOpen ? 'true' : 'false'}"${busy ? ' disabled' : ''}>Reject…</button>
       </div>` : ''}
       ${isRejectOpen ? `<div class="review-reject-panel">
-        <label class="review-reject-label" for="review-reject-${escapeHtml(review.id)}">
+        <label class="review-reject-label" for="${idScope}-reject-${escapeHtml(review.id)}">
           <span>Reject proposal — optional reason</span>
           <span class="review-reject-count" data-review-reject-count="${escapeHtml(review.id)}">${rejectReason.length}/${MAX_REJECT_REASON}</span>
         </label>
-        <textarea id="review-reject-${escapeHtml(review.id)}" class="review-textarea review-reject-input" rows="2" maxlength="${MAX_REJECT_REASON}" data-review-input="reject-reason" placeholder="Why not? (optional, max ${MAX_REJECT_REASON} chars)…"${busy ? ' disabled' : ''}>${escapeHtml(rejectReason)}</textarea>
+        <textarea id="${idScope}-reject-${escapeHtml(review.id)}" class="review-textarea review-reject-input" rows="2" maxlength="${MAX_REJECT_REASON}" data-review-input="reject-reason" placeholder="Why not? (optional, max ${MAX_REJECT_REASON} chars)…"${busy ? ' disabled' : ''}>${escapeHtml(rejectReason)}</textarea>
         <div class="review-reject-actions">
           <button type="button" class="btn btn-sm review-secondary-btn" data-review-action="cancel-reject"${busy ? ' disabled' : ''}>Cancel</button>
           <button type="button" class="btn btn-sm review-danger-btn" data-review-action="confirm-reject"${busy ? ' disabled' : ''}>${pendingAction === 'reject' ? 'Rejecting…' : 'Confirm reject'}</button>
@@ -778,6 +790,10 @@ export function createReviewDecks(options: {
       ]);
     }
     const draft = loadDraft(hostId, review);
+    // Text values stay out of the key (typing never re-renders), but a draft the store replaced (restored
+    // once its session became known public) is a new object: its values render.
+    let draftId = draftIds.get(draft);
+    if (draftId === undefined) draftIds.set(draft, draftId = ++draftSerial);
     const questionState = review.cards.flatMap(card => card.questions.map(question => {
       const entry = draft.answers[question.id];
       if (!entry || question.type === 'text') return [question.id];
@@ -785,8 +801,8 @@ export function createReviewDecks(options: {
     }));
     const canDismiss = canDismissForOwner(activeOwner);
     return JSON.stringify([
-      'open', hostId ?? '', review.title, review.companionPage ?? '', review.cards.length,
-      draft.cardIndex, submitting.get(review.id)?.action ?? '', errors.get(review.id) ?? '',
+      'open', hostId ?? '', draftId, review.title, review.companionPage ?? '', review.cards.length,
+      draft.cardIndex, busyAction(review.id, hostId) ?? '', errors.get(review.id) ?? '',
       canDismiss, canDismiss && rejectOpen.has(review.id), canDismiss && dismissArmedId === review.id,
       questionState,
     ]);
@@ -821,7 +837,7 @@ export function createReviewDecks(options: {
       return;
     }
     el.innerHTML = renderDeckInnerHtml(hostId, review);
-    for (const input of el.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-question-id][data-review-input]')) syncedFields.set(input, input.value);
+    for (const input of el.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-review-input]')) syncedFields.set(input, input.value);
     renderedKeys.set(review.id, key);
     if (owner && review.status === 'open') {
       const draft = loadDraft(hostId, review);
@@ -934,16 +950,16 @@ export function createReviewDecks(options: {
   }
 
   /** A submit, reject or dismiss closed the review (accepted, or already closed elsewhere). */
-  function closedHere(captured: ActiveOwner, review: ClientReview, updated: ClientReview): void {
+  function closedHere(captured: ActiveOwner, review: ClientReview, updated: ClientReview, elsewhere = false): void {
     clearDraft(captured.selection.host, review.id, review.sessionId);
     clearTransientDeckState(review.id);
     errors.delete(review.id);
     if (isForwardReviewUpdate(reviewsById.get(updated.id), updated)) reviewsById.set(updated.id, updated);
-    options.answered?.(updated);
+    options.answered?.(updated, elsewhere);
   }
 
   async function submitReview(reviewId: string): Promise<void> {
-    if (disposed || !activeOwner || !owns(activeOwner) || submitting.has(reviewId)) return;
+    if (disposed || !activeOwner || !owns(activeOwner) || busyAction(reviewId)) return;
     const review = reviewsById.get(reviewId);
     if (!review || review.status !== 'open') return;
     const captured = activeOwner;
@@ -963,8 +979,8 @@ export function createReviewDecks(options: {
     saveDraft(captured.selection.host, review, draft);
     disarmDismiss();
     errors.delete(reviewId);
-    const token = nextRequestToken++;
-    submitting.set(reviewId, { action: 'submit', token });
+    const key = busyKey(captured.selection.host, reviewId), pending = { action: 'submit' } as const;
+    submitting.set(key, pending);
     sync();
     try {
       const response = await options.request(
@@ -990,7 +1006,7 @@ export function createReviewDecks(options: {
       if (response.status === 409 && record(data)) {
         const serverReview = decodeClientReview(data.review);
         if (serverReview && serverReview.status !== 'open') {
-          closedHere(captured, review, serverReview);
+          closedHere(captured, review, serverReview, true);
           return;
         }
       }
@@ -1015,20 +1031,20 @@ export function createReviewDecks(options: {
         errors.set(reviewId, `Could not submit review: ${errorMessage(error)}`);
       }
     } finally {
-      if (submitting.get(reviewId)?.token === token) submitting.delete(reviewId);
+      if (submitting.get(key) === pending) submitting.delete(key);
       options.settled?.(captured.selection.host);
       if (owns(captured)) sync();
     }
   }
 
   async function resolveReview(reviewId: string, action: 'reject' | 'dismiss'): Promise<void> {
-    if (disposed || !activeOwner || !owns(activeOwner) || submitting.has(reviewId)) return;
+    if (disposed || !activeOwner || !owns(activeOwner) || busyAction(reviewId)) return;
     if (!canDismissForOwner(activeOwner)) return;
     const review = reviewsById.get(reviewId);
     if (!review || review.status !== 'open') return;
     const captured = activeOwner;
     const draft = loadDraft(captured.selection.host, review);
-    const reason = action === 'reject' ? (rejectReasons.get(reviewId) ?? '').trim() : '';
+    const reason = action === 'reject' ? (draft.rejectReason ?? '').trim() : '';
     if (action === 'reject' && reason.length > MAX_REJECT_REASON) {
       errors.set(reviewId, `Reason is ${reason.length} characters; max is ${MAX_REJECT_REASON}.`);
       sync();
@@ -1039,8 +1055,8 @@ export function createReviewDecks(options: {
     saveDraft(captured.selection.host, review, draft);
     disarmDismiss();
     errors.delete(reviewId);
-    const token = nextRequestToken++;
-    submitting.set(reviewId, { action, token });
+    const key = busyKey(captured.selection.host, reviewId), pending = { action };
+    submitting.set(key, pending);
     sync();
     const verb = action === 'reject' ? 'reject' : 'dismiss';
     const payload = action === 'reject'
@@ -1095,7 +1111,7 @@ export function createReviewDecks(options: {
         errors.set(reviewId, `Could not ${verb} review: ${errorMessage(error)}`);
       }
     } finally {
-      if (submitting.get(reviewId)?.token === token) submitting.delete(reviewId);
+      if (submitting.get(key) === pending) submitting.delete(key);
       options.settled?.(captured.selection.host);
       if (owns(captured)) sync();
     }
@@ -1148,12 +1164,11 @@ export function createReviewDecks(options: {
     if (action === 'open-view') {
       if (review.status !== 'open' || !options.openView) return;
       flushDrafts();
-      const { host } = activeOwner.selection;
-      options.openView({ host, sessionId: review.sessionId, reviewId, private: !isPublicSession(host, review.sessionId) });
+      options.openView({ host: activeOwner.selection.host, sessionId: review.sessionId, reviewId });
       return;
     }
 
-    if (review.status !== 'open' || submitting.has(reviewId)) return;
+    if (review.status !== 'open' || busyAction(reviewId)) return;
     const hostId = activeOwner.selection.host;
     const draft = loadDraft(hostId, review);
     const questionId = actionEl.dataset.questionId || '';
@@ -1209,6 +1224,7 @@ export function createReviewDecks(options: {
     if (action === 'cancel-reject') {
       rejectOpen.delete(reviewId);
       errors.delete(reviewId);
+      if (draft.rejectReason) { delete draft.rejectReason; saveDraft(hostId, review, draft); }
       renderOne(root()!, review);
       return;
     }
@@ -1313,19 +1329,13 @@ export function createReviewDecks(options: {
     const reviewId = deck.dataset.reviewId || '';
     const review = reviewsById.get(reviewId);
     if (!review || review.status !== 'open') return;
-    if (kind === 'reject-reason') {
-      rejectReasons.set(reviewId, input.value);
-      const counter = deck.querySelector<HTMLElement>(`[data-review-reject-count="${CSS.escape(reviewId)}"]`);
-      if (counter) counter.textContent = `${input.value.length}/${MAX_REJECT_REASON}`;
-      if (errors.delete(reviewId)) {
-        deck.querySelector('.review-error')?.remove();
-        renderedKeys.set(reviewId, deckRenderKey(activeOwner.selection.host, review));
-      }
-      return;
-    }
     const draft = loadDraft(activeOwner.selection.host, review);
     if (!writeField(draft, input)) return;
     saveDraft(activeOwner.selection.host, review, draft);
+    if (kind === 'reject-reason') {
+      const counter = deck.querySelector<HTMLElement>(`[data-review-reject-count="${CSS.escape(reviewId)}"]`);
+      if (counter) counter.textContent = `${input.value.length}/${MAX_REJECT_REASON}`;
+    }
     if (errors.delete(reviewId)) {
       deck.querySelector('.review-error')?.remove();
       renderedKeys.set(reviewId, deckRenderKey(activeOwner.selection.host, review));
@@ -1352,9 +1362,8 @@ export function createReviewDecks(options: {
     reviewsById.clear();
     renderedKeys.clear();
     expandedReceipts.clear();
-    submitting.clear();
+    // In-flight sends stay pending (shared): they settle and clear themselves.
     rejectOpen.clear();
-    rejectReasons.clear();
     errors.clear();
     jumpBarEl?.remove();
     jumpBarEl = null;
@@ -1430,6 +1439,8 @@ export function createReviewDecks(options: {
         reviewsById.set(review.id, review);
         if (review.status === 'open') {
           if (wasNew) hasNewOpen = true;
+          // A send-back reason typed before (here or in another instance) reopens its panel.
+          if (wasNew && loadDraft(selection.host, review).rejectReason) rejectOpen.add(review.id);
         } else {
           clearDraft(selection.host, review.id, review.sessionId);
           clearTransientDeckState(review.id);
@@ -1509,7 +1520,7 @@ export function createReviewDecks(options: {
     if (!container) return;
     for (const review of reviewsById.values()) {
       const deck = review.status === 'open' ? deckElement(container, review.id) : null;
-      const edited = deck ? Array.from(deck.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-question-id][data-review-input]'))
+      const edited = deck ? Array.from(deck.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-review-input]'))
         .filter(input => syncedFields.has(input) && input.value !== syncedFields.get(input)) : [];
       if (!edited.length) continue;
       const draft = loadDraft(hostId, review);

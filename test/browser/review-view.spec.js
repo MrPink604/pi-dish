@@ -23,6 +23,42 @@ const choiceCard = (id, title) => ({
     questions: [{ id: `${id}_q`, type: 'choice', prompt: `${title}?`, default: 'a', options: [{ value: 'a', label: 'Option A' }, { value: 'b', label: 'Option B' }] }],
 });
 const textCard = { id: 'notes', title: 'Notes', context: 'Anything to add.', questions: [{ id: 'notes_q', type: 'text', prompt: 'Your notes' }] };
+const EXTRA = '2026-09-09T00-07-00-idle-extra';
+/** A session on disk that is not in the Active sidebar. */
+function writeSession(host, id) {
+    fs.writeFileSync(path.join(host.home, '.pi/agent/sessions/project', `${id}.jsonl`), [
+        { type: 'session', cwd: host.home, timestamp: '2026-09-09T00:00:00.000Z' },
+        { type: 'message', message: { role: 'user', content: `${id} prompt` } },
+    ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+}
+/** A PIN, one private session with a review, created while unlocked. */
+async function seedPrivate(self) {
+    const pin = await fetch(`${self.base}/api/private-sessions/pin`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }) });
+    (0, fixtures_js_1.expect)(pin.status).toBe(200);
+    const unlocked = await (await fetch(`${self.base}/api/private-sessions/unlock`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }),
+    })).json();
+    const unlockToken = (0, helper_values_js_1.record)(unlocked) && typeof unlocked.token === 'string' ? unlocked.token : '';
+    const privateId = '2026-09-09T00-05-00-private01';
+    const privateDir = path.join(self.home, '.local', 'state', 'pi-dish', 'private-sessions', 'pi');
+    fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(privateDir, `${privateId}.jsonl`), [
+        { type: 'session', cwd: self.home, timestamp: '2026-09-09T00:05:00.000Z' },
+        { type: 'message', message: { role: 'user', content: 'Private prompt' } },
+    ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    const secret = await createReview(self, privateId, { title: 'Private: salary bands', cards: [choiceCard('p1', 'Secret card')] }, { 'x-pi-dish-private-unlock': unlockToken });
+    return { secret, privateId };
+}
+async function unlockInUi(page) {
+    await page.locator('#privateUnlockPin').fill('4321');
+    await page.locator('#privateUnlockForm button[type="submit"]').click();
+}
+/** `Promise.withResolvers`, which this program's lib (pre-ES2024) does not declare. */
+function deferred() {
+    let resolve;
+    const promise = new Promise(settle => { resolve = settle; });
+    return { promise, resolve };
+}
 /** A PWA launch: `display-mode: standalone`, in a fresh browsing context whose history starts at length 1. */
 async function openStandalone(opener, url) {
     await opener.context().addInitScript(() => {
@@ -105,8 +141,23 @@ async function openStandalone(opener, url) {
 });
 (0, fixtures_js_1.test)('cold opens: a review URL and a notification tap each open the review above the app, and Back or ✕ stays in it', async ({ page, fleet }) => {
     const { self } = fleet;
-    const id = await createReview(self, fixtures_js_1.ROOT, { title: 'Cold deck', cards: [choiceCard('k1', 'Cold card')] });
+    const id = await createReview(self, fixtures_js_1.ROOT, { title: 'Cold deck', cards: [textCard, choiceCard('k1', 'Cold card')] });
+    const later = await createReview(self, fixtures_js_1.ROOT, { title: 'Later deck', cards: [choiceCard('l1', 'Later card')] });
     await page.goto(self.base);
+    // The short form names the serving host: one identity for the queue, the URL and the draft.
+    const short = await openStandalone(page, `${self.base}/?review=${id}`);
+    const position = short.locator('.review-view-position');
+    const notes = short.locator(`.review-view .review-deck[data-review-id="${id}"] textarea[data-question-id="notes_q"]`);
+    await (0, fixtures_js_1.expect)(position).toHaveText('1 of 2');
+    await (0, fixtures_js_1.expect)(short).toHaveURL(`${self.base}/?review=${self.hostId}~${id}`);
+    await notes.fill('typed on a short URL');
+    await short.locator('[data-review-view="next"]').click();
+    await (0, fixtures_js_1.expect)(position).toHaveText('2 of 2');
+    await (0, fixtures_js_1.expect)(short.locator(`.review-view .review-deck[data-review-id="${later}"]`)).toBeVisible();
+    await short.locator('[data-review-view="prev"]').click();
+    await (0, fixtures_js_1.expect)(position).toHaveText('1 of 2');
+    await (0, fixtures_js_1.expect)(notes).toHaveValue('typed on a short URL');
+    await short.close();
     const cold = await openStandalone(page, `${self.base}/?review=${self.hostId}~${id}`);
     await (0, fixtures_js_1.expect)(cold.locator(`.review-view .review-deck[data-review-id="${id}"]`)).toBeVisible();
     await (0, fixtures_js_1.expect)(cold).toHaveURL(`${self.base}/?review=${self.hostId}~${id}`);
@@ -132,34 +183,19 @@ async function openStandalone(opener, url) {
 });
 (0, fixtures_js_1.test)('a private review is PIN-gated and never named in the URL', async ({ page, fleet }) => {
     const { self } = fleet;
-    const pin = await fetch(`${self.base}/api/private-sessions/pin`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }) });
-    (0, fixtures_js_1.expect)(pin.status).toBe(200);
-    const unlocked = await (await fetch(`${self.base}/api/private-sessions/unlock`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }),
-    })).json();
-    const unlockToken = (0, helper_values_js_1.record)(unlocked) && typeof unlocked.token === 'string' ? unlocked.token : '';
-    const privateId = '2026-09-09T00-05-00-private01';
-    const privateDir = path.join(self.home, '.local', 'state', 'pi-dish', 'private-sessions', 'pi');
-    fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(privateDir, `${privateId}.jsonl`), [
-        { type: 'session', cwd: self.home, timestamp: '2026-09-09T00:05:00.000Z' },
-        { type: 'message', message: { role: 'user', content: 'Private prompt' } },
-    ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
-    const secret = await createReview(self, privateId, { title: 'Private: salary bands', cards: [choiceCard('p1', 'Secret card')] }, { 'x-pi-dish-private-unlock': unlockToken });
+    const { secret, privateId } = await seedPrivate(self);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(self.base);
-    const unlock = async () => {
-        await page.locator('#privateUnlockPin').fill('4321');
-        await page.locator('#privateUnlockForm button[type="submit"]').click();
-    };
-    // Locked: even its id in a URL shows nothing but the way to unlock.
+    // Locked: even its id in a URL shows nothing but the way to unlock, and the URL drops it.
     await page.goto(`${self.base}/?review=${self.hostId}~${secret}`);
     const view = page.locator('.review-view');
     await (0, fixtures_js_1.expect)(view.locator('.review-view-note')).toContainText('unlock private sessions');
+    await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
     await (0, fixtures_js_1.expect)(view).not.toContainText('salary');
     await view.locator('[data-review-view="unlock"]').click();
-    await unlock();
+    await unlockInUi(page);
     await (0, fixtures_js_1.expect)(view.locator(`.review-deck[data-review-id="${secret}"]`)).toBeVisible();
+    await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
     await view.locator('[data-review-view="close"]').click();
     // Unlocked, from the inbox: the review shows, and neither the URL nor the entry's state identifies it.
     await page.locator('#emptyState .review-inbox-btn').click();
@@ -170,4 +206,132 @@ async function openStandalone(opener, url) {
     (0, fixtures_js_1.expect)(state).not.toContain(secret);
     (0, fixtures_js_1.expect)(state).not.toContain(privateId);
     (0, fixtures_js_1.expect)(state).toMatch(/piDishReviewView/);
+    // An id no listing confirms stays out of the URL too.
+    await page.goto(`${self.base}/?review=${self.hostId}~rv_0123456789abcdef`);
+    await (0, fixtures_js_1.expect)(view.locator('.review-view-note')).toContainText('not available');
+    await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
+    await view.locator('[data-review-view="close"]').click();
+});
+(0, fixtures_js_1.test)('a PIN change hides a private review\u2019s requester at once, while the sidebar refresh is still held', async ({ page, fleet }) => {
+    const { self } = fleet;
+    const { secret } = await seedPrivate(self);
+    await page.goto(self.base);
+    await page.locator('#btnPrivateSessions').click();
+    await unlockInUi(page);
+    await page.locator('#btnReviewInbox').click();
+    await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Private: salary bands' }).click();
+    const view = page.locator('.review-view');
+    const requester = view.locator('[data-review-view="requester"]');
+    await (0, fixtures_js_1.expect)(view.locator(`.review-deck[data-review-id="${secret}"]`)).toBeVisible();
+    await (0, fixtures_js_1.expect)(requester).toBeVisible();
+    const name = (await requester.textContent()) || '';
+    (0, fixtures_js_1.expect)(name).not.toBe('');
+    // The sidebar keeps the private session (and its name) until its refresh answers.
+    const gate = deferred();
+    await page.route(url => url.pathname === '/api/sessions', async (route) => { await gate.promise; await route.continue(); });
+    await page.locator('.global-settings-btn').click();
+    await page.locator('#privatePinCurrent').fill('4321');
+    await page.locator('#privatePinNew').fill('987654');
+    await page.locator('#privatePinSave').click();
+    await (0, fixtures_js_1.expect)(page.locator('#privatePinStatus')).toContainText('PIN saved');
+    await (0, fixtures_js_1.expect)(requester).toBeHidden();
+    await (0, fixtures_js_1.expect)(view).not.toContainText(name);
+    await (0, fixtures_js_1.expect)(view).not.toContainText('salary');
+    await (0, fixtures_js_1.expect)(view.locator('.review-view-note')).toContainText('not available');
+    gate.resolve();
+});
+(0, fixtures_js_1.test)('an inactive public session keeps its draft across a reload, and a send-back reason survives ‹ ›', async ({ page, fleet }) => {
+    const { self } = fleet;
+    writeSession(self, EXTRA);
+    const idle = await createReview(self, EXTRA, { title: 'Idle deck', cards: [textCard] });
+    const other = await createReview(self, fixtures_js_1.ROOT, { title: 'Other deck', cards: [choiceCard('o1', 'Other card')] });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(self.base);
+    const view = page.locator('.review-view');
+    const deck = view.locator(`.review-deck[data-review-id="${idle}"]`);
+    const notes = deck.locator('textarea[data-question-id="notes_q"]');
+    await page.locator('#emptyState .review-inbox-btn').click();
+    await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Idle deck' }).click();
+    await (0, fixtures_js_1.expect)(view.locator('.review-view-position')).toHaveText('1 of 2');
+    await notes.fill('kept across a reload');
+    await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/?review=${self.hostId}~${idle}`);
+    await page.reload();
+    await (0, fixtures_js_1.expect)(notes).toHaveValue('kept across a reload');
+    await deck.locator('[data-review-action="open-reject"]').click();
+    await deck.locator('textarea[data-review-input="reject-reason"]').fill('not this week');
+    await view.locator('[data-review-view="next"]').click();
+    await (0, fixtures_js_1.expect)(view.locator(`.review-deck[data-review-id="${other}"]`)).toBeVisible();
+    await view.locator('[data-review-view="prev"]').click();
+    await (0, fixtures_js_1.expect)(deck.locator('textarea[data-review-input="reject-reason"]')).toHaveValue('not this week');
+});
+(0, fixtures_js_1.test)('a send in flight leaves the other surface read-only, even after a close and reopen; a held inbox refresh never moves a user who moved on or closed', async ({ page, fleet }) => {
+    const { self } = fleet;
+    const held = await createReview(self, fixtures_js_1.ROOT, { title: 'Held deck', cards: [textCard] });
+    const first = await createReview(self, fixtures_js_1.ROOT, { title: 'First deck', cards: [choiceCard('f1', 'First card')] });
+    const middle = await createReview(self, fixtures_js_1.ROOT, { title: 'Middle deck', cards: [choiceCard('m1', 'Middle card')] });
+    const last = await createReview(self, fixtures_js_1.ROOT, { title: 'Last deck', cards: [choiceCard('z1', 'Last card')] });
+    await page.goto(self.base);
+    await page.locator(`.session-item[data-id="${fixtures_js_1.ROOT}"]`).first().click();
+    const inline = page.locator(`#messages .review-deck[data-review-id="${held}"]`);
+    const view = page.locator('.review-view');
+    const viewDeck = (id) => view.locator(`.review-deck[data-review-id="${id}"]`);
+    await inline.locator('textarea[data-question-id="notes_q"]').fill('the first answer');
+    const submit = deferred();
+    await page.route(url => url.pathname.endsWith(`/reviews/${held}/submit`), route => submit.resolve(route));
+    await inline.locator('[data-review-action="submit"]').click();
+    const route = await submit.promise;
+    for (let round = 0; round < 2; round++) {
+        await inline.locator('[data-review-action="open-view"]').click();
+        await (0, fixtures_js_1.expect)(viewDeck(held).locator('textarea[data-question-id="notes_q"]')).toBeDisabled();
+        await (0, fixtures_js_1.expect)(viewDeck(held).locator('[data-review-action="submit"]')).toBeDisabled();
+        await view.locator('[data-review-view="close"]').click();
+    }
+    await route.continue();
+    await (0, fixtures_js_1.expect)(inline).toHaveClass(/is-submitted/);
+    const answered = await (await fetch(`${self.base}/api/sessions/${fixtures_js_1.ROOT}/reviews/${held}`, { headers: { Authorization: `Bearer ${self.token}` } })).json();
+    (0, fixtures_js_1.expect)(JSON.stringify((0, helper_values_js_1.record)(answered) && (0, helper_values_js_1.record)(answered.review) ? answered.review.submission : null)).toContain('the first answer');
+    // Hold the inbox refresh an answer starts; the user's own move wins over its late landing.
+    let gate = null;
+    await page.route(url => url.pathname === '/api/reviews', async (poll) => { if (gate)
+        await gate.promise; await poll.continue(); });
+    const badge = page.locator('#btnReviewInbox .review-inbox-badge');
+    /** Lets the held poll answer and waits until its list is published (the badge counts it). */
+    const landRefresh = async (waiting) => {
+        const opened = gate;
+        gate = null;
+        opened?.resolve();
+        await (0, fixtures_js_1.expect)(badge).toHaveText(waiting);
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 50))));
+    };
+    await page.locator('#btnReviewInbox').click();
+    await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Middle deck' }).click();
+    await (0, fixtures_js_1.expect)(view.locator('.review-view-position')).toHaveText('2 of 3');
+    gate = deferred();
+    await viewDeck(middle).locator('[data-review-action="submit"]').click();
+    await (0, fixtures_js_1.expect)(viewDeck(middle)).toHaveClass(/is-submitted/);
+    await view.locator('[data-review-view="prev"]').click();
+    // Still held: the answered review is listed, so the queue has not moved yet.
+    await (0, fixtures_js_1.expect)(view.locator('.review-view-position')).toHaveText('1 of 3');
+    await (0, fixtures_js_1.expect)(viewDeck(first)).toBeVisible();
+    await landRefresh('2');
+    await (0, fixtures_js_1.expect)(view.locator('.review-view-position')).toHaveText('1 of 2');
+    await (0, fixtures_js_1.expect)(viewDeck(first)).toBeVisible();
+    await (0, fixtures_js_1.expect)(viewDeck(last)).toHaveCount(0);
+    gate = deferred();
+    await viewDeck(first).locator('[data-review-action="submit"]').click();
+    await (0, fixtures_js_1.expect)(viewDeck(first)).toHaveClass(/is-submitted/);
+    await view.locator('[data-review-view="close"]').click();
+    await landRefresh('1');
+    await (0, fixtures_js_1.expect)(view).toBeHidden();
+});
+(0, fixtures_js_1.test)('a stylesheet without the review takeover opens the deck inline instead', async ({ page, fleet }) => {
+    const { self } = fleet;
+    const id = await createReview(self, fixtures_js_1.ROOT, { title: 'Inline fallback', cards: [choiceCard('i1', 'Fallback card')] });
+    await page.goto(self.base);
+    await page.addStyleTag({ content: '.main.review-view-open .review-view { display: block; }' });
+    await page.locator('#btnReviewInbox').click();
+    await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Inline fallback' }).click();
+    await (0, fixtures_js_1.expect)(page.locator(`#messages .review-deck[data-review-id="${id}"]`)).toBeVisible();
+    await (0, fixtures_js_1.expect)(page.locator('.review-view')).toBeHidden();
+    await (0, fixtures_js_1.expect)(page.locator('#reviewInboxView')).toBeHidden();
 });

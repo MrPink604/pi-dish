@@ -957,7 +957,8 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     finally {
         await tab.close();
     }
-    // Stale delayed resolution request from an earlier selection never clears a newer in-flight request's busy marker.
+    // A dismiss still in flight from an earlier selection keeps the deck busy when its session shows again
+    // (pending sends are shared by owner, not by selection); its failure frees the deck for a second one.
     const raceDeck = await createDeck(self.base, fixtures_js_1.ROOT, {
         title: 'Busy token deck',
         wait: false,
@@ -985,21 +986,21 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await (0, fixtures_js_1.expect)(raceDismissBtn).toHaveClass(/\barmed\b/);
     await raceDismissBtn.click();
     const held1 = (0, fixtures_js_1.requiredRoute)(await firstDismiss.received);
-    // Navigate away to peer and back to self, then start a second dismiss request on the same deck.
+    // Navigate away to peer and back to self: the first request still owns the deck.
     await page.getByRole('button', { name: 'Open session list' }).click();
     await fleet.row(peer, fixtures_js_1.ROOT).click();
     await page.getByRole('button', { name: 'Open session list' }).click();
     await fleet.row(self, fixtures_js_1.ROOT).click();
     await (0, fixtures_js_1.expect)(raceEl).toBeVisible();
+    await (0, fixtures_js_1.expect)(raceDismissBtn).toBeDisabled();
+    await (0, fixtures_js_1.expect)(raceDismissBtn).toHaveText('Dismissing…');
+    // The stale first request failing frees the deck; a second dismiss starts and settles it.
+    await held1.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'stale failure' }) });
+    await (0, fixtures_js_1.expect)(raceDismissBtn).toBeEnabled();
     await raceDismissBtn.click();
     await (0, fixtures_js_1.expect)(raceDismissBtn).toHaveClass(/\barmed\b/);
     await raceDismissBtn.click();
     const held2 = (0, fixtures_js_1.requiredRoute)(await secondDismiss.received);
-    await (0, fixtures_js_1.expect)(raceDismissBtn).toBeDisabled();
-    await (0, fixtures_js_1.expect)(raceDismissBtn).toHaveText('Dismissing…');
-    // Finishing the stale first request must NOT clear the second request's busy marker.
-    await held1.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'stale failure' }) });
-    await page.waitForTimeout(100);
     await (0, fixtures_js_1.expect)(raceDismissBtn).toBeDisabled();
     await (0, fixtures_js_1.expect)(raceDismissBtn).toHaveText('Dismissing…');
     // Letting the second request finish settles the deck cleanly.

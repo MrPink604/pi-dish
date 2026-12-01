@@ -1735,8 +1735,13 @@ Submit bar). An `explicit` instance shows the `ReviewOwner` (`{host, sessionId |
 reviewId}`) passed to `load`, fetched by id from `GET /api/reviews/:reviewId` on that
 host, whichever session is selected; its owner lives until its next load, and
 `applyUpdate` accepts only that review from that host and session. Both instances
-build the draft key from the same host-qualified session, so a draft moves between
-them; closing the view re-renders the inline decks from the store. A review whose
+build the draft key from the same host-qualified session, so a draft (send-back reason
+included, until cancelled or settled) moves between them; closing the view re-renders the
+inline decks from the store. A draft persists when its session is known public from the
+selection, the sidebar or the inbox's listing; one made while that was unresolved still
+gives way to the saved draft once it resolves, unless edited first. Instances share the
+in-flight sends (`pending`, keyed `<host>~<reviewId>`): while one surface sends a review,
+every other shows it read-only, across closes and reopens. A review whose
 `requires` names a feature this build lacks renders "Reload pi-dish to open". A
 private (or unknown) session's "Page ↗" link carries `data-review-private`, which
 keeps it in a new tab.
@@ -1776,17 +1781,22 @@ row keeps its node and focus across polls.
 Review view (`src/browser/review-view.ts`, `.main.review-view-open`): one review full
 screen above the inbox or the chat, rendered by its own explicit-owner deck. Inbox rows,
 sidebar child rows, notification clicks and the inline deck's "Open ⤤" open it; the
-header walks the inbox's queue (unopenable entries skipped), names the requester (a tap
-opens that session at its deck and closes the takeover) and, after a submit, reject or
-dismiss here, toasts and moves to the next review still listed, else "All caught up."
-An inbox change renumbers it and refetches a shown review no longer listed. A refused
+header walks the inbox's queue (unopenable entries skipped), names the requester only for
+a review listed or loaded under this tab's current credentials (a tap opens that session at
+its deck and closes the takeover) and, after a submit, reject or dismiss here, toasts ("Already
+answered elsewhere" for a review another surface closed) and moves to the next review still
+listed, else "All caught up."; a user who moved or closed while that refresh was in flight
+stays put. An inbox change renumbers it and refetches a shown review no longer listed. A refused
 load (gone, or a locked private session's 404) shows a note, with an Unlock button while
-this tab holds no unlock; unlocking reloads it. The URL names a review only when known
-public (`?review=<hostId>~<rv_id>`); a private or unlisted one keeps the bare path, and
-history state holds only layer tokens. A boot at that URL (reload, Back from a reference
+this tab holds no unlock; unlocking reloads it. Every shown review starts redacted: the URL
+names it (`?review=<hostId>~<rv_id>`) only once the inbox lists that exact host and review as
+public; a private or unlisted one keeps the bare path, and history state holds only layer
+tokens. A review named without a host (`?review=<rv_id>`) is the serving host's, under its id,
+before any queue, draft or stream match. A boot at that URL (reload, Back from a reference
 page) or with `openHost/openSession/openReview` (a notification) replaces the entry with
 the bare path, opens the view above it and skips the saved-session restore, so Back lands
-in the app.
+in the app. Without the takeover stylesheet (a script newer than its CSS) a review opens
+inline at its session instead.
 History: the `.main.reviews-open` takeover pushes one entry so Back closes it in
 place; the review view pushes one more (Next/Previous rewrite its URL in place), so Back
 from a review opened from the list returns to it. Every in-app history entry (the

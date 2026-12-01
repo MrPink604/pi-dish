@@ -69,10 +69,10 @@ import { groupToolActivity } from './message-groups';
 import { createStreamingRenderer } from './streaming-render';
 import { createMood } from './mood';
 import { createExtensionUI } from './extension-ui';
-import { createReviewDecks } from './review-deck';
+import { createReviewDecks, type ReviewPending } from './review-deck';
 import { createReviewDraftStore } from './review-drafts';
 import { createReviewInbox } from './review-inbox';
-import { createReviewView, parseReviewRoute, type ReviewViewTarget } from './review-view';
+import { createReviewView, parseReviewRoute } from './review-view';
 import { sameWindowArtifactUrl } from './pwa-navigation';
 import { createBrowserAssets } from './browser-assets';
 import { createDiagrams } from './diagrams';
@@ -495,6 +495,7 @@ async function startApp(): Promise<void> {
     e.preventDefault();
     composerDrafts.flush();
     reviewDecks.flushDrafts();
+    reviewView.flushDrafts();
     window.location.assign(nextUrl);
   });
 
@@ -565,6 +566,7 @@ async function startApp(): Promise<void> {
   window.addEventListener('pagehide', () => {
     composerDrafts.flush();
     reviewDecks.flushDrafts();
+    reviewView.flushDrafts();
   });
   window.addEventListener('pageshow', event => {
     if (event.persisted || !document.hidden) messageStreamController.resume();
@@ -899,10 +901,9 @@ async function openSessionTarget(hostId: string | null, sessionId: string, revie
   await selecting;
 }
 
-/** Opens a review full screen; its URL may name it only when the inbox lists it as public. */
+/** Opens a review full screen; the view decides what its URL may name. */
 function openReviewView(host: string | null, sessionId: string | null, reviewId: string) {
-  const listed = reviewInbox.list().find(entry => entry.reviewId === reviewId && entry.hostId === host);
-  reviewView.open({ host, sessionId, reviewId, private: listed ? listed.private : true });
+  reviewView.open({ host, sessionId, reviewId });
 }
 
 const recoveryController: ReturnType<typeof createRecovery> = createRecovery({
@@ -1261,10 +1262,14 @@ const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
   changed: () => { renderSessions(); reviewView.queueChanged(); },
 });
 
-// The inline decks and the review view's deck share one draft store, transport and URL policy.
+// The inline decks and the review view's deck share one draft store, pending sends, transport and URL policy.
 const reviewDeckOptions = {
-  document, sessionState, drafts: createReviewDraftStore(), request: readHostApi, host: hostEntryFor,
-  settled: () => { void reviewInbox.refresh(); },
+  document, sessionState, drafts: createReviewDraftStore(), pending: new Map() as ReviewPending, request: readHostApi, host: hostEntryFor,
+  // The inbox lists each review's session privacy: a session missing from the sidebar can still be known public.
+  publicSession: (hostId: string | null, sessionId: string) =>
+    reviewInbox.list().some(entry => entry.hostId === hostId && entry.sessionId === sessionId && !entry.private),
+  // A send settled in one instance: every other one showing that review becomes editable (or answered) again.
+  settled: () => { reviewDecks.sync(); reviewView.sync(); void reviewInbox.refresh(); },
   supports: (endpoint: HostEndpoint) => {
     const entry = effectiveHosts().find(candidate => candidate.base === endpoint.base);
     if (!entry?.capabilities) return true;
@@ -1292,13 +1297,14 @@ const reviewDecks: ReturnType<typeof createReviewDecks> = createReviewDecks({
   selfHostId: () => hostDirectory.self.hostId, unpin: () => appChrome.stopFollowing(),
   pinned: chromeScroll.pinned,
   scroll: chromeScroll.scroll,
-  openView: (target: ReviewViewTarget) => reviewView.open(target),
+  openView: target => reviewView.open(target),
 });
 
 const reviewView: ReturnType<typeof createReviewView> = createReviewView({
   document, window, main: document.querySelector<HTMLElement>('.main')!,
   decks: (root, answered) => createReviewDecks({ ...reviewDeckOptions, root: () => root, layout: 'page', explicit: true, answered }),
   queue: () => reviewInbox.list(), refreshQueue: () => reviewInbox.refresh(), fleetReady: () => hostFleetReady,
+  selfHostId: () => hostDirectory.self.hostId,
   requester: (hostId, sessionId) => sessionState.findSession(sessionId, hostId)?.name || null,
   unlocked: hostId => !!privateSessions.token(resolveHost(hostId).base),
   unlock: () => privateSessions.toggle(),

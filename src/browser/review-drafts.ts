@@ -20,23 +20,30 @@ export interface ReviewDraftStore {
  */
 export function createReviewDraftStore(storage: DraftStorage | null = (() => { try { return sessionStorage; } catch { return null; } })()): ReviewDraftStore {
   const memory = new Map<string, ReviewDraft>();
+  // Drafts made while their owner was not known public and never edited: storage was not read
+  // for them, so a load once the owner is known public still restores a saved draft over one.
+  const unread = new WeakSet<ReviewDraft>();
   const keyOf = (owner: DraftOwner, reviewId: string) => `pi-dish-review-draft:${sessionKey(owner.hostId, owner.sessionId)}:${reviewId}`;
   return {
     load(owner, review) {
       const key = keyOf(owner, review.id);
       const known = memory.get(key);
-      if (known) return known;
+      const isPublic = owner.isPublic();
+      if (known && !(isPublic && unread.has(known))) return known;
       let saved: unknown = null;
-      if (owner.isPublic()) {
+      if (isPublic) {
         try { const raw = storage?.getItem(key); if (raw) saved = JSON.parse(raw); } catch {}
       }
+      if (known && !saved) { unread.delete(known); return known; }
       const draft = saved ? hydrateDraft(review, saved) : initialDraft(review);
+      if (!isPublic) unread.add(draft);
       memory.set(key, draft);
       return draft;
     },
     save(owner, review, draft) {
       const key = keyOf(owner, review.id);
       memory.set(key, draft);
+      unread.delete(draft);
       if (!owner.isPublic()) return;
       try { storage?.setItem(key, JSON.stringify(draft)); } catch {}
     },

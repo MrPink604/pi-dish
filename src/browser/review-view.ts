@@ -4,7 +4,7 @@ import type { ClientReview } from './review-deck-data';
 import type { InboxEntry } from './review-inbox';
 
 type ReviewDecks = ReturnType<typeof createReviewDecks>;
-/** A review to show; `private` is false only for a session known public, the one case the URL may name it. */
+/** A review to show; `private` is false only once the inbox lists this exact review as public, the one case the URL may name it. */
 export interface ReviewViewTarget extends ReviewOwner { readonly private: boolean }
 
 const ROUTE_PARAM = 'review';
@@ -17,13 +17,16 @@ export function reviewRouteUrl(pathname: string, target: ReviewViewTarget | null
   return `${pathname}?${ROUTE_PARAM}=${encodeURIComponent(value)}`;
 }
 
-/** A cold-open URL's review (reload, a link, Back from a reference page); only public reviews are ever addressed. */
-export function parseReviewRoute(search: string): ReviewViewTarget | null {
+/**
+ * A cold-open URL's review (reload, a link, Back from a reference page). A URL proves nothing about
+ * privacy: the review starts redacted until the inbox lists it public. `?review=<rv_id>` names the serving host.
+ */
+export function parseReviewRoute(search: string): ReviewOwner | null {
   const value = new URLSearchParams(search).get(ROUTE_PARAM);
   if (!value) return null;
   const at = value.lastIndexOf('~');
   const reviewId = value.slice(at + 1);
-  return REVIEW_ID_RE.test(reviewId) ? { host: at > 0 ? value.slice(0, at) : null, sessionId: null, reviewId, private: false } : null;
+  return REVIEW_ID_RE.test(reviewId) ? { host: at > 0 ? value.slice(0, at) : null, sessionId: null, reviewId } : null;
 }
 
 const fromEntry = (entry: InboxEntry): ReviewViewTarget =>
@@ -39,8 +42,10 @@ const sameReview = (entry: InboxEntry, target: ReviewOwner) => entry.reviewId ==
 export function createReviewView(options: {
   document: Document; window: Window; main: HTMLElement;
   /** The view's deck instance: explicit owner, page layout, rendering into `root`. */
-  decks: (root: HTMLElement, answered: (review: ClientReview) => void) => ReviewDecks;
+  decks: (root: HTMLElement, answered: (review: ClientReview, elsewhere: boolean) => void) => ReviewDecks;
   queue: () => readonly InboxEntry[]; refreshQueue: () => Promise<void>; fleetReady: () => Promise<void>;
+  /** The serving host's id: a review named without a host is that host's, under the id every other surface uses. */
+  selfHostId: () => string | null;
   requester: (host: string | null, sessionId: string) => string | null;
   /** Whether this tab holds the host's private-session unlock. */
   unlocked: (host: string | null) => boolean;
@@ -78,6 +83,8 @@ export function createReviewView(options: {
   let target: ReviewViewTarget | null = null;
   // Bumped by every navigation: a load that finishes later belongs to a review no longer shown.
   let loads = 0;
+  // The shown review answered under this tab's current credentials: only then may the header name its requester.
+  let authorized = false;
   // Where the shown review last sat in the queue, so Next from an answered (unlisted) one moves on from there.
   let anchor = 0;
 
@@ -86,6 +93,7 @@ export function createReviewView(options: {
   // Entries needing a feature this build lacks cannot be shown: the queue skips them.
   const queue = () => options.queue().filter(entry => entry.openable);
   const sessionOf = (shown: ReviewViewTarget) => shown.sessionId ?? decks.get(shown.reviewId)?.sessionId ?? null;
+  const canonical = (shown: ReviewViewTarget): ReviewViewTarget => shown.host === null && options.selfHostId() ? { ...shown, host: options.selfHostId() } : shown;
 
   function neighbour(delta: 1 | -1): InboxEntry | undefined {
     const list = queue();
@@ -97,12 +105,17 @@ export function createReviewView(options: {
   function renderHeader(): void {
     const list = queue();
     const at = target ? list.findIndex(entry => sameReview(entry, target!)) : -1;
+    const listed = list[at];
     if (at >= 0) anchor = at;
+    // Privacy follows the exact listing both ways; anything unlisted keeps what it had (redacted unless confirmed).
+    if (target && listed && target.private !== listed.private) {
+      target = { ...target, private: listed.private };
+      layer.replace(url());
+    }
     position.textContent = at >= 0 ? `${at + 1} of ${list.length}` : list.length ? `${list.length} waiting` : '';
     prev.disabled = !neighbour(-1);
     next.disabled = !neighbour(1);
-    const sessionId = target && sessionOf(target);
-    const listed = target ? list.find(entry => sameReview(entry, target!)) : undefined;
+    const sessionId = target && (authorized || listed) ? sessionOf(target) : null;
     requester.hidden = !sessionId;
     requester.textContent = sessionId ? listed?.sessionName || options.requester(target!.host, sessionId) || 'Open session' : '';
   }
@@ -113,9 +126,12 @@ export function createReviewView(options: {
     unlockButton.hidden = !offerUnlock;
   }
 
-  /** Shows `shown` in place: the deck instance takes it as its new owner, whichever session is selected. */
-  function show(shown: ReviewViewTarget | null): void {
+  /** Shows `next` in place, redacted until listed public: the deck instance takes it as its new owner, whichever session is selected. */
+  function show(next: ReviewOwner | null): void {
+    decks.flushDrafts();
+    let shown = next && canonical({ ...next, private: true });
     target = shown;
+    authorized = false;
     const generation = ++loads;
     decks.clear();
     body.textContent = '';
@@ -124,22 +140,34 @@ export function createReviewView(options: {
     layer.replace(url());
     if (!shown) return;
     void (async () => {
-      // A cold open names a peer before the fleet is known.
+      // A cold open names a peer, or no host, before the fleet is known.
       await options.fleetReady();
       if (generation !== loads) return;
+      shown = target = canonical(target!);
+      renderHeader();
       const loaded = await decks.load(shown);
       if (generation !== loads) return;
+      authorized = loaded;
       const locked = !options.unlocked(shown.host);
       if (!loaded) setNote(locked ? 'This review is not available. If it belongs to a private session, unlock private sessions first.' : 'This review is not available.', locked);
       renderHeader();
     })();
   }
 
-  function open(shown: ReviewViewTarget): void {
+  function open(shown: ReviewOwner): void {
     if (!isOpen()) {
-      options.closeOtherViews();
       options.main.classList.add('review-view-open');
       view.hidden = false;
+      // A stylesheet older than this script has no takeover: show the deck inline instead.
+      if (win.getComputedStyle(view).display !== 'flex') {
+        options.main.classList.remove('review-view-open');
+        view.hidden = true;
+        if (shown.sessionId) options.openSession(shown.host, shown.sessionId, shown.reviewId);
+        return;
+      }
+      options.main.classList.remove('review-view-open');
+      options.closeOtherViews();
+      options.main.classList.add('review-view-open');
     }
     show(shown);
     // One entry above whatever the view opened over; held already when moving to another review.
@@ -149,10 +177,12 @@ export function createReviewView(options: {
   /** Programmatic closes pop the view's own entry (after its lightbox's), so one Back never lands twice. */
   function close(fromPopState = false): void {
     if (!isOpen()) return;
+    decks.flushDrafts();
     options.main.classList.remove('review-view-open');
     view.hidden = true;
     loads += 1;
     target = null;
+    authorized = false;
     decks.clear();
     body.textContent = '';
     if (fromPopState) layer.release(); else layer.pop();
@@ -165,16 +195,19 @@ export function createReviewView(options: {
   }
 
   /** Submitted, rejected or dismissed here: say so, then move on to the next review still waiting. */
-  function answered(review: ClientReview): void {
+  function answered(review: ClientReview, elsewhere: boolean): void {
     const done = target;
     if (!done || review.id !== done.reviewId) return;
     const before = queue();
     const at = before.findIndex(entry => sameReview(entry, done));
-    const sessionId = sessionOf(done);
-    const who = (sessionId && options.requester(done.host, sessionId)) || before[at]?.sessionName || 'the session';
-    options.toast(review.status === 'submitted' ? `Sent to ${who}` : review.status === 'rejected' ? `Sent back to ${who}` : 'Dismissed');
+    const sessionId = authorized ? sessionOf(done) : null;
+    const who = before[at]?.sessionName || (sessionId && options.requester(done.host, sessionId)) || 'the session';
+    options.toast(elsewhere ? 'Already answered elsewhere'
+      : review.status === 'submitted' ? `Sent to ${who}` : review.status === 'rejected' ? `Sent back to ${who}` : 'Dismissed');
+    const generation = loads;
     void options.refreshQueue().then(() => {
-      if (target !== done || !isOpen()) return;
+      // The user moved on or closed while the refresh was in flight: theirs wins.
+      if (generation !== loads || !isOpen()) return;
       const list = queue();
       // The first review after the answered one that is still waiting, else the first waiting at all.
       const following = before.slice(at + 1).map(fromEntry).map(entry => list.find(item => sameReview(item, entry))).find(Boolean)
@@ -204,16 +237,18 @@ export function createReviewView(options: {
     open, close, isOpen,
     closeLightbox: () => decks.closeLightbox(),
     applyUpdate: (payload: unknown, session: ReviewSessionRef) => decks.applyUpdate(payload, session),
-    /** The inbox list changed: renumber, follow the review's listed privacy in its URL, refetch one answered elsewhere. */
+    /** Saves fields edited without an input event (pagehide, leaving for a companion page). */
+    flushDrafts: () => decks.flushDrafts(),
+    /** Another surface's send settled: its review is editable (or answered) here again. */
+    sync: () => { if (isOpen()) decks.sync(); },
+    /** The inbox list changed: renumber, follow the review's listed privacy, restore its draft, refetch one answered elsewhere. */
     queueChanged(): void {
       if (!isOpen()) return;
-      const listed = target ? queue().find(entry => sameReview(entry, target!)) : undefined;
-      if (target && listed && target.private !== listed.private) {
-        target = { ...target, private: listed.private };
-        layer.replace(url());
-      }
+      const listed = target ? queue().some(entry => sameReview(entry, target!)) : true;
       if (target && !listed) void decks.load(target);
       renderHeader();
+      // An inbox verdict may now make the review's session known public: a saved draft hydrates.
+      decks.sync();
     },
     /** This tab's unlock changed: a review refused while locked may show now. */
     reload(): void { if (isOpen() && target) show(target); },
