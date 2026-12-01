@@ -129,6 +129,34 @@ test('phone inbox: Back from a tapped deck returns to the list, a lightbox close
   await expect(inbox).toBeHidden();
   await expect(page).toHaveURL(`${self.base}/`);
 
+  // A warm row tap whose host lookup is still out when the user goes Back: the restored inbox stays,
+  // the late lookup selects nothing, and the next Back closes the inbox inside the app.
+  let lookup: ((route: Route) => void) | null = null;
+  const lookupHeld = new Promise<Route>(resolve => { lookup = resolve; });
+  const listUrl = (url: URL) => url.href.startsWith(self.base) && url.pathname === '/api/sessions';
+  const holdList = (route: Route) => {
+    const hold = lookup;
+    lookup = null;
+    if (hold) hold(route); else void route.continue();
+  };
+  await page.locator('.session-header > .review-inbox-phone').click();
+  await expect(inbox).toBeVisible();
+  await page.route(listUrl, holdList);
+  await rows.filter({ hasText: 'Local: pick a shot' }).click();
+  await expect(inbox).toBeHidden();
+  const held = await lookupHeld;
+  await page.goBack();
+  await expect(inbox).toBeVisible();
+  const answered = page.waitForResponse(response => response.request() === held.request());
+  await held.continue();
+  await answered;
+  await page.unroute(listUrl, holdList);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 100))));
+  await expect(inbox).toBeVisible();
+  await page.goBack();
+  await expect(inbox).toBeHidden();
+  await expect(page).toHaveURL(`${self.base}/`);
+
   // Answering removes the row and lowers the count.
   const headerBadge = page.locator('.session-header > .review-inbox-phone .review-inbox-badge');
   await expect(headerBadge).toHaveText('2');
@@ -209,8 +237,8 @@ test('inbox taps reveal the tapped deck (cold, warm, pinned tail), and polls kee
   expect(await page.evaluate(() => document.activeElement?.getAttribute('data-focus-probe'))).toBe('1');
 });
 
-test('private reviews: the launcher badge counts public ones only, and a PIN change drops private titles at once, even from a late answer', async ({ page, fleet }) => {
-  const { self } = fleet;
+/** PIN 4321 on self, one private review and one public review. */
+async function seedPrivateReview(self: BrowserHost): Promise<void> {
   const pin = await fetch(`${self.base}/api/private-sessions/pin`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }) });
   expect(pin.status).toBe(200);
   const unlocked: unknown = await (await fetch(`${self.base}/api/private-sessions/unlock`, {
@@ -227,6 +255,55 @@ test('private reviews: the launcher badge counts public ones only, and a PIN cha
   ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
   await createReview(self, privateId, { title: 'Private: salary bands', cards: [card('Secret.')] }, { 'x-pi-dish-private-unlock': unlockToken });
   await createReview(self, ROOT, { title: 'Public: pick a name', cards: [card('Names.')] });
+}
+
+async function unlockInUi(page: Page): Promise<void> {
+  await page.locator('#btnPrivateSessions').click();
+  await page.locator('#privateUnlockPin').fill('4321');
+  await page.locator('#privateUnlockForm button[type="submit"]').click();
+}
+
+test('a PIN change the host accepted revokes this tab\u2019s unlock even when Settings closed before the answer', async ({ page, fleet }) => {
+  const { self } = fleet;
+  await seedPrivateReview(self);
+  await page.reload();
+  const badge = page.locator('#btnReviewInbox .review-inbox-badge');
+  const privateTitle = page.getByText('Private: salary bands');
+  await unlockInUi(page);
+  await expect(badge).toHaveText('2');
+
+  // The host applies the change; its answer reaches the page only after Settings is closed.
+  let applied!: (route: Route) => void;
+  const held = new Promise<Route>(resolve => { applied = resolve; });
+  await page.route(url => url.href.startsWith(self.base) && url.pathname === '/api/private-sessions/pin', async route => {
+    if (route.request().method() === 'PUT') applied(route); else await route.continue();
+  });
+  await page.locator('.global-settings-btn').click();
+  await page.locator('#privatePinCurrent').fill('4321');
+  await page.locator('#privatePinNew').fill('987654');
+  await page.locator('#privatePinSave').click();
+  const route = await held;
+  const accepted = await route.fetch();
+  expect(accepted.status()).toBe(200);
+  await page.locator('#settingsModal [data-app-click="closeSettingsModal"]').click();
+  await expect(page.locator('#settingsModal')).toBeHidden();
+
+  const unlockedPolls: string[] = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/reviews' && request.headers()['x-pi-dish-private-unlock']) unlockedPolls.push(request.url());
+  });
+  await route.fulfill({ response: accepted });
+  await expect(privateTitle).toHaveCount(0);
+  await expect(badge).toHaveText('1');
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForResponse(response => new URL(response.url()).pathname === '/api/reviews');
+  expect(unlockedPolls, 'no poll after the change carries the revoked token').toEqual([]);
+  await expect(privateTitle).toHaveCount(0);
+});
+
+test('private reviews: the launcher badge counts public ones only, and a PIN change drops private titles at once, even from a late answer', async ({ page, fleet }) => {
+  const { self } = fleet;
+  await seedPrivateReview(self);
 
   await page.addInitScript(() => {
     const badges: number[] = [];
@@ -239,9 +316,7 @@ test('private reviews: the launcher badge counts public ones only, and a PIN cha
   const privateTitle = page.getByText('Private: salary bands');
   await expect(badge).toHaveText('1');
 
-  await page.locator('#btnPrivateSessions').click();
-  await page.locator('#privateUnlockPin').fill('4321');
-  await page.locator('#privateUnlockForm button[type="submit"]').click();
+  await unlockInUi(page);
   await expect(badge).toHaveText('2');
   await page.locator('#btnReviewInbox').click();
   await expect(privateTitle).toBeVisible();

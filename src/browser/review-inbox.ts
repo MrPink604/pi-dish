@@ -56,7 +56,9 @@ export function createReviewInbox(options: {
   hosts: () => readonly InboxHost[]; supports: (host: InboxHost) => boolean; fleetReady: () => Promise<void>;
   sessionName: (hostId: string | null, sessionId: string) => string | null;
   hostLabel: (hostId: string | null) => string; multiHost: () => boolean;
-  closeOtherViews: () => void; open: (target: ReviewTarget) => void; changed: () => void;
+  closeOtherViews: () => void; changed: () => void;
+  /** Opens a tapped row's session; `current()` turns false once the user navigates (Back, the inbox again), so a late lookup must not select. */
+  open: (target: ReviewTarget, current: () => boolean) => void;
 }) {
   const { document, window } = options;
   const byHost = new Map<string, HostInbox>();
@@ -73,6 +75,8 @@ export function createReviewInbox(options: {
   let historyToken: string | null = null;
   let historySeq = 0;
   let launcherCount = -1;
+  // Bumped by every row tap and every user navigation: a row's lookup that finishes later than either is stale.
+  let rowNavigation = 0;
   // Until a poll answers (at boot, and after credentials change) the list says nothing about public reviews: the OS badge waits.
   let launcherHeld = true;
 
@@ -218,6 +222,7 @@ export function createReviewInbox(options: {
   }
 
   function show(): void {
+    rowNavigation += 1;
     options.closeOtherViews();
     options.root.classList.add('reviews-open');
     renderList();
@@ -257,7 +262,8 @@ export function createReviewInbox(options: {
     if (token && stateToken() === token) {
       try { window.history.pushState(stateWithoutToken(), '', window.location.href); } catch {}
     }
-    options.open(entry);
+    const navigation = ++rowNavigation;
+    options.open(entry, () => navigation === rowNavigation);
   }
 
   function onBodyClick(event: Event): void {
@@ -274,6 +280,7 @@ export function createReviewInbox(options: {
     }
     // A programmatic Back (the inbox's own close, a lightbox's) landing is not the user's navigation.
     onUserPopState(window, () => {
+      rowNavigation += 1;
       const token = stateToken();
       // Back from a deck opened here (or Forward onto the list): the inbox again.
       if (token?.startsWith(`${bootId}:`)) {

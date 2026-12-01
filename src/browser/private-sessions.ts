@@ -109,14 +109,13 @@ export function createPrivateSessions(options: {
       const currentPin = current.value.trim() || undefined;
       const results = await Promise.allSettled(hosts.map(host =>
         sendJson(options.request, host, '/api/private-sessions/pin', { pin, currentPin }, 'PUT')));
+      const failures = failuresOf(hosts, results);
+      // A host that accepted the PIN revoked this tab's unlock whether or not Settings is still open:
+      // drop the tokens and refresh regardless; only the Settings DOM updates need the modal.
+      if (failures.length < hosts.length && tokens.size) { tokens.clear(); renderButton(); void options.refresh(); }
       if (signal.aborted) return;
       save.disabled = false;
-      const failures = failuresOf(hosts, results);
-      if (failures.length < hosts.length) {
-        current.value = ''; next.value = ''; current.style.display = '';
-        // Saving a PIN revokes every unlock token on that host.
-        if (tokens.size) { tokens.clear(); renderButton(); void options.refresh(); }
-      }
+      if (failures.length < hosts.length) { current.value = ''; next.value = ''; current.style.display = ''; }
       pinStatus.textContent = failures.length ? failures.join(' · ') : 'PIN saved. Enter it from the sidebar to show private sessions.';
     }, { signal });
   }

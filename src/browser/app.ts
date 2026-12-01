@@ -874,13 +874,14 @@ function revealSession(id: string, host: string | null) {
  * anything selected while the host's lists load wins. A named review scrolls
  * into view once its deck renders.
  */
-async function openSessionTarget(hostId: string | null, sessionId: string, reviewId: string | null) {
+async function openSessionTarget(hostId: string | null, sessionId: string, reviewId: string | null, current: () => boolean = () => true) {
   const generation = sessionState.selectionGeneration;
   if (!hostEntryFor(hostId)) return;
   await sidebarLists.loadHost(hostId);
   if (!sessionState.findSession(sessionId, hostId)) await sidebarLists.loadHost(hostId, true);
   const found = sessionState.findSession(sessionId, hostId);
-  if (!found || generation !== sessionState.selectionGeneration) return;
+  // A user navigation during the lookup (Back to the inbox, another tap) supersedes this one.
+  if (!found || generation !== sessionState.selectionGeneration || !current()) return;
   // The select's synchronous prefix starts a new selection; the reveal belongs to that one, never to the
   // transcript it replaces (a warm tap on the session already shown).
   const selecting = revealSession(sessionId, found.host || null);
@@ -1240,7 +1241,7 @@ const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
   sessionName: (hostId, sessionId) => sessionState.findSession(sessionId, hostId)?.name || null,
   hostLabel: hostId => hostLabelFor(hostId) || hostId || 'this host', multiHost: isMultiHost,
   closeOtherViews: () => mainPane.beforeTakeover('reviews'),
-  open: target => { void openSessionTarget(target.hostId, target.sessionId, target.reviewId); },
+  open: (target, current) => { void openSessionTarget(target.hostId, target.sessionId, target.reviewId, current); },
   changed: () => renderSessions(),
 });
 

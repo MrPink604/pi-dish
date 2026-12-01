@@ -1751,11 +1751,15 @@ never `.session-item`). `navigator.setAppBadge` counts public entries only (the
 OS badge is outside the PIN gate; an entry without `private: false` counts as
 private). `reset()` (PIN unlock or PIN change) bumps a credentials generation,
 clears every host's entries and ETag, publishes at once and repolls; answers to
-older generations are dropped. The list renders keyed in place, so an unchanged
+older generations are dropped. A PIN change the host accepted revokes this tab's
+unlock and resets the inbox even if Settings closed before the answer; only the
+Settings DOM updates depend on the modal. The list renders keyed in place, so an unchanged
 row keeps its node and focus across polls.
 History: the `.main.reviews-open` takeover pushes one entry so Back closes it in
 place. A row tap hides the takeover, keeps its entry and pushes a plain entry for
-the deck, so Back returns to the list and Back again closes it. Programmatic Backs
+the deck, so Back returns to the list and Back again closes it. The row's session
+lookup carries a navigation check: any user popstate or reopening the inbox
+invalidates it, so a lookup finishing after Back selects nothing. Programmatic Backs
 (the inbox's and the review lightbox's) go through `src/browser/history-traversal.ts`:
 its popstate is reported as landed (surfaces ignore it) and a push waits in
 `afterBacks` until pending Backs land, so closing one surface and opening another
