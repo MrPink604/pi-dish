@@ -21,6 +21,8 @@ export interface ReviewHandlerPorts {
     hostId?(): string | null;
     /** The session's or bot's display name, when known cheaply. */
     sessionName?(sessionId: string): string | null;
+    /** Whether the session is private: its inbox entries say so, and the launcher badge leaves them out. */
+    sessionPrivate?(sessionId: string): boolean;
     /** A review was just stored open (push notification). Must not throw. */
     reviewCreated?(review: ReviewRecord): void;
 }

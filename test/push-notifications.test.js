@@ -149,51 +149,28 @@ test('work that finished while no device was subscribed never rings later', asyn
     assert.equal(await instance.test('https://push.example/phone'), true);
     assert.equal(sent[0].payload.kind, 'test');
 });
-test('a review rings once per session tag, swallows its own turn\'s finished, and a later turn still rings', async () => {
-    const clock = { now: Date.parse('2026-12-01T00:00:00Z') };
+test('a review rings under its own tag and never silences a finished turn, posted mid-turn or while idle', async () => {
     const rows = { current: [working('a')] };
-    const { instance, sent } = notifier(rows, { clock });
+    const { instance, sent } = notifier(rows);
     instance.subscribe(subscription('https://push.example/phone'), instance.publicKey());
     await instance.sample();
     await instance.review({ sessionId: 'a', reviewId: 'r1', title: 'Pick a parser', sessionName: 'Builder', private: false });
     assert.deepEqual(sent.map(entry => entry.payload), [{
-            kind: 'review', hostId: 'host-1', sessionId: 'a', reviewId: 'r1', tag: 'host-1:a',
+            kind: 'review', hostId: 'host-1', sessionId: 'a', reviewId: 'r1', tag: 'host-1:review:a',
             title: 'Builder · laptop', body: 'Review: Pick a parser',
         }]);
-    // The turn that posted the review ends minutes later: still the same news.
-    clock.now += 5 * 60_000;
+    // The turn that posted it ends: its finished rings under the session tag, so neither replaces the other.
     rows.current = [idle('a')];
     await instance.sample();
     await instance.sample();
-    assert.equal(sent.length, 1);
-    // The next turn (after the answer) finishes normally.
+    // A review posted while idle, then a distinct turn: that turn's finished rings too.
+    await instance.review({ sessionId: 'a', reviewId: 'r2', title: 'Second', sessionName: 'Builder', private: false });
     rows.current = [working('a')];
     await instance.sample();
     rows.current = [idle('a')];
     await instance.sample();
     await instance.sample();
-    assert.deepEqual(sent.map(entry => entry.payload.kind), ['review', 'finished']);
-});
-test('a review posted after its turn ended suppresses that turn\'s finished only within the window', async () => {
-    const clock = { now: Date.parse('2026-12-01T00:00:00Z') };
-    const rows = { current: [working('a')] };
-    const { instance, sent } = notifier(rows, { clock });
-    instance.subscribe(subscription('https://push.example/phone'), instance.publicKey());
-    await instance.sample();
-    rows.current = [idle('a')];
-    await instance.sample();
-    await instance.review({ sessionId: 'a', reviewId: 'r1', title: 't', sessionName: 'a', private: false });
-    await instance.sample();
-    assert.deepEqual(sent.map(entry => entry.payload.kind), ['review']);
-    // Outside the window an unrelated finished rings.
-    await instance.review({ sessionId: 'b', reviewId: 'r2', title: 't', sessionName: 'b', private: false });
-    clock.now += push_notifications_1.REVIEW_FINISHED_WINDOW_MS + 1;
-    rows.current = [idle('a'), working('b')];
-    await instance.sample();
-    rows.current = [idle('a'), idle('b')];
-    await instance.sample();
-    await instance.sample();
-    assert.deepEqual(sent.map(entry => entry.payload.kind), ['review', 'review', 'finished']);
+    assert.deepEqual(sent.map(entry => `${entry.payload.kind}@${entry.payload.tag}`), ['review@host-1:review:a', 'finished@host-1:a', 'review@host-1:review:a', 'finished@host-1:a']);
 });
 test('a private review push names no session, review, title or deck', async () => {
     const { instance, sent } = notifier({ current: [] });

@@ -881,8 +881,11 @@ async function openSessionTarget(hostId: string | null, sessionId: string, revie
   if (!sessionState.findSession(sessionId, hostId)) await sidebarLists.loadHost(hostId, true);
   const found = sessionState.findSession(sessionId, hostId);
   if (!found || generation !== sessionState.selectionGeneration) return;
-  if (reviewId) reviewDecks.reveal({ host: hostId, sessionId, reviewId });
-  void revealSession(sessionId, found.host || null);
+  // The select's synchronous prefix starts a new selection; the reveal belongs to that one, never to the
+  // transcript it replaces (a warm tap on the session already shown).
+  const selecting = revealSession(sessionId, found.host || null);
+  if (reviewId) reviewDecks.reveal({ host: hostId, sessionId, reviewId, generation: sessionState.selectionGeneration });
+  await selecting;
 }
 
 const recoveryController: ReturnType<typeof createRecovery> = createRecovery({
@@ -1243,7 +1246,7 @@ const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
 
 const reviewDecks: ReturnType<typeof createReviewDecks> = createReviewDecks({
   document, sessionState, request: readHostApi, host: hostEntryFor,
-  settled: () => { void reviewInbox.refresh(); }, selfHostId: () => hostDirectory.self.hostId,
+  settled: () => { void reviewInbox.refresh(); }, selfHostId: () => hostDirectory.self.hostId, unpin: () => appChrome.stopFollowing(),
   supports: endpoint => {
     const entry = effectiveHosts().find(candidate => candidate.base === endpoint.base);
     if (!entry?.capabilities) return true;

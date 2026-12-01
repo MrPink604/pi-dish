@@ -1,177 +1,287 @@
-import { test, expect } from '@playwright/test';
-import { fork, type ChildProcess } from 'node:child_process';
 import fs = require('node:fs');
-import os = require('node:os');
 import path = require('node:path');
-import { sanitizeTestEnv } from '../test-env.js';
+import zlib = require('node:zlib');
+import type { Page, Route } from '@playwright/test';
 import { record as isRecord } from '../../lib/helper-values.js';
+import { test, expect, ROOT, requiredRoute } from './fixtures.js';
+import type { BrowserHost } from './fixtures.js';
 
-interface TestHost { home: string; base: string; localhostBase: string; hostId: string }
-interface Started { home: string; child?: ChildProcess }
+test.use({ instrumentApp: false, liveSessions: true });
 
-const HUB_LIVE = '2026-12-01T00-01-00-hub-live';
-const DESK_LIVE = '2026-12-01T00-02-00-desk-live';
-const CLIENT = { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1' };
-const deck = (title: string) => ({
-  title,
-  cards: [{ id: 'c1', title: 'Pick', context: 'One short paragraph.', questions: [{ id: 'q', type: 'choice', prompt: 'Pick one', options: ['a', 'b'], default: 'a' }] }],
-});
+const EXTRA = '2026-09-09T00-07-00-idle-extra';
 
-async function startHost(label: string, settings: Record<string, unknown>, liveSessionId: string, started: Started[], logs: string[]): Promise<TestHost> {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), `pi-dish-inbox-${label}-`));
-  const entry: Started = { home };
-  started.push(entry);
-  const dish = path.join(home, '.pi/dish');
-  fs.mkdirSync(dish, { recursive: true });
-  fs.mkdirSync(path.join(home, 'tmux'), { recursive: true });
-  fs.writeFileSync(path.join(dish, 'settings.json'), JSON.stringify({ hostLabel: label, ...settings }));
-  const sessionDir = path.join(home, '.pi/agent/sessions/project');
-  fs.mkdirSync(sessionDir, { recursive: true });
-  fs.writeFileSync(path.join(sessionDir, `${liveSessionId}.jsonl`), [
-    { type: 'session', cwd: `/fixture/${label}`, timestamp: '2026-12-01T00:00:00.000Z' },
-    { type: 'message', message: { role: 'user', content: `${label} prompt` } },
-  ].map(line => JSON.stringify(line)).join('\n') + '\n');
-  const child = fork(path.join(__dirname, '../fixtures/browser-server.js'), [], {
-    env: {
-      ...sanitizeTestEnv(), HOME: home, TMUX_TMPDIR: path.join(home, 'tmux'),
-      PI_DISH_BOTS: 'off', PI_DISH_INDEX_SYNC_BUDGET: '1000', PI_DISH_TEST_LIVE_SESSION: liveSessionId,
-    },
-    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+function makePng(): Buffer {
+  const width = 120, height = 80, stride = 1 + width * 3;
+  const raw = Buffer.alloc(stride * height, 0x60);
+  for (let y = 0; y < height; y++) raw[y * stride] = 0;
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(Buffer.concat([Buffer.from(type, 'ascii'), data])), 0);
+    return Buffer.concat([len, Buffer.from(type, 'ascii'), data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+
+function writeSession(host: BrowserHost, id: string, cwd: string): void {
+  fs.writeFileSync(path.join(host.home, '.pi/agent/sessions/project', `${id}.jsonl`), [
+    { type: 'session', cwd, timestamp: '2026-09-09T00:00:00.000Z' },
+    { type: 'message', message: { role: 'user', content: `${id} prompt` } },
+    { type: 'message', message: { role: 'assistant', content: `${id} reply` } },
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+}
+
+async function createReview(host: BrowserHost, sessionId: string, spec: Record<string, unknown>, headers: Record<string, string> = {}): Promise<string> {
+  const res = await fetch(`${host.base}/api/sessions/${encodeURIComponent(sessionId)}/reviews`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1', Authorization: `Bearer ${host.token}`, ...headers },
+    body: JSON.stringify(spec),
   });
-  entry.child = child;
-  for (const stream of [child.stdout, child.stderr]) stream?.on('data', (chunk: Buffer) => logs.push(`${label}: ${chunk}`));
-  const base = await new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} startup timed out`)), 15000);
-    child.once('exit', code => { clearTimeout(timer); reject(new Error(`${label} exited (${code})`)); });
-    child.once('message', (message: unknown) => {
-      clearTimeout(timer);
-      if (isRecord(message) && typeof message.base === 'string') resolve(message.base);
-      else reject(new Error(`${label} invalid base`));
-    });
-  });
-  const descriptor: unknown = await (await fetch(`${base}/api/host`)).json();
-  if (!isRecord(descriptor) || typeof descriptor.hostId !== 'string') throw new Error(`${label} descriptor lacks hostId`);
-  return { home, base, localhostBase: `http://localhost:${new URL(base).port}`, hostId: descriptor.hostId };
-}
-
-async function stopHosts(started: readonly Started[]): Promise<void> {
-  await Promise.all(started.map(async ({ child, home }) => {
-    if (child && child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>(resolve => {
-        const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
-        child.once('exit', () => { clearTimeout(timer); resolve(); });
-        child.kill('SIGTERM');
-      });
-    }
-    fs.rmSync(home, { recursive: true, force: true });
-  }));
-}
-
-async function post(url: string, body: unknown): Promise<Record<string, unknown>> {
-  const res = await fetch(url, { method: 'POST', headers: CLIENT, body: JSON.stringify(body) });
-  const payload: unknown = await res.json();
-  if (!res.ok || !isRecord(payload)) throw new Error(`POST ${url} failed (${res.status}): ${JSON.stringify(payload)}`);
-  return payload;
-}
-
-async function createReview(base: string, sessionId: string, title: string): Promise<string> {
-  const payload = await post(`${base}/api/sessions/${encodeURIComponent(sessionId)}/reviews`, deck(title));
-  if (!isRecord(payload.review) || typeof payload.review.id !== 'string') throw new Error('review id missing');
-  return payload.review.id;
-}
-
-test('review inbox on a phone: fleet counts, per-bot chips, child rows, in-app Back, and answered rows leave', async ({ page }, testInfo) => {
-  const started: Started[] = [];
-  const logs: string[] = [];
-  try {
-    const hub = await startHost('beelink', { bots: true }, HUB_LIVE, started, logs);
-    const fleetList: unknown = await (await fetch(`${hub.base}/api/bots`)).json();
-    const fleet = isRecord(fleetList) && Array.isArray(fleetList.bots) ? fleetList.bots.find(bot => isRecord(bot) && bot.name === 'Fleet') : null;
-    if (!isRecord(fleet) || typeof fleet.id !== 'string' || typeof fleet.sessionId !== 'string') throw new Error('Fleet bot missing');
-    await fetch(`${hub.base}/api/bots`, { method: 'POST', headers: CLIENT, body: JSON.stringify({ name: 'Scout', identity: 'You are Scout.' }) });
-    const listed: unknown = await (await fetch(`${hub.base}/api/bots`)).json();
-    const scout = isRecord(listed) && Array.isArray(listed.bots) ? listed.bots.find(bot => isRecord(bot) && bot.name === 'Scout') : null;
-    if (!isRecord(scout) || typeof scout.id !== 'string' || typeof scout.sessionId !== 'string') throw new Error('Scout bot missing');
-    // A bot's route is known once its session mirror exists.
-    const mirrors = path.join(hub.home, '.pi/dish/bots/sessions');
-    fs.mkdirSync(mirrors, { recursive: true });
-    for (const id of [fleet.id, scout.id]) {
-      const file = path.join(mirrors, `${id}.jsonl`);
-      if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ type: 'session', version: 3, id, cwd: hub.home, timestamp: '2026-12-01T00:00:00.000Z' }) + '\n');
-    }
-    const desktop = await startHost('desktop', { remotes: [{ name: 'beelink', url: hub.base }] }, DESK_LIVE, started, logs);
-
-    await createReview(hub.base, fleet.sessionId, 'Fleet: pick a parser');
-    await createReview(hub.base, scout.sessionId, 'Scout: approve the plan');
-    await createReview(hub.base, fleet.sessionId, 'Blocked: Fleet needs the key');
-
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(desktop.localhostBase);
-
-    // The phone badge shows on the empty state without opening the drawer.
-    const emptyBadge = page.locator('#emptyState .review-inbox-btn .review-inbox-badge');
-    await expect(emptyBadge).toBeVisible();
-    await expect(emptyBadge).toHaveText('3');
-    await expect(page.locator('.sidebar')).not.toHaveClass(/\bopen\b/);
-
-    await page.getByRole('button', { name: 'Open session list' }).first().click();
-    await expect(page.locator('#btnReviewInbox .review-inbox-badge')).toHaveText('3');
-    await expect(page.locator('.bots-header .review-count-chip')).toHaveText('◆ 3');
-    await expect(page.locator(`.bot-node[data-bot-id="${fleet.id}"] .review-count-chip`)).toHaveText('◆ 2');
-    await expect(page.locator(`.bot-node[data-bot-id="${scout.id}"] .review-count-chip`)).toHaveText('◆ 1');
-    // Child rows sit under their owning bot, and are not session rows.
-    await expect(page.locator(`.bot-node[data-bot-id="${fleet.id}"] .sidebar-review-row`)).toHaveCount(2);
-    await expect(page.locator(`.bot-node[data-bot-id="${scout.id}"] .sidebar-review-row`)).toHaveCount(1);
-    await expect(page.locator('.sidebar-review-row.session-item')).toHaveCount(0);
-
-    // Reviews on a live peer session and a live local session.
-    const peerReview = await createReview(hub.base, HUB_LIVE, 'Peer: confirm deploy');
-    const localReview = await createReview(desktop.base, DESK_LIVE, 'Local: choose a name');
-
-    // The inbox: full screen, blocked first, then oldest; opening refreshes at once.
-    await page.locator('#btnReviewInbox').click();
-    const inbox = page.locator('#reviewInboxView');
-    await expect(inbox).toBeVisible();
-    const rows = inbox.locator('.review-inbox-row .review-inbox-row-title');
-    await expect(rows).toHaveText([
-      'BlockedBlocked: Fleet needs the key', 'Fleet: pick a parser', 'Scout: approve the plan', 'Peer: confirm deploy', 'Local: choose a name',
-    ]);
-    // Back closes the takeover and stays in the app.
-    await page.goBack();
-    await expect(inbox).toBeHidden();
-    await expect(page).toHaveURL(`${desktop.localhostBase}/`);
-    await expect(page.locator('#emptyState')).toBeVisible();
-    await expect(emptyBadge).toHaveText('5');
-
-    // Child rows under the peer and local live sessions; the peer one keyed by the peer host.
-    await page.getByRole('button', { name: 'Open session list' }).first().click();
-    const peerRow = page.locator(`.sidebar-review-row[data-review-id="${peerReview}"]`);
-    await expect(peerRow).toHaveAttribute('data-review-host', hub.hostId);
-    expect(await peerRow.evaluate((row, id) => row.previousElementSibling?.matches(`.session-item[data-id="${id}"]`), HUB_LIVE)).toBe(true);
-    const localRow = page.locator(`.sidebar-review-row[data-review-id="${localReview}"]`);
-    expect(await localRow.evaluate((row, id) => row.previousElementSibling?.matches(`.session-item[data-id="${id}"]`), DESK_LIVE)).toBe(true);
-
-    // Tapping the row opens its session at the deck; answering removes the row and lowers the counts.
-    await localRow.click();
-    const localDeck = page.locator(`.review-deck[data-review-id="${localReview}"]`);
-    await expect(localDeck).toBeInViewport();
-    const headerBadge = page.locator('.session-header .review-inbox-btn .review-inbox-badge');
-    await expect(headerBadge).toBeVisible();
-    await expect(headerBadge).toHaveText('5');
-    await localDeck.locator('[data-review-action="submit"]').first().click();
-    await expect(headerBadge).toHaveText('4');
-    await expect(localRow).toHaveCount(0);
-
-    // Back from a session-opened inbox also stays put.
-    await page.locator('.session-header .review-inbox-btn').click();
-    await expect(inbox).toBeVisible();
-    await expect(rows).toHaveCount(4);
-    await page.goBack();
-    await expect(inbox).toBeHidden();
-    await expect(page).toHaveURL(`${desktop.localhostBase}/`);
-    await expect(page.locator('#sessionView')).toBeVisible();
-  } finally {
-    await stopHosts(started);
-    if (testInfo.status !== testInfo.expectedStatus) await testInfo.attach('server-output', { body: logs.join(''), contentType: 'text/plain' });
+  const body: unknown = await res.json();
+  if (!res.ok || !isRecord(body) || !isRecord(body.review) || typeof body.review.id !== 'string') {
+    throw new Error(`Review creation failed (${res.status}): ${JSON.stringify(body)}`);
   }
+  return body.review.id;
+}
+
+/** Screenshots in the session's uploads directory, where a deck may cite them. */
+function seedShots(host: BrowserHost, count: number): { src: string; label: string }[] {
+  const dir = path.join(host.home, '.pi/dish/uploads', `pi-${ROOT}`);
+  fs.mkdirSync(dir, { recursive: true });
+  return Array.from({ length: count }, (_, index) => {
+    const src = path.join(dir, `shot-${index}.png`);
+    fs.writeFileSync(src, makePng());
+    return { src, label: `Shot ${index}` };
+  });
+}
+
+const card = (context: string, questions = 1, media: unknown[] = [], prompt = 'Pick') => ({
+  id: 'c1', title: 'Pick', context, media,
+  questions: Array.from({ length: questions }, (_, index) => ({
+    id: `q${index}`, type: 'choice', prompt: `${prompt} ${index}`, default: 'a',
+    options: ['a', 'b', 'c', 'd', 'e', 'f'].slice(0, questions > 1 ? 6 : 2).map(value => ({ value, label: `Option ${value.toUpperCase()}` })),
+  })),
 });
+
+/** The deck's top relative to the transcript viewport's top. */
+function deckOffset(page: Page, reviewId: string): Promise<number | null> {
+  return page.evaluate(id => {
+    const deck = document.querySelector(`.review-deck[data-review-id="${id}"]`);
+    const messages = document.getElementById('messages');
+    return deck && messages ? Math.round(deck.getBoundingClientRect().top - messages.getBoundingClientRect().top) : null;
+  }, reviewId);
+}
+
+test('phone inbox: Back from a tapped deck returns to the list, a lightbox close cannot pop it, and the header badge survives inactive sessions', async ({ page, fleet }) => {
+  const { self, peer } = fleet;
+  writeSession(self, EXTRA, self.home);
+  const local = await createReview(self, ROOT, { title: 'Local: pick a shot', cards: [card('Look at the shot.', 1, seedShots(self, 1))] });
+  await createReview(peer, ROOT, { title: 'Peer: confirm deploy', cards: [card('Deploy?')] });
+
+  // A sentinel entry before the app: a Back too many lands on it, not on a closed window.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${self.base}/manifest.webmanifest`);
+  await page.goto(self.base);
+  const inbox = page.locator('#reviewInboxView');
+  const rows = inbox.locator('.review-inbox-row');
+  const emptyBadge = page.locator('#emptyState .review-inbox-btn .review-inbox-badge');
+  await expect(emptyBadge).toHaveText('2');
+  await page.locator('#emptyState .review-inbox-btn').click();
+  await expect(inbox).toBeVisible();
+  await expect(rows.locator('.review-inbox-row-title')).toHaveText(['Local: pick a shot', 'Peer: confirm deploy']);
+  await expect(page.locator(`[data-review-inbox-key^="${peer.hostId}:"]`)).toBeVisible();
+
+  // Row → deck → Back → the list again → Back → the app, never the sentinel.
+  await rows.filter({ hasText: 'Local: pick a shot' }).click();
+  const deck = page.locator(`.review-deck[data-review-id="${local}"]`);
+  await expect(inbox).toBeHidden();
+  await expect(deck).toBeInViewport();
+  await page.goBack();
+  await expect(inbox).toBeVisible();
+  await expect(page).toHaveURL(`${self.base}/`);
+  await page.goBack();
+  await expect(inbox).toBeHidden();
+  await expect(page).toHaveURL(`${self.base}/`);
+  await expect(deck).toBeVisible();
+
+  // Closing the lightbox and opening the inbox in one tick: the lightbox's Back lands first and leaves the inbox open.
+  await deck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+  const lightbox = page.locator('.lightbox-overlay.review-lightbox');
+  await expect(lightbox).toBeVisible();
+  await expect.poll(() => page.evaluate(() => typeof (history.state as Record<string, unknown> | null)?.piDishReviewLightbox)).toBe('number');
+  await page.evaluate(() => {
+    const close = document.querySelector<HTMLButtonElement>('.review-lightbox-close');
+    const open = document.querySelector<HTMLButtonElement>('.session-header > .review-inbox-phone');
+    if (!close || !open) throw new Error('Missing lightbox close or header inbox button');
+    close.click();
+    open.click();
+  });
+  await expect.poll(() => page.evaluate(() => typeof (history.state as Record<string, unknown> | null)?.piDishReviewInbox)).toBe('string');
+  await expect(lightbox).toHaveCount(0);
+  await expect(inbox).toBeVisible();
+  await page.goBack();
+  await expect(inbox).toBeHidden();
+  await expect(page).toHaveURL(`${self.base}/`);
+
+  // Answering removes the row and lowers the count.
+  const headerBadge = page.locator('.session-header > .review-inbox-phone .review-inbox-badge');
+  await expect(headerBadge).toHaveText('2');
+  await deck.locator('[data-review-action="submit"]').first().click();
+  await expect(headerBadge).toHaveText('1');
+  await page.locator('.session-header > .review-inbox-phone').click();
+  await expect(rows.locator('.review-inbox-row-title')).toHaveText(['Peer: confirm deploy']);
+  await page.goBack();
+  await expect(inbox).toBeHidden();
+
+  // An inactive session hides its actions; the fleet-wide badge stays.
+  await page.getByRole('button', { name: 'Open session list' }).first().click();
+  await page.locator('#tabAll').click();
+  await page.locator(`.session-item[data-id="${EXTRA}"][data-host="${self.hostId}"]`).click();
+  await expect(page.locator('#sessionName')).toContainText('idle-extra');
+  await expect(page.locator('.session-actions')).toBeHidden();
+  await expect(headerBadge).toBeVisible();
+  await expect(headerBadge).toHaveText('1');
+});
+
+test('inbox taps reveal the tapped deck (cold, warm, pinned tail), and polls keep row focus', async ({ page, fleet }) => {
+  const { self, peer } = fleet;
+  await page.setViewportSize({ width: 1100, height: 600 });
+  const context = 'Enough context to make this deck taller than half of the transcript viewport. '.repeat(6).trim();
+  const prompt = 'A long prompt that wraps across several lines so each question takes real height in the card. '.repeat(3).trim();
+  const shots = seedShots(self, 4);
+  const one = await createReview(self, ROOT, { title: 'Deck one', cards: [card(context, 3, shots, prompt)] });
+  const two = await createReview(self, ROOT, { title: 'Deck two', cards: [card(context, 3, shots, prompt)] });
+  const inbox = page.locator('#reviewInboxView');
+  const rowFor = (title: string) => inbox.locator('.review-inbox-row').filter({ hasText: title });
+  const tap = async (title: string) => {
+    await page.locator('#btnReviewInbox').click();
+    await expect(inbox).toBeVisible();
+    await rowFor(title).click();
+    await expect(inbox).toBeHidden();
+  };
+  const atTop = async (id: string) => {
+    const offset = await deckOffset(page, id);
+    return offset !== null && offset >= -8 && offset <= 120;
+  };
+  // Lands there and stays: later renders (transcript catch-up, tail following) must not move it off.
+  const revealed = async (id: string) => {
+    await expect.poll(() => atTop(id), { timeout: 8000 }).toBe(true);
+    await page.waitForTimeout(400);
+    expect(await atTop(id)).toBe(true);
+  };
+  const followTail = () => page.evaluate(() => {
+    const messages = document.getElementById('messages');
+    if (!messages) throw new Error('No transcript');
+    messages.scrollTop = messages.scrollHeight;
+    messages.dispatchEvent(new Event('scroll'));
+  });
+
+  // Cold: the transcript loads following its tail, which would otherwise pull the view to the first open deck.
+  await tap('Deck two');
+  await revealed(two);
+  const fits = await page.evaluate(ids => {
+    const messages = document.getElementById('messages');
+    const heights = ids.map(id => document.querySelector(`.review-deck[data-review-id="${id}"]`)?.getBoundingClientRect().height ?? 0);
+    return messages ? heights.every(height => height > messages.clientHeight / 2) : true;
+  }, [one, two]);
+  expect(fits, 'both decks cannot share one viewport').toBe(true);
+  // Warm, with the transcript following its tail: each tap binds to the selection it starts.
+  await followTail();
+  await tap('Deck one');
+  await revealed(one);
+  await followTail();
+  await tap('Deck two');
+  await revealed(two);
+
+  // A poll that adds a row leaves the focused, unchanged row's node (and focus) in place.
+  await page.locator('#btnReviewInbox').click();
+  await rowFor('Deck one').focus();
+  await page.evaluate(() => document.activeElement?.setAttribute('data-focus-probe', '1'));
+  await createReview(peer, ROOT, { title: 'Peer arrives', cards: [card('New.')] });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(rowFor('Peer arrives')).toBeVisible();
+  expect(await page.evaluate(() => document.activeElement?.getAttribute('data-focus-probe'))).toBe('1');
+});
+
+test('private reviews: the launcher badge counts public ones only, and a PIN change drops private titles at once, even from a late answer', async ({ page, fleet }) => {
+  const { self } = fleet;
+  const pin = await fetch(`${self.base}/api/private-sessions/pin`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }) });
+  expect(pin.status).toBe(200);
+  const unlocked: unknown = await (await fetch(`${self.base}/api/private-sessions/unlock`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }),
+  })).json();
+  const unlockToken = isRecord(unlocked) && typeof unlocked.token === 'string' ? unlocked.token : '';
+  expect(unlockToken).not.toBe('');
+  const privateId = '2026-09-09T00-05-00-private01';
+  const privateDir = path.join(self.home, '.local', 'state', 'pi-dish', 'private-sessions', 'pi');
+  fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(privateDir, `${privateId}.jsonl`), [
+    { type: 'session', cwd: self.home, timestamp: '2026-09-09T00:05:00.000Z' },
+    { type: 'message', message: { role: 'user', content: 'Private prompt' } },
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  await createReview(self, privateId, { title: 'Private: salary bands', cards: [card('Secret.')] }, { 'x-pi-dish-private-unlock': unlockToken });
+  await createReview(self, ROOT, { title: 'Public: pick a name', cards: [card('Names.')] });
+
+  await page.addInitScript(() => {
+    const badges: number[] = [];
+    Reflect.set(window, '__launcherBadges', badges);
+    Object.defineProperty(Navigator.prototype, 'setAppBadge', { configurable: true, value: (count?: number) => { badges.push(count ?? -1); return Promise.resolve(); } });
+    Object.defineProperty(Navigator.prototype, 'clearAppBadge', { configurable: true, value: () => { badges.push(0); return Promise.resolve(); } });
+  });
+  await page.reload();
+  const badge = page.locator('#btnReviewInbox .review-inbox-badge');
+  const privateTitle = page.getByText('Private: salary bands');
+  await expect(badge).toHaveText('1');
+
+  await page.locator('#btnPrivateSessions').click();
+  await page.locator('#privateUnlockPin').fill('4321');
+  await page.locator('#privateUnlockForm button[type="submit"]').click();
+  await expect(badge).toHaveText('2');
+  await page.locator('#btnReviewInbox').click();
+  await expect(privateTitle).toBeVisible();
+  const launcher = () => page.evaluate(() => Reflect.get(window, '__launcherBadges') as number[]);
+  // Set once from the first answer; unlocking adds a private review and neither clears nor raises it.
+  expect(await launcher()).toEqual([1]);
+
+  // Hold the next unlocked poll; fetch its (private) answer for a late delivery.
+  let hold: ((route: Route) => void) | null = null;
+  const held = new Promise<Route>(resolve => { hold = resolve; });
+  await page.route(url => url.pathname === '/api/reviews', route => {
+    const unlockedPoll = !!route.request().headers()['x-pi-dish-private-unlock'];
+    if (hold && unlockedPoll) { const settle = hold; hold = null; settle(route); return; }
+    void route.continue();
+  });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  const route = requiredRoute(await held);
+  const headers = { ...route.request().headers() };
+  delete headers['if-none-match'];
+  const stale = await route.fetch({ headers });
+  expect(await stale.text()).toContain('Private: salary bands');
+
+  // Changing the PIN revokes this tab's unlock: the private title leaves at once.
+  await page.locator('.global-settings-btn').click();
+  await page.locator('#privatePinCurrent').fill('4321');
+  await page.locator('#privatePinNew').fill('987654');
+  await page.locator('#privatePinSave').click();
+  await expect(page.locator('#privatePinStatus')).toContainText('PIN saved');
+  await expect(privateTitle).toHaveCount(0);
+  // Nothing is listed until a poll under the new credentials answers (the held one still blocks it).
+  await expect(badge).toBeHidden();
+
+  // The held answer arrives late: discarded, and the next poll settles on public only.
+  const repoll = page.waitForResponse(response => new URL(response.url()).pathname === '/api/reviews' && response.request() !== route.request());
+  await route.fulfill({ response: stale });
+  await repoll;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 50))));
+  await expect(privateTitle).toHaveCount(0);
+  await expect(badge).toHaveText('1');
+  expect(await launcher()).toEqual([1]);
+});
+
+export {};

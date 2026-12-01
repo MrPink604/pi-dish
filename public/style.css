@@ -4769,10 +4769,9 @@ body.sidebar-open .edge-handle:not(.edge-handle-preview) {
     white-space: nowrap;
   }
 
-  /* Row 1 keeps search, the control panel and the review inbox badge (shown
-     only while something waits); everything else in the actions group has a
-     control-panel row. */
-  .session-actions > :not(#btnSearch):not(#btnPanel):not(.review-inbox-phone) {
+  /* Row 1 keeps search and the control panel; everything else in the
+     actions group has a control-panel row. */
+  .session-actions > :not(#btnSearch):not(#btnPanel) {
     display: none !important;
   }
 

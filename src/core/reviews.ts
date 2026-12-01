@@ -566,6 +566,12 @@ function isOutcome(value: unknown): value is ReviewOutcome {
   return value === 'rejected' || value === 'dismissed';
 }
 
+/** The spec fields every reader projects (inbox index, client deck, answer checks): checked here so one bad file is skipped, not thrown later. */
+function isStoredSpec(spec: unknown): boolean {
+  return record(spec) && typeof spec.title === 'string' && Array.isArray(spec.cards)
+    && spec.cards.every(card => record(card) && Array.isArray(card.questions));
+}
+
 function normalizeStoredRecord(value: unknown, sessionId: string): ReviewRecord | null {
   if (!record(value)) return null;
   const rawStatus = value.status;
@@ -573,7 +579,7 @@ function normalizeStoredRecord(value: unknown, sessionId: string): ReviewRecord 
     || rawStatus === 'rejected' || rawStatus === 'dismissed';
   if (!validStatus) return null;
   if (typeof value.id !== 'string' || !REVIEW_ID_RE.test(value.id) || value.sessionId !== sessionId
-    || typeof value.createdAt !== 'number' || !record(value.spec) || !Array.isArray(value.media) || !Array.isArray(value.assets)) {
+    || typeof value.createdAt !== 'number' || !isStoredSpec(value.spec) || !Array.isArray(value.media) || !Array.isArray(value.assets)) {
     return null;
   }
   const hasSubmission = value.submission !== null;

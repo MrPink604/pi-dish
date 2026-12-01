@@ -710,6 +710,7 @@ export function startServer(rootDirectory: string): Server {
     graceMs: Number(process.env.PI_DISH_REVIEW_GRACE_MS) || undefined,
     hostId: () => hostIdentity.getHostId(),
     sessionName: reviewSessionName,
+    sessionPrivate: id => sessionIsPrivate(id),
     reviewCreated: review => {
       void Promise.resolve().then(() => pushNotifier.review({
         sessionId: review.sessionId, reviewId: review.id, title: review.spec.title,

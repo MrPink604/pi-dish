@@ -43,6 +43,8 @@ export interface ReviewHandlerPorts {
   hostId?(): string | null;
   /** The session's or bot's display name, when known cheaply. */
   sessionName?(sessionId: string): string | null;
+  /** Whether the session is private: its inbox entries say so, and the launcher badge leaves them out. */
+  sessionPrivate?(sessionId: string): boolean;
   /** A review was just stored open (push notification). Must not throw. */
   reviewCreated?(review: ReviewRecord): void;
 }
@@ -515,12 +517,13 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
   });
 
   const inbox = guarded((req, res) => {
-    const entries: (InboxReview & { sessionName: string | null })[] = [];
+    const entries: (InboxReview & { sessionName: string | null; private: boolean })[] = [];
     for (const [sessionId, bucket] of openIndex ?? buildIndex(reviews.readAllReviews(ports.log))) {
       // A locked private session contributes nothing, not even a count.
       if (!ports.sessionKnown(sessionId) || ports.privateRefused?.(req, sessionId)) continue;
       const sessionName = ports.sessionName?.(sessionId) ?? null;
-      for (const review of bucket.values()) entries.push({ ...review, sessionName });
+      const isPrivate = ports.sessionPrivate?.(sessionId) === true;
+      for (const review of bucket.values()) entries.push({ ...review, sessionName, private: isPrivate });
     }
     entries.sort(reviews.compareInbox);
     const body = JSON.stringify({ hostId: ports.hostId?.() ?? null, reviews: entries });

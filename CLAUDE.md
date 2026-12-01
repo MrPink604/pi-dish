@@ -1732,22 +1732,37 @@ as `.message.custom-message.review-response-notice`.
 
 Open-review inbox (`reviewInboxV1`): `GET /api/reviews` lists this host's open
 decks (`{hostId, reviews: [{id, sessionId, sessionName, title, createdAt, cards,
-questions, blocked, requires}]}`), blocked first (title starting "Blocked"/"Blocking")
+questions, blocked, requires, private}]}`), blocked first (title starting "Blocked"/"Blocking")
 then oldest. It reads a metadata-only index owned by `createReviewHandlers`
 (built by `start()` or on first use, updated by every store write and by
 `removeSession`), skips unknown sessions and private sessions locked for the
 request, and answers with an ETag hashed over that filtered body (`Cache-Control:
 private, no-cache`, `Vary: Authorization, X-Pi-Dish-Private-Unlock`; 304 on
-`If-None-Match`, which CORS allows while exposing `ETag`).
+`If-None-Match`, which CORS allows while exposing `ETag`). The store reader rejects
+a stored deck whose spec lacks a string `title` or card `questions` arrays, so one
+malformed file is logged and skipped instead of failing `start()`.
 `src/browser/review-inbox.ts` polls every capable pollable host (10 s while visible,
 at once on submit/reject/dismiss, `review_updated`, opening the inbox and host
-changes; a PIN unlock drops the ETags), keys entries by the reporting host,
-and drives the badges (sidebar header; on a phone the session header and empty
-state, shown only while something waits), `navigator.setAppBadge`, the per-bot
-`◆ N` chips and the `.sidebar-review-row` child rows (leaf rows keyed `rev:host:id`,
-never `.session-item`). The `.main.reviews-open` takeover pushes one history entry
-so Back closes it in place; row and sidebar taps select the owning session and
-scroll its deck into view (`reviewDecks.reveal`).
+changes), keys entries by the reporting host,
+and drives the badges (sidebar header; on a phone the session header, outside
+`.session-actions`, and the empty state, shown only while something waits), the
+per-bot `◆ N` chips and the `.sidebar-review-row` child rows (leaf rows keyed `rev:host:id`,
+never `.session-item`). `navigator.setAppBadge` counts public entries only (the
+OS badge is outside the PIN gate; an entry without `private: false` counts as
+private). `reset()` (PIN unlock or PIN change) bumps a credentials generation,
+clears every host's entries and ETag, publishes at once and repolls; answers to
+older generations are dropped. The list renders keyed in place, so an unchanged
+row keeps its node and focus across polls.
+History: the `.main.reviews-open` takeover pushes one entry so Back closes it in
+place. A row tap hides the takeover, keeps its entry and pushes a plain entry for
+the deck, so Back returns to the list and Back again closes it. Programmatic Backs
+(the inbox's and the review lightbox's) go through `src/browser/history-traversal.ts`:
+its popstate is reported as landed (surfaces ignore it) and a push waits in
+`afterBacks` until pending Backs land, so closing one surface and opening another
+in the same tick cannot pop the new entry. Row, sidebar and notification taps call
+`reviewDecks.reveal` with the selection generation the tap started: only that
+selection's render reveals the deck (an older transcript of the same session
+never consumes it), the reveal unpins the tail and suppresses `scrollToOpenDeck`.
 
 ## Multi-host fleet (TASKS/multi-host.md; lib/host-identity.js, lib/remote-hosts.js)
 
@@ -1983,9 +1998,9 @@ working session idle for `FINISHED_IDLE_SAMPLES` (2) consecutive samples;
 nothing. Agent-launched peers (launch provenance) are skipped. Payloads are
 `{kind, title, body, hostId, sessionId, tag}`; `tag` is `hostId:sessionId`
 and the push `topic` is its hash, so an offline device collapses to the latest
-state. A created review sends kind `review` (with `reviewId`) under the same
-tag, so a bot's notifications replace each other; that turn's `finished` is then
-skipped (the review rang mid-turn, or within 30 s of it). A private session's
+state. A created review sends kind `review` (with `reviewId`) under its own tag
+`hostId:review:sessionId`, so a session's reviews replace each other but never
+its `finished`, which always rings. A private session's
 review names neither session nor review (`sessionId: null`, tag
 `hostId:private-review`).
 Gone (404/410) endpoints are pruned only after `GONE_GRACE_MS` (10 min)

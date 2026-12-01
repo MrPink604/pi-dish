@@ -18,14 +18,14 @@
   <meta name="pi-dish-asset-three-gltf" content="vendor/three-gltf.js?v=5c6d6f8d8752f624">
   <!-- Apply device theme tokens synchronously before the stylesheet paints. -->
   <script src="theme-prepaint.js?v=2ab165081b67b57d"></script>
-  <link rel="stylesheet" href="style.css?v=d888323742bb9c43">
+  <link rel="stylesheet" href="style.css?v=a6daf4b159ca84cf">
   <!-- Vendored (see scripts/build-vendor.js) — no CDN so the UI works on
        LAN-only clients and markdown rendering never silently degrades. -->
   <!-- The app bundles its local feature modules and helpers. Ordered deferred
        scripts load marked before the app. Math, syntax highlighting,
        diagrams, and terminal assets are loaded on first use. -->
   <script src="vendor/marked.min.js?v=15fabce5b65898b3" defer></script>
-  <script src="app.js?v=2957f4046502d089" defer></script>
+  <script src="app.js?v=58eb81bba37ad7d3" defer></script>
 </head>
 <body class="app-page">
   <div class="reachability" role="status">
@@ -199,14 +199,15 @@
             </div>
             <nav class="session-relations" id="sessionRelations" aria-label="Session family" style="display:none"></nav>
           </div>
+          <!-- Fleet-wide, so outside .session-actions (hidden for inactive sessions). -->
+          <button class="btn-icon review-inbox-btn review-inbox-phone" hidden data-review-inbox-button="waiting" data-app-click="openReviewInbox" title="Reviews" aria-label="Reviews">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 13h5l1.5 3h5L16 13h5"/>
+              <path d="M5.5 5h13L21 13v6H3v-6z"/>
+            </svg>
+            <span class="review-inbox-badge" hidden></span>
+          </button>
           <div class="session-actions">
-            <button class="btn-icon review-inbox-btn review-inbox-phone" hidden data-review-inbox-button="waiting" data-app-click="openReviewInbox" title="Reviews" aria-label="Reviews">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3 13h5l1.5 3h5L16 13h5"/>
-                <path d="M5.5 5h13L21 13v6H3v-6z"/>
-              </svg>
-              <span class="review-inbox-badge" hidden></span>
-            </button>
             <button class="btn-icon" id="btnSearch" data-app-click="toggleSearchBar" title="Search in session (Ctrl+F)">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="11" cy="11" r="7"/>

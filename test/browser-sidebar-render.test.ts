@@ -669,4 +669,44 @@ test('sidebar renders per-session opaque ownerId cues with full-string matching 
   assert.equal(checkingPres.tone, 'idle');
 });
 
+test('open reviews: per-bot chips on a peer bots host, a header total, and leaf rows right after their owners', () => {
+  const DESKTOP = '33333333-3333-4333-8333-333333333333';
+  const HUB = '44444444-4444-4444-8444-44444444abcd';
+  const bot = (id: string, name: string) => ({
+    id, name, parentId: null, status: 'active', model: 'claude-code/claude-opus-5-5', thinking: null, identity: `You are ${name}.`, places: [], sessionId: `route-${id}`,
+  });
+  const hosts = [
+    { hostId: DESKTOP, self: true, label: 'desktop', state: 'reachable', key: 'self', color: '#1af', dot: '', hasCache: true },
+    { hostId: HUB, self: false, label: 'beelink', state: 'reachable', key: 'beelink', color: '#fa1', dot: '', hasCache: true },
+  ];
+  const review = (hostId: string | null, sessionId: string, reviewId: string) => ({ hostId, sessionId, reviewId, title: reviewId, blocked: false, openable: true });
+  // The inbox reports host ids in whatever case the peer uses; owners still match.
+  const peer = HUB.toUpperCase();
+  const projection = render({
+    active: [
+      { id: 'route-fleet', host: HUB, name: 'Fleet', harnessId: 'bot', cwd: '/home', isActive: true, lastActivity: 1000 },
+      { id: 'local-live', host: DESKTOP, name: 'Local work', cwd: '/repo', isActive: true, lastActivity: 900 },
+    ],
+    tab: 'all', multiHost: true, hosts, selfHostId: DESKTOP, botsHostId: HUB,
+    bots: [bot('fleet', 'Fleet'), bot('scout', 'Scout')],
+    reviews: [review(peer, 'route-fleet', 'r-fleet-1'), review(peer, 'route-scout', 'r-scout'), review(peer, 'route-fleet', 'r-fleet-2'), review(null, 'local-live', 'r-local')],
+  });
+  const html = projection.html;
+  const chip = (scope: string) => /review-count-chip[^>]*>◆ (\d+)</.exec(scope)?.[1];
+  assert.equal(chip(html.slice(html.indexOf('bots-header'), html.indexOf('bot-new-btn'))), '3');
+  const fleetBranch = html.slice(html.indexOf('data-bot-branch="fleet"'), html.indexOf('data-bot-branch="scout"'));
+  const fleetOwner = fleetBranch.indexOf('data-id="route-fleet"');
+  assert.ok(fleetOwner >= 0, 'the running bot renders its session row in its branch');
+  assert.equal(chip(fleetBranch), '2', 'a running bot carries its chip on its session row');
+  const scoutNode = html.slice(html.indexOf('data-bot-id="scout"'));
+  assert.equal(chip(scoutNode), '1', 'a stopped bot carries its chip on its own row');
+  assert.deepEqual([...fleetBranch.matchAll(/class="sidebar-review-row"[^>]*data-review-id="(r-[\w-]+)"/g)].map(match => match[1]), ['r-fleet-1', 'r-fleet-2']);
+  assert.ok(fleetBranch.search(/class="sidebar-review-row"/) > fleetOwner, 'rows follow their owner');
+  assert.match(scoutNode, /not running<\/span>[\s\S]*?<\/div><div class="sidebar-review-row"[^>]*data-review-session="route-scout" data-review-id="r-scout"/);
+  // A self review with no host id keys to this host and follows its live row.
+  assert.match(html, new RegExp(`data-id="local-live"(?:(?!class="session-item[ "])[\\s\\S])*?<div class="sidebar-review-row"[^>]*data-review-host="${DESKTOP}" data-review-session="local-live" data-review-id="r-local"`));
+  assert.ok(projection.rows.every(row => !row.html.includes('sidebar-review-row')), 'review rows are leaves, never session rows');
+  assert.doesNotMatch(html, /class="sidebar-review-row[^"]*session-item/);
+});
+
 export {};

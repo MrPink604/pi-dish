@@ -3,6 +3,7 @@ import { record } from '../core/helper-values';
 import { classifyOriginError, type OriginFailure } from './origin-reachability';
 import { ApiHttpError, errorMessage, readJson, responseError, sameEndpoint, type ApiRequest, type HostEndpoint } from './api-client';
 import { sessionKey } from './helper-identity';
+import { afterBacks, onUserPopState, traversalBack } from './history-traversal';
 import type { SelectionOwner, SessionState } from './session-state';
 import {
   buildSubmitAnswers, decodeClientReview, decodeReviewList, firstMissingRequired, hydrateDraft,
@@ -11,6 +12,12 @@ import {
 } from './review-deck-data';
 
 export interface ReviewSessionRef { readonly id: string; readonly host: string | null }
+/**
+ * A deck to scroll to: `generation` binds it to one selection (the one an inbox or notification tap
+ * just started), so an older transcript of the same session never consumes it. A cold start, which
+ * selects later, names only the session.
+ */
+export interface ReviewRevealTarget { readonly host: string | null; readonly sessionId: string; readonly reviewId: string; readonly generation?: number }
 
 interface ActiveOwner {
   readonly selection: SelectionOwner;
@@ -106,6 +113,8 @@ export function createReviewDecks(options: {
   settled?: (hostId: string | null) => void;
   /** The serving host's id, so a reveal target naming it matches a selection that names no host. */
   selfHostId?: () => string | null;
+  /** Stops following the transcript tail, so a revealed deck keeps the viewport. */
+  unpin?: () => void;
 }) {
   const { document, sessionState } = options;
   const store = options.storage ?? (() => { try { return sessionStorage; } catch { return null; } })();
@@ -129,10 +138,9 @@ export function createReviewDecks(options: {
   let scrollFrame: number | null = null;
   let lightbox: LightboxState | null = null;
   let lightboxHistorySeq = 0;
-  let pendingLightboxBack = false;
   let popstateBound = false;
-  // A deck to scroll to once its session's decks render (inbox and notification taps); expires unanswered.
-  let pendingReveal: { host: string | null; sessionId: string; reviewId: string; until: number } | null = null;
+  // A deck to scroll to once the named selection's decks render (inbox and notification taps); expires unanswered.
+  let pendingReveal: (ReviewRevealTarget & { until: number }) | null = null;
   const domEvents = new AbortController();
 
   function canDismissForOwner(owner: ActiveOwner | null): boolean {
@@ -328,16 +336,9 @@ export function createReviewDecks(options: {
     const win = document.defaultView;
     if (!win) return;
     popstateBound = true;
-    win.addEventListener('popstate', () => {
+    // A programmatic Back (this lightbox's or another surface's) landing is not the user leaving the lightbox.
+    onUserPopState(win, () => {
       if (disposed) return;
-      if (pendingLightboxBack) {
-        pendingLightboxBack = false;
-        // A reopened lightbox waited for the prior close's async history.back() to settle.
-        if (lightbox && lightbox.historyToken === null) {
-          lightbox.historyToken = pushLightboxHistory(win);
-        }
-        return;
-      }
       if (!lightbox || lightbox.historyToken === null) return;
       const state = win.history.state;
       if (!record(state) || state.piDishReviewLightbox !== lightbox.historyToken) {
@@ -355,10 +356,7 @@ export function createReviewDecks(options: {
     const win = document.defaultView;
     if (!disposed && !opts.fromPopState && !opts.preserveHistory && current.historyToken !== null && win) {
       const state = win.history.state;
-      if (record(state) && state.piDishReviewLightbox === current.historyToken) {
-        pendingLightboxBack = true;
-        try { win.history.back(); } catch { pendingLightboxBack = false; }
-      }
+      if (record(state) && state.piDishReviewLightbox === current.historyToken) traversalBack(win);
     }
     return true;
   }
@@ -369,15 +367,7 @@ export function createReviewDecks(options: {
     ensurePopstateListener();
     const existingToken = lightbox?.historyToken ?? null;
     if (lightbox) closeLightbox({ preserveHistory: existingToken !== null });
-    let historyToken = existingToken;
-    if (historyToken === null && win) {
-      if (pendingLightboxBack && (!record(win.history.state) || typeof win.history.state.piDishReviewLightbox !== 'number')) {
-        pendingLightboxBack = false;
-      }
-      if (!pendingLightboxBack) {
-        historyToken = pushLightboxHistory(win);
-      }
-    }
+    const historyToken = existingToken;
     let index = Math.max(0, Math.min(startIndex, shots.length - 1));
     const events = new AbortController();
     const overlay = document.createElement('div');
@@ -468,7 +458,12 @@ export function createReviewDecks(options: {
       if (Math.abs(dx) >= 40) step(dx < 0 ? 1 : -1);
     }, { passive: true, signal: events.signal });
 
-    lightbox = { reviewId, overlay, events, historyToken };
+    const opened: LightboxState = { reviewId, overlay, events, historyToken };
+    lightbox = opened;
+    // A reopen waits for an earlier close's async Back (this surface's or another's), or that Back would pop it.
+    if (historyToken === null && win) {
+      afterBacks(win, () => { if (!disposed && lightbox === opened && opened.historyToken === null) opened.historyToken = pushLightboxHistory(win); });
+    }
     document.body.append(overlay);
   }
 
@@ -891,9 +886,10 @@ export function createReviewDecks(options: {
     });
   }
 
-  function sync(container: HTMLElement | null = document.getElementById('messages')): void {
-    if (disposed || !container || container.id !== 'messages') return;
-    if (!activeOwner || !owns(activeOwner)) return;
+  /** Renders the decks; true when a pending reveal scrolled one into view (it owns the viewport). */
+  function sync(container: HTMLElement | null = document.getElementById('messages')): boolean {
+    if (disposed || !container || container.id !== 'messages') return false;
+    if (!activeOwner || !owns(activeOwner)) return false;
     const validIds = new Set(reviewsById.keys());
     for (const child of Array.from(container.children)) {
       if (child instanceof HTMLElement && child.classList.contains('review-deck')) {
@@ -908,24 +904,35 @@ export function createReviewDecks(options: {
     const ordered = [...reviewsById.values()].sort((a, b) => a.createdAt - b.createdAt);
     for (const review of ordered) renderOne(container, review);
     syncJumpBar();
-    revealPending(container);
+    return revealPending(container);
   }
 
-  function revealPending(container: HTMLElement): void {
+  function revealPending(container: HTMLElement): boolean {
     const target = pendingReveal;
-    if (!target || !activeOwner) return;
-    if (Date.now() > target.until) { pendingReveal = null; return; }
+    if (!target || !activeOwner) return false;
+    if (Date.now() > target.until) { pendingReveal = null; return false; }
     const { selection } = activeOwner;
-    const self = options.selfHostId?.() ?? null;
-    if (selection.id !== target.sessionId || (selection.host || self) !== (target.host || self)) return;
+    if (target.generation !== undefined) {
+      if (selection.generation < target.generation) return false;
+      // A newer selection superseded the tap, or the tapped session never got selected.
+      if (selection.generation > target.generation || selection.id !== target.sessionId) { pendingReveal = null; return false; }
+    } else {
+      const self = options.selfHostId?.() ?? null;
+      if (selection.id !== target.sessionId || (selection.host || self) !== (target.host || self)) return false;
+    }
     const el = deckElement(container, target.reviewId);
-    if (!el) return;
+    if (!el) return false;
     pendingReveal = null;
+    options.unpin?.();
     el.scrollIntoView({ block: 'start' });
+    // Renders later in this frame (transcript catch-up, shots taking their height) must not move it off.
+    document.defaultView?.requestAnimationFrame(() => {
+      if (activeOwner?.selection === selection && el.isConnected) el.scrollIntoView({ block: 'start' });
+    });
+    return true;
   }
 
-  /** Scrolls to the deck once it renders for the selected session (a target host naming self matches a host-less selection). */
-  function reveal(target: { host: string | null; sessionId: string; reviewId: string }): void {
+  function reveal(target: ReviewRevealTarget): void {
     pendingReveal = { ...target, until: Date.now() + 30_000 };
     sync();
   }
@@ -1417,8 +1424,9 @@ export function createReviewDecks(options: {
           revokeReviewMedia(review.id);
         }
       }
-      sync(container);
-      if (hasNewOpen && container && wasPinned) {
+      // A deck revealed by a tap keeps the viewport; only otherwise does a new open deck pull it down.
+      const revealed = sync(container);
+      if (!revealed && hasNewOpen && container && wasPinned) {
         scrollToOpenDeck(container);
         syncJumpBar();
       }
@@ -1463,8 +1471,8 @@ export function createReviewDecks(options: {
     }
     const container = document.getElementById('messages');
     const wasPinned = container && options.pinned ? options.pinned(container) : false;
-    sync(container);
-    if (wasNew && review.status === 'open' && container && wasPinned) {
+    const revealed = sync(container);
+    if (!revealed && wasNew && review.status === 'open' && container && wasPinned) {
       scrollToOpenDeck(container);
       syncJumpBar();
     }

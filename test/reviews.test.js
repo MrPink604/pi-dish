@@ -1690,6 +1690,7 @@ test('open-review inbox: blocked first then oldest, ETag 304, private ETag isola
         privateRefused: (req, id) => id === PRIVATE_ID && req.headers['x-test-unlocked'] !== '1',
         hostId: () => 'host-a',
         sessionName: (id) => id === PRIVATE_ID ? 'Private work' : 'Main',
+        sessionPrivate: (id) => id === PRIVATE_ID,
     };
     const handlers = reviewHandlersModule.createReviewHandlers(ports);
     const deck = { ...DECK, cards: DECK.cards.map(item => ({ ...item, media: [] })) };
@@ -1733,6 +1734,8 @@ test('open-review inbox: blocked first then oldest, ETag 304, private ETag isola
         assert.equal(top.blocked, true);
         assert.equal(top.sessionName, 'Main');
         assert.equal(top.cards, DECK.cards.length);
+        // Marked, so the launcher badge (outside the PIN gate) can leave it out.
+        assert.deepEqual((0, test_types_js_1.records)(first.reviews).map(item => item.private), [false, false, true, false]);
         assert.equal(unlocked.headers['cache-control'], 'private, no-cache');
         assert.match(unlocked.headers.vary, /Authorization/);
         assert.match(unlocked.headers.vary, /X-Pi-Dish-Private-Unlock/i);
@@ -1761,6 +1764,26 @@ test('open-review inbox: blocked first then oldest, ETag 304, private ETag isola
         }
         finally {
             restarted.stop();
+        }
+        // One open deck stored without cards is isolated by the reader: startup and the inbox carry on without it.
+        await create('2026-11-23T09-00-00-review03', 'Survivor');
+        const storeDir = path.join(unitHome, '.pi', 'dish', 'reviews');
+        const brokenFile = fs.readdirSync(storeDir).map(name => path.join(storeDir, name))
+            .find(file => (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(file, 'utf8'))).sessionId === SESSION_ID);
+        assert.ok(brokenFile);
+        const stored = (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(brokenFile, 'utf8')));
+        for (const item of (0, test_types_js_1.records)(stored.reviews))
+            delete (0, test_types_js_1.record)(item.spec).cards;
+        fs.writeFileSync(brokenFile, JSON.stringify(stored));
+        const logged = [];
+        const afterCorruption = reviewHandlersModule.createReviewHandlers({ ...ports, log: line => { logged.push(line); } });
+        assert.doesNotThrow(() => afterCorruption.start());
+        try {
+            assert.deepEqual(titles(await call(afterCorruption.inbox, { headers: { 'x-test-unlocked': '1' } })), ['Survivor']);
+            assert.ok(logged.some(line => /malformed review/.test(line)), logged.join('\n'));
+        }
+        finally {
+            afterCorruption.stop();
         }
     }
     finally {

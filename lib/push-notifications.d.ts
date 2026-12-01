@@ -3,8 +3,6 @@ export declare const SAMPLE_INTERVAL_MS = 3000;
 export declare const FINISHED_IDLE_SAMPLES = 2;
 /** Push services (FCM) may report "gone" for a just-provisioned subscription; young ones are only reported, not pruned. */
 export declare const GONE_GRACE_MS: number;
-/** A `finished` this soon after the session posted a review is that same turn ending; the review push already rang. */
-export declare const REVIEW_FINISHED_WINDOW_MS = 30000;
 export interface VapidKeys {
     readonly publicKey: string;
     readonly privateKey: string;
@@ -102,7 +100,7 @@ export interface PushNotifier {
     test(endpoint: unknown): Promise<boolean>;
     /** Delivers a host-level notification (not a session transition) to every registered device; `tag` is host-relative. */
     notify(payload: Omit<PushPayload, 'hostId'>): Promise<void>;
-    /** A session posted a review: one notification that replaces the session's previous one; that turn's `finished` stays silent. */
+    /** A session posted a review: one notification per session that replaces its previous review (not its `finished`). */
     review(review: ReviewPush): Promise<void>;
     sample(): Promise<void>;
     start(): void;
