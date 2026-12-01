@@ -34,7 +34,9 @@ const DEFAULT_ARTIFACTS_DEPTH = 16;
 
 const HEADER_BYTES = 16 * 1024;
 const HEADER_CACHE_MAX = DEFAULT_MAX_FILES;
-const headerCache = new Map<string, { stat: fs.Stats; header: SessionHeader | null }>();
+// A snapshot records the high-water mark of headers observed by the end of its walk.
+let headerRevision = 0;
+const headerCache = new Map<string, { stat: fs.Stats; header: SessionHeader | null; revision: number }>();
 const warnedInvalidCandidates = new Set<string>();
 
 function positiveInt(value: unknown, fallback: number) {
@@ -44,7 +46,7 @@ function positiveInt(value: unknown, fallback: number) {
 
 function cacheHeader(filePath: string, stat: fs.Stats, header: SessionHeader | null, profileId = 'pi-v3') {
   if (headerCache.size >= HEADER_CACHE_MAX) headerCache.delete(headerCache.keys().next().value!);
-  headerCache.set(`${profileId}\0${filePath}`, { stat, header });
+  headerCache.set(`${profileId}\0${filePath}`, { stat, header, revision: ++headerRevision });
 }
 
 function readSessionHeader(filePath: string, profileId = 'pi-v3'): SessionHeader | null {
@@ -659,7 +661,7 @@ function readLocalNestedCandidate(
   parentFile: unknown,
   agentId: unknown,
   descriptor: HarnessDescriptor | null | undefined,
-): { subFile: string; nativeId: NativeSessionId; routeId: SessionId; fileStamp: string } | null {
+): { subFile: string; nativeId: NativeSessionId; routeId: SessionId; revision: number } | null {
   if (!descriptor?.nestedSubsessions || typeof parentFile !== 'string' || !parentFile.endsWith('.jsonl')) return null;
   if (!isValidTaskAgentId(agentId)) return null;
   const subDir = parentFile.slice(0, -'.jsonl'.length);
@@ -677,8 +679,8 @@ function readLocalNestedCandidate(
   const nativeId = safeHeaderSessionId(header?.id);
   if (!nativeId) return null;
   const routeId = canonicalSessionId(encodeSessionKey(descriptor.id, nativeId));
-  const fileStamp = `${fileStat.mtimeMs}:${fileStat.size}:${fileStat.ino}`;
-  return { subFile, nativeId, routeId, fileStamp };
+  const revision = headerCache.get(`${descriptor.profileId}\0${subFile}`)!.revision;
+  return { subFile, nativeId, routeId, revision };
 }
 
 function liveClaimConflicts(
@@ -727,14 +729,14 @@ function resolveNestedSubsessionRouteId(
 function createNestedSubsessionResolver(options: NestedSubsessionResolverOptions = {}) {
   const descriptor = options.descriptor || getHarness(options.harnessId || 'omp');
   const ttlMs = options.snapshotTtlMs ?? 0;
-  let cached: { snapshot: AuthoritativeRouteSnapshot; builtAt: number; checkedStamps: Map<string, string> } | null = null;
+  let cached: { snapshot: AuthoritativeRouteSnapshot; builtAt: number; revision: number } | null = null;
 
   const refreshSnapshot = () => {
     if (!descriptor) return null;
     cached = {
       snapshot: buildAuthoritativeRouteSnapshot(descriptor, options),
       builtAt: Date.now(),
-      checkedStamps: new Map(),
+      revision: headerRevision,
     };
     return cached;
   };
@@ -760,15 +762,12 @@ function createNestedSubsessionResolver(options: NestedSubsessionResolverOptions
         const expired = Date.now() - cached.builtAt >= ttlMs;
         const winner = cached.snapshot.byRoute.get(local.routeId);
         const alreadyVerified = !cached.snapshot.truncated && !!(winner && sameFilePath(winner, local.subFile));
-        const alreadyChecked = cached.checkedStamps.get(local.subFile) === local.fileStamp;
-        if (expired || (!alreadyVerified && !alreadyChecked)) {
+        if (expired || (!alreadyVerified && local.revision > cached.revision)) {
           refreshSnapshot();
           refreshedInFrame = true;
         }
       }
       const active = cached!;
-      if (active.checkedStamps.size >= HEADER_CACHE_MAX) active.checkedStamps.clear();
-      active.checkedStamps.set(local.subFile, local.fileStamp);
       if (active.snapshot.truncated) {
         frameMemo.set(agentId, null);
         return null;

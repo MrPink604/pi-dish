@@ -13,9 +13,11 @@ export interface IndexedSessionInfo extends SessionInfo {
 export declare function setSkillRoots(skillFilePaths: readonly string[] | null | undefined): void;
 /**
  * Files missing from `infos` are queued for background indexing, so `indexing`
- * means "a backlog remains". Entries for files gone from disk are tombstoned.
+ * means "a backlog remains". Only corpus scans sweep unrelated files for tombstones.
  */
-export declare function scanSessions(files: readonly SessionSource[]): {
+export declare function scanSessions(files: readonly SessionSource[], { prune }?: {
+    prune?: boolean | undefined;
+}): {
     infos: ReadonlyMap<string, Readonly<IndexedSessionInfo>>;
     indexing: boolean;
 };

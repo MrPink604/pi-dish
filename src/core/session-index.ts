@@ -496,19 +496,19 @@ function kickBuilder(st: IndexState) {
 
 /**
  * Files missing from `infos` are queued for background indexing, so `indexing`
- * means "a backlog remains". Entries for files gone from disk are tombstoned.
+ * means "a backlog remains". Only corpus scans sweep unrelated files for tombstones.
  */
-export function scanSessions(files: readonly SessionSource[]): { infos: ReadonlyMap<string, Readonly<IndexedSessionInfo>>; indexing: boolean } {
+export function scanSessions(files: readonly SessionSource[], { prune = true } = {}): { infos: ReadonlyMap<string, Readonly<IndexedSessionInfo>>; indexing: boolean } {
   const st = getState();
   const infos = new Map<string, IndexedSessionInfo>();
-  const seen = new Set<string>();
+  const seen = prune ? new Set<string>() : null;
   let budget = syncBudget();
   const ctx = scanContext();
 
   for (const input of files) {
     const candidate = normalize(input);
     const file = candidate.file;
-    seen.add(file);
+    seen?.add(file);
     let stats;
     try { stats = fs.statSync(file); } catch { dropEntry(st, file); continue; }
     if (isEntryFresh(st, file, candidate, stats, ctx)) {
@@ -533,7 +533,7 @@ export function scanSessions(files: readonly SessionSource[]): { infos: Readonly
   }
 
   // Drop entries for files deleted on disk; absent-from-`files` but existing is fine.
-  for (const file of [...st.meta.keys()]) {
+  if (seen) for (const file of st.meta.keys()) {
     if (!seen.has(file) && !fs.existsSync(file)) dropEntry(st, file);
   }
 

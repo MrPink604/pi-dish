@@ -630,3 +630,29 @@ test('single-snapshot resolve & resolve-batch respect budget=0 without getSessio
         stream.close();
     }
 });
+test('alternating SSE misses share a walk until a child changes or the snapshot expires', t => {
+    const root = path.join(tmpHome, 'stamp-fixture');
+    const parent = path.join(root, 'work', 'parent.jsonl');
+    const child = (name) => path.join(root, 'work', 'parent', `${name}.jsonl`);
+    const header = (id) => [{ type: 'session', id }];
+    writeJsonl(parent, header(PARENT_NATIVE));
+    for (const name of ['A', 'B', 'C'])
+        writeJsonl(child(name), header(SUB_A_NATIVE));
+    const { createNestedSubsessionResolver } = require('../lib/session-discovery');
+    const resolver = createNestedSubsessionResolver({ rootDir: root, snapshotTtlMs: 2000 });
+    const open = t.mock.method(fs, 'opendirSync');
+    const walks = () => open.mock.calls.filter(call => call.arguments[0] === root).length;
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    for (let i = 0; i < 10; i++)
+        assert.equal(resolver.forParentFrame(parent)(i % 2 ? 'A' : 'B'), null);
+    assert.equal(walks(), 1);
+    writeJsonl(child('B'), [...header(SUB_B_NATIVE), { type: 'label' }]);
+    assert.equal(resolver.forParentFrame(parent)('B'), SUB_B_ROUTE);
+    assert.equal(walks(), 2);
+    fs.unlinkSync(child('C'));
+    assert.equal(resolver.forParentFrame(parent)('A'), null);
+    now += 2000;
+    assert.equal(resolver.forParentFrame(parent)('A'), SUB_A_ROUTE);
+    assert.equal(walks(), 3);
+});

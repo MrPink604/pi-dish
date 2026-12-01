@@ -18,6 +18,7 @@ import net = require('node:net');
 import os = require('node:os');
 import path = require('node:path');
 import { nativeId as checkedNativeId, record } from './test-types.js';
+import type Discovery = require('../lib/session-discovery');
 import { sseReader } from './sse-reader.js';
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-task-link-'));
@@ -652,6 +653,31 @@ test('single-snapshot resolve & resolve-batch respect budget=0 without getSessio
   } finally {
     stream.close();
   }
+});
+
+test('alternating SSE misses share a walk until a child changes or the snapshot expires', t => {
+  const root = path.join(tmpHome, 'stamp-fixture');
+  const parent = path.join(root, 'work', 'parent.jsonl');
+  const child = (name: string) => path.join(root, 'work', 'parent', `${name}.jsonl`);
+  const header = (id: string) => [{ type: 'session', id }];
+  writeJsonl(parent, header(PARENT_NATIVE));
+  for (const name of ['A', 'B', 'C']) writeJsonl(child(name), header(SUB_A_NATIVE));
+  const { createNestedSubsessionResolver }: typeof Discovery = require('../lib/session-discovery');
+  const resolver = createNestedSubsessionResolver({ rootDir: root, snapshotTtlMs: 2000 });
+  const open = t.mock.method(fs, 'opendirSync');
+  const walks = () => open.mock.calls.filter(call => call.arguments[0] === root).length;
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (let i = 0; i < 10; i++) assert.equal(resolver.forParentFrame(parent)(i % 2 ? 'A' : 'B'), null);
+  assert.equal(walks(), 1);
+  writeJsonl(child('B'), [...header(SUB_B_NATIVE), { type: 'label' }]);
+  assert.equal(resolver.forParentFrame(parent)('B'), SUB_B_ROUTE);
+  assert.equal(walks(), 2);
+  fs.unlinkSync(child('C'));
+  assert.equal(resolver.forParentFrame(parent)('A'), null);
+  now += 2000;
+  assert.equal(resolver.forParentFrame(parent)('A'), SUB_A_ROUTE);
+  assert.equal(walks(), 3);
 });
 
 export {};

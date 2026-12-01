@@ -367,6 +367,21 @@ test('getSearchText rebuilds when an append changes the active tree branch', () 
     assert.equal(persisted.indexing, false, 'rebuilt branch-aware text was persisted');
     assert.ok(!index.getSearchText(sourceForFile(file)).includes('secret_abandoned'));
 });
+test('partial scans leave unrelated files alone; a corpus scan persists their tombstones', t => {
+    const live = sourceForFile(writeSession([userMsg('live')]));
+    const gone = sourceForFile(writeSession([userMsg('historical')]));
+    index.scanSessions([live, gone]);
+    fs.unlinkSync(gone.file);
+    const exists = t.mock.method(fs, 'existsSync');
+    assert.ok(index.scanSessions([live], { prune: false }).infos.has(live.file));
+    assert.equal(exists.mock.calls.some(call => call.arguments[0] === gone.file), false);
+    index.scanSessions([live]);
+    index.resetForTests();
+    for (const table of ['meta', 'text', 'skills']) {
+        const rows = readRecords(path.join(indexDir, `${table}.ndjson`));
+        assert.equal(rows.filter(row => row.f === gone.file).at(-1)?.del, 1, table);
+    }
+});
 test('deleted session files are dropped from the index', () => {
     const file = writeSession([userMsg('doomed')]);
     index.scanSessions([sourceForFile(file)]);

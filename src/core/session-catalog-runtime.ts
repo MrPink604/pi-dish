@@ -354,7 +354,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
         ...liveChildren.map(source => source.routeId),
       ]);
       const cappedLive = liveChildren.slice(0, SUBSESSION_ROW_CAP);
-      const liveScan = cappedLive.length ? sessionIndex.scanSessions(cappedLive) : null;
+      const liveScan = cappedLive.length ? sessionIndex.scanSessions(cappedLive, { prune: false }) : null;
       if (liveScan?.indexing) indexing = true;
       for (const source of cappedLive) {
         const info = liveScan?.infos.get(source.file) ?? lightweightSessionInfo(source);
