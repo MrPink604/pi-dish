@@ -1,57 +1,11 @@
+import type { Locator, Page } from '@playwright/test';
 import { test, expect } from './fixtures.js';
 
-interface Layout { lines: number; wordmarkClipped: boolean; overflow: string[]; truncated: string[] }
+const PHONE = { width: 390, height: 844 };
 
-test('the wordmark stays on one line and no sidebar control overflows at 220, 280 and the maximum width', async ({ page, fleet }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  for (const width of [220, 280, 720]) {
-    const layout = await page.evaluate((width): Layout => {
-      const sidebar = document.getElementById('sidebar')!;
-      sidebar.style.width = `${width}px`;
-      // Worst case: every gated header control and badge showing, plus Routines.
-      const reviews = document.getElementById('btnReviewInbox')!;
-      reviews.hidden = false;
-      const reviewBadge = reviews.querySelector<HTMLElement>('.review-inbox-badge')!;
-      reviewBadge.hidden = false; reviewBadge.textContent = '12';
-      document.getElementById('btnVault')!.style.display = '';
-      const vaultBadge = document.getElementById('vaultBadge')!;
-      vaultBadge.style.display = ''; vaultBadge.textContent = '3';
-      document.getElementById('btnRoutines')!.style.display = '';
+interface Layout { visible: string[]; lines: number; wordmarkClipped: boolean; overflow: string[]; truncated: string[] }
 
-      const h1 = document.querySelector<HTMLElement>('.sidebar-header h1')!;
-      const range = document.createRange(); range.selectNodeContents(h1);
-      const half = parseFloat(getComputedStyle(h1).fontSize) / 2;
-      const tops: number[] = [];
-      for (const rect of Array.from(range.getClientRects())) if (!tops.some(top => Math.abs(top - rect.bottom) < half)) tops.push(rect.bottom);
-      const bounds = sidebar.getBoundingClientRect();
-      const controls = Array.from(document.querySelectorAll<HTMLElement>('.sidebar-header h1, .sidebar-header-actions > *, .sidebar-filter > *, .sidebar-dock > *'))
-        .filter(element => element.getClientRects().length > 0);
-      const label = (element: HTMLElement) => element.id || element.getAttribute('aria-label') || element.className;
-      const overflow = controls.filter(element => {
-        const rect = element.getBoundingClientRect();
-        return rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5;
-      }).map(label);
-      // Siblings in one row must not overlap either.
-      for (const row of ['.sidebar-header', '.sidebar-header-actions', '.sidebar-filter', '.sidebar-dock']) {
-        const items = Array.from(document.querySelector(row)!.children).filter(element => element.getClientRects().length > 0) as HTMLElement[];
-        for (let index = 1; index < items.length; index++) {
-          if (items[index].getBoundingClientRect().left < items[index - 1].getBoundingClientRect().right - 0.5) overflow.push(`${label(items[index])} overlaps ${label(items[index - 1])}`);
-        }
-      }
-      const truncated = Array.from(document.querySelectorAll<HTMLElement>('.sidebar-dock .btn-icon > span'))
-        .filter(span => span.scrollWidth > span.clientWidth).map(span => span.textContent || '');
-      return { lines: tops.length, wordmarkClipped: h1.scrollWidth > h1.clientWidth, overflow, truncated };
-    }, width);
-    expect(layout, `sidebar at ${width}px`).toEqual({ lines: 1, wordmarkClipped: false, overflow: [], truncated: [] });
-  }
-});
-
-test('the phone top bar shows Vault while a request waits, and ☰ marks shown private sessions', async ({ page, fleet }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await fleet.select(fleet.self);
-  const vault = page.locator('.session-header > .vault-phone');
-  await expect(vault).toBeHidden();
-
+async function routePendingVault(page: Page): Promise<void> {
   const expiresAt = Date.now() + 180_000;
   await page.route('**/api/vault', route => route.fulfill({ json: {
     listener: { state: 'ready', account: 'operator@example.com', stale: false },
@@ -61,8 +15,84 @@ test('the phone top bar shows Vault while a request waits, and ☰ marks shown p
     grants: [],
   } }));
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+}
+
+/** The pip as painted: its colour, its opacity, and whether it hit-tests inside its own ☰. */
+function pipOf(menu: Locator) {
+  return menu.evaluate(button => {
+    const after = getComputedStyle(button, '::after');
+    if (after.content === 'none') return null;
+    const probe = document.createElement('i'); probe.style.background = 'var(--cyan)'; document.body.append(probe);
+    const cyan = getComputedStyle(probe).backgroundColor; probe.remove();
+    const rect = button.getBoundingClientRect(), size = parseFloat(after.width);
+    const x = rect.right - parseFloat(after.right) - size / 2, y = rect.top + parseFloat(after.top) + size / 2;
+    return { cyan: after.backgroundColor === cyan, opacity: after.opacity, visibility: after.visibility, size,
+      anchored: getComputedStyle(button).position !== 'static', hit: document.elementFromPoint(x, y)?.closest('.menu-btn') === button };
+  });
+}
+
+test('the wordmark stays on one line and no sidebar control overflows at 220, 280 and the maximum width', async ({ page, fleet }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await routePendingVault(page);
+  await expect(page.locator('#btnVault')).toBeVisible();
+  for (const width of [220, 280, 720]) {
+    const layout = await page.evaluate((width): Layout => {
+      const sidebar = document.getElementById('sidebar')!;
+      sidebar.style.width = `${width}px`;
+      // Worst case: every gated header control and badge showing, plus Routines.
+      const reviews = document.getElementById('btnReviewInbox')!;
+      reviews.hidden = false;
+      const reviewBadge = reviews.querySelector<HTMLElement>('.review-inbox-badge')!;
+      reviewBadge.hidden = false; reviewBadge.textContent = '12';
+      document.getElementById('btnRoutines')!.style.display = '';
+
+      const h1 = document.querySelector<HTMLElement>('.sidebar-header h1')!;
+      const range = document.createRange(); range.selectNodeContents(h1);
+      const half = parseFloat(getComputedStyle(h1).fontSize) / 2;
+      const tops: number[] = [];
+      for (const rect of Array.from(range.getClientRects())) if (!tops.some(top => Math.abs(top - rect.bottom) < half)) tops.push(rect.bottom);
+      const bounds = sidebar.getBoundingClientRect();
+      const controls = Array.from(document.querySelectorAll<HTMLElement>('.sidebar-header h1, .sidebar-header-actions > *, .sidebar-filter > *, .sidebar-dock > *'))
+        .filter(element => element.checkVisibility());
+      const label = (element: Element) => element.id || element.getAttribute('aria-label') || element.tagName.toLowerCase();
+      const overflow = controls.filter(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5;
+      }).map(label);
+      // Siblings in one row must not overlap either.
+      for (const row of ['.sidebar-header', '.sidebar-header-actions', '.sidebar-filter', '.sidebar-dock']) {
+        const items = Array.from(document.querySelector(row)!.children).filter(element => element.checkVisibility());
+        for (let index = 1; index < items.length; index++) {
+          if (items[index].getBoundingClientRect().left < items[index - 1].getBoundingClientRect().right - 0.5) overflow.push(`${label(items[index])} overlaps ${label(items[index - 1])}`);
+        }
+      }
+      const truncated = Array.from(document.querySelectorAll<HTMLElement>('.sidebar-dock .btn-icon > span'))
+        .filter(span => span.scrollWidth > span.clientWidth).map(span => span.textContent || '');
+      return { visible: controls.map(label), lines: tops.length, wordmarkClipped: h1.scrollWidth > h1.clientWidth, overflow, truncated };
+    }, width);
+    expect(layout, `sidebar at ${width}px`).toEqual({
+      visible: ['h1', 'btnReviewInbox', 'btnVault', 'btnPrivateSessions', 'filterInput', 'Search all sessions', 'Refresh sessions', 'viewToggle',
+        'Usage and spend', 'btnFleet', 'btnRoutines', 'Skills', 'Settings'],
+      lines: 1, wordmarkClipped: false, overflow: [], truncated: [],
+    });
+  }
+
+  await page.locator('#btnFleet').click();
+  await expect(page.locator('.sidebar-dock [aria-current="page"]')).toHaveCount(1);
+  await expect(page.locator('#btnFleet')).toHaveAttribute('aria-current', 'page');
+  await page.locator('.sidebar-dock [data-app-click="openUsageView"]').click();
+  await expect(page.locator('.sidebar-dock [aria-current="page"]')).toHaveAttribute('data-app-click', 'openUsageView');
+});
+
+test('the phone top bar shows Vault while a request waits, and ☰ marks shown private sessions until relocked', async ({ page, fleet }) => {
+  await page.setViewportSize(PHONE);
+  await fleet.select(fleet.self);
+  const vault = page.locator('.session-header > .vault-phone');
+  await expect(vault).toBeHidden();
+  await routePendingVault(page);
   await expect(vault).toBeVisible();
   await expect(vault.locator('.vault-badge')).toHaveText('1');
+  await expect(vault).toHaveAccessibleDescription('1 vault request waiting');
   // The arrival toast sits over the top bar; the button is what stays once it is dismissed.
   await page.locator('.ext-ui-toast-close').click();
   await vault.click();
@@ -70,15 +100,77 @@ test('the phone top bar shows Vault while a request waits, and ☰ marks shown p
   await vault.click();
   await expect(page.locator('.vault-panel')).toBeHidden();
 
-  const menu = page.locator('.header-menu-btn');
-  expect(await menu.evaluate(element => getComputedStyle(element, '::after').content)).toBe('none');
+  const sessionMenu = page.locator('.header-menu-btn');
+  expect(await pipOf(sessionMenu)).toBeNull();
   await page.route('**/api/private-sessions/unlock', route => route.fulfill({ json: { token: 'fixture-unlock' } }));
-  await menu.click();
-  const drawerControl = page.locator('#btnPrivateSessions');
-  expect(await drawerControl.boundingBox()).toMatchObject({ width: 44, height: 44 });
-  await drawerControl.click();
+  await page.route('**/api/private-sessions/lock', route => route.fulfill({ json: { ok: true } }));
+  await sessionMenu.click();
+  const privateButton = page.locator('#btnPrivateSessions');
+  expect(await privateButton.boundingBox()).toMatchObject({ width: 44, height: 44 });
+  await privateButton.click();
   await page.locator('#privateUnlockPin').fill('4321');
   await page.locator('#privateUnlockForm button[type="submit"]').click();
-  await expect(drawerControl).toHaveAttribute('aria-pressed', 'true');
-  expect(await menu.evaluate(element => getComputedStyle(element, '::after').content)).not.toBe('none');
+  await expect(privateButton).toHaveAttribute('aria-pressed', 'true');
+
+  // A takeover's own ☰ carries the pip too, painted inside that button once the drawer has slid away.
+  await page.locator('#btnFleet').click();
+  const fleetMenu = page.locator('.fleet-view .menu-btn');
+  await expect(fleetMenu).toBeVisible();
+  await expect.poll(() => pipOf(fleetMenu)).toEqual({ cyan: true, opacity: '1', visibility: 'visible', size: 8, anchored: true, hit: true });
+
+  // Relocking reloads the page; the pip goes with the unlock.
+  await fleetMenu.click();
+  await Promise.all([page.waitForEvent('load'), privateButton.click()]);
+  await expect(privateButton).toHaveAttribute('aria-pressed', 'false');
+  const menu = page.locator('.menu-btn:visible').first();
+  await expect(menu).toBeVisible();
+  expect(await pipOf(menu)).toBeNull();
+});
+
+/** The pre-dock shell (9dcfd0ba): nine header buttons, no compact header class, no phone Vault. */
+function preDockShell(html: string): string {
+  const dock = /<nav class="sidebar-dock"[^>]*>([\s\S]*?)<\/nav>/.exec(html);
+  const refresh = /<button class="btn-icon filter-refresh-btn"[\s\S]*?<\/button>/.exec(html);
+  if (!dock || !refresh) throw new Error('The current shell lacks the views dock or the filter-row Refresh');
+  const places = dock[1].replace(/<span>[^<]*<\/span>/g, '');
+  return html.replace(dock[0], '').replace(refresh[0], '')
+    .replace('sidebar-header sidebar-header-compact', 'sidebar-header')
+    .replace('<div class="sidebar-header-actions">', `<div class="sidebar-header-actions">${places}${refresh[0].replace(' filter-refresh-btn', '')}`)
+    .replace(/<div class="empty-alerts">([\s\S]*?)<\/div>/, '$1')
+    .replace(/<button class="btn-icon vault-btn vault-waiting vault-phone"[\s\S]*?<\/button>/g, '');
+}
+
+test.describe('a cached pre-dock page served the current stylesheet and script', () => {
+  test.use({ hasTouch: true });
+
+  test('taps reach ☰ and Settings on a phone', async ({ page, fleet }) => {
+    await page.route(url => url.pathname === '/', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: preDockShell(await response.text()) });
+    });
+    await page.setViewportSize(PHONE);
+    await page.reload();
+    await expect(page.locator('.sidebar-dock')).toHaveCount(0);
+    await expect(page.locator('.sidebar-header-actions > .btn-icon')).toHaveCount(9);
+
+    const center = async (locator: Locator) => {
+      const box = (await locator.boundingBox())!;
+      return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    };
+    const menu = page.locator('.menu-btn:visible').first();
+    await expect(menu).toBeVisible();
+    const tapMenu = await center(menu);
+    await page.touchscreen.tap(tapMenu.x, tapMenu.y);
+    await expect(page.locator('#sidebar')).toHaveClass(/\bopen\b/);
+    await expect(page.locator('#privateUnlockModal')).toBeHidden();
+    // Measure Settings once the drawer has finished sliding in.
+    await expect.poll(() => page.locator('#sidebar').evaluate(element => element.getBoundingClientRect().left)).toBe(0);
+
+    const settings = page.locator('.global-settings-btn');
+    await expect(settings).toBeVisible();
+    const tapSettings = await center(settings);
+    expect(tapSettings.x).toBeLessThan(PHONE.width);
+    await page.touchscreen.tap(tapSettings.x, tapSettings.y);
+    await expect(page.locator('#settingsModal')).toBeVisible();
+  });
 });

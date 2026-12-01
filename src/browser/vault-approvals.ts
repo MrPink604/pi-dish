@@ -1,6 +1,7 @@
 import { ApiHttpError, errorMessage, sendJson, type ApiRequest } from './api-client';
 import { decodeVaultOverview, vaultCardsHtml, vaultPanelHtml, vaultRequestSession } from './vault-approvals-data';
 import type { VaultOverviewView, VaultRequestView, VaultSessionCandidate } from './vault-approvals-data';
+import { countLabel } from './helper-format';
 
 const POLL_MS = 3000;
 /** A host without the feature (404) or without a listener; check back rarely. */
@@ -101,6 +102,7 @@ export function createVaultApprovals(options: {
     const pending = view?.pending.length ?? 0;
     for (const phone of Array.from(document.querySelectorAll<HTMLElement>('[data-vault-button="waiting"]'))) {
       phone.hidden = pending === 0;
+      phone.title = pending ? `${countLabel(pending, 'vault request')} waiting` : 'Vault approvals';
       const count = phone.querySelector('.vault-badge');
       if (count) count.textContent = pending ? String(pending) : '';
     }

@@ -2647,10 +2647,10 @@ The sidebar header carries only the wordmark and the controls that carry
 state: Reviews (count badge), Vault (pending/grant badge) and Private sessions
 (eye, cyan while shown); the wordmark must stay on one line at the 220 px
 minimum. Places — usage, fleet, routines (capability-gated), skills and
-settings — sit in the labelled `.sidebar-dock` above "+ New session"; its open
-view is highlighted from `.main`'s `*-open` class via `:has()`. Five fit at
-220 px; a sixth needs a "More" overflow. Button ids and `data-app-click` hooks
-are unchanged, so markup and script can skew. On a phone the session header
+settings — sit in the labelled `.sidebar-dock` above "+ New session"; the open
+view's button gets `aria-current="page"`, derived from `.main`'s `*-open` class.
+New-header sizing rules are scoped to `.sidebar-header-compact`, because an old
+cached page can be served the current stylesheet. On a phone the session header
 and empty state also show Vault while a request waits, and ☰ carries a cyan
 pip while private sessions are shown.
 The theme picker moved into the settings modal; the all-sessions search and

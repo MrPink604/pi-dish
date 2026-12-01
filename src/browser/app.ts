@@ -1499,6 +1499,19 @@ const mainPane = createMainPane({
   },
 });
 
+// The views dock marks the open takeover; .main's *-open class stays the only source.
+const DOCK_VIEWS: Readonly<Record<string, string>> = { openUsageView: 'usage-open', openFleetView: 'fleet-open', openRoutinesView: 'routines-open', openSkillsView: 'skills-open' };
+const dockMain = document.querySelector<HTMLElement>('.main')!;
+function markOpenDockView(): void {
+  for (const button of Array.from(document.querySelectorAll<HTMLElement>('.sidebar-dock [data-app-click]'))) {
+    const open = DOCK_VIEWS[button.dataset.appClick || ''];
+    if (open && dockMain.classList.contains(open)) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+}
+new MutationObserver(markOpenDockView).observe(dockMain, { attributes: true, attributeFilter: ['class'] });
+markOpenDockView();
+
 createAppBindings({ document, actions: {
   openUsageView: () => usageController.open(),
   openSkillsView: () => skillsController.open(),
