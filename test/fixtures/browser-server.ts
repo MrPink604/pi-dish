@@ -1,15 +1,11 @@
 // Started by browser fixtures only, with a sanitized environment and HOME.
 import type { Server, ServerResponse } from 'node:http';
-import { enableCompileCache, flushCompileCache } from 'node:module';
 import fs = require('node:fs');
 import net = require('node:net');
 import path = require('node:path');
 import { record as isRecord } from '../../lib/helper-values.js';
 
 process.once('disconnect', () => process.exit(0));
-// Share compiled module bytecode, never module instances, across single-use hosts.
-const compileCache = process.argv[2];
-if (compileCache) enableCompileCache(compileCache);
 
 (async () => {
   // Drop the phone-facing socket without ending the underlying agent session.
@@ -72,7 +68,6 @@ if (compileCache) enableCompileCache(compileCache);
     });
   }
   const server: Server = require('../../server');
-  if (compileCache) flushCompileCache();
   if (process.env.PI_DISH_TEST_LIVE_SESSION) {
     server.on('request', (req, res) => {
       if (!req.url || !/\/api\/sessions\/[^/]+\/stream(?:\?|$)/.test(req.url)) return;

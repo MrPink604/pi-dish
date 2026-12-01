@@ -49,7 +49,7 @@ function fixtureAppBundle() {
     if (!pending)
         pending = esbuild.build({
             absWorkingDir: root, entryPoints: ['src/browser/app.ts'], bundle: true,
-            platform: 'browser', format: 'iife', target: 'es2022', write: false, minify: true,
+            platform: 'browser', format: 'iife', target: 'es2022', write: false,
             plugins: [{ name: 'observe-application-features', setup(build) {
                         build.onLoad({ filter: /\/src\/browser\/app\.ts$/ }, async ({ path: file }) => {
                             const source = esbuild.transformSync(fs.readFileSync(file, 'utf8'), { loader: 'ts', target: 'es2022' }).code;

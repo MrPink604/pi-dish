@@ -8,6 +8,7 @@ const test_1 = require("@playwright/test");
 Object.defineProperty(exports, "expect", { enumerable: true, get: function () { return test_1.expect; } });
 const node_child_process_1 = require("node:child_process");
 const node_events_1 = require("node:events");
+const node_os_1 = require("node:os");
 const fs = require("node:fs");
 const path = require("node:path");
 const test_env_js_1 = require("../test-env.js");
@@ -28,7 +29,7 @@ function heldRoute() {
     const received = new Promise(resolve => { settle = resolve; });
     return { received, hold: route => settle(route) };
 }
-async function startHost(label, logs, started, liveSessions, compileCache) {
+async function startHost(label, logs, started, liveSessions) {
     const home = (0, test_env_js_1.createTestTempDir)('pi-dish-browser-');
     const token = `browser-fixture-${label}`;
     const stopping = { home };
@@ -49,7 +50,7 @@ async function startHost(label, logs, started, liveSessions, compileCache) {
             { type: 'message', message: { role: 'user', content: `${label} ${id === ROOT ? 'root' : 'child'} transcript` } },
         ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
     }
-    const child = (0, node_child_process_1.fork)(path.join(__dirname, '../fixtures/browser-server.js'), [compileCache], {
+    const child = (0, node_child_process_1.fork)(path.join(__dirname, '../fixtures/browser-server.js'), [], {
         env: { ...(0, test_env_js_1.sanitizeTestEnv)(), HOME: home, TMUX_TMPDIR: path.join(home, 'tmux'),
             PI_DISH_INDEX_SYNC_BUDGET: '1000',
             ...(liveSessions ? { PI_DISH_TEST_LIVE_SESSION: ROOT } : {}),
@@ -111,17 +112,17 @@ async function stopHost(host) {
 }
 // A worker can boot the next pair while its current test drives the page.
 // Each pair is handed out once; there is no reset/reuse of a running server.
-function prepareFleet(liveSessions, compileCache) {
+function prepareFleet(liveSessions) {
     const hosts = [], logs = [];
     const ready = Promise.all([
-        startHost('self', logs, hosts, liveSessions, compileCache),
-        startHost('peer', logs, hosts, liveSessions, compileCache),
+        startHost('self', logs, hosts, liveSessions),
+        startHost('peer', logs, hosts, liveSessions),
     ]).then(([self, peer]) => ({ self, peer }), (error) => ({ error }));
     return { liveSessions, ready, logs, async close() { await Promise.all(hosts.map(stopHost)); } };
 }
 const test = test_1.test.extend({
-    freshFleet: [async ({}, use) => {
-            const compileCache = (0, test_env_js_1.createTestTempDir)('pi-dish-browser-');
+    freshFleet: [async ({}, use, workerInfo) => {
+            const prefetch = (0, node_os_1.availableParallelism)() > 2 * workerInfo.config.workers;
             let spare;
             try {
                 await use(async (liveSessions) => {
@@ -129,20 +130,19 @@ const test = test_1.test.extend({
                         await spare.close();
                         spare = undefined;
                     }
-                    const current = spare ??= prepareFleet(liveSessions, compileCache);
+                    const current = spare ??= prepareFleet(liveSessions);
                     const pair = await current.ready;
                     if ('error' in pair) {
                         await current.close();
                         spare = undefined;
                         throw new Error(`Fleet startup failed:\n${current.logs.join('')}`, { cause: pair.error });
                     }
-                    spare = prepareFleet(liveSessions, compileCache);
+                    spare = prefetch ? prepareFleet(liveSessions) : undefined;
                     return { ...pair, logs: current.logs, close: current.close };
                 });
             }
             finally {
                 await spare?.close();
-                fs.rmSync(compileCache, { recursive: true, force: true });
             }
         }, { scope: 'worker' }],
     liveSessions: [false, { option: true }],
