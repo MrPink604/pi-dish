@@ -322,7 +322,7 @@ const hostPresentation: ReturnType<typeof createHostPresentation> = createHostPr
 const sessionState: ReturnType<typeof createSessionState> = createSessionState({
   getSelfHostId: () => hostDirectory.self.hostId,
   getHostLabel: hostLabelFor,
-  onListsChanged: () => { renderSessions(); vaultApprovals.render(); agentRefs.syncFromState(); purgePrivateDrafts(); },
+  onListsChanged: () => { renderSessions(); vaultApprovals.render(); agentRefs.syncFromState(); },
   onCurrentChanged: () => { sessionHeader.update(); cuViewerController.syncSessionChip(); vaultApprovals.render(); },
 });
 
@@ -1266,21 +1266,14 @@ const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
   hostLabel: hostId => hostLabelFor(hostId) || hostId || 'this host', multiHost: isMultiHost,
   closeOtherViews: () => mainPane.beforeTakeover('reviews'),
   open: entry => openReviewView(entry.hostId, entry.sessionId, entry.reviewId),
-  changed: () => { renderSessions(); reviewView.queueChanged(); purgePrivateDrafts(); },
+  changed: () => { renderSessions(); reviewView.queueChanged(); },
+  answered: (hostId, sessionIds, startedAt) => sessionState.noteAnswer(hostId, sessionIds, false, startedAt),
 });
 
-// Stored review drafts outlive the gate in sessionStorage. Each one goes once its session is stated private or a
-// fresh complete catalog from its host omits it (pd-c474); an unknown verdict (Active tab, search, a failed or
-// partial scan, an inbox that does not say) deletes nothing.
+// One privacy verdict for review drafts (written to sessionStorage only when public) and shot URLs.
 const reviewDrafts = createReviewDraftStore();
 function reviewPrivacy(hostId: string | null, sessionId: string) {
   return reviewSessionPrivacy(sessionState, reviewInbox.list(), hostDirectory.self.hostId, hostId, sessionId);
-}
-function purgePrivateDrafts(): void {
-  reviewDrafts.purge((hostId, sessionId) => {
-    const verdict = reviewPrivacy(hostId, sessionId);
-    return verdict === 'private' || verdict === 'unlisted';
-  });
 }
 
 // The inline decks and the review view's deck share one draft store, pending sends, transport and URL policy.

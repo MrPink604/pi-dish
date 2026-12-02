@@ -1,18 +1,18 @@
-import { parseSessionKey, sessionKey } from './helper-identity';
+import { sessionKey } from './helper-identity';
 import { hydrateDraft, initialDraft, type ClientReview, type ReviewDraft } from './review-deck-data';
 import type { InboxEntry } from './review-inbox';
 import type { SessionState } from './session-state';
 
-type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
-const DRAFT_PREFIX = 'pi-dish-review-draft:';
+type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
-/** `unlisted`: its host's fresh complete catalog omits it (hidden as private while locked, or gone). */
+/** `unlisted`: its host named it, then a complete catalog it began later omits it (hidden as private while locked, or gone). */
 export type SessionPrivacy = 'public' | 'private' | 'unlisted' | 'unknown';
 
 /**
  * The one host-qualified privacy verdict for review drafts and media. Stated private (a sidebar row,
- * the selection, an inbox entry) beats everything; an authoritative miss beats any public evidence;
- * only then does a listing make the session public. An inbox entry that does not state its privacy is no evidence.
+ * the selection, an inbox entry) beats everything; an observed disappearance beats public evidence its host
+ * has not repeated since; only then does a listing make the session public. An inbox entry that does not
+ * state its privacy is no evidence.
  */
 export function reviewSessionPrivacy(state: SessionState, inbox: readonly Pick<InboxEntry, 'hostId' | 'sessionId' | 'private' | 'privacyKnown'>[],
   selfHostId: string | null, hostId: string | null, sessionId: string): SessionPrivacy {
@@ -33,8 +33,6 @@ export interface ReviewDraftStore {
   load(owner: DraftOwner, review: ClientReview): ReviewDraft;
   save(owner: DraftOwner, review: ClientReview, draft: ReviewDraft): void;
   clear(owner: DraftOwner, reviewId: string): void;
-  /** Drops every stored draft whose session `stale` names (from storage, not the visible rows); in-memory drafts stay. */
-  purge(stale: (hostId: string | null, sessionId: string) => boolean): void;
 }
 
 /**
@@ -50,8 +48,8 @@ export function createReviewDraftStore(storage: DraftStorage | null = (() => { t
   // Drafts edited while their owner was not known public: newer than storage, written on the
   // first load that knows the owner public.
   const unsaved = new WeakSet<ReviewDraft>();
-  const keyOf = (owner: DraftOwner, reviewId: string) => `${DRAFT_PREFIX}${sessionKey(owner.hostId, owner.sessionId)}:${reviewId}`;
-  // Every storage write asks the owner at that moment: a private or unresolved session is never written, however a purge fell.
+  const keyOf = (owner: DraftOwner, reviewId: string) => `pi-dish-review-draft:${sessionKey(owner.hostId, owner.sessionId)}:${reviewId}`;
+  // Every storage write asks the owner at that moment: a private or unresolved session is never written.
   const write = (owner: DraftOwner, key: string, draft: ReviewDraft) => {
     if (owner.isPublic()) try { storage?.setItem(key, JSON.stringify(draft)); } catch {}
   };
@@ -89,20 +87,6 @@ export function createReviewDraftStore(storage: DraftStorage | null = (() => { t
       memory.delete(key);
       // Removing writes nothing, so it runs for every owner, as before.
       try { storage?.removeItem(key); } catch {}
-    },
-    purge(stale) {
-      if (!storage) return;
-      try {
-        const doomed: string[] = [];
-        for (let index = 0; index < storage.length; index++) {
-          const key = storage.key(index);
-          if (!key?.startsWith(DRAFT_PREFIX)) continue;
-          // Review ids hold no `:`, so the session key is everything between the prefix and the last one.
-          const { hostId, sessionId } = parseSessionKey(key.slice(DRAFT_PREFIX.length, key.lastIndexOf(':')));
-          if (stale(hostId, sessionId)) doomed.push(key);
-        }
-        for (const key of doomed) storage.removeItem(key);
-      } catch {}
     },
   };
 }

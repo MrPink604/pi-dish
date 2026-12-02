@@ -68,7 +68,7 @@ export function createSidebarLists(options: {
       if (selected && !document.hidden && (selected.host || null) === hostId) { const fresh = next.active.find(row => row.id === selected.id) || next.previous.find(row => row.id === selected.id); if (fresh) options.activity.mark(selected, fresh.lastActivity); }
       if (!wireQuery) options.activity.prune(hostId, next.active);
     },
-    onAnswer: (host, ids, complete) => { if (!disposed) sessionState.noteAnswer(host.hostId || null, ids, complete); },
+    onAnswer: (host, ids, complete, startedAt) => { if (!disposed) sessionState.noteAnswer(host.hostId || null, ids, complete, startedAt); },
     onPublish: query => { if (disposed) return; if (query !== undefined) queriedFor = query; publish(); },
     onError: (host, error) => { if (!disposed && host.self) console.error('Failed to load sessions:', error); },
   });

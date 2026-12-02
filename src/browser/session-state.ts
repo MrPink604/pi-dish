@@ -32,9 +32,8 @@ export interface SessionStateOptions {
 export function createSessionState(options: SessionStateOptions) {
   let sessions: MutableSessionLists = { active: [], previous: [] };
   let currentSession: MutableSessionEntry | null = null;
-  // Host-qualified visibility from fresh host answers only (never a republished cache): the sequence of each
-  // host's last complete catalog, and of the last answer from its host that named each session.
-  let answers = 0;
+  // Host-qualified visibility from fresh host answers only (never a republished cache), stamped when each
+  // request started: each host's newest complete catalog, and the newest answer from it naming each session.
   const catalogs = new Map<string, number>(), sightings = new Map<string, number>();
   const hostKey = (host: string | null | undefined) => host || options.getSelfHostId() || '';
   const publishedRows = new WeakMap<SessionEntry, MutableSessionEntry>();
@@ -129,17 +128,20 @@ export function createSessionState(options: SessionStateOptions) {
     return currentSession;
   }
 
-  /** One fresh answer from a host: the sessions it named and whether it was that host's complete catalog. */
-  function noteAnswer(host: string | null | undefined, ids: readonly string[], complete: boolean): void {
-    const at = ++answers, key = hostKey(host);
-    for (const id of ids) sightings.set(`${key}\n${id}`, at);
-    if (complete) catalogs.set(key, at);
+  /** One fresh answer from a host (a session list or its inbox), stamped `at` its request's start. */
+  function noteAnswer(host: string | null | undefined, ids: readonly string[], complete: boolean, at: number): void {
+    const key = hostKey(host);
+    for (const id of ids) sightings.set(`${key}\n${id}`, Math.max(at, sightings.get(`${key}\n${id}`) ?? at));
+    if (complete) catalogs.set(key, Math.max(at, catalogs.get(key) ?? at));
   }
 
-  /** The host's newest complete catalog omits the session and no later answer from it named it: hidden as private, or gone. */
+  /**
+   * An observed disappearance: the host named the session in an answer, and a complete catalog it began
+   * later omits it (hidden as private, or gone). A session the host never named is unknown, not unlisted.
+   */
   function isUnlisted(host: string | null | undefined, id: string): boolean {
-    const key = hostKey(host), catalog = catalogs.get(key);
-    return catalog !== undefined && (sightings.get(`${key}\n${id}`) ?? 0) < catalog;
+    const key = hostKey(host), catalog = catalogs.get(key), seen = sightings.get(`${key}\n${id}`);
+    return catalog !== undefined && seen !== undefined && seen < catalog;
   }
 
   /**

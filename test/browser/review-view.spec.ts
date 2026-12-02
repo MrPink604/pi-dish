@@ -640,7 +640,13 @@ function movePrivate(self: BrowserHost, id: string): void {
 /** Polls the inbox (and sidebar) now, as a returning tab does. */
 const poll = (page: Page) => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
 
-test('a complete list that stops naming a session outranks the inbox\u2019s stale public entry: its stored draft goes, later text stays in memory', async ({ page, fleet }) => {
+/** EXTRA has stored drafts, and every one holds `text`. */
+const storedHolds = async (page: Page, text: string) => {
+  const entries = await storedDrafts(page);
+  return entries.length > 0 && entries.every(entry => entry.includes(text));
+};
+
+test('a complete list that stops naming a session outranks the inbox\u2019s stale public entry: later text stays in memory', async ({ page, fleet }) => {
   const { self } = fleet;
   await seedPrivate(self);
   const notes = await typeIdleDraft(page, self, 'typed while listed');
@@ -651,13 +657,12 @@ test('a complete list that stops naming a session outranks the inbox\u2019s stal
   movePrivate(self, EXTRA);
   await page.locator('#tabAll').click();
   await expect(page.locator(`.session-item[data-id="${EXTRA}"]`)).toHaveCount(0);
-  await expect.poll(() => storedDrafts(page)).toEqual([]);
   await notes.fill('typed after the miss');
   await expect(notes).toHaveValue('typed after the miss');
-  expect(await storedDrafts(page)).toEqual([]);
+  expect(await storedHolds(page, 'typed while listed')).toBe(true);
 });
 
-test('the inbox stating a session private outranks its stale public sidebar row, and a PIN lock leaves no draft behind', async ({ page, fleet }) => {
+test('the inbox stating a session private outranks its stale public sidebar row: later text stays in memory, also across a PIN lock', async ({ page, fleet }) => {
   const { self } = fleet;
   await seedPrivate(self);
   await page.locator('#btnPrivateSessions').click();
@@ -667,24 +672,30 @@ test('the inbox stating a session private outranks its stale public sidebar row,
   const lists = (url: URL) => url.pathname === '/api/sessions';
   await page.route(lists, route => route.abort());
   movePrivate(self, EXTRA);
+  const answered = page.waitForResponse(response => new URL(response.url()).pathname === '/api/reviews' && response.status() === 200);
   await poll(page);
-  await expect.poll(() => storedDrafts(page)).toEqual([]);
+  await answered;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 50))));
   await notes.fill('typed once private');
-  expect(await storedDrafts(page)).toEqual([]);
+  expect(await storedHolds(page, 'typed while public')).toBe(true);
   await page.unroute(lists);
   await Promise.all([page.waitForNavigation(), page.locator('#btnPrivateSessions').click()]);
-  expect(await storedDrafts(page)).toEqual([]);
-  expect(await page.evaluate(() => Object.values(sessionStorage).some(value => value.includes('typed')))).toBe(false);
+  expect(await page.evaluate(() => Object.values(sessionStorage).some(value => value.includes('typed once private')))).toBe(false);
 });
 
-test('a draft stored before its session went private goes on the next load, once its host\u2019s complete list omits it', async ({ page, fleet }) => {
-  const { self } = fleet;
-  await seedPrivate(self);
-  await typeIdleDraft(page, self, 'typed before the move');
-  movePrivate(self, EXTRA);
+test('a public session created after the last complete list is not missing from it: its draft persists across a reload', async ({ page, fleet }) => {
+  // The fixture loaded the All tab: that complete list predates the session.
+  await page.locator('#tabActive').click();
+  writeSession(fleet.self, EXTRA);
+  const id = await createReview(fleet.self, EXTRA, { title: 'Idle deck', cards: [textCard] });
+  await poll(page);
+  await page.locator('#btnReviewInbox').click();
+  await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Idle deck' }).click();
+  const notes = page.locator(`.review-view .review-deck[data-review-id="${id}"] textarea[data-question-id="notes_q"]`);
+  await notes.fill('typed after the list');
+  await expect.poll(() => storedDrafts(page)).toEqual([expect.stringContaining('typed after the list')]);
   await page.reload();
-  await expect.poll(() => storedDrafts(page)).toEqual([]);
-  await expect(page.getByText('typed before the move')).toHaveCount(0);
+  await expect(notes).toHaveValue('typed after the list');
 });
 
 test('a PIN change with a private session open reloads: its decoded shot does not outlive the unlock', async ({ page, fleet }) => {

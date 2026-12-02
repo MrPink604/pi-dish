@@ -97,6 +97,16 @@ test('each fresh answer names its sessions; only a finished, unfiltered full cat
     }
     assert.deepEqual([...at(answers, 2).ids], ['one', 'kid']);
 });
+test('active-only merges drop a cached private flag that the fresh child or bridge row omits', async () => {
+    const { loader, calls } = fixture();
+    let pending = loader.load(host, undefined, true, 1);
+    at(calls, 0).resolve({ active: [], previous: [{ id: 'kid', private: true, subagentLive: true }, { id: 'bridge', private: true }] });
+    await pending;
+    pending = loader.load(host, undefined, false, 1);
+    at(calls, 1).resolve({ active: [], previous: [{ id: 'bridge' }], children: [{ id: 'kid', subagentLive: true }] });
+    await pending;
+    assert.deepEqual([...(0, test_types_js_1.present)(loader.getCache(host)).previous].map(row => [row.id, row.private]), [['kid', undefined], ['bridge', undefined]]);
+});
 test('active polls preserve advisory family hints and merge live children until a full refresh', async () => {
     const { loader, calls, events } = fixture();
     let pending = loader.load(host, undefined, true, 1);

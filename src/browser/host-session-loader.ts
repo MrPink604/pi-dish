@@ -13,8 +13,8 @@ export interface HostSessionLoaderOptions {
   onConnection: (host: SessionHost, event: HostConnectionEvent) => void;
   onIndexing: () => void;
   beforePublish: (host: SessionHost, lists: SessionLists, wireQuery: string) => void;
-  /** The host's own fresh answer (never a cached replay): the sessions it named, and whether it is its complete catalog. */
-  onAnswer: (host: SessionHost, ids: readonly string[], complete: boolean) => void;
+  /** The host's own fresh answer (never a cached replay), stamped at its request's start: the sessions it named, and whether it is its complete catalog. */
+  onAnswer: (host: SessionHost, ids: readonly string[], complete: boolean, startedAt: number) => void;
   onPublish: (query?: string) => void;
   onError: (host: SessionHost, error: unknown) => void;
 }
@@ -28,12 +28,19 @@ interface Inflight {
   withPrevious: boolean;
 }
 
+/** A fresh row over its cached copy: a public row omits `private`, so it never keeps a cached `true`. */
+function overlay(cached: SessionEntry, fresh: SessionEntry): SessionEntry {
+  const merged: { -readonly [K in keyof SessionEntry]: SessionEntry[K] } = { ...cached, ...fresh };
+  if (fresh.private === undefined) delete merged.private;
+  return merged;
+}
+
 /** An active-only poll refreshes live children without losing historical rows. */
 export function mergeLiveSubagents(previous: readonly SessionEntry[], children?: readonly SessionEntry[]): readonly SessionEntry[] {
   const fresh = new Map((children || []).map(session => [session.id, session]));
   const merged = (previous || []).map(session => {
     const live = fresh.get(session.id);
-    if (live) { fresh.delete(session.id); return { ...session, ...live }; }
+    if (live) { fresh.delete(session.id); return overlay(session, live); }
     return session.subagentLive ? { ...session, subagentLive: false } : session;
   });
   for (const session of fresh.values()) merged.push(session);
@@ -91,6 +98,7 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
   }
 
   async function run(host: SessionHost, key: string, wireQuery: string, withPrevious: boolean, owner: RequestOwner): Promise<void> {
+    const startedAt = Date.now();
     try {
       const params = new URLSearchParams();
       if (wireQuery) params.set('q', wireQuery);
@@ -122,7 +130,7 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
             const bridge = bridges.get(session.id);
             if (!bridge) return session;
             bridges.delete(session.id);
-            return { ...session, ...bridge };
+            return overlay(session, bridge);
           });
           for (const bridge of bridges.values()) updated.push(bridge);
           nextPrevious = updated;
@@ -139,7 +147,7 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
       options.beforePublish(host, next, wireQuery);
       // Complete: every session, unfiltered, with the index caught up and nothing cut off.
       options.onAnswer(host, [...data.active, ...data.previous ?? [], ...data.children ?? []].map(row => row.id),
-        withPrevious && !wireQuery && !data.indexing && !data.discoveryTruncated);
+        withPrevious && !wireQuery && !data.indexing && !data.discoveryTruncated, startedAt);
       caches.set(key, next);
       options.onPublish(owner.query);
     } catch (error) {

@@ -102,18 +102,22 @@ test('browser state keeps selected metadata when filtered lists omit it and clea
   assert.deepEqual(renders, [], 'the selection caller owns its broader rendering/reset');
 });
 
-test('browser state counts a session unlisted only from its own host\u2019s fresh complete answers, newest sighting first', () => {
+test('browser state counts only an observed disappearance: named by its host, then omitted by a complete catalog begun later', () => {
   const { state } = fixture();
-  state.noteAnswer('self', ['one'], false);
+  state.noteAnswer('self', ['one', 'two'], false, 1);
+  state.noteAnswer('self', ['one'], false, 2);
   assert.equal(state.isUnlisted('self', 'two'), false, 'a partial answer proves nothing');
-  state.noteAnswer('peer', [], true);
-  assert.equal(state.isUnlisted('self', 'one'), false, 'another host\u2019s catalog proves nothing');
-  state.noteAnswer('self', ['one'], true);
-  assert.equal(state.isUnlisted('self', 'two'), true, 'never named by the newest catalog');
+  state.noteAnswer('peer', [], true, 3);
+  assert.equal(state.isUnlisted('self', 'two'), false, 'another host\u2019s catalog proves nothing');
+  state.noteAnswer('self', ['one'], true, 4);
+  assert.equal(state.isUnlisted('self', 'two'), true, 'named, then omitted');
   assert.equal(state.isUnlisted('self', 'one'), false);
-  state.noteAnswer('self', ['two'], false);
+  assert.equal(state.isUnlisted('self', 'created-later'), false, 'never named: unknown, not missing');
+  state.noteAnswer('self', ['two'], false, 5);
   assert.equal(state.isUnlisted('self', 'two'), false, 'a later answer naming it outranks the older catalog');
-  state.noteAnswer('self', ['one'], true);
+  state.noteAnswer('self', ['one'], true, 3);
+  assert.equal(state.isUnlisted('self', 'two'), false, 'a catalog begun before that answer, arriving after it, proves nothing');
+  state.noteAnswer('self', ['one'], true, 6);
   assert.equal(state.isUnlisted('self', 'two'), true, 'a newer catalog omitting it is a miss again');
 });
 

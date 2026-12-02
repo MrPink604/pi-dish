@@ -19,8 +19,6 @@ function fakeStorage() {
         getItem(key) { calls.push(`get ${key}`); return data.get(key) ?? null; },
         setItem(key, value) { calls.push(`set ${key}`); data.set(key, value); },
         removeItem(key) { calls.push(`remove ${key}`); data.delete(key); },
-        key(index) { return [...data.keys()][index] ?? null; },
-        get length() { return data.size; },
     };
 }
 const owner = (isPublic) => ({ hostId: 'host-a', sessionId: 'sess-1', isPublic: () => isPublic });
@@ -60,46 +58,34 @@ test('a draft made before its session is known public gives way to the saved one
     // The first load that knows the owner public writes that newer draft, so a reload restores it.
     assert.equal(createReviewDraftStore(storage).load(owner(true), review).answers.q.value, 'a');
 });
-test('a purge drops only the stored drafts whose session it names, bot ids included, and leaves the shared draft in memory', () => {
-    const storage = fakeStorage();
-    const store = createReviewDraftStore(storage);
-    const draft = store.load(owner(true), review);
-    draft.answers.q.value = 'b';
-    store.save(owner(true), review, draft);
-    const bot = { hostId: 'host-a', sessionId: 'pi:bot:7', isPublic: () => true };
-    store.save(bot, review, store.load(bot, review));
-    storage.data.set('pi-dish-review-draft:host-a sess-10:rv_1', '{}');
-    storage.data.set('pi-dish-other:host-a sess-1:rv_1', '{}');
-    const named = [];
-    store.purge((hostId, sessionId) => { named.push(`${hostId} ${sessionId}`); return sessionId !== 'sess-10'; });
-    assert.deepEqual(named.sort(), ['host-a pi:bot:7', 'host-a sess-1', 'host-a sess-10']);
-    assert.deepEqual([...storage.data.keys()].sort(), ['pi-dish-other:host-a sess-1:rv_1', 'pi-dish-review-draft:host-a sess-10:rv_1']);
-    assert.equal(store.load(owner(false), review), draft);
-    assert.equal(draft.answers.q.value, 'b');
-});
-test('one privacy verdict: stated private and an authoritative miss each beat stale public evidence, in either order', () => {
+test('one privacy verdict: stated private beats a stale public row; a disappearance beats public evidence until its host names the session again', () => {
     const state = createSessionState({ getSelfHostId: () => 'self', getHostLabel: () => null, onListsChanged() { }, onCurrentChanged() { } });
     const verdict = (inbox, id = 'one') => reviewSessionPrivacy(state, inbox, 'self', 'self', id);
     const listedPublic = { hostId: 'self', sessionId: 'one', private: false, privacyKnown: true };
     // A stale public sidebar row, then the inbox states private.
     state.setSessionLists([{ hostId: 'self', active: [{ id: 'one' }] }]);
-    state.noteAnswer('self', ['one'], false);
+    state.noteAnswer('self', ['one'], false, 1);
     assert.equal(verdict([]), 'public');
     assert.equal(verdict([{ ...listedPublic, private: true }]), 'private');
-    // A stale public inbox entry, then the host's complete catalog omits the session (the row is retained).
+    // A complete catalog begun later omits it: the inbox's older public entry and the retained selection prove nothing.
     state.setCurrentSession('one', 'self');
-    state.noteAnswer('self', [], true);
+    state.noteAnswer('self', [], true, 2);
     assert.equal(verdict([listedPublic]), 'unlisted');
+    // A later answer naming it (the inbox stating private:false) makes it public again.
+    state.noteAnswer('self', ['one'], false, 3);
+    assert.equal(verdict([listedPublic]), 'public');
+    // A session created after the host's last catalog was never named: unknown, not a disappearance.
+    assert.equal(verdict([], 'new'), 'unknown');
+    assert.equal(verdict([{ ...listedPublic, sessionId: 'new' }], 'new'), 'public');
     // An older host that does not state privacy is no evidence either way.
-    assert.equal(verdict([{ ...listedPublic, sessionId: 'three', private: true, privacyKnown: false }], 'three'), 'unlisted');
-    state.noteAnswer('self', ['one', 'three'], true);
-    assert.equal(verdict([{ ...listedPublic, sessionId: 'three', private: true, privacyKnown: false }], 'three'), 'unknown');
-    // A selection made before the serving host was identified still answers to that host's catalog.
+    assert.equal(verdict([{ ...listedPublic, sessionId: 'new', private: true, privacyKnown: false }], 'new'), 'unknown');
+    // A selection made before the serving host was identified still answers to that host's answers.
     let self = null;
     const early = createSessionState({ getSelfHostId: () => self, getHostLabel: () => null, onListsChanged() { }, onCurrentChanged() { } });
     early.setSessionLists({ active: [{ id: 'four' }] });
     early.setCurrentSession('four');
     self = 'self';
-    early.noteAnswer('self', [], true);
+    early.noteAnswer('self', ['four'], false, 1);
+    early.noteAnswer('self', [], true, 2);
     assert.equal(reviewSessionPrivacy(early, [], self, early.currentSession?.host ?? null, 'four'), 'unlisted');
 });

@@ -61,6 +61,8 @@ export function createReviewInbox(options: {
   sessionName: (hostId: string | null, sessionId: string) => string | null;
   hostLabel: (hostId: string | null) => string; multiHost: () => boolean;
   closeOtherViews: () => void; changed: () => void;
+  /** A fresh answer from a host, stamped at its request's start: the sessions whose privacy it stated. */
+  answered?: (hostId: string | null, sessionIds: readonly string[], startedAt: number) => void;
   /** Opens a tapped row's review in the review view, above the list. */
   open: (target: InboxEntry) => void;
 }) {
@@ -89,6 +91,7 @@ export function createReviewInbox(options: {
     const identity = identityOf(host);
     const known = byHost.get(identity);
     const headers: Record<string, string> = known?.etag ? { 'If-None-Match': known.etag } : {};
+    const startedAt = Date.now();
     try {
       // no-store keeps the HTTP cache out of the way so a 304 reaches this code and the ETag stays ours.
       const response = await options.request(host, '/api/reviews', { headers, cache: 'no-store', timeoutMs: 10_000 });
@@ -96,7 +99,9 @@ export function createReviewInbox(options: {
       if (response.status === 404) { byHost.delete(identity); return; }
       if (!response.ok) return;
       const decoded = decodeInbox(await response.json().catch(() => null), host.hostId || null);
-      if (decoded && generation === credentials) byHost.set(identity, { identity, etag: response.headers.get('ETag'), entries: decoded });
+      if (!decoded || generation !== credentials) return;
+      byHost.set(identity, { identity, etag: response.headers.get('ETag'), entries: decoded });
+      options.answered?.(host.hostId || null, decoded.filter(entry => entry.privacyKnown).map(entry => entry.sessionId), startedAt);
     } catch {
       // Unreachable for now: keep what it last reported; the next poll retries.
     }
