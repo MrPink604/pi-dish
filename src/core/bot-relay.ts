@@ -30,7 +30,7 @@ import { codeBuild } from './code-build';
 import { BOT_CAPABILITIES } from './session-capabilities';
 import { dishDir, replaceFile } from './dish-store';
 import { processIdentity } from './process-identity';
-import { relaySocketPath, relayWrapperVersion } from './relay-socket';
+import { relaySocketPath, relayWrapperVersion, takeSpawnToken } from './relay-socket';
 import { runtimeResourcePath } from './runtime-resources';
 import { encodeSessionKey, validSessionId } from './session-key';
 import type { ProtocolRecord } from './wire-protocol';
@@ -39,6 +39,8 @@ import { errorMessage } from './http-boundary';
 
 const REGISTRY_DIR = path.join(dishDir(), 'sessions');
 const SESSIONS_CLI = runtimeResourcePath(path.resolve(__dirname, '..'), 'skills/pi-dish-sessions/scripts/pi-dish-sessions.js');
+/** This launch's token, for the claim only: taken before anything is spawned, so no child inherits it. */
+const SPAWN_TOKEN = takeSpawnToken();
 /** Boundaries after which the registry claim is refreshed. */
 const CLAIM_BOUNDARIES: Readonly<Record<string, true>> = {
   agent_start: true, turn_start: true, message_end: true, turn_end: true, agent_end: true,
@@ -178,7 +180,7 @@ async function main(): Promise<void> {
       turnInProgress: runtime?.busy === true,
       askPending: false,
       compacting: false,
-      spawnToken: process.env.PI_DISH_SPAWN_TOKEN || null,
+      spawnToken: SPAWN_TOKEN,
     };
   }
 

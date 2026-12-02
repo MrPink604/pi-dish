@@ -356,6 +356,21 @@ test('a bot relay updates its registry claim atomically by replacement without t
     assert.ok(seenInos.size >= 2, `atomic rename replaces the claim inode (saw ${seenInos.size})`);
     await server.stop();
 });
+test('a bot relay claims with its launch token, and a process it starts does not inherit it', { timeout: 180_000 }, async () => {
+    const home = makeHome();
+    const port = await freePort();
+    const server = await boot(home, port);
+    const fleet = await liveFleet(server, home);
+    const claim = (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(path.join(home, '.pi', 'dish', 'sessions', `bot-${fleet.id}.json`), 'utf8')));
+    const token = String(claim.spawnToken);
+    assert.match(token, /^[0-9a-f]{32}$/, 'the relay kept the launch token for its claim');
+    const spawns = (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(path.join(home, '.pi', 'dish', 'tmux-spawns.json'), 'utf8')));
+    assert.ok(Object.values(spawns).some(spawn => (0, test_types_js_1.record)(spawn).spawnToken === token), 'the claim correlates with the launch');
+    await prompt(server.base, fleet.route, 'Probe a child.');
+    await until(() => chat(home, fleet.id).some(entry => entry.kind === 'assistant' && entry.text.startsWith('child token: ')), 'the bot answers');
+    assert.equal(said(home, fleet.id, 'child token: none'), 1, 'the relay\u2019s child has no launch token');
+    await server.stop();
+});
 test('prompt and steer to a busy bot report queued: false so the UI does not enter compaction mode', { timeout: 180_000 }, async () => {
     const home = makeHome();
     const port = await freePort();

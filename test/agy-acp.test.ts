@@ -55,6 +55,8 @@ const modelListing = [
   'claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)',
   'gpt-oss-120b-medium\tGPT-OSS 120B (Medium)',
 ].join('\\n');
+/** What the relay's agy child last found in `PI_DISH_SPAWN_TOKEN`: written empty when it has none. */
+const agyChildToken = path.join(tmpHome, 'agy-child-spawn-token');
 /**
  * One `PI_DISH_AGY_COMMAND`: `models` answers the catalog listing (failing if
  * ambient provider credentials leak through), every other argv is the ACP
@@ -63,7 +65,7 @@ const modelListing = [
 const agyBinary = `sh -c 'if [ "$1" = models ]; then `
   + '[ -z "$GEMINI_API_KEY$GOOGLE_API_KEY" ] || { echo "ambient provider credentials reached agy models" >&2; exit 1; }; '
   + `printf "%b\\n" "${modelListing}"; `
-  + `else exec "${process.execPath}" "${fixture}" "$@"; fi' sh`;
+  + `else printf %s "$PI_DISH_SPAWN_TOKEN" > "${agyChildToken}"; exec "${process.execPath}" "${fixture}" "$@"; fi' sh`;
 /** `env FAKE_AGY_SCRIPT=<script>` rides the command line into the relay's agy child. */
 const agyCommand = (script?: string) => script ? `env FAKE_AGY_SCRIPT=${script} ${agyBinary}` : agyBinary;
 process.env.PI_DISH_AGY_COMMAND = agyBinary;
@@ -232,6 +234,8 @@ test('agy session: relay in a tmux pane, new, streamed turn, mirror read, close,
   assert.equal(claim.pid, Number(record(spawn.paneProcess).pid), 'the claim pid is the relay pane process');
   assert.notEqual(claim.pid, process.pid, 'the relay is not a server child');
   assert.equal(claim.spawnToken, spawn.spawnToken, 'the launch token correlates the claim');
+  assert.match(String(claim.spawnToken), /^[0-9a-f]{32}$/, 'the relay kept the launch token for its claim');
+  assert.equal(fs.readFileSync(agyChildToken, 'utf8'), '', 'the relay\u2019s agy child does not inherit the launch token');
 
   const listed = await get('/api/sessions?active=1');
   const active = records(listed.body.active).map(row => record(row)).find(row => row.id === sessionId);

@@ -1042,7 +1042,10 @@ with `-e KEY=VALUE` env and `-P -F '#{pane_id}'`, plus `sendKeys`/`paneExists`.
 
 Correlation: the launch owner generates a token, passes `PI_DISH_SPAWN_TOKEN`
 into the spawned Pi's env (via tmux `-e`), and the bridge stamps it as `spawnToken`
-on its registry entry. `spawnHarnessInTmux` in `src/core/session-launch.ts`
+on its registry entry. The agy and bot relays take the token out of their own
+environment at startup (`takeSpawnToken` in `src/core/relay-socket.ts`) and keep
+it in memory for the claim, so their agy/model children, the tools those run
+and the sessions CLI never inherit it. `spawnHarnessInTmux` in `src/core/session-launch.ts`
 uses `harnessLaunchSpec` (Pi shares RPC's wrapper/alias env), then polls the
 registry directly for an exact single registration and checks once at the
 deadline. On an ordinary Pi timeout an explicit window stays inspectable;

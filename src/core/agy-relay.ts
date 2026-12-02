@@ -12,7 +12,8 @@
  *   agy-relay resume <mirror.jsonl> [--model <id>] [--thinking <level>]
  *
  * `PI_DISH_AGY_COMMAND` still names the agy binary (a shell-style command line);
- * `PI_DISH_SPAWN_TOKEN` correlates this claim with the launch that started it.
+ * `PI_DISH_SPAWN_TOKEN` correlates this claim with the launch that started it; the relay
+ * takes it out of its environment, so the agy child and its tools never see it.
  * Nothing here reads agy tokens or injects prompt text.
  */
 import fs = require('fs');
@@ -34,9 +35,11 @@ import { record as isRecord } from './helper-values';
 import { createSessionObserver } from './session-recovery';
 import type { RecoverySnapshot } from './session-recovery';
 import { errorMessage } from './http-boundary';
-import { relaySocketPath, relayWrapperVersion } from './relay-socket';
+import { relaySocketPath, relayWrapperVersion, takeSpawnToken } from './relay-socket';
 
 const REGISTRY_DIR = path.join(dishDir(), 'sessions');
+/** This launch's token, for the claim only: taken before agy is spawned, so it never inherits it. */
+const SPAWN_TOKEN = takeSpawnToken();
 /** AcpSession events fanned out to every connected pi-dish socket. */
 const BRIDGE_EVENTS = [
   'agent_start', 'turn_start', 'message_start', 'message_update', 'message_end',
@@ -336,7 +339,7 @@ async function main(): Promise<void> {
       turnInProgress: session.turnInProgress === true,
       askPending: session.extUIState.dialogs.size > 0,
       compacting: false,
-      spawnToken: process.env.PI_DISH_SPAWN_TOKEN || null,
+      spawnToken: SPAWN_TOKEN,
     };
   }
 

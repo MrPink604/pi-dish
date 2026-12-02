@@ -8,9 +8,12 @@ exports.openBotModels = openBotModels;
  * followed by `[<k> image(s)]` when that message holds images,
  * so a test sees what the bot's conversation holds. While `hold` exists in `PI_DISH_BOT_FAUX_DIR` an answer waits
  * for it to go, and `holding` says one is waiting: a run a test keeps in progress. pi-dish's idle-rollover draft
- * request is answered as a bot should: `Summary: <line>`, then the notebook between its markers.
+ * request is answered as a bot should: `Summary: <line>`, then the notebook between its markers. `Probe a child.`
+ * is answered `child token: <t>`, where t is the `PI_DISH_SPAWN_TOKEN` a process the relay starts inherits
+ * (`none` without one).
  */
 const fs = require("node:fs");
+const node_child_process_1 = require("node:child_process");
 const path = require("node:path");
 const promises_1 = require("node:timers/promises");
 function text(message) {
@@ -42,6 +45,10 @@ async function openBotModels(selector) {
         }
         const users = context.messages.filter(message => message.role === 'user');
         const latest = users.at(-1);
+        if (text(latest) === 'Probe a child.') {
+            const inherited = (0, node_child_process_1.execFileSync)(process.execPath, ['-e', 'process.stdout.write(process.env.PI_DISH_SPAWN_TOKEN || "none")'], { encoding: 'utf8' });
+            return faux.fauxAssistantMessage(`child token: ${inherited}`);
+        }
         const images = Array.isArray(latest?.content) ? latest.content.filter(part => part.type === 'image').length : 0;
         const note = images ? `[${images} image${images === 1 ? '' : 's'}]` : '';
         return faux.fauxAssistantMessage(`echo ${users.length}: ${[text(latest), note].filter(Boolean).join(' ')}`);
