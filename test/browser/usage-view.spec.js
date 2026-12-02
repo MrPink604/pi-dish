@@ -29,7 +29,7 @@ async function mockSummary(page, indexing = false) {
         });
         window.testUsage = PiDishBrowser.createUsageView({ root: fixtureElement(document.querySelector('.main'), '.main'), storage: localStorage,
             hosts: () => [host], host: () => host, fleetReady: async () => { }, multiHost: () => false,
-            connection: () => { }, closeOtherViews: () => { }, selectSession: async () => { },
+            connection: () => { }, closeOtherViews: () => { }, selectSession: async () => { }, findSession: () => true, loadPrevious: async () => { },
             request: async (endpoint, url, options) => {
                 if (!url.startsWith('/api/usage-limits'))
                     return fixtureApp.features.apiTransport.request(endpoint, url, options);
@@ -124,29 +124,56 @@ async function mockSummary(page, indexing = false) {
     await (0, fixtures_js_1.requiredRoute)(pending).fulfill({ json: summary() });
     await (0, fixtures_js_1.expect)(page.locator('.main')).not.toHaveClass(/usage-open/);
 });
-(0, fixtures_js_1.test)('bots from the answering host list by model apart from sessions and fit a phone', async ({ page, fleet }) => {
+(0, fixtures_js_1.test)('bots list by model from exact totals, open stopped bots from the Active view, and fit a phone', async ({ page, fleet }) => {
     const model = (key, cost) => ({ ...bucket, ref: key, provider: key.split('/')[0], model: key.split('/')[1], costs: { total: cost } });
+    // The first bot is a stopped session on the peer (the fixture's CHILD); the second resolves nowhere.
     const bots = [
-        { ...bucket, id: 'bot~hub-bot', name: 'Opus-heavy bot with a long name that must wrap', costs: { total: 9.5 }, models: [model('claude-code/claude-opus-5-5', 9), model('openai-codex/gpt-6.2-sol', 0.5)] },
+        { ...bucket, id: fixtures_js_1.CHILD, name: 'Opus-heavy bot with a long name that must wrap', costs: { total: 9.5 }, models: [model('claude-code/claude-opus-5-5', 9), model('openai-codex/gpt-6.2-sol', 0.5)] },
         { ...bucket, id: 'bot~ops-bot', name: 'ops bot', costs: { total: 0.2 }, models: [model('openai-codex/gpt-6.2-sol', 0.2)] },
     ];
+    const botTotals = { ...bucket, calls: 120, botCount: 51, costs: { total: 60 }, models: [model('claude-code/claude-opus-5-5', 55), model('openai-codex/gpt-6.2-sol', 5)] };
+    let selfSeparates = false;
     await page.route('**/api/usage-summary?*', route => {
         const own = new URL(route.request().url()).origin === fleet.self.base;
         const base = summary();
-        // The self host answers like a server that predates bot usage.
-        return route.fulfill({ json: own ? base : { ...base, groups: { ...base.groups, sessions: [], bots } } });
+        if (own)
+            return route.fulfill({ json: selfSeparates ? { ...base, groups: { ...base.groups, bots: [] }, botTotals: { ...bucket, calls: 0, botCount: 0, costs: { total: 0 }, models: [] } } : base });
+        return route.fulfill({ json: { ...base, totals: { ...bucket, calls: 200, costs: { total: 100 } }, groups: { ...base.groups, sessions: [], bots }, botTotals } });
     });
+    // A fresh page opens on the Active tab and has never loaded stopped sessions: the bot is not known yet.
+    await page.reload();
+    await (0, fixtures_js_1.expect)(page.locator('#tabActive')).toHaveClass(/active/);
+    await fixtures_js_1.expect.poll(() => page.evaluate(() => fixtureApp.features.sessionState.sessions.active.length + fixtureApp.features.sessionState.sessions.previous.length)).toBe(0);
+    await page.waitForLoadState('networkidle');
+    (0, fixtures_js_1.expect)(await page.evaluate(({ id, host }) => !!fixtureApp.features.sessionState.findSession(id, host), { id: fixtures_js_1.CHILD, host: fleet.peer.hostId })).toBe(false);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.evaluate(() => fixtureApp.features.usageController.open());
     const section = page.locator('.usage-bots');
-    await (0, fixtures_js_1.expect)(section.locator('.usage-bar-row[data-session-id]')).toHaveCount(2);
+    await (0, fixtures_js_1.expect)(section.locator('button.usage-bar-row[data-session-id]')).toHaveCount(2);
     await (0, fixtures_js_1.expect)(section.locator('.usage-bar-row').first()).toHaveAttribute('data-session-host', fleet.peer.hostId);
     await (0, fixtures_js_1.expect)(section.locator('.usage-bot-model')).toHaveCount(2);
-    await (0, fixtures_js_1.expect)(section).toContainText('claude-opus-5-5');
-    await (0, fixtures_js_1.expect)(page.locator('.usage-section h4', { hasText: 'Interactive sessions' })).toHaveCount(1);
+    await (0, fixtures_js_1.expect)(section).toContainText('~$60.00', { useInnerText: true });
+    await (0, fixtures_js_1.expect)(section).toContainText('60% of estimated spend');
+    await (0, fixtures_js_1.expect)(section.locator('[data-bots-capped]')).toHaveText('Top 2 of 51 bots');
+    // The self host predates bot usage: the session list keeps its title and the subtotal is partial.
+    await (0, fixtures_js_1.expect)(section.locator('[data-bots-partial]')).toHaveCount(1);
+    await (0, fixtures_js_1.expect)(page.locator('.usage-section h4', { hasText: 'Interactive sessions' })).toHaveCount(0);
     (0, fixtures_js_1.expect)(await page.locator('#usageViewBody').evaluate(body => body.scrollWidth <= body.clientWidth)).toBe(true);
-    await section.locator('.usage-bar-row').first().click();
+    selfSeparates = true;
+    await page.locator('[data-range="7"]').click();
+    await (0, fixtures_js_1.expect)(page.locator('.usage-section h4', { hasText: 'Interactive sessions' })).toHaveCount(1);
+    await (0, fixtures_js_1.expect)(section.locator('[data-bots-partial]')).toHaveCount(0);
+    // A native button: Enter opens the stopped bot, resolved on its host before Usage closes.
+    await section.locator('.usage-bar-row').first().focus();
+    await page.keyboard.press('Enter');
     await (0, fixtures_js_1.expect)(page.locator('.main')).not.toHaveClass(/usage-open/);
+    await fixtures_js_1.expect.poll(() => page.evaluate(() => fixtureApp.features.sessionState.captureSelection())).toMatchObject({ id: fixtures_js_1.CHILD, host: fleet.peer.hostId });
+    await (0, fixtures_js_1.expect)(page.locator('#messages')).toContainText('peer child transcript');
+    // A bot no host can resolve leaves Usage open rather than closing onto nothing.
+    await page.evaluate(() => fixtureApp.features.usageController.open());
+    await section.locator('.usage-bar-row').nth(1).click();
+    await page.waitForLoadState('networkidle');
+    await (0, fixtures_js_1.expect)(page.locator('.main')).toHaveClass(/usage-open/);
 });
 (0, fixtures_js_1.test)('usage replaced chart and model actions retire along with closed session rows', async ({ page, fleet }) => {
     await mockSummary(page);

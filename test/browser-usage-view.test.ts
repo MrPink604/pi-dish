@@ -17,18 +17,33 @@ test('usage decoding preserves unavailable prices and qualifies even a single an
   assert.equal(present(workspaces[0]).hostLabel, 'Peer');
   assert.throws(() => decodeUsageSummary(null, { hostId: null, label: 'Self' }), /Invalid usage summary/);
 });
-test('bot usage decodes per host and merges across hosts; older servers send none', () => {
+test('bot usage decodes per host and merges exact totals across hosts; older servers send none', () => {
   const bot = (id: string, cost: number) => ({ id, name: 'Bot ' + id, calls: 1, costs: { total: cost }, models: [{ ref: 'p/opus', provider: 'p', model: 'opus', calls: 1, costs: { total: cost } }, { ref: 7 }] });
-  const hub = decodeUsageSummary({ groups: { bots: [bot('a', 1), { name: 'no id' }] } }, { hostId: 'hub', label: 'Hub' });
+  // Each host's totals cover bots its listed rows leave out: 30 rows from a host with 31 bots, say.
+  const host = (id: string, rows: number, extra: number) => ({
+    groups: { bots: Array.from({ length: rows }, (_, i) => bot(`${id}${i}`, 1)) },
+    botTotals: { calls: rows + extra, botCount: rows + extra, costs: { total: rows + extra }, models: [{ ref: 'p/opus', provider: 'p', model: 'opus', calls: rows + extra, costs: { total: rows + extra } }] },
+  });
+  const hub = decodeUsageSummary({ ...host('a', 1, 0), groups: { bots: [bot('a0', 1), { name: 'no id' }] } }, { hostId: 'hub', label: 'Hub' });
   const hubBots = present(present(hub.groups).bots);
   assert.equal(hubBots.length, 1, 'a row without an id is dropped');
   assert.equal(present(hubBots[0]).host, 'hub');
-  assert.deepEqual(plain(present(hubBots[0]).models.map((m: { ref: string }) => m.ref)), ['p/opus']);
+  assert.deepEqual(plain(present(hubBots[0]).models.map(m => m.ref)), ['p/opus']);
+  assert.equal(hub.botsSeparated, true);
   const old = decodeUsageSummary({ groups: { sessions: [] } }, { hostId: 'old', label: 'Old' });
   assert.equal(present(old.groups).bots, undefined, 'an older server reports no bot group');
-  const other = decodeUsageSummary({ groups: { bots: [bot('b', 5)] } }, { hostId: 'peer', label: 'Peer' });
-  const merged = present(context.PiDishHelpers.mergeUsageSummaries([{ hostId: 'hub', summary: hub }, { hostId: 'old', summary: old }, { hostId: 'peer', summary: other }]));
-  assert.deepEqual(plain(present(merged.groups?.bots).map(row => [row.id, row.host])), [['b', 'peer'], ['a', 'hub']]);
+  assert.equal(old.botsSeparated, false);
+  const peerA = decodeUsageSummary(host('b', 30, 1), { hostId: 'peerA', label: 'A' });
+  const peerB = decodeUsageSummary(host('c', 30, 0), { hostId: 'peerB', label: 'B' });
+  const merged = present(context.PiDishHelpers.mergeUsageSummaries([{ hostId: 'peerA', summary: peerA }, { hostId: 'peerB', summary: peerB }]));
+  assert.equal(present(merged.groups?.bots).length, 50, 'merged rows are capped');
+  const totals = present(merged.botTotals);
+  assert.equal(totals.costs?.total, 61, 'the merged subtotal sums each host\'s exact totals, not its rows');
+  assert.equal(totals.botCount, 61);
+  assert.deepEqual(plain(totals.models.map(m => [m.ref, m.calls])), [['p/opus', 61]]);
+  assert.equal(merged.botsSeparated, true, 'every answering host separates its bots');
+  const mixed = present(context.PiDishHelpers.mergeUsageSummaries([{ hostId: 'old', summary: old }, { hostId: 'peerB', summary: decodeUsageSummary({ groups: { bots: [] }, botTotals: { calls: 0, botCount: 0, models: [] } }, { hostId: 'peerB', label: 'B' }) }]));
+  assert.equal(mixed.botsSeparated, false, 'an older host keeps the Sessions title');
   assert.equal(present(context.PiDishHelpers.mergeUsageSummaries([{ hostId: 'old', summary: old }, { hostId: 'x', summary: old }])).groups?.bots, undefined);
 });
 test('usage limits discard malformed reports and fractions', () => {

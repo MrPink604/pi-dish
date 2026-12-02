@@ -1011,6 +1011,8 @@ const usageController: ReturnType<typeof createUsageView> = createUsageView({
   closeOtherViews: () => mainPane.beforeTakeover('usage'),
   connection: noteHost,
   selectSession,
+  findSession: (id, host) => !!sessionState.findSession(id, host),
+  loadPrevious,
 });
 
 const sessionInfo: ReturnType<typeof createSessionInfo> = createSessionInfo({

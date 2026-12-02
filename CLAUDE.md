@@ -528,9 +528,12 @@ Only the active pane renders; limit responses never rebuild the spend chart.
 Usage aggregates the compact summaries stored in the session index by day,
 model, workspace, and session. Bot mirrors (harness `bot`) count toward totals,
 models and the daily series but leave the workspace and session groups for
-`groups.bots` (per bot, each with its per-model rows); a server without that
-group keeps its bots among sessions, and the client shows the Bots section only
-when a host sends it. Finite date ranges
+`groups.bots` (at most 50 rows, each with per-model rows). The Bots subtotal,
+share and model split come from `botTotals`, summed before that cap and merged
+across hosts from each host's own `botTotals`, never from listed rows. A server
+without these keeps its bots among sessions: the list stays "Sessions" and the
+Bots subtotal is marked partial unless every answering host separates bots.
+A usage row resolves a stopped session (`loadPrevious`) before leaving Usage. Finite date ranges
 exclude timestamp-less `unknown` buckets; all-time totals include them. Do
 not replace this with a synchronous walk/reparse of the full JSONL corpus.
 The `/api/usage-summary` `daily` series spans the requested range ('all' from

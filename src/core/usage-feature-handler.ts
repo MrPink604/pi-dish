@@ -62,6 +62,7 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
     const cutoff = range === 'all' ? null : localDay(Number(range) - 1);
     const totals = emptyUsage(), byProvider = new Map<string, ProviderUsage>(), byModel = new Map<string, ModelUsage>(), byWorkspace = new Map<string, SummaryUsage>(), bySession = new Map<string, SessionUsage>();
     const bots: BotUsage[] = [];
+    const botTotals = emptyUsage(), botModelTotals = new Map<string, BotModelUsage>();
     const dailyMap = new Map<string, SummaryUsage>(), dailyModels = new Map<string, Map<string, ModelUsage>>();
     const headlineUsage = { today: emptyUsage(), days7: emptyUsage(), days30: emptyUsage(), all: emptyUsage(), month: emptyUsage() };
     const now = new Date(), monthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-`;
@@ -109,8 +110,11 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
         }
       }
       addUsage(totals, selected);
-      if (selected.calls && (showPrivate || !c.private) && botModels) {
-        bots.push({ id: c.routeId, sessionKey: c.sessionKey, nativeSessionId: c.nativeSessionId, name: info.name || c.nativeSessionId, ...selected, models: botModels });
+      if (selected.calls && botModels) {
+        // Exact bot totals, private bots included as in the overall totals; only listed rows are capped.
+        addUsage(botTotals, selected);
+        for (const m of botModels) addUsage(botModelTotals.get(m.ref) || (botModelTotals.set(m.ref, { ...emptyUsage(), ref: m.ref, provider: m.provider, model: m.model }), botModelTotals.get(m.ref)!), m);
+        if (showPrivate || !c.private) bots.push({ id: c.routeId, sessionKey: c.sessionKey, nativeSessionId: c.nativeSessionId, name: info.name || c.nativeSessionId, ...selected, models: botModels });
       } else if (selected.calls && (showPrivate || !c.private)) {
         addUsage(byWorkspace.get(info.cwd || usage.cwd || '(unknown)') || (byWorkspace.set(info.cwd || usage.cwd || '(unknown)', emptyUsage()), byWorkspace.get(info.cwd || usage.cwd || '(unknown)')!), selected);
         const routeId = c.routeId;
@@ -151,7 +155,7 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
       prov.unpricedCalls = prov.costUnavailable.total;
       prov.apis.sort();
     }
-    for (const bucket of [...byWorkspace.values(), ...bySession.values(), ...bots, ...bots.flatMap(bot => bot.models)]) {
+    for (const bucket of [...byWorkspace.values(), ...bySession.values(), ...bots, ...bots.flatMap(bot => bot.models), botTotals, ...botModelTotals.values()]) {
       bucket.priced = !bucket.costUnavailable.total;
       bucket.unpricedCalls = bucket.costUnavailable.total;
     }
@@ -193,6 +197,8 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
     // Per-component twins of the headline scalars for client-side KPI pivots.
     const headlineCostsByBucket = Object.fromEntries(Object.entries(headlineUsage).map(([key, bucket]) => [key, bucket.costs]));
     const headlineCostUnavailable = Object.fromEntries(Object.entries(headlineUsage).map(([key, bucket]) => [key, bucket.costUnavailable.total]));
-    res.json({ range, sort, models: modelFilter ? [...modelFilter] : null, totals, groups: { providers: top(byProvider), models: top(byModel), workspaces: top(byWorkspace), sessions: [...bySession.values()].sort(compare).slice(0, 20), bots: bots.sort(compare).slice(0, MAX_BOT_ROWS) }, headlineCosts, headlineCostsByBucket, headlineCostUnavailable, daily, unpricedModelCalls, indexing: scan.indexing, discoveryTruncated: discovery.truncated, discoverySkipped: discovery.skipped, monthlyBudgetUsd: readDishSettings().monthlyBudgetUsd ?? null });
+    // `botTotals` is exact; `groups.bots` lists at most MAX_BOT_ROWS of the `botCount` listable bots.
+    const botSummary = { ...botTotals, botCount: bots.length, models: [...botModelTotals.values()].sort(compare) };
+    res.json({ range, sort, models: modelFilter ? [...modelFilter] : null, totals, groups: { providers: top(byProvider), models: top(byModel), workspaces: top(byWorkspace), sessions: [...bySession.values()].sort(compare).slice(0, 20), bots: bots.sort(compare).slice(0, MAX_BOT_ROWS) }, botTotals: botSummary, headlineCosts, headlineCostsByBucket, headlineCostUnavailable, daily, unpricedModelCalls, indexing: scan.indexing, discoveryTruncated: discovery.truncated, discoverySkipped: discovery.skipped, monthlyBudgetUsd: readDishSettings().monthlyBudgetUsd ?? null });
   };
 }

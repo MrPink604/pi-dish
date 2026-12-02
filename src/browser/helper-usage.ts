@@ -1,4 +1,4 @@
-import type { CostKey, TokenKey, Costs, UsageBucket, MergedUsage, MergedUsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry, HostUsageLimit, UsageResetCredit, UsageBot } from './shared-helper-types';
+import type { CostKey, TokenKey, Costs, UsageBucket, MergedUsage, MergedUsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry, HostUsageLimit, UsageResetCredit, UsageBot, UsageBotModel } from './shared-helper-types';
 import { finite } from '../core/helper-values';
 import { escapeHtml } from '../core/helper-format';
 import { USAGE_COST_KEYS, addUsage, addUsageTokens, addUsageCosts, addUsageUnavailable, addUsageCount, addKnownUsageCost, compareUsageBuckets, compareUsageModels } from '../core/helper-usage-math';
@@ -84,8 +84,11 @@ export function mergeUsageSummaries(list?: readonly (UsageSummary | HostUsageSum
   const workspaces = new Map<string, UsageGroup & MergedUsage>();    // host + cwd -> bucket
   const sessionRows = new Map<string, UsageGroup & MergedUsage>();   // host + id -> row
   let indexing = false, discoveryTruncated = false, discoverySkipped = 0;
-  // Bots live on one host each; a host whose server predates bot usage sends none (its bots stay among sessions).
-  let bots: UsageBot[] | null = null;
+  // Bots live on one host each. Exact totals merge from each host's own pre-cap totals, never from listed rows;
+  // a host whose server predates bot usage sends none (its bots stay among sessions).
+  let bots: UsageBot[] | null = null, botTotals: (MergedUsage & { botCount: number }) | null = null;
+  const botModels = new Map<string, MergedUsage & UsageBotModel>();
+  let botsSeparated = true;
   let monthlyBudgetUsd: number | null = null;
 
   for (const { summary, hostId = null, hostLabel = null } of entries) {
@@ -183,6 +186,17 @@ export function mergeUsageSummaries(list?: readonly (UsageSummary | HostUsageSum
       addUsage(row, bucket);
     }
     if (summary.groups?.bots) (bots ||= []).push(...summary.groups.bots);
+    if (summary.botTotals) {
+      botTotals ||= { ...emptyMergedUsage(), botCount: 0 };
+      addUsage(botTotals, summary.botTotals);
+      botTotals.botCount += summary.botTotals.botCount;
+      for (const model of summary.botTotals.models) {
+        let row = botModels.get(model.ref);
+        if (!row) { row = { ...emptyMergedUsage(), ref: model.ref, provider: model.provider, model: model.model }; botModels.set(model.ref, row); }
+        addUsage(row, model);
+      }
+    }
+    if (!summary.botsSeparated) botsSeparated = false;
     if (summary.indexing) indexing = true;
     if (summary.discoveryTruncated) discoveryTruncated = true;
     discoverySkipped += Number(summary.discoverySkipped) || 0;
@@ -222,6 +236,8 @@ export function mergeUsageSummaries(list?: readonly (UsageSummary | HostUsageSum
       sessions: rank([...sessionRows.values()]),
       ...(bots ? { bots: bots.sort((a, b) => compareUsageBuckets(a, b, sort)).slice(0, 50) } : {}),
     },
+    ...(botTotals ? { botTotals: { ...pricedUsageFields(botTotals), models: [...botModels.values()].map(pricedUsageFields).sort((a, b) => compareUsageBuckets(a, b, sort)) } } : {}),
+    botsSeparated,
     headlineCosts: Object.fromEntries([...headlineKeys].map(k => [k, headlineCosts[k] ?? null])),
     headlineCostsByBucket: Object.fromEntries([...headlineKeys].map(k => [k, headlineCostsByBucket[k] || null])),
     headlineCostUnavailable: Object.fromEntries([...headlineKeys].map(k => [k, headlineCostUnavailable[k] || 0])),

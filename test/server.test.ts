@@ -3603,27 +3603,69 @@ test('usage summary lists bots by model apart from sessions, within totals', asy
     assistant(old, 'botaudit', 'opus', 100, 4),
   ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
   try {
+    // Filtered to the bot's own models, so only its usage qualifies: a bot leaking into the session or
+    // workspace groups would be listed there, and the totals are exactly its own.
+    const filtered = (days: string, models = 'botaudit/opus,botaudit/small') => get(`/api/usage-summary?days=${days}&models=${encodeURIComponent(models)}`);
     const botRow = (body: unknown) => {
-      const rows = records(record(record(body).groups).bots);
-      assert.equal(records(record(record(body).groups).sessions).some(row => String(row.id).includes(botId)), false,
-        'a bot is not listed among sessions');
-      return rows.find(row => row.name === 'Burner');
+      const groups = record(record(body).groups);
+      assert.equal(records(groups.sessions).some(row => row.nativeSessionId === botId), false, 'a bot is not listed among sessions');
+      assert.deepEqual(records(groups.workspaces), [], 'a bot is not listed among workspaces');
+      return records(groups.bots).find(row => row.nativeSessionId === botId);
     };
-    const week = await get('/api/usage-summary?days=7');
+    const week = await filtered('7');
     const bot = present(botRow(week.body));
+    assert.equal(bot.name, 'Burner');
     assert.equal(bot.calls, 3);
     assert.equal(record(bot.costs).total, 6.5);
     assert.deepEqual(records(bot.models).map(m => [m.ref, m.calls, record(m.costs).total]),
       [['botaudit/opus', 2, 6], ['botaudit/small', 1, 0.5]], 'models of one bot, ranked by cost');
-    assert.ok(usageSummary(week.body).totals.costs.total >= 6.5, 'bot spend stays in the totals');
-    assert.equal(record(usageSummary(week.body).groups.models.find(m => m.key === 'botaudit/opus')).calls, 2);
-    const all = present(botRow((await get('/api/usage-summary?days=all')).body));
+    const weekSummary = usageSummary(week.body);
+    assert.equal(weekSummary.totals.calls, 3);
+    assert.equal(weekSummary.totals.costs.total, 6.5, 'bot spend stays in the totals, exactly once');
+    const botTotals = record(record(week.body).botTotals);
+    assert.equal(record(botTotals.costs).total, 6.5);
+    assert.equal(botTotals.botCount, 1);
+    assert.equal(record(weekSummary.groups.models.find(m => m.key === 'botaudit/opus')).calls, 2);
+    const all = present(botRow((await filtered('all')).body));
     assert.equal(all.calls, 4, 'the range bounds bot usage like any other');
-    const small = present(botRow((await get('/api/usage-summary?days=all&models=botaudit%2Fsmall')).body));
+    const small = present(botRow((await filtered('all', 'botaudit/small')).body));
     assert.deepEqual(records(small.models).map(m => m.ref), ['botaudit/small'], 'a model filter narrows the bot rows');
     assert.equal(small.calls, 1);
   } finally {
     fs.rmSync(botFile, { force: true });
+  }
+});
+
+test('bot totals stay exact when the listed bots are capped at 50', async (t) => {
+  // Index all 51 mirrors in the request, as the search cap test does.
+  const oldBudget = process.env.PI_DISH_INDEX_SYNC_BUDGET;
+  process.env.PI_DISH_INDEX_SYNC_BUDGET = '1000';
+  t.after(() => {
+    if (oldBudget === undefined) delete process.env.PI_DISH_INDEX_SYNC_BUDGET;
+    else process.env.PI_DISH_INDEX_SYNC_BUDGET = oldBudget;
+  });
+  const dir = path.join(tmpHome, '.pi', 'dish', 'bots', 'sessions');
+  const ids = Array.from({ length: 51 }, () => crypto.randomUUID());
+  fs.mkdirSync(dir, { recursive: true });
+  const now = new Date().toISOString();
+  for (const [i, id] of ids.entries()) {
+    fs.writeFileSync(path.join(dir, id + '.jsonl'), [
+      { type: 'session', version: 3, id, cwd: tmpHome, timestamp: now, bot: { name: `Capped ${i}` } },
+      { type: 'message', timestamp: now, message: { role: 'assistant', provider: 'botcap', model: 'm', content: [],
+        usage: { input: 10, output: 1, cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 } } } },
+    ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  }
+  try {
+    const { body } = await get('/api/usage-summary?days=7&models=botcap%2Fm');
+    const summary = usageSummary(body), botTotals = record(record(body).botTotals);
+    assert.equal(summary.totals.costs.total, 51);
+    assert.equal(records(record(record(body).groups).bots).length, 50, 'only the listed rows are capped');
+    assert.equal(record(botTotals.costs).total, 51, 'the bot subtotal matches the overall total');
+    assert.equal(botTotals.calls, 51);
+    assert.equal(botTotals.botCount, 51);
+    assert.deepEqual(records(botTotals.models).map(m => [m.ref, m.calls, record(m.costs).total]), [['botcap/m', 51, 51]]);
+  } finally {
+    for (const id of ids) fs.rmSync(path.join(dir, id + '.jsonl'), { force: true });
   }
 });
 

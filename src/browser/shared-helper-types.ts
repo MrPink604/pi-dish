@@ -59,14 +59,21 @@ export interface UsageGroup extends UsageBucket {
   host?: string | null;
   hostLabel?: string | null;
 }
+export interface UsageBotModel extends UsageBucket { ref: string; provider?: string; model?: string; calls: number }
 /** A bot's own model calls, from its host; `models` breaks them down by model ref. */
 export interface UsageBot extends UsageBucket {
   id: string;
   name: string;
   calls: number;
-  models: readonly (UsageBucket & { ref: string; provider?: string; model?: string; calls: number })[];
+  models: readonly UsageBotModel[];
   host?: string | null;
   hostLabel?: string | null;
+}
+/** Exact bot usage, summed before the listed rows are capped; `botCount` bots could be listed. */
+export interface UsageBotTotals extends UsageBucket {
+  calls: number;
+  botCount: number;
+  models: readonly UsageBotModel[];
 }
 export interface UsageSummary {
   range?: string;
@@ -82,6 +89,10 @@ export interface UsageSummary {
     bots?: readonly UsageBot[];
   };
   daily?: readonly UsageDay[];
+  /** Present when at least one answering host separates its bots from sessions. */
+  botTotals?: UsageBotTotals;
+  /** Every answering host separated its bots (otherwise some bots remain among sessions). */
+  botsSeparated?: boolean;
   headlineCosts?: Readonly<Record<string, number | null>>;
   headlineCostsByBucket?: Readonly<Record<string, Costs | null>>;
   headlineCostUnavailable?: Readonly<Record<string, number>>;

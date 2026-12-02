@@ -2,7 +2,7 @@ import { errorMessage, responseError, sameCapturedHost, type ApiRequest, type Ho
 import type { HostConnectionEvent } from './host-connections';
 import { requiredElement } from './dom';
 import type { HelperHost } from '../core/helper-types';
-import type { Costs, Tokens, UsageBucket, UsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry, UsageBot, MergedUsage } from './shared-helper-types';
+import type { Costs, Tokens, UsageBucket, UsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry } from './shared-helper-types';
 import { escapeHtml } from '../core/helper-format';
 import { countLabel, formatEstimatedCost, formatUsageCost, formatTokens, formatCacheStat, formatLatency, formatTokSpeed, shortCwd } from './helper-format';
 import { hostDisplayLabel } from './helper-identity';
@@ -22,6 +22,9 @@ export function createUsageView(options: {
   multiHost: () => boolean; closeOtherViews: () => void;
   connection: (host: UsageHost, event: HostConnectionEvent) => void;
   selectSession: (id: string, options: { host: string | null }) => Promise<unknown>;
+  /** Whether the session list holds this host-qualified session; `loadPrevious` adds stopped and retired ones. */
+  findSession: (id: string, host: string | null) => boolean;
+  loadPrevious: () => Promise<unknown>;
 }) {
   const document = options.root.ownerDocument, window = document.defaultView!;
   const localStorage = options.storage, isMultiHost = options.multiHost;
@@ -35,7 +38,7 @@ export function createUsageView(options: {
   let usageTab: 'usage' | 'cache' | 'limits' = 'usage';
   let usageData: UsageSummary | null = null, usageChart: UsageChart | null = null, usageSelectedDay: string | null = null;
   let usageHostErrors: string[] = [], usageHostPending: string[] = [], usageError: string | null = null;
-  let usageLimitsEntries: UsageLimitEntry[] = [], usageLimitsLoading = false, usageFetchSeq = 0, limitsFetchSeq = 0;
+  let usageLimitsEntries: UsageLimitEntry[] = [], usageLimitsLoading = false, usageFetchSeq = 0, limitsFetchSeq = 0, usageNavigation = 0;
   // Cache-lifetime selection outlives refetches; it is view memory only.
   let cacheLifetimeHosts: CacheLifetimeHost[] = [], cacheLifetimeHostKey: string | null = null;
   const cacheLifetimeOpen = new Set<string>();
@@ -114,7 +117,7 @@ export function createUsageView(options: {
 
   function closeUsageView() {
     if (disposed) return;
-    usageFetchSeq++; limitsFetchSeq++; retireRender(); renderQueue?.dispose(); renderQueue = null;
+    usageFetchSeq++; limitsFetchSeq++; usageNavigation++; retireRender(); renderQueue?.dispose(); renderQueue = null;
     clearTimeout(usageResizeTimer);
     options.root.classList.remove('usage-open');
     clearTimeout(usageTimer); usageTimer = undefined;
@@ -525,10 +528,10 @@ export function createUsageView(options: {
       <div id="usageDayDetail"></div>
       <div id="usageProvidersSlot"></div>
       ${usageModelShareHtml(d, metric)}
-      ${usageBotsHtml(d.groups?.bots, t, metric)}
+      ${usageBotsHtml(d, metric)}
       <div class="usage-columns">
         ${usageGroupListHtml('Workspaces', d.groups?.workspaces, 'workspace', metric)}
-        ${usageGroupListHtml(d.groups?.bots ? 'Interactive sessions' : 'Sessions', d.groups?.sessions, 'session', metric)}
+        ${usageGroupListHtml(d.botsSeparated ? 'Interactive sessions' : 'Sessions', d.groups?.sessions, 'session', metric)}
       </div>
       ${d.unpricedModelCalls ? `<div class="usage-notice">* Known priced usage only; ${countLabel(d.unpricedModelCalls, 'call')} ${d.unpricedModelCalls === 1 ? 'has' : 'have'} unavailable pricing and ${d.unpricedModelCalls === 1 ? 'is' : 'are'} omitted.</div>` : ''}
     `;
@@ -550,13 +553,23 @@ export function createUsageView(options: {
       const id = row.dataset.sessionId, host = row.dataset.sessionHost || null;
       const endpoint = options.host(host); const captured = endpoint ? Object.freeze({ ...endpoint }) : null;
       row.addEventListener('click', () => {
-        if (!owns() || !id || !captured || !sameHost(captured)) return;
-        closeUsageView(); void options.selectSession(id, { host });
+        if (owns() && id && captured && sameHost(captured)) void openUsageSession(id, host, captured);
       }, listener);
     });
     if (showChart) drawUsageChart();
     renderProvidersSlot();
     renderUsageDayDetail();
+  }
+
+  /**
+   * A stopped or retired session (a bot, say) is listed only once previous sessions load: resolve it on its
+   * own host before leaving Usage, and stay in Usage when it cannot be found.
+   */
+  async function openUsageSession(id: string, host: string | null, captured: UsageHost): Promise<void> {
+    const navigation = ++usageNavigation;
+    if (!options.findSession(id, host)) await options.loadPrevious();
+    if (disposed || navigation !== usageNavigation || !isUsageViewOpen() || !sameHost(captured) || !options.findSession(id, host)) return;
+    closeUsageView(); void options.selectSession(id, { host });
   }
 
   // Geometry uses the holder's live width; resize redraws rather than scaling a stale viewBox.
@@ -936,24 +949,17 @@ export function createUsageView(options: {
   }
 
   /**
-   * Bots' own model calls, by bot and then by model. They count toward the totals above and are
-   * absent from Workspaces and Sessions, so nothing is listed twice. Hidden when no host reports any.
+   * Bots' own model calls, by bot and then by model. They count toward the totals above and are absent
+   * from Workspaces and Sessions, so nothing is listed twice. The subtotal and model split are each
+   * host's exact pre-cap totals; only the rows are capped. Hidden when no host reports bot usage.
    */
-  function usageBotsHtml(bots: readonly UsageBot[] | undefined, totals: UsageBucket, metric: UsageMetric) {
-    if (!bots?.length) return '';
-    const all = emptyMergedUsage(), models = new Map<string, MergedUsage & { name: string }>();
-    for (const bot of bots) {
-      addMergedUsage(all, bot);
-      for (const m of bot.models) {
-        const row = models.get(m.ref) || models.set(m.ref, { ...emptyMergedUsage(), name: shortModelName(m.model || m.ref) }).get(m.ref)!;
-        addMergedUsage(row, m);
-      }
-    }
-    const whole = usageGroupValue(totals, metric);
+  function usageBotsHtml(d: UsageSummary, metric: UsageMetric) {
+    const all = d.botTotals, bots = d.groups?.bots || [];
+    if (!all?.calls) return '';
+    const whole = usageGroupValue(d.totals || {}, metric);
     const share = whole > 0 ? Math.min(100, Math.round(usageGroupValue(all, metric) / whole * 100)) : 0;
     const spend = (b: UsageBucket) => `${formatUsageCost(b.costs?.total, b.costUnavailable?.total)}${b.costUnavailable?.total ? ` · ${b.costUnavailable.total} unpriced` : ''}`;
-    const byModel = [...models.values()].sort((a, b) => usageGroupValue(b, metric) - usageGroupValue(a, metric))
-      .map(m => `${escapeHtml(m.name)} ${escapeHtml(spend(m))} (${countLabel(m.calls, 'call')})`).join(' · ');
+    const byModel = all.models.map(m => `${escapeHtml(shortModelName(m.model || m.ref))} ${escapeHtml(spend(m))} (${countLabel(m.calls, 'call')})`).join(' · ');
     const maxV = Math.max(1e-9, ...bots.map(bot => usageGroupValue(bot, metric)));
     const rows = bots.map(bot => {
       const only = bot.models.length === 1 ? bot.models[0] : null;
@@ -963,15 +969,19 @@ export function createUsageView(options: {
         <span class="usage-row-name">${escapeHtml(shortModelName(m.model || m.ref))}<small>${escapeHtml(m.provider || '')}</small></span>
         <span class="usage-row-meta">${m.calls} calls · ${formatTokens(usageDisplayTokens(m.tokens))} tok · ${escapeHtml(spend(m))}</span>
       </div>`).join('');
-      return `<div class="usage-row usage-bar-row clickable" data-session-id="${escapeHtml(bot.id)}"${bot.host ? ` data-session-host="${escapeHtml(bot.host)}"` : ''} role="button" tabindex="0" title="${escapeHtml([bot.name, usageCostBreakdown(bot.costs)].filter(Boolean).join('\n'))}">
+      return `<button type="button" class="usage-row usage-bar-row usage-row-button clickable" data-session-id="${escapeHtml(bot.id)}"${bot.host ? ` data-session-host="${escapeHtml(bot.host)}"` : ''} title="${escapeHtml([bot.name, usageCostBreakdown(bot.costs)].filter(Boolean).join('\n'))}">
         <span class="usage-row-name">${escapeHtml(bot.name)}${only ? `<small>${escapeHtml(shortModelName(only.model || only.ref))}</small>` : ''}${hostTag}</span>
         <span class="usage-row-meta">${bot.calls} calls · ${formatTokens(usageDisplayTokens(bot.tokens))} tok${detail} · ${escapeHtml(spend(bot))}</span>
         <span class="usage-row-bar" style="width:${(usageGroupValue(bot, metric) / maxV * 100).toFixed(1)}%"></span>
-      </div>${modelRows}`;
+      </button>${modelRows}`;
     }).join('');
+    const capped = all.botCount > bots.length ? `<h4 data-bots-capped>Top ${bots.length} of ${all.botCount} bots</h4>` : '';
+    const partial = d.botsSeparated ? '' : '<div class="usage-notice" data-bots-partial>Partial: some hosts list their bots among sessions.</div>';
     return `<section class="usage-section usage-bots"><h4>Bots <small class="usage-hint">their own model calls; workers they start are listed as sessions</small></h4>
       <div class="usage-token-line"><strong>${escapeHtml(spend(all))}</strong> · ${countLabel(all.calls, 'call')} · ${formatTokens(usageDisplayTokens(all.tokens))} tok · ${share}% of ${USAGE_METRIC_LABELS[metric].toLowerCase()} in range</div>
+      ${partial}
       <div class="usage-token-line">${byModel}</div>
+      ${capped}
       ${rows}</section>`;
   }
 

@@ -10175,8 +10175,9 @@ body.standalone-file-page {
 .usage-row-bar { position: absolute; left: 0; bottom: 2px; height: 3px; border-radius: 2px; background: color-mix(in srgb, var(--accent) 45%, transparent); }
 .usage-row.clickable { cursor: pointer; }
 .usage-row.clickable:hover { background: var(--bg-hover); }
-/* A bot's per-model rows sit under its bar row. */
+/* A bot's per-model rows sit under its bar row, a native button. */
 .usage-row.usage-bot-model { padding-left: 16px; border-bottom-style: dashed; }
+button.usage-row-button { width: 100%; margin: 0; background: none; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; font-family: inherit; color: inherit; text-align: left; }
 
 /* Model rows double as the multi-select filter: deselected rows dim behind a
    hollow swatch; selected rows keep their chart slot color. */
