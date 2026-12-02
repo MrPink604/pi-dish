@@ -14,6 +14,8 @@ export interface InboxEntry {
   readonly hostId: string | null; readonly sessionId: string; readonly reviewId: string;
   readonly sessionName: string | null; readonly title: string; readonly createdAt: number;
   readonly cards: number; readonly questions: number; readonly blocked: boolean; readonly openable: boolean;
+  /** A full review: its summary and exhibit count show in the row. */
+  readonly full: boolean; readonly summary: string | null; readonly media: number;
   /** From a private session (listed only while this tab holds its host's unlock); unknown counts as private. */
   readonly private: boolean;
 }
@@ -30,6 +32,8 @@ export function decodeInbox(value: unknown, hostId: string | null): InboxEntry[]
       createdAt: typeof row.createdAt === 'number' ? row.createdAt : 0,
       cards: typeof row.cards === 'number' ? row.cards : 0, questions: typeof row.questions === 'number' ? row.questions : 0,
       blocked: row.blocked === true, openable: reviewFeaturesKnown(requires),
+      full: row.mode === 'full', summary: typeof row.summary === 'string' && row.summary ? row.summary : null,
+      media: typeof row.media === 'number' ? row.media : 0,
       private: row.private !== false,
     }];
   });
@@ -154,10 +158,13 @@ export function createReviewInbox(options: {
   function entryHtml(entry: InboxEntry, key: string): string {
     const who = entry.sessionName || options.sessionName(entry.hostId, entry.sessionId) || 'Session';
     const where = options.multiHost() ? ` · ${escapeHtml(options.hostLabel(entry.hostId))}` : '';
-    const counts = `${countLabel(entry.cards, 'card')} · ${countLabel(entry.questions, 'question')}`;
+    const counts = entry.full
+      ? `${countLabel(entry.cards, 'section')} · ${countLabel(entry.media, 'exhibit')} · ${countLabel(entry.questions, 'question')}`
+      : `${countLabel(entry.cards, 'card')} · ${countLabel(entry.questions, 'question')}`;
     return `<button type="button" class="review-inbox-row${entry.blocked ? ' blocked' : ''}" data-review-inbox-key="${escapeHtml(key)}"${entry.openable ? '' : ' disabled'}>`
-      + `<span class="review-inbox-row-title">${entry.blocked ? '<span class="review-inbox-chip">Blocked</span>' : ''}${escapeHtml(entry.title)}</span>`
+      + `<span class="review-inbox-row-title">${entry.blocked ? '<span class="review-inbox-chip">Blocked</span>' : ''}${entry.full ? '<span class="review-inbox-chip review-full-chip">Full</span>' : ''}${escapeHtml(entry.title)}</span>`
       + `<span class="review-inbox-row-meta">${escapeHtml(who)}${where} · ${escapeHtml(formatRelativeTime(entry.createdAt))} · ${counts}</span>`
+      + (entry.summary ? `<span class="review-inbox-row-meta review-inbox-summary">${escapeHtml(entry.summary)}</span>` : '')
       + (entry.openable ? '' : '<span class="review-inbox-row-meta">Reload pi-dish to open</span>')
       + '</button>';
   }

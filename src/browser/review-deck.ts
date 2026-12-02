@@ -1,4 +1,5 @@
 import { escapeHtml } from '../core/helper-format';
+import { countLabel } from './helper-format';
 import { record } from '../core/helper-values';
 import { classifyOriginError, type OriginFailure } from './origin-reachability';
 import { ApiHttpError, errorMessage, readJson, responseError, sameEndpoint, type ApiRequest, type HostEndpoint } from './api-client';
@@ -6,7 +7,7 @@ import { viewHistory } from './view-history';
 import type { DraftOwner, ReviewDraftStore } from './review-drafts';
 import type { SelectionOwner, SessionState } from './session-state';
 import {
-  buildSubmitAnswers, decodeClientReview, decodeReviewList, firstMissingRequired,
+  buildSubmitAnswers, decodeClientReview, decodeReviewList, firstMissingRequired, MAX_REVIEW_DOC_BYTES, readTextCapped, sectionAnswered, withReviewModes,
   MAX_REJECT_REASON, REVIEW_CLIENT_HEADER, REVIEW_CLIENT_VALUE, reviewDelivery, reviewReceiptSummary,
   type ClientReview, type DraftAnswer, type ReviewCard, type ReviewMedia, type ReviewQuestion, type ReviewDraft, type ReviewStatus, reviewFeaturesKnown,
 } from './review-deck-data';
@@ -157,6 +158,10 @@ export function createReviewDecks(options: {
   const mediaBlobs = new Map<string, { url: string; reviewId: string }>();
   const mediaLoads = new Map<string, Promise<string | null>>();
   const expandedReceipts = new Set<string>();
+  // Document exhibits, keyed `${reviewId}:${card}:${media}`: rendered bodies, loads in flight, and the rows left open.
+  const docBodies = new Map<string, string>();
+  const docLoads = new Set<string>();
+  const openDocs = new Set<string>();
   const submitting: ReviewPending = options.pending ?? new Map();
   const busyKey = (hostId: string | null, reviewId: string) => `${hostId ?? ''}~${reviewId}`;
   const busyAction = (reviewId: string, hostId = activeOwner?.selection.host ?? null) => submitting.get(busyKey(hostId, reviewId))?.action ?? null;
@@ -277,6 +282,9 @@ export function createReviewDecks(options: {
     for (const key of [...mediaLoads.keys()]) {
       if (key.startsWith(`${reviewId}:`)) mediaLoads.delete(key);
     }
+    for (const keys of [docBodies, openDocs]) {
+      for (const key of [...keys.keys()]) if (key.startsWith(`${reviewId}:`)) keys.delete(key);
+    }
   }
 
   function revokeAllMedia(): void {
@@ -286,6 +294,8 @@ export function createReviewDecks(options: {
     }
     mediaBlobs.clear();
     mediaLoads.clear();
+    docBodies.clear();
+    openDocs.clear();
   }
 
   function ensureAuthMedia(owner: ActiveOwner, reviewId: string, sessionId: string, asset: number): Promise<string | null> {
@@ -327,13 +337,83 @@ export function createReviewDecks(options: {
   }
 
   function hydrateAuthMedia(owner: ActiveOwner, review: ClientReview, cardIndex: number): void {
-    if (!needsAuthMedia(owner.endpoint) || review.status !== 'open') return;
+    // An inline full review is a stub: its exhibits load only in the review view.
+    if (!needsAuthMedia(owner.endpoint) || review.status !== 'open' || (layout !== 'page' && review.mode === 'full')) return;
     // A page shows every card at once.
     for (const card of layout === 'page' ? review.cards : review.cards.slice(cardIndex, cardIndex + 1)) {
       for (const item of card.media) {
-        if (item.asset !== null) void ensureAuthMedia(owner, review.id, review.sessionId, item.asset);
+        if (item.asset !== null && item.kind === 'image') void ensureAuthMedia(owner, review.id, review.sessionId, item.asset);
       }
     }
+  }
+
+  const docKey = (reviewId: string, cardIndex: number, mediaIndex: number) => `${reviewId}:${cardIndex}:${mediaIndex}`;
+
+  /** Rendered markdown whose links open beside the app: following one never navigates it away (with its unlock and drafts). */
+  function docHtml(text: string, truncated: boolean): string {
+    const template = document.createElement('template');
+    template.innerHTML = options.markdown(text);
+    for (const link of Array.from(template.content.querySelectorAll('a[href]'))) {
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+    }
+    const note = truncated ? `<p class="review-doc-note">Shown up to ${MAX_REVIEW_DOC_BYTES / 1024} KiB; the rest was not loaded.</p>` : '';
+    return template.innerHTML + note;
+  }
+
+  /** Reads an opened document once, up to the size cap, from the owner's host; a failure is shown, not kept, so reopening retries. */
+  async function loadDoc(owner: ActiveOwner, review: ClientReview, cardIndex: number, mediaIndex: number): Promise<void> {
+    const key = docKey(review.id, cardIndex, mediaIndex);
+    const item = review.cards[cardIndex]?.media[mediaIndex];
+    if (!item || item.kind !== 'doc' || docBodies.has(key) || docLoads.has(key)) return;
+    docLoads.add(key);
+    const signal = sessionAbort?.signal;
+    let html: string, keep = false;
+    try {
+      const response = item.asset !== null
+        ? await options.request(owner.endpoint, `/api/sessions/${encodeURIComponent(review.sessionId)}/reviews/${encodeURIComponent(review.id)}/media/${item.asset}`, signal ? { signal } : {})
+        : await fetch(options.pageUrl(owner.selection.host, item.url ?? ''), signal ? { signal } : {});
+      if (response.ok) {
+        const { text, truncated } = await readTextCapped(response);
+        html = docHtml(text, truncated);
+        keep = true;
+      } else {
+        html = `<p class="review-doc-note">Could not load this document (HTTP ${response.status}).</p>`;
+      }
+    } catch (error) {
+      html = `<p class="review-doc-note">Could not load this document: ${escapeHtml(errorMessage(error))}</p>`;
+    } finally {
+      docLoads.delete(key);
+    }
+    if (disposed || !owns(owner) || !sameOwner(activeOwner, owner)) return;
+    if (keep) docBodies.set(key, html);
+    const body = root()?.querySelector(`[data-review-doc="${CSS.escape(key)}"] .review-doc-body`);
+    if (body) body.innerHTML = html;
+  }
+
+  function handleDocToggle(event: Event): void {
+    const details = event.target instanceof HTMLDetailsElement ? event.target : null;
+    const key = details?.dataset.reviewDoc;
+    if (!details || !key || disposed || !activeOwner || !owns(activeOwner)) return;
+    if (!details.open) { openDocs.delete(key); return; }
+    openDocs.add(key);
+    const review = reviewsById.get(details.closest<HTMLElement>('.review-deck')?.dataset.reviewId || '');
+    if (review) void loadDoc(activeOwner, review, Number(details.dataset.cardIndex), Number(details.dataset.mediaIndex));
+  }
+
+  function renderExhibitRowHtml(hostId: string | null, review: ClientReview, item: ReviewMedia, cardIndex: number, mediaIndex: number): string {
+    const label = escapeHtml(item.label || (item.kind === 'doc' ? 'Document' : 'File'));
+    if (item.kind === 'doc') {
+      const key = docKey(review.id, cardIndex, mediaIndex);
+      return `<details class="review-doc" data-review-doc="${escapeHtml(key)}" data-card-index="${cardIndex}" data-media-index="${mediaIndex}"${openDocs.has(key) ? ' open' : ''}>
+        <summary class="review-doc-summary">${label} <span class="review-exhibit-kind">document</span></summary>
+        <div class="review-doc-body markdown-body">${docBodies.get(key) ?? '<p class="review-doc-note">Loading…</p>'}</div>
+      </details>`;
+    }
+    // A kind this build cannot show (a later server's): name it and open it beside the app; a token host's asset needs a newer build.
+    const href = item.asset !== null && needsAuthMedia(activeOwner?.endpoint) ? null : shotUrl(hostId, review, item);
+    return `<div class="review-file-row"><span class="review-file-label">${label}</span> <span class="review-exhibit-kind">${escapeHtml(item.kind)}</span>
+      ${href ? `<a class="review-file-open" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : '<span class="review-exhibit-kind">Reload pi-dish to open</span>'}</div>`;
   }
 
   /** A private (or unknown) session's reference page keeps `target=_blank`: leaving the app would drop its unlock and drafts. */
@@ -341,6 +421,27 @@ export function createReviewDecks(options: {
     if (!review.companionPage) return '';
     const hidden = isPublicSession(hostId, review.sessionId) ? '' : ' data-review-private="1"';
     return `<a class="review-page-link" href="${escapeHtml(options.pageUrl(hostId, review.companionPage))}" target="_blank" rel="noopener noreferrer"${hidden}>Page ↗</a>`;
+  }
+
+  /** A full review in the chat: never a stepper, only what it is and the way into the review view. */
+  function renderFullStubHtml(hostId: string | null, review: ClientReview): string {
+    const exhibits = review.cards.reduce((sum, card) => sum + card.media.length, 0);
+    const questions = review.cards.reduce((sum, card) => sum + card.questions.length, 0);
+    const counts = `${countLabel(review.cards.length, 'section')} · ${countLabel(exhibits, 'exhibit')} · ${countLabel(questions, 'question')}`;
+    return `<div class="review-head">
+      <div class="review-head-top">
+        <span class="review-icon open" aria-hidden="true">◆</span>
+        <span class="review-title">${escapeHtml(review.title)}</span>
+        ${pageLinkHtml(hostId, review)}
+      </div>
+    </div>
+    <div class="review-body review-full-stub">
+      <span class="review-full-chip">Full review</span>
+      ${review.summary ? `<p class="review-summary">${escapeHtml(review.summary)}</p>` : ''}
+      <p class="review-full-counts">${counts}</p>
+      ${options.openView ? '<button type="button" class="btn btn-primary review-open-full" data-review-action="open-view">Open review</button>'
+        : '<p class="review-full-counts">Open it from the review inbox.</p>'}
+    </div>`;
   }
 
   function shotUrl(hostId: string | null, review: ClientReview, media: ReviewMedia): string | null {
@@ -465,9 +566,11 @@ export function createReviewDecks(options: {
 
   function renderMediaHtml(hostId: string | null, review: ClientReview, card: ReviewCard, cardIndex: number): string {
     if (!card.media.length) return '';
-    const single = card.media.length === 1;
+    // Shot indexes count images only: the lightbox pages through the same list.
+    const images = card.media.filter(item => item.kind === 'image');
+    const single = images.length === 1;
     const authMedia = needsAuthMedia(activeOwner?.endpoint);
-    const shots = card.media.map((item, shotIndex) => {
+    const shots = images.map((item, shotIndex) => {
       const label = item.label || '';
       const alt = item.alt || item.label || `Shot ${shotIndex + 1}`;
       if (item.asset !== null && authMedia) {
@@ -489,8 +592,11 @@ export function createReviewDecks(options: {
         ${label ? `<figcaption class="review-shot-label">${escapeHtml(label)}</figcaption>` : ''}
       </figure>`;
     }).filter(Boolean).join('');
-    if (!shots) return '';
-    return `<div class="${single ? 'review-media review-media-single' : 'review-media review-media-strip'}">${shots}</div>`;
+    // A full review's page shows up to 12 shots as a grid (the strip's classes stay, for a stylesheet without the grid).
+    const grid = layout === 'page' && review.mode === 'full' ? ' review-media-grid' : '';
+    const shotsHtml = shots ? `<div class="${single ? 'review-media review-media-single' : `review-media review-media-strip${grid}`}">${shots}</div>` : '';
+    const rows = card.media.map((item, mediaIndex) => item.kind === 'image' ? '' : renderExhibitRowHtml(hostId, review, item, cardIndex, mediaIndex)).join('');
+    return shotsHtml + rows;
   }
 
   function renderQuestionHtml(reviewId: string, question: ReviewQuestion, answer: DraftAnswer, disabled: boolean): string {
@@ -654,6 +760,7 @@ export function createReviewDecks(options: {
       </div>`;
     }
     const page = layout === 'page';
+    if (review.mode === 'full' && !page) return renderFullStubHtml(hostId, review);
     const draft = loadDraft(hostId, review);
     const pendingAction = busyAction(review.id, hostId);
     const busy = pendingAction !== null;
@@ -690,6 +797,14 @@ export function createReviewDecks(options: {
     const isLast = page || current === total - 1;
     const canQuickSubmit = !isLast && !firstMissingRequired(review, draft);
 
+    // A full review's page: its summary, and a strip of its sections (direct child of the deck, so it can stay in view while scrolling).
+    const full = page && review.mode === 'full';
+    const sectionsHtml = full && total > 1
+      ? `<nav class="review-sections" aria-label="Sections">${review.cards.map((item, idx) => {
+        const done = sectionAnswered(item, draft);
+        return `<button type="button" class="btn btn-sm review-section-chip${done ? ' done' : ''}" data-review-action="jump-section" data-card-index="${idx}">${escapeHtml(item.title)}<span class="review-section-mark" aria-hidden="true">${done ? ' ✓' : ''}</span></button>`;
+      }).join('')}</nav>` : '';
+
     return `<div class="review-head">
       <div class="review-head-top">
         <span class="review-icon open" aria-hidden="true">◆</span>
@@ -697,11 +812,12 @@ export function createReviewDecks(options: {
         ${pageLink}
         ${openView}
       </div>
-      ${page ? '' : `<div class="review-step-row">
+      ${page ? (full && review.summary ? `<p class="review-summary">${escapeHtml(review.summary)}</p>` : '') : `<div class="review-step-row">
         ${dots}
         <span class="review-step-label">${total > 1 ? `Card ${current + 1} of ${total}: ` : ''}${escapeHtml(card.title)}</span>
       </div>`}
     </div>
+    ${sectionsHtml}
     <div class="review-body">${cardsHtml}</div>
     ${error ? `<div class="review-error" role="alert">${escapeHtml(error)}</div>` : ''}
     <div class="review-foot">
@@ -842,6 +958,10 @@ export function createReviewDecks(options: {
     if (owner && review.status === 'open') {
       const draft = loadDraft(hostId, review);
       hydrateAuthMedia(owner, review, draft.cardIndex);
+      // A document left open across a re-render whose read failed or never ran reads again.
+      for (const details of Array.from(el.querySelectorAll<HTMLDetailsElement>('details.review-doc[open]'))) {
+        void loadDoc(owner, review, Number(details.dataset.cardIndex), Number(details.dataset.mediaIndex));
+      }
     }
   }
 
@@ -886,7 +1006,7 @@ export function createReviewDecks(options: {
     }
     const draft = loadDraft(activeOwner.selection.host, target);
     const arrow = deckRect.top < viewRect.top ? '↑' : '↓';
-    const progress = target.cards.length > 1 ? ` (${draft.cardIndex + 1}/${target.cards.length})` : '';
+    const progress = target.cards.length > 1 && target.mode !== 'full' ? ` (${draft.cardIndex + 1}/${target.cards.length})` : '';
     jumpBarEl.textContent = `◆ Review open: ${target.title}${progress} · Jump ${arrow}`;
   }
 
@@ -985,7 +1105,7 @@ export function createReviewDecks(options: {
     try {
       const response = await options.request(
         captured.endpoint,
-        `/api/sessions/${encodeURIComponent(review.sessionId)}/reviews/${encodeURIComponent(review.id)}/submit`,
+        withReviewModes(`/api/sessions/${encodeURIComponent(review.sessionId)}/reviews/${encodeURIComponent(review.id)}/submit`),
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', [REVIEW_CLIENT_HEADER]: REVIEW_CLIENT_VALUE },
@@ -1065,7 +1185,7 @@ export function createReviewDecks(options: {
     try {
       const response = await options.request(
         captured.endpoint,
-        `/api/sessions/${encodeURIComponent(review.sessionId)}/reviews/${encodeURIComponent(review.id)}/${action}`,
+        withReviewModes(`/api/sessions/${encodeURIComponent(review.sessionId)}/reviews/${encodeURIComponent(review.id)}/${action}`),
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', [REVIEW_CLIENT_HEADER]: REVIEW_CLIENT_VALUE },
@@ -1142,7 +1262,7 @@ export function createReviewDecks(options: {
       if (!card) return;
       const owner = activeOwner;
       const authMedia = needsAuthMedia(owner.endpoint);
-      const shots: LightboxShot[] = card.media.flatMap<LightboxShot>((item, idx) => {
+      const shots: LightboxShot[] = card.media.filter(item => item.kind === 'image').flatMap<LightboxShot>((item, idx) => {
         const label = item.label || '';
         const alt = item.alt || item.label || `Shot ${idx + 1}`;
         if (item.asset !== null && authMedia) {
@@ -1165,6 +1285,11 @@ export function createReviewDecks(options: {
       if (review.status !== 'open' || !options.openView) return;
       flushDrafts();
       options.openView({ host: activeOwner.selection.host, sessionId: review.sessionId, reviewId });
+      return;
+    }
+
+    if (action === 'jump-section') {
+      deck.querySelector(`.review-card[data-card-index="${Number(actionEl.dataset.cardIndex)}"]`)?.scrollIntoView({ block: 'start' });
       return;
     }
 
@@ -1332,6 +1457,15 @@ export function createReviewDecks(options: {
     const draft = loadDraft(activeOwner.selection.host, review);
     if (!writeField(draft, input)) return;
     saveDraft(activeOwner.selection.host, review, draft);
+    // Typing never re-renders: the section strip follows the answer in place.
+    const cardIndex = review.cards.findIndex(card => card.questions.some(question => question.id === input.dataset.questionId));
+    const chip = cardIndex >= 0 ? deck.querySelector<HTMLElement>(`.review-section-chip[data-card-index="${cardIndex}"]`) : null;
+    if (chip) {
+      const done = sectionAnswered(review.cards[cardIndex]!, draft);
+      chip.classList.toggle('done', done);
+      const mark = chip.querySelector('.review-section-mark');
+      if (mark) mark.textContent = done ? ' ✓' : '';
+    }
     if (kind === 'reject-reason') {
       const counter = deck.querySelector<HTMLElement>(`[data-review-reject-count="${CSS.escape(reviewId)}"]`);
       if (counter) counter.textContent = `${input.value.length}/${MAX_REJECT_REASON}`;
@@ -1351,6 +1485,8 @@ export function createReviewDecks(options: {
     if (!container) return;
     container.addEventListener('click', handleContainerClick, { signal: domEvents.signal });
     container.addEventListener('input', handleContainerInput, { signal: domEvents.signal });
+    // `toggle` does not bubble: a document row opening reads its file.
+    container.addEventListener('toggle', handleDocToggle, { capture: true, signal: domEvents.signal });
     container.addEventListener('scroll', scheduleJumpBar, { passive: true, signal: domEvents.signal });
   }
 
@@ -1413,7 +1549,7 @@ export function createReviewDecks(options: {
     }
 
     try {
-      const path = explicit ? `/api/reviews/${encodeURIComponent(focusId ?? '')}` : `/api/sessions/${encodeURIComponent(selection.id)}/reviews`;
+      const path = withReviewModes(explicit ? `/api/reviews/${encodeURIComponent(focusId ?? '')}` : `/api/sessions/${encodeURIComponent(selection.id)}/reviews`);
       const response = await options.request(frozen, path, { signal });
       if (!owns(owner) || !sameOwner(activeOwner, owner)) return false;
       // Older pi-dish host without reviewsV1 answers 404: degrade silently. An explicit review is gone or locked.

@@ -3,6 +3,13 @@ import { record } from '../core/helper-values';
 export const REVIEW_CLIENT_HEADER = 'X-Pi-Dish-Client';
 export const REVIEW_CLIENT_VALUE = '1';
 export const MAX_REJECT_REASON = 500;
+/** A document exhibit is read up to this many bytes (the server's cap; `/page/` documents are not checked at creation). */
+export const MAX_REVIEW_DOC_BYTES = 256 * 1024;
+
+/** Appends `modes=full`: this browser answers full reviews, so lists, streams and lookups include them whole. */
+export function withReviewModes(path: string): string {
+  return `${path}${path.includes('?') ? '&' : '?'}modes=full`;
+}
 
 export type ReviewQuestionType = 'choice' | 'multi' | 'approve' | 'text';
 export type ReviewStatus = 'open' | 'submitted' | 'cancelled' | 'rejected' | 'dismissed';
@@ -51,6 +58,8 @@ export interface ReviewMedia {
   readonly alt: string | null;
   readonly asset: number | null;
   readonly url: string | null;
+  /** `image` and `doc` are shown; any other kind (a later server's) is a file row. */
+  readonly kind: string;
 }
 
 export interface ReviewCard {
@@ -103,6 +112,9 @@ export interface ClientReview {
   readonly companionPage: string | null;
   readonly wait: boolean;
   readonly status: ReviewStatus;
+  /** `full`: a stub in the chat, answered in the review view; sections may hold no question. */
+  readonly mode: 'quick' | 'full';
+  readonly summary: string | null;
   readonly cards: readonly ReviewCard[];
   readonly submission: ReviewSubmission | null;
   readonly resolution: ReviewResolution | null;
@@ -111,7 +123,7 @@ export interface ClientReview {
 }
 
 /** Features this browser can answer reviews with. */
-const KNOWN_REVIEW_FEATURES: ReadonlySet<string> = new Set();
+const KNOWN_REVIEW_FEATURES: ReadonlySet<string> = new Set(['full']);
 export function reviewFeaturesKnown(requires: readonly string[]): boolean {
   return requires.every(item => KNOWN_REVIEW_FEATURES.has(item));
 }
@@ -195,15 +207,16 @@ function decodeMedia(raw: unknown): ReviewMedia | null {
   const asset = typeof raw.asset === 'number' && Number.isInteger(raw.asset) && raw.asset >= 0 ? raw.asset : null;
   const url = safeReviewUrl(raw.url);
   if (asset === null && url === null) return null;
-  return { label: str(raw.label), alt: str(raw.alt), asset, url };
+  return { label: str(raw.label), alt: str(raw.alt), asset, url, kind: str(raw.kind) ?? 'image' };
 }
 
-function decodeCard(raw: unknown): ReviewCard | null {
+/** A quick deck's card needs a question; a full review's section may be exhibits only. */
+function decodeCard(raw: unknown, full: boolean): ReviewCard | null {
   if (!record(raw) || typeof raw.id !== 'string' || typeof raw.title !== 'string' || typeof raw.context !== 'string' || !Array.isArray(raw.questions)) {
     return null;
   }
   const questions = raw.questions.map(decodeQuestion).filter((item): item is ReviewQuestion => item !== null);
-  if (!questions.length) return null;
+  if (!questions.length && !full) return null;
   const media = Array.isArray(raw.media)
     ? raw.media.map(decodeMedia).filter((item): item is ReviewMedia => item !== null) : [];
   return { id: raw.id, title: raw.title, context: raw.context, media, questions };
@@ -266,7 +279,8 @@ export function decodeClientReview(raw: unknown): ClientReview | null {
     return null;
   }
   const requires = Array.isArray(raw.requires) ? raw.requires.filter((item): item is string => typeof item === 'string') : [];
-  const cards = raw.cards.map(decodeCard).filter((item): item is ReviewCard => item !== null);
+  const full = raw.mode === 'full';
+  const cards = raw.cards.map(card => decodeCard(card, full)).filter((item): item is ReviewCard => item !== null);
   // A review needing an unknown feature is kept so its deck can ask for a reload; its cards are never rendered.
   if (!cards.length && reviewFeaturesKnown(requires)) return null;
   const resolution = raw.resolution ? decodeResolution(raw.resolution) : null;
@@ -282,6 +296,8 @@ export function decodeClientReview(raw: unknown): ClientReview | null {
     companionPage: safeReviewUrl(raw.companionPage),
     wait: raw.wait !== false,
     status,
+    mode: full ? 'full' : 'quick',
+    summary: str(raw.summary),
     cards,
     submission: raw.submission ? decodeSubmission(raw.submission) : null,
     resolution,
@@ -413,6 +429,37 @@ export function reviewReceiptSummary(review: ClientReview): string {
   const parts = [cards, changedCount ? `${changedCount} changed` : 'all defaults'];
   if (notesCount) parts.push(`${notesCount} note${notesCount === 1 ? '' : 's'}`);
   return parts.join(' · ');
+}
+
+/** Every question of the section holds an answer (a default counts: Submit sends it); a section without questions never does. */
+export function sectionAnswered(card: ReviewCard, draft: ReviewDraft): boolean {
+  return card.questions.length > 0 && card.questions.every(question => {
+    const entry = draft.answers[question.id];
+    const value = entry?.value;
+    return (Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim() !== '') || !!entry?.other.trim();
+  });
+}
+
+/** Reads at most `max` bytes of a text body and cancels the rest, so a large document never downloads whole. */
+export async function readTextCapped(response: Response, max = MAX_REVIEW_DOC_BYTES): Promise<{ text: string; truncated: boolean }> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return { text: new TextDecoder().decode(bytes.subarray(0, max)), truncated: bytes.byteLength > max };
+  }
+  const decoder = new TextDecoder();
+  let text = '', size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return { text: text + decoder.decode(), truncated: false };
+    if (size + value.byteLength > max) {
+      text += decoder.decode(value.subarray(0, max - size));
+      void reader.cancel().catch(() => {});
+      return { text, truncated: true };
+    }
+    size += value.byteLength;
+    text += decoder.decode(value, { stream: true });
+  }
 }
 
 export interface ParsedReviewResponseMessage {

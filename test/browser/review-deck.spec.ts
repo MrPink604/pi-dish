@@ -359,7 +359,7 @@ test('inline review deck at 390x844 in Solarized Dark and Graphite: stepping, li
 
   let sentClientHeader: string | null = null;
   page.on('request', req => {
-    if (req.method() === 'POST' && req.url().endsWith(`/reviews/${created.id}/submit`)) {
+    if (req.method() === 'POST' && new URL(req.url()).pathname.endsWith(`/reviews/${created.id}/submit`)) {
       sentClientHeader = req.headers()['x-pi-dish-client'] ?? null;
     }
   });
@@ -452,7 +452,7 @@ test('peer /hosts/<name> proxying, submit error recovery, and HTML/JS version sk
     await expect.poll(async () => img.evaluate(el => el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0)).toBe(true);
 
     // Transient 500 on submit clears busy state, preserves draft, shows inline error, and allows retry.
-    await tab.route(`**/hosts/remote/api/sessions/${ROOT}/reviews/${peerDeck.id}/submit`, route =>
+    await tab.route(`**/hosts/remote/api/sessions/${ROOT}/reviews/${peerDeck.id}/submit*`, route =>
       route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Temporary failure' }) }), { times: 1 });
     await deck.locator('[data-review-action="submit"]').click();
     await expect(deck.locator('.review-error')).toContainText('Temporary failure');
@@ -470,7 +470,7 @@ test('peer /hosts/<name> proxying, submit error recovery, and HTML/JS version sk
     expect(proxyHeader).toBe('1');
 
     // Version skew: older server answering 404 on /reviews degrades silently.
-    await tab.route(`**/api/sessions/${ROOT}/reviews`, route =>
+    await tab.route(`**/api/sessions/${ROOT}/reviews*`, route =>
       route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'Not found' }) }));
     await tab.getByRole('button', { name: 'Open session list' }).click();
     const selfRow = tab.locator(`.session-item[data-id="${ROOT}"][data-host="${self.hostId}"]`);
@@ -509,7 +509,7 @@ test('reconnect reconciles missed decks, delayed lists never regress receipts, u
   // Hold the first list GET so we can replay its stale `open` snapshot after a receipt arrives.
   const staleList = heldRoute();
   let listRequests = 0;
-  await page.route(`**/api/sessions/${ROOT}/reviews`, route => {
+  await page.route(`**/api/sessions/${ROOT}/reviews*`, route => {
     if (route.request().method() === 'GET' && ++listRequests === 1) {
       staleList.hold(route);
       return;
@@ -631,7 +631,7 @@ test('reconnect reconciles missed decks, delayed lists never regress receipts, u
   const deck3El = page.locator(`.review-deck[data-review-id="${deck3.id}"]`);
   await expect(deck3El).toBeVisible();
   const sentIds: string[] = [];
-  await page.route(`**/api/sessions/${ROOT}/reviews/${deck3.id}/submit`, route => {
+  await page.route(`**/api/sessions/${ROOT}/reviews/${deck3.id}/submit*`, route => {
     const payload: unknown = route.request().postDataJSON();
     if (isRecord(payload) && typeof payload.submissionId === 'string') sentIds.push(payload.submissionId);
     if (sentIds.length === 1) {
@@ -655,7 +655,7 @@ test('reconnect reconciles missed decks, delayed lists never regress receipts, u
   expect(storedSubId).toBe(sentIds[0]);
 
   await page.unroute(`**/api/sessions/${ROOT}/stream*`);
-  await page.unroute(`**/api/sessions/${ROOT}/reviews`);
+  await page.unroute(`**/api/sessions/${ROOT}/reviews*`);
   await page.reload();
   await expect(deck3El).toBeVisible();
   await deck3El.getByRole('button', { name: 'Accept defaults' }).click();
@@ -941,7 +941,7 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
 
   let rejectClientHeader: string | null = null;
   page.on('request', req => {
-    if (req.method() === 'POST' && req.url().endsWith(`/reviews/${rejectDeck.id}/reject`)) {
+    if (req.method() === 'POST' && new URL(req.url()).pathname.endsWith(`/reviews/${rejectDeck.id}/reject`)) {
       rejectClientHeader = req.headers()['x-pi-dish-client'] ?? null;
     }
   });
@@ -979,7 +979,7 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
 
   let dismissClientHeader: string | null = null;
   page.on('request', req => {
-    if (req.method() === 'POST' && req.url().endsWith(`/reviews/${dismissDeck.id}/dismiss`)) {
+    if (req.method() === 'POST' && new URL(req.url()).pathname.endsWith(`/reviews/${dismissDeck.id}/dismiss`)) {
       dismissClientHeader = req.headers()['x-pi-dish-client'] ?? null;
     }
   });
@@ -1079,7 +1079,7 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
   const firstDismiss = heldRoute();
   const secondDismiss = heldRoute();
   let dismissCalls = 0;
-  await page.route(`**/api/sessions/${ROOT}/reviews/${raceDeck.id}/dismiss`, route => {
+  await page.route(`**/api/sessions/${ROOT}/reviews/${raceDeck.id}/dismiss*`, route => {
     dismissCalls++;
     if (dismissCalls === 1) { firstDismiss.hold(route); return; }
     if (dismissCalls === 2) { secondDismiss.hold(route); return; }
@@ -1117,7 +1117,7 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
   // Letting the second request finish settles the deck cleanly.
   await held2.continue();
   await expect(raceEl).toHaveClass(/\bis-dismissed\b/);
-  await page.unroute(`**/api/sessions/${ROOT}/reviews/${raceDeck.id}/dismiss`);
+  await page.unroute(`**/api/sessions/${ROOT}/reviews/${raceDeck.id}/dismiss*`);
 
   expect(errors).toEqual([]);
 });

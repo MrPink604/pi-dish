@@ -48,7 +48,7 @@ test('only the newest ticket request may open a stream for the same selection', 
   await page.evaluate(() => { window.firstStreamStart = window.ownedStream.start(); window.secondStreamStart = window.ownedStream.start(); fixtureElement(window.streamTickets[1], 'second stream ticket').resolve('second'); });
   await page.evaluate(() => window.secondStreamStart);
   await page.evaluate(() => { fixtureElement(window.streamTickets[0], 'first stream ticket').resolve('first'); return window.firstStreamStart; });
-  expect(await page.evaluate(() => window.streamSources.map(source => source.url))).toEqual([`http://original/api/sessions/${ROOT}/stream?ticket=second`]);
+  expect(await page.evaluate(() => window.streamSources.map(source => source.url))).toEqual([`http://original/api/sessions/${ROOT}/stream?modes=full&ticket=second`]);
 });
 test('endpoint changes and disposal retire pending stream tickets', async ({ page, fleet }) => {
   await setup(page, fleet);

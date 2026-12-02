@@ -326,7 +326,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     }).then(async (res) => ({ status: res.status, body: await res.json() }));
     let sentClientHeader = null;
     page.on('request', req => {
-        if (req.method() === 'POST' && req.url().endsWith(`/reviews/${created.id}/submit`)) {
+        if (req.method() === 'POST' && new URL(req.url()).pathname.endsWith(`/reviews/${created.id}/submit`)) {
             sentClientHeader = req.headers()['x-pi-dish-client'] ?? null;
         }
     });
@@ -406,7 +406,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
         await (0, fixtures_js_1.expect)(img).toHaveAttribute('src', new RegExp(`^/hosts/remote/api/sessions/${fixtures_js_1.ROOT}/reviews/${peerDeck.id}/media/0$`));
         await fixtures_js_1.expect.poll(async () => img.evaluate(el => el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0)).toBe(true);
         // Transient 500 on submit clears busy state, preserves draft, shows inline error, and allows retry.
-        await tab.route(`**/hosts/remote/api/sessions/${fixtures_js_1.ROOT}/reviews/${peerDeck.id}/submit`, route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Temporary failure' }) }), { times: 1 });
+        await tab.route(`**/hosts/remote/api/sessions/${fixtures_js_1.ROOT}/reviews/${peerDeck.id}/submit*`, route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Temporary failure' }) }), { times: 1 });
         await deck.locator('[data-review-action="submit"]').click();
         await (0, fixtures_js_1.expect)(deck.locator('.review-error')).toContainText('Temporary failure');
         await (0, fixtures_js_1.expect)(deck.locator('[data-review-action="submit"]')).toBeEnabled();
@@ -421,7 +421,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
         await (0, fixtures_js_1.expect)(deck).toHaveClass(/\bis-submitted\b/);
         (0, fixtures_js_1.expect)(proxyHeader).toBe('1');
         // Version skew: older server answering 404 on /reviews degrades silently.
-        await tab.route(`**/api/sessions/${fixtures_js_1.ROOT}/reviews`, route => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'Not found' }) }));
+        await tab.route(`**/api/sessions/${fixtures_js_1.ROOT}/reviews*`, route => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'Not found' }) }));
         await tab.getByRole('button', { name: 'Open session list' }).click();
         const selfRow = tab.locator(`.session-item[data-id="${fixtures_js_1.ROOT}"][data-host="${self.hostId}"]`);
         await (0, fixtures_js_1.expect)(selfRow).toBeVisible();
@@ -457,7 +457,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     // Hold the first list GET so we can replay its stale `open` snapshot after a receipt arrives.
     const staleList = (0, fixtures_js_1.heldRoute)();
     let listRequests = 0;
-    await page.route(`**/api/sessions/${fixtures_js_1.ROOT}/reviews`, route => {
+    await page.route(`**/api/sessions/${fixtures_js_1.ROOT}/reviews*`, route => {
         if (route.request().method() === 'GET' && ++listRequests === 1) {
             staleList.hold(route);
             return;
@@ -570,7 +570,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     const deck3El = page.locator(`.review-deck[data-review-id="${deck3.id}"]`);
     await (0, fixtures_js_1.expect)(deck3El).toBeVisible();
     const sentIds = [];
-    await page.route(`**/api/sessions/${fixtures_js_1.ROOT}/reviews/${deck3.id}/submit`, route => {
+    await page.route(`**/api/sessions/${fixtures_js_1.ROOT}/reviews/${deck3.id}/submit*`, route => {
         const payload = route.request().postDataJSON();
         if ((0, helper_values_js_1.record)(payload) && typeof payload.submissionId === 'string')
             sentIds.push(payload.submissionId);
@@ -594,7 +594,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     }, deck3.id);
     (0, fixtures_js_1.expect)(storedSubId).toBe(sentIds[0]);
     await page.unroute(`**/api/sessions/${fixtures_js_1.ROOT}/stream*`);
-    await page.unroute(`**/api/sessions/${fixtures_js_1.ROOT}/reviews`);
+    await page.unroute(`**/api/sessions/${fixtures_js_1.ROOT}/reviews*`);
     await page.reload();
     await (0, fixtures_js_1.expect)(deck3El).toBeVisible();
     await deck3El.getByRole('button', { name: 'Accept defaults' }).click();
@@ -846,7 +846,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     const rejectWaiter = fetch(`${self.base}/api/sessions/${encodeURIComponent(fixtures_js_1.ROOT)}/reviews/${encodeURIComponent(rejectDeck.id)}/wait?timeout=15&outcomes=1`, { headers: { 'X-Pi-Dish-Client': '1' } }).then(async (res) => ({ status: res.status, body: await res.json() }));
     let rejectClientHeader = null;
     page.on('request', req => {
-        if (req.method() === 'POST' && req.url().endsWith(`/reviews/${rejectDeck.id}/reject`)) {
+        if (req.method() === 'POST' && new URL(req.url()).pathname.endsWith(`/reviews/${rejectDeck.id}/reject`)) {
             rejectClientHeader = req.headers()['x-pi-dish-client'] ?? null;
         }
     });
@@ -875,7 +875,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     const dismissWaiter = fetch(`${self.base}/api/sessions/${encodeURIComponent(fixtures_js_1.ROOT)}/reviews/${encodeURIComponent(dismissDeck.id)}/wait?timeout=15&outcomes=1`, { headers: { 'X-Pi-Dish-Client': '1' } }).then(async (res) => ({ status: res.status, body: await res.json() }));
     let dismissClientHeader = null;
     page.on('request', req => {
-        if (req.method() === 'POST' && req.url().endsWith(`/reviews/${dismissDeck.id}/dismiss`)) {
+        if (req.method() === 'POST' && new URL(req.url()).pathname.endsWith(`/reviews/${dismissDeck.id}/dismiss`)) {
             dismissClientHeader = req.headers()['x-pi-dish-client'] ?? null;
         }
     });
@@ -967,7 +967,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     const firstDismiss = (0, fixtures_js_1.heldRoute)();
     const secondDismiss = (0, fixtures_js_1.heldRoute)();
     let dismissCalls = 0;
-    await page.route(`**/api/sessions/${fixtures_js_1.ROOT}/reviews/${raceDeck.id}/dismiss`, route => {
+    await page.route(`**/api/sessions/${fixtures_js_1.ROOT}/reviews/${raceDeck.id}/dismiss*`, route => {
         dismissCalls++;
         if (dismissCalls === 1) {
             firstDismiss.hold(route);
@@ -1008,7 +1008,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     // Letting the second request finish settles the deck cleanly.
     await held2.continue();
     await (0, fixtures_js_1.expect)(raceEl).toHaveClass(/\bis-dismissed\b/);
-    await page.unroute(`**/api/sessions/${fixtures_js_1.ROOT}/reviews/${raceDeck.id}/dismiss`);
+    await page.unroute(`**/api/sessions/${fixtures_js_1.ROOT}/reviews/${raceDeck.id}/dismiss*`);
     (0, fixtures_js_1.expect)(errors).toEqual([]);
 });
 (0, fixtures_js_1.test)('two decks over one draft store: an idle deck\'s flush never overwrites or recreates a draft, and a flush saves a field changed without an input event', async ({ page, fleet }) => {

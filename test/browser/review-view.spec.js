@@ -380,3 +380,102 @@ async function openStandalone(opener, url) {
     await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast').filter({ hasText: 'Already answered elsewhere' })).toBeVisible();
     await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast').filter({ hasText: 'Sent back' })).toHaveCount(0);
 });
+const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+(0, fixtures_js_1.test)('a full review: a stub in the chat and a Full row in the inbox; the page has its summary, section strip, shot grid, documents read up to 256 KiB and an unknown-kind row; a peer\u2019s document reads through its host', async ({ page, fleet }) => {
+    const { self, peer } = fleet;
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    // The root session's uploads hold its shots and notes; a published page holds an oversized log.
+    const uploads = path.join(self.home, '.pi/dish/uploads', `pi-${fixtures_js_1.ROOT}`);
+    const work = path.join(self.home, 'work');
+    fs.mkdirSync(uploads, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    for (let index = 0; index < 6; index++)
+        fs.writeFileSync(path.join(uploads, `s${index}.png`), PNG_1PX);
+    fs.writeFileSync(path.join(uploads, 'notes.md'), '# Tuning notes\n\nArcs cut from 9 to 5. See [the log](https://example.test/log).\n');
+    fs.writeFileSync(path.join(work, 'big.md'), `# Raw log\n\n${'x'.repeat(300 * 1024)}\nTAIL-MARKER\n`);
+    fs.writeFileSync(path.join(work, 'index.html'), '<!doctype html><title>Spells log</title>');
+    const published = await fetch(`${self.base}/api/pages`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${self.token}` },
+        body: JSON.stringify({ path: work, sessionId: fixtures_js_1.ROOT, title: 'Spells log' }),
+    });
+    const pageBody = await published.json();
+    const pagePath = (0, helper_values_js_1.record)(pageBody) && typeof pageBody.path === 'string' ? pageBody.path.replace(/\/$/, '') : '';
+    (0, fixtures_js_1.expect)(pagePath).toMatch(/^\/page\//);
+    const id = await createReview(self, fixtures_js_1.ROOT, {
+        mode: 'full', title: 'Spells pass 5', summary: 'Pass 5 reworks chain lightning. Keep or fix each spell, and pick the cue.',
+        cards: [
+            { id: 'look', title: 'Look', context: 'Six angles of the chain.', media: Array.from({ length: 6 }, (_, index) => ({ src: path.join(uploads, `s${index}.png`), label: `Angle ${index + 1}` })) },
+            { id: 'notes', title: 'Notes', context: 'Read the notes.', media: [{ src: path.join(uploads, 'notes.md'), label: 'Tuning notes' }, { src: `${pagePath}/big.md`, label: 'Raw log' }],
+                questions: [{ id: 'ship', type: 'approve', prompt: 'Ship chain lightning?', default: 'approve' }] },
+            { id: 'cue', title: 'Cue', context: 'Two ready cues.', questions: [{ id: 'cue_q', type: 'choice', prompt: 'Which cue?', options: [{ value: 'chime', label: 'Chime' }, { value: 'pulse', label: 'Pulse' }] }] },
+        ],
+    });
+    // A later server's exhibit kind reaches this build as a file row.
+    await page.route(url => url.pathname === `/api/reviews/${id}`, async (route) => {
+        // A lookup the page superseded (and aborted) has nothing to rewrite.
+        const response = await route.fetch().catch(() => null);
+        if (!response)
+            return route.abort().catch(() => { });
+        const body = await response.json();
+        if ((0, helper_values_js_1.record)(body) && (0, helper_values_js_1.record)(body.review) && Array.isArray(body.review.cards) && (0, helper_values_js_1.record)(body.review.cards[0]) && Array.isArray(body.review.cards[0].media)) {
+            body.review.cards[0].media.push({ id: 'clip', kind: 'video', label: 'Chain clip', group: null, url: `${pagePath}/clip.mp4`, asset: null, alt: null });
+        }
+        await route.fulfill({ response, json: body });
+    });
+    const peerUploads = path.join(peer.home, '.pi/dish/uploads', `pi-${fixtures_js_1.ROOT}`);
+    fs.mkdirSync(peerUploads, { recursive: true });
+    fs.writeFileSync(path.join(peerUploads, 'peer.md'), '# Peer notes\n\nServed by the peer.\n');
+    const peerId = await createReview(peer, fixtures_js_1.ROOT, {
+        mode: 'full', title: 'Peer full review', summary: 'One document from the peer.',
+        cards: [{ id: 'doc', title: 'Doc', context: 'Read it.', media: [{ src: path.join(peerUploads, 'peer.md'), label: 'Peer notes' }],
+                questions: [{ id: 'peer_ok', type: 'approve', prompt: 'Fine?', default: 'approve' }] }],
+    });
+    await page.goto(self.base);
+    await page.locator(`.session-item[data-id="${fixtures_js_1.ROOT}"][data-host="${self.hostId}"]`).click();
+    const inline = page.locator(`#messages .review-deck[data-review-id="${id}"]`);
+    await (0, fixtures_js_1.expect)(inline.locator('.review-full-chip')).toHaveText('Full review');
+    await (0, fixtures_js_1.expect)(inline.locator('.review-full-counts')).toHaveText('3 sections · 8 exhibits · 2 questions');
+    await (0, fixtures_js_1.expect)(inline.locator('.review-card')).toHaveCount(0);
+    await page.locator('#btnReviewInbox').click();
+    const row = page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Spells pass 5' });
+    await (0, fixtures_js_1.expect)(row.locator('.review-full-chip')).toHaveText('Full');
+    await (0, fixtures_js_1.expect)(row).toContainText('3 sections · 8 exhibits · 2 questions');
+    await (0, fixtures_js_1.expect)(row.locator('.review-inbox-summary')).toContainText('Pass 5 reworks chain lightning');
+    await page.locator('#reviewInboxView .review-inbox-close').click();
+    await inline.locator('[data-review-action="open-view"]').click();
+    const deck = page.locator(`.review-view .review-deck[data-review-id="${id}"]`);
+    await (0, fixtures_js_1.expect)(deck.locator('.review-summary')).toContainText('Keep or fix each spell');
+    const chips = deck.locator('.review-section-chip');
+    await (0, fixtures_js_1.expect)(chips).toHaveText(['Look', 'Notes ✓', 'Cue']);
+    await (0, fixtures_js_1.expect)(deck.locator('.review-media-grid .review-shot')).toHaveCount(6);
+    await (0, fixtures_js_1.expect)(deck.locator('.review-file-row')).toContainText('Chain clip');
+    await (0, fixtures_js_1.expect)(deck.locator('.review-file-row .review-file-open')).toHaveAttribute('target', '_blank');
+    await chips.filter({ hasText: 'Cue' }).click();
+    await (0, fixtures_js_1.expect)(deck.locator('.review-card[data-card-index="2"] .review-card-title')).toBeInViewport();
+    const notes = deck.locator('details.review-doc').filter({ hasText: 'Tuning notes' });
+    await notes.locator('summary').click();
+    await (0, fixtures_js_1.expect)(notes.locator('.review-doc-body h1')).toHaveText('Tuning notes');
+    await (0, fixtures_js_1.expect)(notes.locator('.review-doc-body a')).toHaveAttribute('target', '_blank');
+    const log = deck.locator('details.review-doc').filter({ hasText: 'Raw log' });
+    await log.locator('summary').click();
+    await (0, fixtures_js_1.expect)(log.locator('.review-doc-note')).toHaveText('Shown up to 256 KiB; the rest was not loaded.');
+    await (0, fixtures_js_1.expect)(log).not.toContainText('TAIL-MARKER');
+    // Answering re-renders the page: the strip marks the section, and the open documents stay open.
+    await deck.locator('[data-question-id="cue_q"] [data-value="pulse"]').click();
+    await (0, fixtures_js_1.expect)(chips).toHaveText(['Look', 'Notes ✓', 'Cue ✓']);
+    await (0, fixtures_js_1.expect)(notes.locator('.review-doc-body h1')).toBeVisible();
+    await deck.locator('[data-review-action="submit"]').click();
+    await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast').filter({ hasText: 'Sent to' }).first()).toBeVisible();
+    // The queue moves on to the peer's review: its document reads through the hub's /hosts/<name> relay.
+    const peerDeck = page.locator(`.review-view .review-deck[data-review-id="${peerId}"]`);
+    const peerDoc = peerDeck.locator('details.review-doc');
+    await peerDoc.locator('summary').click();
+    await (0, fixtures_js_1.expect)(peerDoc.locator('.review-doc-body h1')).toHaveText('Peer notes');
+    await peerDeck.locator('[data-review-action="submit"]').click();
+    await (0, fixtures_js_1.expect)(page.locator('.review-view .review-view-note')).toHaveText(/All caught up/);
+    const answered = await (await fetch(`${self.base}/api/sessions/${fixtures_js_1.ROOT}/reviews/${id}`, { headers: { Authorization: `Bearer ${self.token}` } })).json();
+    const result = (0, helper_values_js_1.record)(answered) && (0, helper_values_js_1.record)(answered.result) ? answered.result : null;
+    (0, fixtures_js_1.expect)(result && (0, helper_values_js_1.record)(result.answers) ? result.answers.cue_q : null).toEqual(fixtures_js_1.expect.objectContaining({ value: 'pulse' }));
+    (0, fixtures_js_1.expect)(errors).toEqual([]);
+});

@@ -1311,8 +1311,10 @@ const reviewView: ReturnType<typeof createReviewView> = createReviewView({
   // The requester's chat replaces the whole takeover, list included.
   openSession: (hostId, sessionId, reviewId) => { reviewInbox.close(); void openSessionTarget(hostId, sessionId, reviewId); },
   // Inline at its session when that is reachable now; otherwise (a cold link, a peer not yet known) the inbox and a note.
+  // A full review is only a stub inline: without the takeover it needs a reload.
   fallback: ({ host, sessionId, reviewId }) => {
-    if (sessionId && hostEntryFor(host)) { reviewInbox.close(); void openSessionTarget(host, sessionId, reviewId); return; }
+    const full = reviewDecks.get(reviewId)?.mode === 'full' || reviewInbox.list().some(entry => entry.reviewId === reviewId && entry.full);
+    if (sessionId && hostEntryFor(host) && !full) { reviewInbox.close(); void openSessionTarget(host, sessionId, reviewId); return; }
     reviewInbox.open();
     extensionUI.toast('Reload pi-dish to open this review', 'warning');
   },

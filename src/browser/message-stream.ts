@@ -7,6 +7,7 @@ import type { HostEndpoint } from './api-client';
 import type { SessionState, SelectionOwner } from './session-state';
 import type { ExtensionSession } from './extension-dialogs';
 import { classifyOriginError, type OriginFailure } from './origin-reachability';
+import { withReviewModes } from './review-deck-data';
 /** Stream event consumption does not confer the collaborators' other authority. */
 export interface MessageStreamActivity {
   readonly turn: boolean;
@@ -154,7 +155,7 @@ export function createMessageStream(options: {
     }, delayMs);
   }
   async function connect(owner: SelectionOwner, target: Readonly<HostEndpoint>, generation: number) {
-    const path = `${target.base}/api/sessions/${encodeURIComponent(owner.id)}/stream`;
+    const path = withReviewModes(`${target.base}/api/sessions/${encodeURIComponent(owner.id)}/stream`);
     const url = options.withUnlock?.(path, target.base) ?? path;
     if (!target.token) { open(url, owner, target, generation); return; }
     try {

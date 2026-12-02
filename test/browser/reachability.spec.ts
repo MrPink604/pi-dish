@@ -147,7 +147,7 @@ test.describe('live sessions', () => {
   test.use({ liveSessions: true });
 
   test('a failing self stream does not show sign-in when /api/host is healthy, and shows sign-in when /api/host redirects', async ({ page, fleet }) => {
-    const stream = `${fleet.self.base}/api/sessions/${ROOT}/stream`;
+    const stream = `${fleet.self.base}/api/sessions/${ROOT}/stream*`;
     const descriptor = `${fleet.self.base}/api/host`;
     const overlay = page.locator('#reachabilitySignIn');
     const banner = page.locator('#reachabilityBanner');

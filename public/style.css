@@ -8360,12 +8360,48 @@ body.standalone-file-page {
 .review-view-requester[hidden], .review-view-note[hidden] { display: none; }
 .review-view-note { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 16px; color: var(--text-muted); font-size: 13px; }
 .review-view-note p { margin: 0; }
-.review-deck[data-layout="page"] { margin: 0; overflow: visible; }
+/* No block padding: the sticky section strip and Submit bar meet the scrollport's edges, nothing scrolls past them. */
+.review-view-body.search-view-body { padding-top: 0; padding-bottom: 0; }
+.review-deck[data-layout="page"] { margin: 12px 0 0; overflow: visible; }
 .review-deck[data-layout="page"] .review-card + .review-card { border-top: 1px solid var(--line); }
 .review-deck[data-layout="page"] .review-foot { position: sticky; bottom: 0; z-index: 1; }
 .review-card-title { margin: 0 0 6px; color: var(--text-bright); font-size: 14px; }
 .review-open-view { flex-shrink: 0; margin-left: auto; }
 .review-page-link ~ .review-open-view { margin-left: 0; }
+
+/* Full reviews: the chat stub, and the review page's summary, section strip,
+   12-shot grid and exhibit rows. Every element works unstyled (an older
+   stylesheet): the grid keeps the strip's classes, documents are <details>. */
+.review-full-chip {
+  display: inline-block; align-self: flex-start; padding: 1px 8px; border: 1px solid var(--accent); border-radius: 999px;
+  color: var(--accent); font-size: 11px; font-weight: 600;
+}
+.review-inbox-chip.review-full-chip { padding: 0 5px; border-color: var(--accent); border-radius: 4px; color: var(--accent); font-weight: 500; }
+.review-inbox-summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.review-full-stub { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.review-summary { margin: 8px 0 0; color: var(--text); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.review-full-stub .review-summary { margin: 0; }
+.review-full-counts { margin: 0; color: var(--text-muted); font-size: 12px; }
+.review-sections {
+  position: sticky; top: 0; z-index: 2; display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto;
+  border-bottom: 1px solid var(--line); background: var(--bg-card); scrollbar-width: none;
+}
+.review-section-chip { flex: 0 0 auto; border-radius: 999px; white-space: nowrap; }
+.review-section-chip.done { border-color: var(--success); color: var(--success); }
+.review-deck[data-layout="page"] .review-card { scroll-margin-top: 52px; }
+.review-media-strip.review-media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; overflow: visible; }
+.review-media-grid .review-shot-img { height: 132px; }
+@media (max-width: 640px) {
+  .review-media-strip.review-media-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .review-media-grid .review-shot-img { height: 112px; }
+}
+.review-doc, .review-file-row { border: 1px solid var(--border); border-radius: 6px; background: var(--bg-darker); font-size: 13px; min-width: 0; }
+.review-doc-summary { padding: 8px 10px; color: var(--text-bright); cursor: pointer; }
+.review-doc-body { max-height: 60vh; overflow: auto; padding: 0 12px 10px; border-top: 1px solid var(--line); line-height: 1.5; overflow-wrap: anywhere; }
+.review-doc-note, .review-exhibit-kind { color: var(--text-muted); font-size: 12px; }
+.review-file-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; }
+.review-file-label { min-width: 0; overflow: hidden; color: var(--text-bright); text-overflow: ellipsis; white-space: nowrap; }
+.review-file-open { margin-left: auto; color: var(--accent); white-space: nowrap; }
 
 /* --- Subagents view (main-pane takeover, .main.subagents-open) -------------
    Same shell as usage/search, one session-scoped level down: the family tree

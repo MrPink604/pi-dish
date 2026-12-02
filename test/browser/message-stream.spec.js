@@ -59,7 +59,7 @@ async function setup(page, fleet) {
     await page.evaluate(() => { window.firstStreamStart = window.ownedStream.start(); window.secondStreamStart = window.ownedStream.start(); fixtureElement(window.streamTickets[1], 'second stream ticket').resolve('second'); });
     await page.evaluate(() => window.secondStreamStart);
     await page.evaluate(() => { fixtureElement(window.streamTickets[0], 'first stream ticket').resolve('first'); return window.firstStreamStart; });
-    (0, fixtures_js_1.expect)(await page.evaluate(() => window.streamSources.map(source => source.url))).toEqual([`http://original/api/sessions/${fixtures_js_1.ROOT}/stream?ticket=second`]);
+    (0, fixtures_js_1.expect)(await page.evaluate(() => window.streamSources.map(source => source.url))).toEqual([`http://original/api/sessions/${fixtures_js_1.ROOT}/stream?modes=full&ticket=second`]);
 });
 (0, fixtures_js_1.test)('endpoint changes and disposal retire pending stream tickets', async ({ page, fleet }) => {
     await setup(page, fleet);
