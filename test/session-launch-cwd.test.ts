@@ -1,0 +1,66 @@
+/**
+ * A launch cwd missing on this host fails as such before any harness process
+ * runs; child_process would otherwise report it as `spawn <cmd> ENOENT`.
+ */
+import test = require('node:test');
+import assert = require('node:assert/strict');
+import fs = require('node:fs');
+import path = require('node:path');
+import type { HarnessDescriptor } from '../lib/contracts';
+import type * as SessionLaunchMod from '../lib/session-launch';
+import type * as HarnessesMod from '../lib/harnesses';
+import { applyTestEnv, createTestTempDir } from './test-env.js';
+
+applyTestEnv();
+const home = createTestTempDir('dish-launch-cwd-');
+process.env.HOME = home;
+fs.mkdirSync(path.join(home, '.pi', 'dish'), { recursive: true });
+fs.writeFileSync(path.join(home, '.pi', 'dish', 'settings.json'), JSON.stringify({ hostLabel: 'cwd-test-host' }));
+test.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+const { createSessionLaunch }: typeof SessionLaunchMod = require('../lib/session-launch');
+const { getHarness }: typeof HarnessesMod = require('../lib/harnesses');
+
+const missing = path.join(home, 'gone');
+const file = path.join(home, 'file.txt');
+fs.writeFileSync(file, '');
+
+function harness(id: string): HarnessDescriptor {
+  const descriptor = getHarness(id);
+  assert.ok(descriptor, `harness ${id}`);
+  return descriptor;
+}
+
+function recordingLaunch() {
+  const calls = { catalog: 0, argv: 0 };
+  const launch = createSessionLaunch({ runHarnessModelCommand: async () => { calls.catalog++; return []; } });
+  return { calls, launch };
+}
+
+for (const [cwd, reason] of [[missing, 'does not exist'], [file, 'is not a directory']] as const) {
+  test(`launchNewSession refuses a cwd that ${reason} before building the launch`, async () => {
+    const { calls, launch } = recordingLaunch();
+    for (const id of ['pi', 'omp', 'agy']) {
+      const base = harness(id);
+      const descriptor = { ...base, argv: { ...base.argv, new: () => { calls.argv++; throw new Error('launcher must not run'); } } };
+      const outcome = await launch.launchNewSession({ descriptor, cwd, target: null });
+      assert.equal(outcome.kind, 'fallback-forbidden');
+      assert.equal(outcome.status, 400);
+      assert.equal((outcome.error as Error).message, `cwd ${cwd} ${reason} on cwd-test-host`);
+    }
+    assert.equal(calls.argv, 0);
+  });
+}
+
+test('pilot validation refuses a missing cwd before running the model catalog', async () => {
+  const { calls, launch } = recordingLaunch();
+  await assert.rejects(
+    launch.validateHarnessPilotSelection(harness('agy'), { model: 'google-antigravity/gemini-3-pro', cwd: missing }),
+    { message: `cwd ${missing} does not exist on cwd-test-host`, status: 400 },
+  );
+  await assert.rejects(
+    launch.validateHarnessPilotSelection(harness('omp'), { model: 'anthropic/claude', cwd: '~/gone' }),
+    { message: `cwd ${missing} does not exist on cwd-test-host`, status: 400 },
+  );
+  assert.equal(calls.catalog, 0);
+});

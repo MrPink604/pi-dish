@@ -18,6 +18,7 @@ import type { ModelRef } from './helper-types';
 import { dishDir } from './dish-store';
 import { record } from './helper-values';
 import { errorMessage, errorStatus } from './http-boundary';
+import hostIdentity = require('./host-identity');
 import { CuBrokerUnavailableError, CuSeatBusyError, CuTransferUnavailableError, type CuAgentLeases, type CuAgentSpawnHandle } from './cu-agent-leases';
 import * as tmux from './tmux';
 
@@ -138,6 +139,20 @@ export interface SessionLaunch {
 
 export class LaunchError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
+}
+
+/**
+ * Expands `~` and requires an existing directory. A missing cwd otherwise surfaces
+ * from child_process as `spawn <cmd> ENOENT`, which reads as a missing binary.
+ */
+function checkedLaunchCwd(cwd: unknown): unknown {
+  if (typeof cwd !== 'string' || !cwd) return cwd;
+  const resolved = cwd.startsWith('~') ? path.join(process.env.HOME!, cwd.slice(1).replace(/^\//, '')) : cwd;
+  let stat: fs.Stats | undefined;
+  try { stat = fs.statSync(resolved); } catch { /* reported below */ }
+  if (!stat) throw new LaunchError(`cwd ${resolved} does not exist on ${hostIdentity.getHostLabel()}`, 400);
+  if (!stat.isDirectory()) throw new LaunchError(`cwd ${resolved} is not a directory on ${hostIdentity.getHostLabel()}`, 400);
+  return resolved;
 }
 
 class BridgeSocketConfigError extends LaunchError {
@@ -952,9 +967,10 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
       if (parsed?.id && !parsed.id.startsWith('gemini-')) {
         throw new LaunchError(`${descriptor.label} only offers Gemini models; ${requested} is not one.`, 400);
       }
+      const catalogCwd = checkedLaunchCwd(cwd);
       let models: unknown;
       try {
-        models = await observations.runHarnessModelCommand(descriptor, { cwd });
+        models = await observations.runHarnessModelCommand(descriptor, { cwd: catalogCwd });
       } catch (error) {
         throw new LaunchError(`Could not read the ${descriptor.label} model catalog: ${errorMessage(error)}`, 400);
       }
@@ -978,7 +994,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
     }
     if (descriptor.id !== 'omp' || (!model && !thinking)) return;
     if (thinking && !model) throw new LaunchError('Choose an Oh My Pi model before overriding its thinking level.', 400);
-    const models = await observations.runHarnessModelCommand(descriptor, { cwd });
+    const models = await observations.runHarnessModelCommand(descriptor, { cwd: checkedLaunchCwd(cwd) });
     const selected: unknown = Array.isArray(models)
       ? models.find((entry: unknown) => pilotModel(entry) && (entry.selector === model || `${entry.provider}/${entry.id}` === model))
       : undefined;
@@ -991,8 +1007,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
 
   async function launchNewSession({ descriptor, name, model, thinking, cwd, target, private: privateSession = false }: NewSessionLaunchOptions): Promise<LaunchOutcome> {
     try {
-      // Downstream calls own malformed-cwd failures; these assertions don't validate cwd.
-      if (cwd && (cwd as string).startsWith('~')) cwd = path.join(process.env.HOME!, (cwd as string).slice(1).replace(/^\//, ''));
+      cwd = checkedLaunchCwd(cwd);
       const sessionDir = privateSession ? privateRootFor(descriptor) : null;
       if (privateSession && !sessionDir) throw new LaunchError(`${descriptor.label} does not support private sessions.`, 400);
       if (sessionDir) ensurePrivateRoot(sessionDir);
