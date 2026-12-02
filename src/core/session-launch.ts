@@ -148,9 +148,12 @@ export class LaunchError extends Error {
 function checkedLaunchCwd(cwd: unknown): unknown {
   if (typeof cwd !== 'string' || !cwd) return cwd;
   const resolved = cwd.startsWith('~') ? path.join(process.env.HOME!, cwd.slice(1).replace(/^\//, '')) : cwd;
-  let stat: fs.Stats | undefined;
-  try { stat = fs.statSync(resolved); } catch { /* reported below */ }
-  if (!stat) throw new LaunchError(`cwd ${resolved} does not exist on ${hostIdentity.getHostLabel()}`, 400);
+  let stat: fs.Stats;
+  try { stat = fs.statSync(resolved); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new LaunchError(`cwd ${resolved} does not exist on ${hostIdentity.getHostLabel()}`, 400);
+    throw new LaunchError(`cannot inspect cwd ${resolved} on ${hostIdentity.getHostLabel()}: ${code ?? errorMessage(error)}`, 400);
+  }
   if (!stat.isDirectory()) throw new LaunchError(`cwd ${resolved} is not a directory on ${hostIdentity.getHostLabel()}`, 400);
   return resolved;
 }

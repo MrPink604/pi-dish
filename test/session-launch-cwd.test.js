@@ -21,6 +21,8 @@ const { getHarness } = require('../lib/harnesses');
 const missing = path.join(home, 'gone');
 const file = path.join(home, 'file.txt');
 fs.writeFileSync(file, '');
+const loop = path.join(home, 'loop');
+fs.symlinkSync(loop, loop);
 function harness(id) {
     const descriptor = getHarness(id);
     assert.ok(descriptor, `harness ${id}`);
@@ -31,8 +33,12 @@ function recordingLaunch() {
     const launch = createSessionLaunch({ runHarnessModelCommand: async () => { calls.catalog++; return []; } });
     return { calls, launch };
 }
-for (const [cwd, reason] of [[missing, 'does not exist'], [file, 'is not a directory']]) {
-    test(`launchNewSession refuses a cwd that ${reason} before building the launch`, async () => {
+for (const [cwd, expected] of [
+    [missing, `cwd ${missing} does not exist on cwd-test-host`],
+    [file, `cwd ${file} is not a directory on cwd-test-host`],
+    [loop, `cannot inspect cwd ${loop} on cwd-test-host: ELOOP`],
+]) {
+    test(`launchNewSession refuses ${path.basename(cwd)} as a cwd before building the launch`, async () => {
         const { calls, launch } = recordingLaunch();
         for (const id of ['pi', 'omp', 'agy']) {
             const base = harness(id);
@@ -40,7 +46,7 @@ for (const [cwd, reason] of [[missing, 'does not exist'], [file, 'is not a direc
             const outcome = await launch.launchNewSession({ descriptor, cwd, target: null });
             assert.equal(outcome.kind, 'fallback-forbidden');
             assert.equal(outcome.status, 400);
-            assert.equal(outcome.error.message, `cwd ${cwd} ${reason} on cwd-test-host`);
+            assert.equal(outcome.error.message, expected);
         }
         assert.equal(calls.argv, 0);
     });
