@@ -43,6 +43,7 @@ import type { ProtocolRecord } from './wire-protocol';
 import { loadCacheRetentionConfig, type CacheRetentionConfig } from './cache-retention';
 import { readDishSettings } from './dish-store';
 import { canonicalSessionId, encodeSessionKey, parseHostQualifiedCaller, validSessionId } from './session-key';
+import { MAX_RESULT_BYTES } from './reviews';
 import {
   composeIdleDraftRequest,
   idleRolloverConfig,
@@ -2525,7 +2526,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       cards: arr(anyValue({
         description: '{ id, title, context, media?: [{ src, label?, id?, kind?, group? }], questions: [...], feedback? }. src: an '
           + 'https URL or a /page/<token>/… path; kind "image" or "doc" (from the extension when left out); label is required '
-          + 'in full mode; feedback (default true in full mode) asks for a verdict on each exhibit. A question is { id, type, '
+          + 'in full mode; feedback (full mode only, default true there) asks for a verdict on each exhibit. A question is { id, type, '
           + 'prompt, ... }: type "choice" or "multi" with options (2-6 of { value, label?, description? } or plain strings), '
           + 'default (a value; a list for multi), why?, allowOther?; type "approve" with default "approve" or "revise", '
           + 'approveLabel?, reviseLabel?, why?; type "text" with placeholder?, default?, required?',
@@ -2558,7 +2559,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     },
   });
 
-  // The answer message is capped at 32 KiB; a bot has no shell for `pi-dish-review answers`, so this reads the rest.
+  // The answer message is capped at 32 KiB; a bot has no shell for `pi-dish-review answers`, so this reads the rest, whole.
   const reviewAnswers = durable.defineTool({
     name: 'review_answers',
     description: 'Read the full answer set of one of your reviews as JSON: its status, every answer with its note and "other" text, '
@@ -2568,6 +2569,8 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     // Read by the model when a response says it was cut; kept out of scripts and so out of the code mode budget.
     callers: ['model'],
     replay: 'safe',
+    // Compact JSON fits a full submission at its cap; the default 50 KB output bound would cut the last answers off.
+    outputLimits: { maxBytes: MAX_RESULT_BYTES },
     execute: async (args) => {
       if (!/^rv_[0-9a-f]{16}$/.test(args.reviewId)) return refusal('reviewId must be "rv_" followed by 16 hex digits, as in the "[review response:" header.');
       const botId = bot.id;
@@ -2578,7 +2581,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       } catch (error) {
         return refusal(`Could not read review ${args.reviewId}: ${error instanceof Error ? error.message : String(error)}`);
       }
-      return text(JSON.stringify(found.result, null, 2));
+      return text(JSON.stringify(found.result));
     },
   });
 

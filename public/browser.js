@@ -867,7 +867,11 @@ ${gt}
         ${Xe(W)}
         ${it}
       </div>
-      ${Ge?`<div class="review-receipt-delivery-note review-receipt-delivery-inline">${f(Ge)}</div>`:""}`}if(W.status==="submitted"){let he=L.has(W.id),Ie=te(pe,W);return`<div class="review-receipt-line">
+      ${Ge?`<div class="review-receipt-delivery-note review-receipt-delivery-inline">${f(Ge)}</div>`:""}`}if(!hc(W.requires))return`<div class="review-receipt-line">
+        <span class="review-icon ${W.status==="submitted"?"done":"open"}" aria-hidden="true">${W.status==="submitted"?"\u2713":"\u25C6"}</span>
+        <span class="review-receipt-copy"><span class="review-receipt-title">${f(W.title)}</span>
+        <span class="review-receipt-meta">Reload pi-dish to ${W.status==="submitted"?"see":"open"} this review</span></span>
+      </div>`;if(W.status==="submitted"){let he=L.has(W.id),Ie=te(pe,W);return`<div class="review-receipt-line">
         <span class="review-icon done" aria-hidden="true">\u2713</span>
         <span class="review-receipt-copy">
           <span class="review-receipt-title">Reviewed ${f(W.title)}</span>
@@ -877,11 +881,7 @@ ${gt}
         ${Ie}
         <button type="button" class="btn btn-sm review-toggle-receipt" data-review-action="toggle-receipt" aria-expanded="${he?"true":"false"}">${he?"Hide":"Show"}</button>
       </div>
-      ${he?Z(W):""}`}if(!hc(W.requires))return`<div class="review-receipt-line">
-        <span class="review-icon open" aria-hidden="true">\u25C6</span>
-        <span class="review-receipt-copy"><span class="review-receipt-title">${f(W.title)}</span>
-        <span class="review-receipt-meta">Reload pi-dish to open this review</span></span>
-      </div>`;let ge=o==="page";if(W.mode==="full"&&!ge)return ee(pe,W);let He=z(pe,W),ke=$(W.id,pe),ve=ke!==null,_e=k.get(W.id)||"",Pe=W.cards.length,tt=Math.max(0,Math.min(He.cardIndex,Pe-1));He.cardIndex=tt;let rt=W.cards[tt],lt=R(v),dt=lt&&p.has(W.id),re=lt&&I===W.id,ye=He.rejectReason??"",je=te(pe,W),qe=e.openView&&!ge?'<button type="button" class="btn btn-sm review-open-view" data-review-action="open-view" title="Open full screen">Open \u2924</button>':"",Ee=Pe>1&&!ge?`<div class="review-dots" role="tablist" aria-label="Review cards">${W.cards.map((he,Ie)=>`<button type="button" class="review-dot${Ie===tt?" active":Ie<tt?" visited":""}" role="tab" aria-selected="${Ie===tt?"true":"false"}" data-review-action="jump-card" data-card-index="${Ie}" title="${f(`Card ${Ie+1}: ${he.title}`)}" aria-label="${f(`Card ${Ie+1} of ${Pe}: ${he.title}`)}"${ve?" disabled":""}></button>`).join("")}</div>`:"",ze=W.cards.map((he,Ie)=>{let Ge=ge||Ie===tt?"":" hidden",it=he.questions.map(yt=>$e(W.id,yt,He.answers[yt.id],ve)).join("");return`<div class="review-card" data-card-index="${Ie}"${Ge}>
+      ${he?Z(W):""}`}let ge=o==="page";if(W.mode==="full"&&!ge)return ee(pe,W);let He=z(pe,W),ke=$(W.id,pe),ve=ke!==null,_e=k.get(W.id)||"",Pe=W.cards.length,tt=Math.max(0,Math.min(He.cardIndex,Pe-1));He.cardIndex=tt;let rt=W.cards[tt],lt=R(v),dt=lt&&p.has(W.id),re=lt&&I===W.id,ye=He.rejectReason??"",je=te(pe,W),qe=e.openView&&!ge?'<button type="button" class="btn btn-sm review-open-view" data-review-action="open-view" title="Open full screen">Open \u2924</button>':"",Ee=Pe>1&&!ge?`<div class="review-dots" role="tablist" aria-label="Review cards">${W.cards.map((he,Ie)=>`<button type="button" class="review-dot${Ie===tt?" active":Ie<tt?" visited":""}" role="tab" aria-selected="${Ie===tt?"true":"false"}" data-review-action="jump-card" data-card-index="${Ie}" title="${f(`Card ${Ie+1}: ${he.title}`)}" aria-label="${f(`Card ${Ie+1} of ${Pe}: ${he.title}`)}"${ve?" disabled":""}></button>`).join("")}</div>`:"",ze=W.cards.map((he,Ie)=>{let Ge=ge||Ie===tt?"":" hidden",it=he.questions.map(yt=>$e(W.id,yt,He.answers[yt.id],ve)).join("");return`<div class="review-card" data-card-index="${Ie}"${Ge}>
         ${ge?`<h3 class="review-card-title">${f(he.title)}</h3>`:""}
         <div class="review-context markdown-body">${e.markdown(he.context)}</div>
         ${xe(pe,W,he,Ie)}

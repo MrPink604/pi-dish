@@ -828,7 +828,11 @@ ${t}`}var Yr="pi-dish-history-",Im=50,Lw="pi-dish-draft-refs-";function Iw(e){re
         ${Ye(z)}
         ${it}
       </div>
-      ${Je?`<div class="review-receipt-delivery-note review-receipt-delivery-inline">${p(Je)}</div>`:""}`}if(z.status==="submitted"){let he=C.has(z.id),Re=te(me,z);return`<div class="review-receipt-line">
+      ${Je?`<div class="review-receipt-delivery-note review-receipt-delivery-inline">${p(Je)}</div>`:""}`}if(!Pr(z.requires))return`<div class="review-receipt-line">
+        <span class="review-icon ${z.status==="submitted"?"done":"open"}" aria-hidden="true">${z.status==="submitted"?"\u2713":"\u25C6"}</span>
+        <span class="review-receipt-copy"><span class="review-receipt-title">${p(z.title)}</span>
+        <span class="review-receipt-meta">Reload pi-dish to ${z.status==="submitted"?"see":"open"} this review</span></span>
+      </div>`;if(z.status==="submitted"){let he=C.has(z.id),Re=te(me,z);return`<div class="review-receipt-line">
         <span class="review-icon done" aria-hidden="true">\u2713</span>
         <span class="review-receipt-copy">
           <span class="review-receipt-title">Reviewed ${p(z.title)}</span>
@@ -838,11 +842,7 @@ ${t}`}var Yr="pi-dish-history-",Im=50,Lw="pi-dish-draft-refs-";function Iw(e){re
         ${Re}
         <button type="button" class="btn btn-sm review-toggle-receipt" data-review-action="toggle-receipt" aria-expanded="${he?"true":"false"}">${he?"Hide":"Show"}</button>
       </div>
-      ${he?Z(z):""}`}if(!Pr(z.requires))return`<div class="review-receipt-line">
-        <span class="review-icon open" aria-hidden="true">\u25C6</span>
-        <span class="review-receipt-copy"><span class="review-receipt-title">${p(z.title)}</span>
-        <span class="review-receipt-meta">Reload pi-dish to open this review</span></span>
-      </div>`;let ge=o==="page";if(z.mode==="full"&&!ge)return ee(me,z);let He=K(me,z),ke=k(z.id,me),ve=ke!==null,je=x.get(z.id)||"",Pe=z.cards.length,tt=Math.max(0,Math.min(He.cardIndex,Pe-1));He.cardIndex=tt;let rt=z.cards[tt],lt=H(w),dt=lt&&g.has(z.id),re=lt&&P===z.id,ye=He.rejectReason??"",_e=te(me,z),Ne=e.openView&&!ge?'<button type="button" class="btn btn-sm review-open-view" data-review-action="open-view" title="Open full screen">Open \u2924</button>':"",xe=Pe>1&&!ge?`<div class="review-dots" role="tablist" aria-label="Review cards">${z.cards.map((he,Re)=>`<button type="button" class="review-dot${Re===tt?" active":Re<tt?" visited":""}" role="tab" aria-selected="${Re===tt?"true":"false"}" data-review-action="jump-card" data-card-index="${Re}" title="${p(`Card ${Re+1}: ${he.title}`)}" aria-label="${p(`Card ${Re+1} of ${Pe}: ${he.title}`)}"${ve?" disabled":""}></button>`).join("")}</div>`:"",Ke=z.cards.map((he,Re)=>{let Je=ge||Re===tt?"":" hidden",it=he.questions.map(yt=>$e(z.id,yt,He.answers[yt.id],ve)).join("");return`<div class="review-card" data-card-index="${Re}"${Je}>
+      ${he?Z(z):""}`}let ge=o==="page";if(z.mode==="full"&&!ge)return ee(me,z);let He=K(me,z),ke=k(z.id,me),ve=ke!==null,je=x.get(z.id)||"",Pe=z.cards.length,tt=Math.max(0,Math.min(He.cardIndex,Pe-1));He.cardIndex=tt;let rt=z.cards[tt],lt=H(w),dt=lt&&g.has(z.id),re=lt&&P===z.id,ye=He.rejectReason??"",_e=te(me,z),Ne=e.openView&&!ge?'<button type="button" class="btn btn-sm review-open-view" data-review-action="open-view" title="Open full screen">Open \u2924</button>':"",xe=Pe>1&&!ge?`<div class="review-dots" role="tablist" aria-label="Review cards">${z.cards.map((he,Re)=>`<button type="button" class="review-dot${Re===tt?" active":Re<tt?" visited":""}" role="tab" aria-selected="${Re===tt?"true":"false"}" data-review-action="jump-card" data-card-index="${Re}" title="${p(`Card ${Re+1}: ${he.title}`)}" aria-label="${p(`Card ${Re+1} of ${Pe}: ${he.title}`)}"${ve?" disabled":""}></button>`).join("")}</div>`:"",Ke=z.cards.map((he,Re)=>{let Je=ge||Re===tt?"":" hidden",it=he.questions.map(yt=>$e(z.id,yt,He.answers[yt.id],ve)).join("");return`<div class="review-card" data-card-index="${Re}"${Je}>
         ${ge?`<h3 class="review-card-title">${p(he.title)}</h3>`:""}
         <div class="review-context markdown-body">${e.markdown(he.context)}</div>
         ${Ee(me,z,he,Re)}

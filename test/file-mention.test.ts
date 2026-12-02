@@ -12,7 +12,9 @@ import os = require('node:os');
 import path = require('node:path');
 
 import { normalizeMention, extractSessionPaths, resolveFileMention, readFileForViewer, readFileForContent } from '../lib/file-mention';
-import { parseByteRange } from '../lib/range-response';
+import { parseByteRange, sendRangedFile } from '../lib/range-response';
+import express = require('express');
+import { once } from 'node:events';
 import { videoMimeForPath, isVideoPath } from '../lib/helper-media';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-mention-'));
@@ -216,6 +218,21 @@ test('videoMimeForPath and parseByteRange handle video extensions and RFC 9110 b
   assert.equal(parseByteRange('items=0-1', 100), null);
   assert.equal(parseByteRange('bytes=abc-def', 100), null);
   assert.equal(parseByteRange(undefined, 100), null);
+});
+
+test('sendRangedFile streams no more than the checked size on a plain 200, though the file grew', async t => {
+  const file = path.join(scratch, 'grown.txt');
+  fs.writeFileSync(file, `checked${'x'.repeat(64 * 1024)}`);
+  const app = express();
+  app.get('/f', (req, res) => sendRangedFile(req, res, file, { mimeType: 'text/plain', size: 7, mtimeMs: 0 }));
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const response = await fetch(`http://127.0.0.1:${address.port}/f`);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'checked');
 });
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));

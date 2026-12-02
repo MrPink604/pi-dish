@@ -1765,25 +1765,33 @@ test('open-review inbox: blocked first then oldest, ETag 304, private ETag isola
         finally {
             restarted.stop();
         }
-        // One open deck stored without cards is isolated by the reader: startup and the inbox carry on without it.
+        // One open deck stored without cards, or a card without its media list, is isolated by the reader: startup and the inbox carry on without it.
         await create('2026-11-23T09-00-00-review03', 'Survivor');
         const storeDir = path.join(unitHome, '.pi', 'dish', 'reviews');
         const brokenFile = fs.readdirSync(storeDir).map(name => path.join(storeDir, name))
             .find(file => (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(file, 'utf8'))).sessionId === SESSION_ID);
         assert.ok(brokenFile);
-        const stored = (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(brokenFile, 'utf8')));
-        for (const item of (0, test_types_js_1.records)(stored.reviews))
-            delete (0, test_types_js_1.record)(item.spec).cards;
-        fs.writeFileSync(brokenFile, JSON.stringify(stored));
-        const logged = [];
-        const afterCorruption = reviewHandlersModule.createReviewHandlers({ ...ports, log: line => { logged.push(line); } });
-        assert.doesNotThrow(() => afterCorruption.start());
-        try {
-            assert.deepEqual(titles(await call(afterCorruption.inbox, { headers: { 'x-test-unlocked': '1' } })), ['Survivor']);
-            assert.ok(logged.some(line => /malformed review/.test(line)), logged.join('\n'));
-        }
-        finally {
-            afterCorruption.stop();
+        const original = fs.readFileSync(brokenFile, 'utf8');
+        const corruptions = [
+            stored => { for (const item of (0, test_types_js_1.records)(stored.reviews))
+                delete (0, test_types_js_1.record)(item.spec).cards; },
+            stored => { for (const item of (0, test_types_js_1.records)(stored.reviews))
+                delete (0, test_types_js_1.records)((0, test_types_js_1.record)(item.spec).cards)[0].media; },
+        ];
+        for (const corrupt of corruptions) {
+            const stored = (0, test_types_js_1.record)(JSON.parse(original));
+            corrupt(stored);
+            fs.writeFileSync(brokenFile, JSON.stringify(stored));
+            const logged = [];
+            const afterCorruption = reviewHandlersModule.createReviewHandlers({ ...ports, log: line => { logged.push(line); } });
+            assert.doesNotThrow(() => afterCorruption.start());
+            try {
+                assert.deepEqual(titles(await call(afterCorruption.inbox, { headers: { 'x-test-unlocked': '1' } })), ['Survivor']);
+                assert.ok(logged.some(line => /malformed review/.test(line)), logged.join('\n'));
+            }
+            finally {
+                afterCorruption.stop();
+            }
         }
     }
     finally {
@@ -1844,6 +1852,14 @@ test('full reviews: every bound, exhibit and document rule is refused with how t
         'cards[0] ("chain").media[5].src: a document must be a .md or .txt file',
     ]);
     assert.deepEqual(refused({ ...DECK, cards: [card('a', { media: [`${PAGE}/notes.md`] })] }), ['cards[0] ("a").media[0] is a document; documents need "mode": "full" (or link it through companionPage)']);
+    // Exhibit verdicts are answered in the review view only: a quick card cannot ask for them.
+    assert.deepEqual(refused({ ...DECK, cards: [card('a', { feedback: true })] }), ['cards[0] ("a").feedback needs "mode": "full"; a quick card asks through its questions']);
+    assert.equal(validSpec({ ...DECK, cards: [card('a', { feedback: false })] }).cards[0].feedback, false);
+    // A local file's name is literal (`#` and `?` included); a URL's extension is its path's.
+    assert.deepEqual(validSpec({ ...FULL, cards: [section('p', { media: [
+                    { src: 'notes/pass#2.md', label: 'Pass 2' }, { src: 'notes/what?.txt', label: 'What' }, { src: `${PAGE}/notes.md#top`, label: 'Top' },
+                ] })] }).cards[0].media.map(item => item.kind), ['doc', 'doc', 'doc']);
+    assert.deepEqual(refused({ ...FULL, cards: [section('p', { media: [{ src: 'notes/pass.md#2', label: 'Pass 2', kind: 'doc' }] })] }), ['cards[0] ("p").media[0].src: a document must be a .md or .txt file']);
     // No reading-only walls: a section answers a question or is judged on its exhibits.
     assert.deepEqual(refused({ ...FULL, cards: [section('bare', { questions: [], media: [] }), section('quiet', { questions: [], feedback: false })] }), [
         'cards[0] ("bare") has no question and no exhibit with feedback on — ask something here, attach what is judged, or drop the section',
@@ -1939,6 +1955,19 @@ test('full reviews: modes=full gates browser reads and streams, documents are te
     }
     const inbox = (0, test_types_js_1.records)((await call(handlers.inbox)).body.reviews);
     assert.deepEqual(inbox.map(item => [item.title, item.mode, item.blocked, item.requires, item.media]), [['Spells pass 5', 'full', true, ['full'], 2], ['Halden part looks', 'quick', false, [], 0]]);
+    // A /page/ src is checked as the browser resolves it, and stored that way.
+    const pageSrc = async (src) => call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...FULL, cards: [section('chain', {
+                    media: [{ src, label: 'Page' }],
+                })] } });
+    for (const escape of [`${PAGE}/a/%2e%2e/%2E%2E/other12345678/x.png`, `${PAGE}/.%2e/other12345678/x.png`, `${PAGE}/a\\..\\..\\other12345678\\x.png`]) {
+        const refusedPage = await pageSrc(escape);
+        assert.equal(refusedPage.status, 400, escape);
+        assert.match(String(refusedPage.body.error), /is not a \/page\/<token>\/<file> path/);
+    }
+    const normalized = await pageSrc(`${PAGE}/a/%2e%2e/b.png`);
+    assert.equal(normalized.status, 201, JSON.stringify(normalized.body));
+    assert.equal((0, test_types_js_1.records)((0, test_types_js_1.records)((0, test_types_js_1.record)(normalized.body.review).cards)[0].media)[0].url, `${PAGE}/b.png`);
+    assert.equal((await call(handlers.cancel, { method: 'POST', params: { id: SESSION_ID, reviewId: (0, test_types_js_1.record)(normalized.body.review).id } })).status, 200);
     // At most three full reviews open per session; quick decks still post.
     for (const title of ['Second', 'Third']) {
         assert.equal((await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...FULL, title } })).status, 201);
@@ -1946,12 +1975,25 @@ test('full reviews: modes=full gates browser reads and streams, documents are te
     const fourth = await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...FULL, title: 'Fourth' } });
     assert.deepEqual([fourth.status, fourth.body.error], [409, 'this session already has 3 open full reviews; wait for answers or cancel one']);
     assert.equal((await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...DECK, cards: [card('more')] } })).status, 201);
-    // A bot cannot run the CLI: its message names the review_answers tool.
+    // A full review's defaults alone may pass the quick deck's 64 KiB: its submission is capped at 256 KiB instead.
+    const BIG_ID = '2026-11-23T09-00-00-review09';
+    const text = (id) => ({ id, type: 'text', prompt: `Say ${id}`, default: 'é'.repeat(reviews.MAX_TEXT_ANSWER) });
+    const big = await call(handlers.create, { method: 'POST', params: { id: BIG_ID }, body: { ...FULL, wait: false, cards: Array.from({ length: 8 }, (_, index) => section(`s${index}`, {
+                questions: [text(`s${index}_a`), text(`s${index}_b`), text(`s${index}_c`)],
+            })) } });
+    assert.equal(big.status, 201, JSON.stringify(big.body));
+    const bigReview = (0, test_types_js_1.record)(big.body.review);
+    const defaults = Object.fromEntries((0, test_types_js_1.records)(bigReview.cards).flatMap(item => (0, test_types_js_1.records)(item.questions)).map(question => [question.id, { value: question.default }]));
+    const answers = { submissionId: 'sub_full_defaults', answers: defaults };
+    assert.ok(Buffer.byteLength(JSON.stringify(answers)) > reviews.MAX_SUBMIT_BYTES);
+    const submitted = await call(handlers.submit, { method: 'POST', params: { id: BIG_ID, reviewId: bigReview.id }, query: { modes: 'full' }, body: answers });
+    assert.equal(submitted.status, 202, JSON.stringify(submitted.body).slice(0, 300));
+    // A bot's message names its review_answers tool, and the CLI for a relay without that tool.
     const botReview = await call(handlers.create, { method: 'POST', params: { id: BOT_ROUTE }, body: { ...FULL, wait: false } });
     const botReviewId = String((0, test_types_js_1.record)(botReview.body.review).id);
     assert.equal((await call(handlers.dismiss, { method: 'POST', params: { id: BOT_ROUTE, reviewId: botReviewId } })).status, 202);
     const [, message] = await until(() => delivered.find(([sessionId]) => sessionId === BOT_ROUTE) ?? null, 'the bot\'s review message');
-    assert.match(message, new RegExp(`\\nstatus: review_answers ${botReviewId}$`));
+    assert.match(message, new RegExp(`\\nstatus: review_answers ${botReviewId} \\(or, without that tool: pi-dish-review answers ${botReviewId}\\)$`));
 });
 test('CLI refuses a full review when the target host lacks reviewsFullV1, and posts nothing', async (t) => {
     const posted = [];
@@ -1972,4 +2014,31 @@ test('CLI refuses a full review when the target host lacks reviewsFullV1, and po
     assert.equal(await run.exited, 1);
     assert.match(run.stderr(), /this pi-dish does not support full reviews \(needs reviewsFullV1\); update pi-dish, or post a quick deck \(server http:\/\/127\.0\.0\.1:\d+, older \(self\)\)/);
     assert.deepEqual(posted, []);
+});
+test('CLI leaves out the default priority, so a quick deck still posts to a host from before priority', async (t) => {
+    const posted = [];
+    const fake = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        let body = '';
+        req.on('data', (chunk) => { body += chunk.toString(); });
+        req.on('end', () => {
+            if (req.method === 'POST' && /\/reviews$/.test(req.url ?? '')) {
+                posted.push(JSON.parse(body));
+                res.statusCode = 201;
+                return res.end(JSON.stringify({ review: { id: 'rv_0123456789abcdef', title: DECK.title, status: 'open', cards: DECK.cards } }));
+            }
+            if (req.url === '/api/host')
+                return res.end(JSON.stringify({ hostId: '33333333-3333-4444-8555-666666666666', label: 'older', capabilities: { reviewsV1: true } }));
+            res.statusCode = 404;
+            res.end(JSON.stringify({ error: 'not found' }));
+        });
+    });
+    await new Promise(resolve => fake.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => fake.close(() => resolve())));
+    const address = fake.address();
+    assert.ok(address && typeof address !== 'string');
+    const run = cli(['ask', '-', '--no-wait'], { ...DECK, priority: 'normal' }, { PI_DISH_URL: `http://127.0.0.1:${address.port}` });
+    assert.equal(await run.exited, 0, run.stderr());
+    assert.equal(posted.length, 1);
+    assert.equal('priority' in (0, test_types_js_1.record)(posted[0]), false);
 });

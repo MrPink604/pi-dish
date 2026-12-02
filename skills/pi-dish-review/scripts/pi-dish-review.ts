@@ -56,7 +56,7 @@ Exit codes (ask/wait): 0 answered/withdrawn/timed out, 2 rejected by user,
 
 Deck format (hard limits: 1-6 cards, 1-3 questions and 0-4 shots per card,
 context <= 500 characters):
-  { "title": "…", "companionPage": "/page/<token>", "priority": "normal", "cards": [
+  { "title": "…", "companionPage": "/page/<token>", "cards": [
     { "id": "mags", "title": "Magazines (2 of 4)", "context": "One short paragraph.",
       "media": [{ "src": "shots/mag-a.png", "label": "5.1 tab" }],
       "questions": [
@@ -757,6 +757,8 @@ async function main() {
     try { spec = readSpec(target); } catch (error) { return fail(errorMessage(error)); }
     if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return fail('the review must be a JSON object with "title" and "cards"');
     const deck = record(spec);
+    // "normal" is every host's default: left out, a quick deck still posts to a host from before priority, which refuses "blocking".
+    if (deck.priority === 'normal') delete deck.priority;
     const full = deck.mode === 'full';
     // The target host, not this server: --host and host-qualified --session post through /hosts/<name>.
     if (full) {

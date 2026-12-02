@@ -1689,14 +1689,18 @@ characters of context each and 9,000 with the required `summary`, 0-3
 questions per section and 24 in all, 12 exhibits per section and 60 in all, 3
 documents, 128 KiB of spec, at most `MAX_OPEN_FULL_REVIEWS` 3 open per
 session). A section with no question needs exhibits with `feedback` on (its
-default in full mode). Exhibits carry `id` (default `m<N>`, unique in the
+default in full mode; a quick card refuses `feedback`). Exhibits carry `id` (default `m<N>`, unique in the
 card), `kind` (`image`, or `doc` for `.md`/`.txt`, inferred from the
 extension; an unknown kind is refused) and `group`; a quick deck refuses
 documents and `summary`; `priority` (`normal`/`blocking`) works in both and
 marks the inbox entry blocked. A document is a local file (served as
 `text/plain; charset=utf-8`, at most `MAX_DOC_BYTES` 256 KiB at creation and
 at serve time; `ReviewAsset.kind`/`maxBytes`) or a `/page/<token>/…` path,
-never an https URL. `requires` (`["full"]`) is on the inbox entry and on
+never an https URL. A `/page/` src is checked and stored as the browser
+normalizes it (`%2e%2e` dot segments, `\`), so it stays under its token; a
+local file's extension is its literal name (`#`/`?` included). A full
+review's submission body may be `MAX_FULL_SUBMIT_BYTES` 256 KiB (its
+defaults alone can pass the quick 64 KiB). `requires` (`["full"]`) is on the inbox entry and on
 `ClientReview`. Browser reads gate full reviews on `?modes=full`: the
 per-session list and the session stream (`subscribe(…, { full })`) omit them
 without it, and `get`/`lookup`/`submit`/`reject`/`dismiss` answer with the
@@ -1705,10 +1709,16 @@ before full reviews drops it and one that checks `requires` shows "Reload
 pi-dish to open"; `reviewResult` is never stripped, so an older CLI still reads
 answers. CLI routes (`create`, `wait`, `cancel`) answer whole. A bot's
 `[review response: …]` footer names its `review_answers` tool (a read of
-`GET …/reviews/:id` through the hub) instead of the CLI, which a bot cannot run;
+`GET …/reviews/:id` through the hub, returned as compact JSON with
+`outputLimits` of `MAX_RESULT_BYTES`, so the last answer is never cut), with
+the CLI as the fallback for a relay without that tool;
 `request_review` passes `mode`, `summary` and `priority` through. The CLI's
 `ask` reads the target host's `/api/host` (through `/hosts/<name>` for
-`--host`) and refuses a full review without `reviewsFullV1` before posting.
+`--host`) and refuses a full review without `reviewsFullV1` before posting; it
+leaves out `"priority": "normal"`, so a quick deck still posts to an older host.
+Downgrade: a server from before full reviews reads an open full review as a
+quick deck without its question-less sections (pd-v2hi);
+answer or close full reviews before rolling back.
 
 Store: one `0600` file per canonical session under `~/.pi/dish/reviews/`,
 named by a hash, replaced durably; read fails closed (a corrupt file is a

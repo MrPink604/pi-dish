@@ -171,6 +171,26 @@ test('request_review passes full-review fields, and review_answers reads one of 
     assert.equal(results[3].isError, true);
     assert.match(textOf(results[3]), /^reviewId must be "rv_" followed by 16 hex digits/);
 });
+test('review_answers hands the model a full answer set at the submission cap whole, its last answer included', async (t) => {
+    // Near the 256 KiB full-review submission cap: escaped control characters cost six bytes each in JSON.
+    const answers = {};
+    for (let index = 0; index < 21; index++)
+        answers[`q${index}`] = { value: '\u0007'.repeat(2000), default: false };
+    answers.last_q = { value: 'the last answer', default: false };
+    const result = { reviewId: 'rv_0123456789abcdef', status: 'submitted', changedFromDefault: Object.keys(answers), answers };
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) > 240 * 1024);
+    const api = async (pathname) => {
+        if (pathname.startsWith('/api/knowledge/'))
+            throw new Error('off');
+        return { review: { id: 'rv_0123456789abcdef' }, result };
+    };
+    const bot = await openTestBot(t, noSessions, { api });
+    let seen = '';
+    bot.respond(bot.faux.fauxAssistantMessage([bot.faux.fauxToolCall('review_answers', { reviewId: 'rv_0123456789abcdef' })], { stopReason: 'toolUse' }), (context) => { seen = textOf(context.messages.at(-1)); return bot.faux.fauxAssistantMessage('Read.'); });
+    await bot.runtime.prompt('What did I answer?', 'followUp');
+    await until(() => bot.mirrorLines().some(line => line.type === 'message' && textOf(line.message) === 'Read.'), 'the run answers');
+    assert.deepEqual(JSON.parse(seen), result);
+});
 function textOf(message) {
     return runtimeModule.messageText(message);
 }

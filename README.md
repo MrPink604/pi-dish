@@ -1244,7 +1244,9 @@ answered in the review view, never inline: a browser that cannot show them
 leaves them out of the chat, and its inbox marks them "Reload pi-dish to open". Either kind
 can carry `"priority": "blocking"`, which puts it first in the inbox and
 prefixes its notification with "Blocked:". Bots read a long answer set with
-their `review_answers` tool.
+their `review_answers` tool. Answer or close open full reviews before
+downgrading pi-dish below full-review support: an older server shows them as
+quick decks without their question-less sections.
 
 Open decks across every reachable host show as a count on the sidebar's inbox
 button (and, on a phone, beside the session title or on the empty screen while

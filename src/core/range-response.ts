@@ -124,7 +124,8 @@ export function sendRangedFile(
     return;
   }
 
-  const stream = fs.createReadStream(absPath, parsed ? { start, end } : undefined);
+  // Never more than the checked size, even on a plain 200: a file that grew since the stat must not outrun Content-Length or a size cap.
+  const stream = fs.createReadStream(absPath, { start, end });
   res.on('close', () => {
     if (!stream.destroyed) stream.destroy();
   });

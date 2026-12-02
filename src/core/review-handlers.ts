@@ -227,11 +227,16 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
           try { new URL(item.src); row.push({ kind: 'url', url: item.src }); } catch { errors.push(`${where} is not a valid URL`); }
           continue;
         }
-        const token = reviews.pageToken(item.src);
         if (item.src.startsWith('/page/')) {
-          if (!token || item.src.split('/').some(segment => segment === '..' || segment === '.')) errors.push(`${where} is not a /page/<token>/<file> path`);
-          else if (!ports.pageExists(token)) errors.push(`${where}: no page ${token} is published on this host`);
-          else row.push({ kind: 'url', url: item.src });
+          // The browser fetches the URL as it normalizes it (`%2e%2e` is a dot segment, `\` a slash): that path stays under the checked page.
+          const token = reviews.pageToken(item.src);
+          let canonical: URL | null = null;
+          try { canonical = new URL(item.src, 'http://pi-dish.invalid'); } catch {}
+          if (!token || !canonical || !canonical.pathname.startsWith(`/page/${token}/`)
+            || (item.kind === 'doc' && !reviews.DOC_EXTENSIONS.includes(path.posix.extname(canonical.pathname).toLowerCase()))) {
+            errors.push(`${where} is not a /page/<token>/<file> path`);
+          } else if (!ports.pageExists(token)) errors.push(`${where}: no page ${token} is published on this host`);
+          else row.push({ kind: 'url', url: canonical.pathname + canonical.search + canonical.hash });
           continue;
         }
         const expanded = item.src === '~' || item.src.startsWith('~/') ? path.join(os.homedir(), item.src.slice(1)) : item.src;
@@ -495,8 +500,8 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     let outcome: reviews.ReviewDelivery;
     try {
       const { harnessId } = resolveSessionRoute(sessionId);
-      // A bot has no shell for the CLI; its review_answers tool reads the same answer set.
-      const message = reviews.formatReviewMessage(delivering, harnessId === 'omp', harnessId === 'bot' ? 'review_answers' : undefined);
+      // A bot reads the answer set through its review_answers tool; the footer names the CLI too, for a relay from before that tool.
+      const message = reviews.formatReviewMessage(delivering, harnessId === 'omp', harnessId === 'bot');
       const unconfirmed = await ports.deliverMessage(sessionId, message);
       outcome = { state: unconfirmed ? 'uncertain' : 'delivered', via: 'message', at: Date.now(), error: unconfirmed };
     } catch (error) {
@@ -655,10 +660,11 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     if (!sessionId || !requireClient(req, res)) return;
     const review = loadReview(sessionId, req, res);
     if (!review) return;
+    const maxBytes = reviews.maxSubmitBytes(review.spec);
     const contentLength = Number(req.headers['content-length']);
-    if ((Number.isFinite(contentLength) && contentLength > reviews.MAX_SUBMIT_BYTES)
-      || Buffer.byteLength(JSON.stringify(req.body ?? null)) > reviews.MAX_SUBMIT_BYTES) {
-      return res.status(413).json({ error: `submission exceeds ${reviews.MAX_SUBMIT_BYTES / 1024} KiB` });
+    if ((Number.isFinite(contentLength) && contentLength > maxBytes)
+      || Buffer.byteLength(JSON.stringify(req.body ?? null)) > maxBytes) {
+      return res.status(413).json({ error: `submission exceeds ${maxBytes / 1024} KiB` });
     }
     const body = requestBody(req);
     const id = body.submissionId;

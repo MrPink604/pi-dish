@@ -66,6 +66,13 @@ export const MAX_FULL_MEDIA_PER_CARD = 12;
 export const MAX_FULL_MEDIA = 60;
 export const MAX_FULL_DOCS = 3;
 export const MAX_FULL_SPEC_BYTES = 128 * 1024;
+/** A full review's submission: its text defaults alone can pass 64 KiB under the 128 KiB spec, with room left for typed answers. */
+export const MAX_FULL_SUBMIT_BYTES = 256 * 1024;
+/**
+ * The largest answer set read back as compact JSON: the normalized answers (at most the submission plus a
+ * `default` flag and a placeholder per question), the title, the changed ids and the delivery record.
+ */
+export const MAX_RESULT_BYTES = MAX_FULL_SUBMIT_BYTES + 16 * 1024;
 /** Of a session's MAX_OPEN_REVIEWS, how many may be full reviews. */
 export const MAX_OPEN_FULL_REVIEWS = 3;
 /** A document exhibit: a short text file, attached rather than pasted into a context. */
@@ -230,9 +237,10 @@ function companionPage(value: unknown, errors: string[]): string | null {
   return null;
 }
 
-/** The extension of a src's path part, lowercased; `''` when it has none. */
+/** The extension of a src: a URL's (/page/, https) path part, a local file's literal name, where `?` and `#` are ordinary characters. */
 function srcExtension(src: string): string {
-  return path.extname(src.split(/[?#]/)[0]).toLowerCase();
+  const url = src.startsWith('/page/') || /^https:\/\//i.test(src);
+  return path.extname(url ? src.split(/[?#]/)[0] : src).toLowerCase();
 }
 
 /** A `kind` the agent left out: a document by extension (.md, .txt), otherwise an image as before full reviews. */
@@ -380,6 +388,8 @@ function validateCard(raw: unknown, where: string, cardIds: Set<string>, questio
     full ? 'split into separate sections or drop non-decisions' : 'split into separate cards or drop non-decisions');
   const questions = (questionItems ?? []).map((item, index) => validateQuestion(item, `${named}.questions[${index}]`, questionIds, errors));
   const feedback = flag(raw.feedback, `${named}.feedback`, full, errors);
+  // Verdicts on exhibits are answered in the review view only; a quick deck has no way to give them.
+  if (!full && feedback) errors.push(`${named}.feedback needs "mode": "full"; a quick card asks through its questions`);
   // No reading-only walls: a section is there to be answered or judged.
   if (full && questionItems && mediaItems && !questionItems.length && !(feedback && mediaItems.length)) {
     errors.push(`${named} has no question and no exhibit with feedback on — ask something here, attach what is judged, or drop the section`);
@@ -450,6 +460,11 @@ export function reviewMode(spec: Pick<ReviewSpec, 'mode'>): ReviewMode {
 /** Browser features needed to answer the review; a browser lacking one shows "Reload pi-dish to open". */
 export function reviewRequires(spec: Pick<ReviewSpec, 'mode'>): string[] {
   return reviewMode(spec) === 'full' ? ['full'] : [];
+}
+
+/** The largest submission body this review accepts. */
+export function maxSubmitBytes(spec: Pick<ReviewSpec, 'mode'>): number {
+  return reviewMode(spec) === 'full' ? MAX_FULL_SUBMIT_BYTES : MAX_SUBMIT_BYTES;
 }
 
 /** Whether a read asked for full reviews (`?modes=full`); a browser that cannot render them never sends it. */
@@ -583,6 +598,12 @@ function block(label: string, value: string): string[] {
   return [`${label}: |`, ...value.split('\n').map(line => `  ${line}`)];
 }
 
+/** Where the recipient reads the whole answer set: the CLI, or a bot's review_answers tool with the CLI for a relay without it. */
+function answersHint(reviewId: string, bot: boolean): string {
+  const cli = `pi-dish-review answers ${reviewId}`;
+  return bot ? `review_answers ${reviewId} (or, without that tool: ${cli})` : cli;
+}
+
 /**
  * Changed answers and answers with a note first, unchanged defaults
  * summarized, then answers to questions without a default; the footer names
@@ -590,9 +611,9 @@ function block(label: string, value: string): string[] {
  * machine-readable notices instead of answers. The whole message fits
  * MAX_MESSAGE_BYTES. In an OMP session every line has OMP prompt syntax
  * defused (see page-forms). The footer names how the recipient reads the full
- * answer set: the CLI, or a bot's `review_answers` tool.
+ * answer set (see answersHint).
  */
-export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean, answersCommand = 'pi-dish-review answers'): string {
+export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean, bot = false): string {
   const literal = ompRecipient ? literalPrompt : (line: string) => line;
   const title = visibleText(review.spec.title.replace(/\s+/g, ' '));
   if (review.status === 'rejected') {
@@ -606,7 +627,7 @@ export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean,
     } else {
       raw.push('The user rejected this proposal (no answers were submitted; no reason given). Do not proceed with it as proposed.');
     }
-    const footer = `status: ${answersCommand} ${review.id}`;
+    const footer = `status: ${answersHint(review.id, bot)}`;
     return [header, ...raw.map(literal), footer].join('\n');
   }
   if (review.status === 'dismissed') {
@@ -614,7 +635,7 @@ export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean,
     if (!resolution) throw new Error('the dismissed review has no resolution');
     const header = literal(`[review response: ${title} (${review.id}), DISMISSED by the user (no answers) at ${isoSeconds(resolution.resolvedAt)}]`);
     const body = literal('The user declined to answer this review. Proceed on your own judgement or drop it.');
-    const footer = `status: ${answersCommand} ${review.id}`;
+    const footer = `status: ${answersHint(review.id, bot)}`;
     return [header, body, footer].join('\n');
   }
   const submission = review.submission;
@@ -649,7 +670,7 @@ export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean,
   }
   if (unanswered.length) raw.push(`unanswered: ${unanswered.join(', ')}`);
   const lines = raw.map(literal);
-  const footer = `full answer set: ${answersCommand} ${review.id}`;
+  const footer = `full answer set: ${answersHint(review.id, bot)}`;
   const omitted = (count: number) => `… (${count} more lines in the full answer set)`;
   let used = Buffer.byteLength(header) + Buffer.byteLength(footer) + Buffer.byteLength(omitted(lines.length)) + 3;
   const kept: string[] = [];
@@ -688,7 +709,7 @@ function isOutcome(value: unknown): value is ReviewOutcome {
 /** The spec fields every reader projects (inbox index, client deck, answer checks): checked here so one bad file is skipped, not thrown later. */
 function isStoredSpec(spec: unknown): boolean {
   return record(spec) && typeof spec.title === 'string' && Array.isArray(spec.cards)
-    && spec.cards.every(card => record(card) && Array.isArray(card.questions));
+    && spec.cards.every(card => record(card) && Array.isArray(card.questions) && Array.isArray(card.media));
 }
 
 function normalizeStoredRecord(value: unknown, sessionId: string): ReviewRecord | null {

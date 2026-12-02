@@ -44,7 +44,7 @@ answered in pi-dish's review view, not inline in the chat, and needs a host
 advertising `reviewsFullV1`; `ask` checks the target host and stops otherwise.
 
 ```json
-{ "mode": "full", "title": "Spells pass 5 verdict", "priority": "normal",
+{ "mode": "full", "title": "Spells pass 5 verdict",
   "summary": "Pass 5 reworks chain lightning after your pass-4 notes. I need a keep-or-fix on each spell.",
   "cards": [{ "id": "chain", "title": "Chain lightning",
     "context": "Arcs cut from 9 to 5 and each arc now forks once. Damage is unchanged.",
@@ -64,8 +64,8 @@ advertising `reviewsFullV1`; `ask` checks the target host and stops otherwise.
 - Hard limits: 1-12 sections; context at most 1,500 characters, summary plus
   contexts at most 9,000; 0-3 questions per section, 24 in all; 0-12 exhibits
   per section, 60 in all; at most 3 documents; at most 3 open full reviews per
-  session. A section needs a question, or exhibits with `feedback` on (the
-  default in full mode): no reading-only sections.
+  session. A section needs a question, or exhibits with `feedback` on (full
+  mode only, and its default there): no reading-only sections.
 
 ## Rules for readable reviews
 

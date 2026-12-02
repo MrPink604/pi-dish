@@ -736,6 +736,15 @@ export function createReviewDecks(options: {
       ${deliveryError ? `<div class="review-receipt-delivery-note review-receipt-delivery-inline">${escapeHtml(deliveryError)}</div>` : ''}`;
     }
 
+    // A review needing a feature this page lacks has cards it could not decode: its receipt would count none.
+    if (!reviewFeaturesKnown(review.requires)) {
+      return `<div class="review-receipt-line">
+        <span class="review-icon ${review.status === 'submitted' ? 'done' : 'open'}" aria-hidden="true">${review.status === 'submitted' ? '✓' : '◆'}</span>
+        <span class="review-receipt-copy"><span class="review-receipt-title">${escapeHtml(review.title)}</span>
+        <span class="review-receipt-meta">Reload pi-dish to ${review.status === 'submitted' ? 'see' : 'open'} this review</span></span>
+      </div>`;
+    }
+
     if (review.status === 'submitted') {
       const open = expandedReceipts.has(review.id);
       const pageLink = pageLinkHtml(hostId, review);
@@ -752,13 +761,6 @@ export function createReviewDecks(options: {
       ${open ? renderReceiptBodyHtml(review) : ''}`;
     }
 
-    if (!reviewFeaturesKnown(review.requires)) {
-      return `<div class="review-receipt-line">
-        <span class="review-icon open" aria-hidden="true">◆</span>
-        <span class="review-receipt-copy"><span class="review-receipt-title">${escapeHtml(review.title)}</span>
-        <span class="review-receipt-meta">Reload pi-dish to open this review</span></span>
-      </div>`;
-    }
     const page = layout === 'page';
     if (review.mode === 'full' && !page) return renderFullStubHtml(hostId, review);
     const draft = loadDraft(hostId, review);

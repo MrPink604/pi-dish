@@ -32,6 +32,13 @@ export declare const MAX_FULL_MEDIA_PER_CARD = 12;
 export declare const MAX_FULL_MEDIA = 60;
 export declare const MAX_FULL_DOCS = 3;
 export declare const MAX_FULL_SPEC_BYTES: number;
+/** A full review's submission: its text defaults alone can pass 64 KiB under the 128 KiB spec, with room left for typed answers. */
+export declare const MAX_FULL_SUBMIT_BYTES: number;
+/**
+ * The largest answer set read back as compact JSON: the normalized answers (at most the submission plus a
+ * `default` flag and a placeholder per question), the title, the changed ids and the delivery record.
+ */
+export declare const MAX_RESULT_BYTES: number;
 /** Of a session's MAX_OPEN_REVIEWS, how many may be full reviews. */
 export declare const MAX_OPEN_FULL_REVIEWS = 3;
 /** A document exhibit: a short text file, attached rather than pasted into a context. */
@@ -182,6 +189,8 @@ export declare function validateReviewSpec(raw: unknown): {
 export declare function reviewMode(spec: Pick<ReviewSpec, 'mode'>): ReviewMode;
 /** Browser features needed to answer the review; a browser lacking one shows "Reload pi-dish to open". */
 export declare function reviewRequires(spec: Pick<ReviewSpec, 'mode'>): string[];
+/** The largest submission body this review accepts. */
+export declare function maxSubmitBytes(spec: Pick<ReviewSpec, 'mode'>): number;
 /** Whether a read asked for full reviews (`?modes=full`); a browser that cannot render them never sends it. */
 export declare function requestsFullReviews(modes: unknown): boolean;
 export declare function reviewQuestions(spec: ReviewSpec): ReviewQuestion[];
@@ -225,9 +234,9 @@ export declare function reviewResult(review: ReviewRecord): {
  * machine-readable notices instead of answers. The whole message fits
  * MAX_MESSAGE_BYTES. In an OMP session every line has OMP prompt syntax
  * defused (see page-forms). The footer names how the recipient reads the full
- * answer set: the CLI, or a bot's `review_answers` tool.
+ * answer set (see answersHint).
  */
-export declare function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean, answersCommand?: string): string;
+export declare function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean, bot?: boolean): string;
 export declare function newReviewId(): string;
 export declare function newResolutionId(): string;
 /** A session's decks, oldest first; a store that exists but cannot be read throws. */
