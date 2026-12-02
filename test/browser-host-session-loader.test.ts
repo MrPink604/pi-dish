@@ -101,6 +101,23 @@ test('hosts publish independently and an obsolete fan-out cannot change cached r
   assert.equal(events.filter(event => event.type === 'publish').length, 1);
 });
 
+test('only a finished, unfiltered full catalog counts as complete', async () => {
+  const { loader, calls } = fixture();
+  const cases: [string | undefined, boolean, Record<string, unknown>, boolean][] = [
+    [undefined, true, {}, true],
+    ['needle', true, {}, false],
+    [undefined, false, {}, false],
+    [undefined, true, { indexing: true }, false],
+    [undefined, true, { discoveryTruncated: true }, false],
+  ];
+  for (const [index, [query, withPrevious, extra, complete]] of cases.entries()) {
+    const pending = loader.load(host, query, withPrevious, 1);
+    at(calls, index).resolve({ ...rows('one'), ...extra });
+    await pending;
+    assert.equal(loader.isComplete(host), complete, JSON.stringify({ query, withPrevious, extra }));
+  }
+});
+
 test('active polls preserve advisory family hints and merge live children until a full refresh', async () => {
   const { loader, calls, events } = fixture();
   let pending = loader.load(host, undefined, true, 1);

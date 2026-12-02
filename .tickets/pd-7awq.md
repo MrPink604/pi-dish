@@ -1,6 +1,6 @@
 ---
 id: pd-7awq
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-02T01:28:50Z

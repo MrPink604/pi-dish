@@ -19,6 +19,8 @@ function fakeStorage() {
         getItem(key) { calls.push(`get ${key}`); return data.get(key) ?? null; },
         setItem(key, value) { calls.push(`set ${key}`); data.set(key, value); },
         removeItem(key) { calls.push(`remove ${key}`); data.delete(key); },
+        key(index) { return [...data.keys()][index] ?? null; },
+        get length() { return data.size; },
     };
 }
 const owner = (isPublic) => ({ hostId: 'host-a', sessionId: 'sess-1', isPublic: () => isPublic });
@@ -57,4 +59,19 @@ test('a draft made before its session is known public gives way to the saved one
     assert.equal(edited.answers.q.value, 'a');
     // The first load that knows the owner public writes that newer draft, so a reload restores it.
     assert.equal(createReviewDraftStore(storage).load(owner(true), review).answers.q.value, 'a');
+});
+test('a purge drops only the named sessions\u2019 stored drafts, bot ids included, and leaves the shared draft in memory', () => {
+    const storage = fakeStorage();
+    const store = createReviewDraftStore(storage);
+    const draft = store.load(owner(true), review);
+    draft.answers.q.value = 'b';
+    store.save(owner(true), review, draft);
+    const bot = { hostId: 'host-a', sessionId: 'pi:bot:7', isPublic: () => true };
+    store.save(bot, review, store.load(bot, review));
+    storage.data.set('pi-dish-review-draft:host-a sess-10:rv_1', '{}');
+    storage.data.set('pi-dish-other:host-a sess-1:rv_1', '{}');
+    store.purge(new Set(['host-a sess-1', 'host-a pi:bot:7']));
+    assert.deepEqual([...storage.data.keys()].sort(), ['pi-dish-other:host-a sess-1:rv_1', 'pi-dish-review-draft:host-a sess-10:rv_1']);
+    assert.equal(store.load(owner(false), review), draft);
+    assert.equal(draft.answers.q.value, 'b');
 });

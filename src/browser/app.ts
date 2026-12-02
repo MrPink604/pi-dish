@@ -315,7 +315,7 @@ const hostPresentation: ReturnType<typeof createHostPresentation> = createHostPr
 const sessionState: ReturnType<typeof createSessionState> = createSessionState({
   getSelfHostId: () => hostDirectory.self.hostId,
   getHostLabel: hostLabelFor,
-  onListsChanged: () => { renderSessions(); vaultApprovals.render(); agentRefs.syncFromState(); },
+  onListsChanged: () => { renderSessions(); vaultApprovals.render(); agentRefs.syncFromState(); purgePrivateDrafts(); },
   onCurrentChanged: () => { sessionHeader.update(); cuViewerController.syncSessionChip(); vaultApprovals.render(); },
 });
 
@@ -1259,12 +1259,28 @@ const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
   hostLabel: hostId => hostLabelFor(hostId) || hostId || 'this host', multiHost: isMultiHost,
   closeOtherViews: () => mainPane.beforeTakeover('reviews'),
   open: entry => openReviewView(entry.hostId, entry.sessionId, entry.reviewId),
-  changed: () => { renderSessions(); reviewView.queueChanged(); },
+  changed: () => { renderSessions(); reviewView.queueChanged(); purgePrivateDrafts(); },
 });
+
+// Stored review drafts outlive the gate in sessionStorage: drop them once a session is seen private or
+// its host's full catalog omits the selection (pd-c474); the self host's drafts may be keyed without its id.
+const reviewDrafts = createReviewDraftStore();
+function purgePrivateDrafts(): void {
+  const keys = new Set<string>(), self = hostDirectory.self.hostId;
+  const add = (hostId: string | null | undefined, sessionId: string) => {
+    keys.add(sessionKey(hostId, sessionId));
+    if ((hostId || null) === self) keys.add(sessionKey(null, sessionId));
+  };
+  for (const row of [...sessionState.sessions.active, ...sessionState.sessions.previous]) if (row.private === true) add(row.host, row.id);
+  const current = sessionState.currentSession;
+  if (current && (current.private === true || sessionState.selectionUnlisted)) add(current.host, current.id);
+  for (const entry of reviewInbox.list()) if (entry.private) add(entry.hostId, entry.sessionId);
+  reviewDrafts.purge(keys);
+}
 
 // The inline decks and the review view's deck share one draft store, pending sends, transport and URL policy.
 const reviewDeckOptions = {
-  document, sessionState, drafts: createReviewDraftStore(), pending: new Map() as ReviewPending, request: readHostApi, host: hostEntryFor,
+  document, sessionState, drafts: reviewDrafts, pending: new Map() as ReviewPending, request: readHostApi, host: hostEntryFor,
   // The inbox lists each review's session privacy: a session missing from the sidebar can still be known public.
   publicSession: (hostId: string | null, sessionId: string) =>
     reviewInbox.list().some(entry => entry.hostId === hostId && entry.sessionId === sessionId && !entry.private),
@@ -1279,10 +1295,9 @@ const reviewDeckOptions = {
     const entry = effectiveHosts().find(candidate => candidate.base === endpoint.base);
     return hostSupportsCapability(entry, 'reviewsDismissV1', appConfig);
   },
-  mediaUrl: (hostId: string | null, apiPath: string) => {
-    const base = resolveHost(hostId).base;
-    return privateSessions.withUnlock(hostAssetUrl(hostId, apiPath), base);
-  },
+  // Plain URLs only: a private review's shots load over the unlock header as blobs (`privateUnlocked`).
+  mediaUrl: (hostId: string | null, apiPath: string) => hostAssetUrl(hostId, apiPath),
+  privateUnlocked: (endpoint: HostEndpoint) => !!privateSessions.token(endpoint.base),
   pageUrl: (hostId: string | null, rawUrl: string) => {
     if (/^https:\/\//i.test(rawUrl)) return rawUrl;
     const base = resolveHost(hostId).base;

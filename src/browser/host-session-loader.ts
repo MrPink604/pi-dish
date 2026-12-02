@@ -62,6 +62,8 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
   const owners = new Map<string, RequestOwner>();
   const inflight = new Map<string, Inflight>();
   const indexing = new Map<string, boolean>();
+  // Whether the cached rows are this host's whole unfiltered catalog (see `HostSessionLists.complete`).
+  const complete = new Map<string, boolean>();
 
   function load(host: SessionHost, query: string | undefined, withPrevious: boolean, sequence: number): Promise<void> {
     // Capture identity and routing before the first await, including callers
@@ -136,6 +138,7 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
       // Unread bookkeeping must finish before the state writer renders rows.
       options.beforePublish(host, next, wireQuery);
       caches.set(key, next);
+      complete.set(key, withPrevious && !wireQuery && !data.indexing && !data.discoveryTruncated);
       options.onPublish(owner.query);
     } catch (error) {
       if (owners.get(key) !== owner) return;
@@ -152,14 +155,15 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
   }
 
   function getCache(host: SessionHost): SessionLists | undefined { return caches.get(hostKeyOf(host)); }
+  function isComplete(host: SessionHost): boolean { return complete.get(hostKeyOf(host)) === true; }
   /** Borrow state-owned rows so acknowledged patches survive failed/partial replay. */
   function retainPublished(host: SessionHost, lists: SessionLists): void { caches.set(hostKeyOf(host), lists); }
   function isIndexing(): boolean { return [...indexing.values()].some(Boolean); }
   function prune(liveKeys: ReadonlySet<string>): void {
-    for (const map of [caches, owners, inflight, indexing]) {
+    for (const map of [caches, owners, inflight, indexing, complete]) {
       for (const key of map.keys()) if (!liveKeys.has(key)) map.delete(key);
     }
   }
 
-  return { load, getCache, retainPublished, isIndexing, prune, retireRequests() { owners.clear(); inflight.clear(); } };
+  return { load, getCache, isComplete, retainPublished, isIndexing, prune, retireRequests() { owners.clear(); inflight.clear(); } };
 }

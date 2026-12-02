@@ -14,7 +14,11 @@ export function sessionEntryFromRow(row: SessionRow): SessionEntry {
   return { ...row.fields, id: row.id, extras: row.extras };
 }
 export interface SessionLists { readonly active: readonly SessionEntry[]; readonly previous: readonly SessionEntry[] }
-export interface HostSessionLists { readonly hostId?: string | null; readonly active?: readonly SessionEntry[]; readonly previous?: readonly SessionEntry[] }
+export interface HostSessionLists {
+  readonly hostId?: string | null; readonly active?: readonly SessionEntry[]; readonly previous?: readonly SessionEntry[];
+  /** The host's full, unfiltered catalog: a selection it does not name is no longer known listed. */
+  readonly complete?: boolean;
+}
 type MutableSessionEntry = { -readonly [K in keyof SessionEntry]: SessionEntry[K] };
 interface MutableSessionLists { active: MutableSessionEntry[]; previous: MutableSessionEntry[] }
 
@@ -32,6 +36,8 @@ export interface SessionStateOptions {
 export function createSessionState(options: SessionStateOptions) {
   let sessions: MutableSessionLists = { active: [], previous: [] };
   let currentSession: MutableSessionEntry | null = null;
+  // The selection is retained across lists that omit it; an authoritative miss stops it counting as listed.
+  let currentUnlisted = false;
   const publishedRows = new WeakMap<SessionEntry, MutableSessionEntry>();
   let generation = 0;
 
@@ -82,7 +88,7 @@ export function createSessionState(options: SessionStateOptions) {
   function setSessionLists(next: readonly HostSessionLists[]): readonly SessionLists[];
   function setSessionLists(next: HostSessionLists | readonly HostSessionLists[], hostId = options.getSelfHostId()): SessionLists | readonly SessionLists[] {
     const fanout = isHostSessionListsArray(next);
-    const parts = fanout ? next : [{ hostId, active: next.active, previous: next.previous }];
+    const parts = fanout ? next : [{ hostId, active: next.active, previous: next.previous, complete: next.complete }];
     const merged: MutableSessionLists = { active: [], previous: [] };
     const published: SessionLists[] = [];
     for (const part of parts) {
@@ -108,6 +114,9 @@ export function createSessionState(options: SessionStateOptions) {
         if (fresh.cuDesktopAccessLost === undefined) delete mergedCurrent.cuDesktopAccessLost;
         if (fresh.cuDesktopChecking === undefined) delete mergedCurrent.cuDesktopChecking;
         currentSession = mergedCurrent;
+        currentUnlisted = false;
+      } else if (parts.some(part => part.complete && (part.hostId || null) === (currentSession?.host || null))) {
+        currentUnlisted = true;
       }
     }
     options.onListsChanged();
@@ -119,6 +128,7 @@ export function createSessionState(options: SessionStateOptions) {
   function setCurrentSession(id: string | null, host?: string | null): SessionEntry | null {
     const entry = findSession(id, host);
     currentSession = entry ? stampSessionHost({ ...entry }, entry.host || options.getSelfHostId()) : null;
+    currentUnlisted = false;
     return currentSession;
   }
 
@@ -186,6 +196,8 @@ export function createSessionState(options: SessionStateOptions) {
     get sessions(): SessionLists { return sessions; },
     get currentSession(): SessionEntry | null { return currentSession; },
     get selectionGeneration() { return generation; },
+    /** The host's last full catalog omitted the retained selection (hidden as private, or gone). */
+    get selectionUnlisted() { return !!currentSession && currentUnlisted; },
     findSession, sessionHostId, setSessionLists, setCurrentSession, ensureSession,
     patchSession, patchSessionActivity, mergeCurrentSession, advanceSelection,
     captureSelection, ownsSelection,

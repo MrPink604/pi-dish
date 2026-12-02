@@ -125,8 +125,10 @@ export function createReviewDecks(options: {
   supports?: (host: HostEndpoint) => boolean;
   /** Whether the host advertises `reviewsDismissV1` (fail-closed: false hides Reject/Dismiss). */
   supportsDismiss?: (host: HostEndpoint) => boolean;
-  /** Builds a browser-loadable URL for session-scoped media (includes peer `/hosts/<name>` and private unlock). */
+  /** Builds a browser-loadable URL for session-scoped media (includes peer `/hosts/<name>`; never a credential). */
   mediaUrl: (hostId: string | null, apiPath: string) => string;
+  /** Whether this tab holds the host's private unlock: a not-known-public session's shots then load as blobs over the header. */
+  privateUnlocked?: (endpoint: HostEndpoint) => boolean;
   /** Builds a browser-loadable URL for `/page/<token>...` paths or `https://` URLs. */
   pageUrl: (hostId: string | null, rawUrl: string) => string;
   markdown: (text: string) => string;
@@ -220,7 +222,8 @@ export function createReviewDecks(options: {
     const selected = current && current.id === sessionId && (current.host || null) === hostId ? current : undefined;
     const listed = sessionState.findSession(sessionId, hostId);
     if (selected?.private === true || listed?.private === true) return false;
-    return !!selected || !!listed || !!options.publicSession?.(hostId, sessionId);
+    // A selection the host's full catalog no longer names (hidden as private while locked) proves nothing.
+    return (!!selected && !sessionState.selectionUnlisted) || !!listed || !!options.publicSession?.(hostId, sessionId);
   }
 
   function draftOwner(hostId: string | null, sessionId: string): DraftOwner {
@@ -264,8 +267,11 @@ export function createReviewDecks(options: {
     return sameEndpoint(options.host(owner.selection.host), owner.endpoint);
   }
 
-  function needsAuthMedia(endpoint: Readonly<HostEndpoint> | null | undefined): boolean {
-    return Boolean(endpoint?.token);
+  /** Credentials never ride in a URL: a token host's shots, and a not-known-public session's while unlocked, load as blobs. */
+  function needsAuthMedia(owner: ActiveOwner | null, sessionId: string): boolean {
+    if (!owner) return false;
+    if (owner.endpoint.token) return true;
+    return !!options.privateUnlocked?.(owner.endpoint) && !isPublicSession(owner.selection.host, sessionId);
   }
 
   function mediaCacheKey(reviewId: string, asset: number): string {
@@ -336,7 +342,7 @@ export function createReviewDecks(options: {
     return promise;
   }
 
-  // A token host's shots load as blobs: in the review view only those near the viewport, as `loading="lazy"` would.
+  // Blob-loaded shots: in the review view only those near the viewport, as `loading="lazy"` would.
   let mediaObserver: IntersectionObserver | null = null;
   const visibleLoads = new WeakMap<Element, () => void>();
 
@@ -357,7 +363,7 @@ export function createReviewDecks(options: {
 
   function hydrateAuthMedia(owner: ActiveOwner, review: ClientReview, cardIndex: number, deck: HTMLElement): void {
     // An inline full review is a stub: its exhibits load only in the review view.
-    if (!needsAuthMedia(owner.endpoint) || review.status !== 'open' || (layout !== 'page' && review.mode === 'full')) return;
+    if (!needsAuthMedia(owner, review.sessionId) || review.status !== 'open' || (layout !== 'page' && review.mode === 'full')) return;
     if (layout === 'page') {
       // A page shows every card at once: each shot reads when it nears the viewport.
       for (const img of Array.from(deck.querySelectorAll<HTMLImageElement>('img[data-review-media-key]'))) {
@@ -436,7 +442,7 @@ export function createReviewDecks(options: {
         <div class="review-doc-body markdown-body">${docBodies.get(key) ?? '<p class="review-doc-note">Loading…</p>'}</div>
       </details>`;
     }
-    // A kind this build cannot show (a later server's): its name and kind only, never a link (a media URL can carry the tab's unlock).
+    // A kind this build cannot show (a later server's): its name and kind only, never a link.
     return `<div class="review-file-row"><span class="review-file-label">${label}</span> <span class="review-exhibit-kind">${escapeHtml(item.kind)}</span></div>`;
   }
 
@@ -593,7 +599,7 @@ export function createReviewDecks(options: {
     // Shot indexes count images only: the lightbox pages through the same list.
     const images = card.media.filter(item => item.kind === 'image');
     const single = images.length === 1;
-    const authMedia = needsAuthMedia(activeOwner?.endpoint);
+    const authMedia = needsAuthMedia(activeOwner, review.sessionId);
     const shots = images.map((item, shotIndex) => {
       const label = item.label || '';
       const alt = item.alt || item.label || `Shot ${shotIndex + 1}`;
@@ -943,7 +949,7 @@ export function createReviewDecks(options: {
     }));
     const canDismiss = canDismissForOwner(activeOwner);
     return JSON.stringify([
-      'open', hostId ?? '', draftId, review.title, review.companionPage ?? '', review.cards.length,
+      'open', hostId ?? '', draftId, review.title, review.companionPage ?? '', review.cards.length, needsAuthMedia(activeOwner, review.sessionId),
       draft.cardIndex, busyAction(review.id, hostId) ?? '', errors.get(review.id) ?? '',
       canDismiss, canDismiss && rejectOpen.has(review.id), canDismiss && dismissArmedId === review.id,
       questionState,
@@ -1297,7 +1303,7 @@ export function createReviewDecks(options: {
       const card = review.cards[cardIndex];
       if (!card) return;
       const owner = activeOwner;
-      const authMedia = needsAuthMedia(owner.endpoint);
+      const authMedia = needsAuthMedia(owner, review.sessionId);
       const shots: LightboxShot[] = card.media.filter(item => item.kind === 'image').flatMap<LightboxShot>((item, idx) => {
         const label = item.label || '';
         const alt = item.alt || item.label || `Shot ${idx + 1}`;

@@ -1,7 +1,8 @@
 import { sessionKey } from './helper-identity';
 import { hydrateDraft, initialDraft, type ClientReview, type ReviewDraft } from './review-deck-data';
 
-type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
+const DRAFT_PREFIX = 'pi-dish-review-draft:';
 
 /** Whose review a draft answers; `isPublic` must be true only for a session known not to be private. */
 export interface DraftOwner { readonly hostId: string | null; readonly sessionId: string; isPublic(): boolean }
@@ -11,6 +12,8 @@ export interface ReviewDraftStore {
   load(owner: DraftOwner, review: ClientReview): ReviewDraft;
   save(owner: DraftOwner, review: ClientReview, draft: ReviewDraft): void;
   clear(owner: DraftOwner, reviewId: string): void;
+  /** Drops the stored copies of these sessions' drafts (by `sessionKey`); their in-memory drafts stay. */
+  purge(sessionKeys: ReadonlySet<string>): void;
 }
 
 /**
@@ -26,7 +29,7 @@ export function createReviewDraftStore(storage: DraftStorage | null = (() => { t
   // Drafts edited while their owner was not known public: newer than storage, written on the
   // first load that knows the owner public.
   const unsaved = new WeakSet<ReviewDraft>();
-  const keyOf = (owner: DraftOwner, reviewId: string) => `pi-dish-review-draft:${sessionKey(owner.hostId, owner.sessionId)}:${reviewId}`;
+  const keyOf = (owner: DraftOwner, reviewId: string) => `${DRAFT_PREFIX}${sessionKey(owner.hostId, owner.sessionId)}:${reviewId}`;
   const write = (key: string, draft: ReviewDraft) => { try { storage?.setItem(key, JSON.stringify(draft)); } catch {} };
   return {
     load(owner, review) {
@@ -62,6 +65,18 @@ export function createReviewDraftStore(storage: DraftStorage | null = (() => { t
       memory.delete(key);
       // Removing writes nothing, so it runs for every owner, as before.
       try { storage?.removeItem(key); } catch {}
+    },
+    purge(sessionKeys) {
+      if (!storage || !sessionKeys.size) return;
+      try {
+        const stale: string[] = [];
+        for (let index = 0; index < storage.length; index++) {
+          const key = storage.key(index);
+          // Review ids hold no `:`, so the session key is everything between the prefix and the last one.
+          if (key?.startsWith(DRAFT_PREFIX) && sessionKeys.has(key.slice(DRAFT_PREFIX.length, key.lastIndexOf(':')))) stale.push(key);
+        }
+        for (const key of stale) storage.removeItem(key);
+      } catch {}
     },
   };
 }

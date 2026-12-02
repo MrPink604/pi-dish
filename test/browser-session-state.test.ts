@@ -102,6 +102,24 @@ test('browser state keeps selected metadata when filtered lists omit it and clea
   assert.deepEqual(renders, [], 'the selection caller owns its broader rendering/reset');
 });
 
+test('browser state marks a retained selection unlisted only when its host\u2019s full catalog omits it', () => {
+  const { state } = fixture();
+  state.setSessionLists([{ hostId: 'self', active: [{ id: 'one' }], complete: true }, { hostId: 'peer', active: [] }]);
+  state.setCurrentSession('one', 'self');
+  state.setSessionLists([{ hostId: 'self', active: [] }, { hostId: 'peer', active: [], complete: true }]);
+  assert.equal(state.selectionUnlisted, false, 'a filtered list, or another host\u2019s full one, proves nothing');
+  state.setSessionLists([{ hostId: 'self', active: [], previous: [], complete: true }]);
+  assert.equal(current(state).id, 'one');
+  assert.equal(state.selectionUnlisted, true);
+  state.setSessionLists([{ hostId: 'self', active: [] }]);
+  assert.equal(state.selectionUnlisted, true, 'a later partial list keeps the miss');
+  state.setSessionLists([{ hostId: 'self', previous: [{ id: 'one' }] }]);
+  assert.equal(state.selectionUnlisted, false, 'listed again');
+  state.setSessionLists([{ hostId: 'self', active: [], complete: true }]);
+  state.setCurrentSession(null);
+  assert.equal(state.selectionUnlisted, false);
+});
+
 test('browser state stamps discovered host identity and rejects peer-provided host claims', () => {
   const { state, identifySelf } = fixture();
   identifySelf(null);

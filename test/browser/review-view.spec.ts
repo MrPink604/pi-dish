@@ -36,7 +36,7 @@ function writeSession(host: BrowserHost, id: string): void {
 }
 
 /** A PIN, one private session with a review, created while unlocked. */
-async function seedPrivate(self: BrowserHost): Promise<{ secret: string; privateId: string }> {
+async function seedPrivate(self: BrowserHost): Promise<{ secret: string; privateId: string; unlockToken: string }> {
   const pin = await fetch(`${self.base}/api/private-sessions/pin`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '4321' }) });
   expect(pin.status).toBe(200);
   const unlocked: unknown = await (await fetch(`${self.base}/api/private-sessions/unlock`, {
@@ -51,7 +51,7 @@ async function seedPrivate(self: BrowserHost): Promise<{ secret: string; private
     { type: 'message', message: { role: 'user', content: 'Private prompt' } },
   ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
   const secret = await createReview(self, privateId, { title: 'Private: salary bands', cards: [choiceCard('p1', 'Secret card')] }, { 'x-pi-dish-private-unlock': unlockToken });
-  return { secret, privateId };
+  return { secret, privateId, unlockToken };
 }
 
 async function unlockInUi(page: Page): Promise<void> {
@@ -561,33 +561,109 @@ test('an exhibit kind this build cannot show is named only: no link, and no URL 
   expect(popups).toEqual([]);
 });
 
-test('review images never carry the tab\u2019s unlock: a public review\u2019s grid and lightbox images', async ({ page, fleet }) => {
-  // pd-7awq: every review asset URL gets ?privateUnlock while the tab holds an unlock (already so on main for quick decks).
-  test.fail(true, 'pd-7awq: review asset URLs carry privateUnlock for public reviews');
+test('review images never carry the tab\u2019s unlock: a public review\u2019s shots are plain URLs, a private one\u2019s one revocable blob for grid and lightbox', async ({ page, fleet }) => {
   const { self } = fleet;
-  await seedPrivate(self);
-  const uploads = path.join(self.home, '.pi/dish/uploads', `pi-${ROOT}`);
-  fs.mkdirSync(uploads, { recursive: true });
-  fs.writeFileSync(path.join(uploads, 'public.png'), PNG_1PX);
-  const id = await createReview(self, ROOT, {
-    mode: 'full', title: 'Public shot review', summary: 'One shot.',
-    cards: [{ id: 'look', title: 'Look', context: 'The shot.', media: [{ src: path.join(uploads, 'public.png'), label: 'Shot' }],
-      questions: [{ id: 'ok', type: 'approve', prompt: 'Fine?', default: 'approve' }] }],
-  });
+  const { privateId, unlockToken } = await seedPrivate(self);
+  const shotReview = async (sessionId: string, title: string, headers: Record<string, string> = {}): Promise<string> => {
+    const uploads = path.join(self.home, '.pi/dish/uploads', `pi-${sessionId}`);
+    fs.mkdirSync(uploads, { recursive: true });
+    fs.writeFileSync(path.join(uploads, 'shot.png'), PNG_1PX);
+    return createReview(self, sessionId, {
+      mode: 'full', title, summary: 'One shot.',
+      cards: [{ id: 'look', title: 'Look', context: 'The shot.', media: [{ src: path.join(uploads, 'shot.png'), label: 'Shot' }],
+        questions: [{ id: 'ok', type: 'approve', prompt: 'Fine?', default: 'approve' }] }],
+    }, headers);
+  };
+  const publicId = await shotReview(ROOT, 'Public shot review');
+  const privateReview = await shotReview(privateId, 'Private shot review', { 'x-pi-dish-private-unlock': unlockToken });
+  const unlockedImages: string[] = [];
+  page.on('request', request => { if (request.url().includes('privateUnlock=') && request.resourceType() === 'image') unlockedImages.push(request.url()); });
   await page.goto(self.base);
   await page.locator('#btnPrivateSessions').click();
   await unlockInUi(page);
-  await page.locator('#btnReviewInbox').click();
-  await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Public shot review' }).click();
-  const deck = page.locator(`.review-view .review-deck[data-review-id="${id}"]`);
-  const grid = deck.locator('img.review-shot-img');
-  await expect(grid).toHaveAttribute('src', /\S/);
-  const gridSrc = await grid.getAttribute('src');
-  await deck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+  await page.evaluate(() => {
+    const revoked: string[] = [];
+    Reflect.set(window, '__revokedBlobUrls', revoked);
+    const original = URL.revokeObjectURL.bind(URL);
+    URL.revokeObjectURL = (url: string) => { revoked.push(url); original(url); };
+  });
   const lightbox = page.locator('.lightbox-overlay.review-lightbox img.review-lightbox-img');
-  await expect(lightbox).toHaveAttribute('src', /\S/);
-  const lightboxSrc = await lightbox.getAttribute('src');
-  expect({ gridSrc, lightboxSrc }).toEqual({ gridSrc: expect.not.stringContaining('privateUnlock'), lightboxSrc: expect.not.stringContaining('privateUnlock') });
+  const shots = async (id: string, title: string) => {
+    await page.locator('#btnReviewInbox').click();
+    await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: title }).click();
+    const deck = page.locator(`.review-view .review-deck[data-review-id="${id}"]`);
+    const grid = deck.locator('img.review-shot-img');
+    await expect.poll(() => grid.evaluate(img => img instanceof HTMLImageElement && img.complete && img.naturalWidth > 0)).toBe(true);
+    await deck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+    await expect.poll(() => lightbox.evaluate(img => img instanceof HTMLImageElement && img.complete && img.naturalWidth > 0)).toBe(true);
+    const found = { grid: await grid.getAttribute('src') ?? '', lightbox: await lightbox.getAttribute('src') ?? '' };
+    expect(await page.evaluate(() => [document.documentElement.outerHTML, location.href].some(text => text.includes('privateUnlock=')))).toBe(false);
+    await page.keyboard.press('Escape');
+    await expect(lightbox).toHaveCount(0);
+    await page.locator('.review-view [data-review-view="close"]').click();
+    return found;
+  };
+  const publicShots = await shots(publicId, 'Public shot review');
+  expect(publicShots.grid).toMatch(/\/media\/0$/);
+  expect(publicShots.lightbox).toBe(publicShots.grid);
+  const privateShots = await shots(privateReview, 'Private shot review');
+  expect(privateShots.grid).toMatch(/^blob:/);
+  expect(privateShots.lightbox).toBe(privateShots.grid);
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, '__revokedBlobUrls') as string[])).toContain(privateShots.grid);
+  expect(unlockedImages).toEqual([]);
+});
+
+/** Selects an idle public session with a text review in the transcript and types into it. */
+async function typeIdleDraft(page: Page, self: BrowserHost, text: string) {
+  writeSession(self, EXTRA);
+  const id = await createReview(self, EXTRA, { title: 'Idle deck', cards: [textCard] });
+  await page.locator('#tabAll').click();
+  await page.locator(`.session-item[data-id="${EXTRA}"]`).click();
+  const notes = page.locator(`#messages .review-deck[data-review-id="${id}"] textarea[data-question-id="notes_q"]`);
+  await notes.fill(text);
+  await expect.poll(() => storedDrafts(page)).toEqual([expect.stringContaining(text)]);
+  return notes;
+}
+
+/** Every stored review draft for EXTRA, as `key=value`. */
+function storedDrafts(page: Page): Promise<string[]> {
+  return page.evaluate(id => Object.keys(sessionStorage).filter(key => key.startsWith('pi-dish-review-draft:') && key.includes(id))
+    .map(key => `${key}=${sessionStorage.getItem(key) ?? ''}`), EXTRA);
+}
+
+function movePrivate(self: BrowserHost, id: string): void {
+  const privateDir = path.join(self.home, '.local', 'state', 'pi-dish', 'private-sessions', 'pi');
+  fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+  fs.renameSync(path.join(self.home, '.pi/agent/sessions/project', `${id}.jsonl`), path.join(privateDir, `${id}.jsonl`));
+}
+
+test('a selection its host\u2019s full list stops naming is no longer public: its stored draft goes and later text stays in memory', async ({ page, fleet }) => {
+  const { self } = fleet;
+  await seedPrivate(self);
+  const notes = await typeIdleDraft(page, self, 'typed while listed');
+  movePrivate(self, EXTRA);
+  await page.locator('#tabAll').click();
+  await expect(page.locator(`.session-item[data-id="${EXTRA}"]`)).toHaveCount(0);
+  await expect.poll(() => storedDrafts(page)).toEqual([]);
+  await notes.fill('typed after the miss');
+  await expect(notes).toHaveValue('typed after the miss');
+  expect(await storedDrafts(page)).toEqual([]);
+});
+
+test('a session seen private loses its stored draft, and a PIN lock leaves none behind', async ({ page, fleet }) => {
+  const { self } = fleet;
+  await seedPrivate(self);
+  await page.locator('#btnPrivateSessions').click();
+  await unlockInUi(page);
+  const notes = await typeIdleDraft(page, self, 'typed while public');
+  movePrivate(self, EXTRA);
+  await page.locator('#tabAll').click();
+  await expect.poll(() => storedDrafts(page)).toEqual([]);
+  await notes.fill('typed once private');
+  expect(await storedDrafts(page)).toEqual([]);
+  await Promise.all([page.waitForNavigation(), page.locator('#btnPrivateSessions').click()]);
+  expect(await storedDrafts(page)).toEqual([]);
+  expect(await page.evaluate(() => Object.values(sessionStorage).some(value => value.includes('typed')))).toBe(false);
 });
 
 export {};

@@ -92,7 +92,7 @@ export function createSidebarLists(options: {
     if (disposed) return; indexing = loader.isIndexing(); const parts: HostSessionLists[] = [], hosts: SessionHost[] = [];
     for (const host of options.hosts()) {
       const cache = loader.getCache(host);
-      if (cache) { hosts.push(host); parts.push({ hostId: host.hostId || null, ...cache }); }
+      if (cache) { hosts.push(host); parts.push({ hostId: host.hostId || null, ...cache, complete: loader.isComplete(host) }); }
     }
     const published = sessionState.setSessionLists(parts.length ? parts : [{ hostId: options.selfId(), active: [], previous: [] }]);
     hosts.forEach((host, index) => loader.retainPublished(host, published[index]));
