@@ -2526,7 +2526,8 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       cards: arr(anyValue({
         description: '{ id, title, context, media?: [{ src, label?, id?, kind?, group? }], questions: [...], feedback? }. src: an '
           + 'https URL or a /page/<token>/… path; kind "image" or "doc" (from the extension when left out); label is required '
-          + 'in full mode; feedback (full mode only, default true there) asks for a verdict on each exhibit. A question is { id, type, '
+          + 'in full mode; feedback (full mode only, default true there) marks the exhibits as what the section is judged on, but '
+          + 'per-exhibit verdicts are not collected yet: ask a question for anything you need answered. A question is { id, type, '
           + 'prompt, ... }: type "choice" or "multi" with options (2-6 of { value, label?, description? } or plain strings), '
           + 'default (a value; a list for multi), why?, allowOther?; type "approve" with default "approve" or "revise", '
           + 'approveLabel?, reviseLabel?, why?; type "text" with placeholder?, default?, required?',

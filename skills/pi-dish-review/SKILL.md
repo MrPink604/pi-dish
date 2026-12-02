@@ -65,7 +65,8 @@ advertising `reviewsFullV1`; `ask` checks the target host and stops otherwise.
   contexts at most 9,000; 0-3 questions per section, 24 in all; 0-12 exhibits
   per section, 60 in all; at most 3 documents; at most 3 open full reviews per
   session. A section needs a question, or exhibits with `feedback` on (full
-  mode only, and its default there): no reading-only sections.
+  mode only, and its default there): no reading-only sections. Per-exhibit
+  verdicts are not collected yet; ask a question for anything you need answered.
 
 ## Rules for readable reviews
 

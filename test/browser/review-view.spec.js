@@ -285,7 +285,8 @@ async function openStandalone(opener, url) {
     const middle = await createReview(self, fixtures_js_1.ROOT, { title: 'Middle deck', cards: [choiceCard('m1', 'Middle card')] });
     const last = await createReview(self, fixtures_js_1.ROOT, { title: 'Last deck', cards: [choiceCard('z1', 'Last card')] });
     await page.goto(self.base);
-    await page.locator(`.session-item[data-id="${fixtures_js_1.ROOT}"]`).first().click();
+    // The peer has a session with the same id: pick this host's, whichever the sidebar lists first.
+    await page.locator(`.session-item[data-id="${fixtures_js_1.ROOT}"][data-host="${self.hostId}"]`).click();
     const inline = page.locator(`#messages .review-deck[data-review-id="${held}"]`);
     const view = page.locator('.review-view');
     const viewDeck = (id) => view.locator(`.review-deck[data-review-id="${id}"]`);
@@ -450,7 +451,7 @@ const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUl
     await (0, fixtures_js_1.expect)(chips).toHaveText(['Look', 'Notes ✓', 'Cue']);
     await (0, fixtures_js_1.expect)(deck.locator('.review-media-grid .review-shot')).toHaveCount(6);
     await (0, fixtures_js_1.expect)(deck.locator('.review-file-row')).toContainText('Chain clip');
-    await (0, fixtures_js_1.expect)(deck.locator('.review-file-row .review-file-open')).toHaveAttribute('target', '_blank');
+    await (0, fixtures_js_1.expect)(deck.locator('.review-file-row a')).toHaveCount(0);
     await chips.filter({ hasText: 'Cue' }).click();
     await (0, fixtures_js_1.expect)(deck.locator('.review-card[data-card-index="2"] .review-card-title')).toBeInViewport();
     const notes = deck.locator('details.review-doc').filter({ hasText: 'Tuning notes' });
@@ -467,15 +468,61 @@ const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUl
     await (0, fixtures_js_1.expect)(notes.locator('.review-doc-body h1')).toBeVisible();
     await deck.locator('[data-review-action="submit"]').click();
     await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast').filter({ hasText: 'Sent to' }).first()).toBeVisible();
-    // The queue moves on to the peer's review: its document reads through the hub's /hosts/<name> relay.
+    // The queue moves on to the peer's review: its document reads from the peer itself, the review's owning host.
+    const peerReads = [];
+    page.on('request', request => { if (request.url().includes(`/reviews/${peerId}/media/`))
+        peerReads.push(request.url()); });
     const peerDeck = page.locator(`.review-view .review-deck[data-review-id="${peerId}"]`);
     const peerDoc = peerDeck.locator('details.review-doc');
     await peerDoc.locator('summary').click();
     await (0, fixtures_js_1.expect)(peerDoc.locator('.review-doc-body h1')).toHaveText('Peer notes');
+    (0, fixtures_js_1.expect)(peerReads).toEqual([`${peer.base}/api/sessions/${fixtures_js_1.ROOT}/reviews/${peerId}/media/0`]);
     await peerDeck.locator('[data-review-action="submit"]').click();
     await (0, fixtures_js_1.expect)(page.locator('.review-view .review-view-note')).toHaveText(/All caught up/);
     const answered = await (await fetch(`${self.base}/api/sessions/${fixtures_js_1.ROOT}/reviews/${id}`, { headers: { Authorization: `Bearer ${self.token}` } })).json();
     const result = (0, helper_values_js_1.record)(answered) && (0, helper_values_js_1.record)(answered.result) ? answered.result : null;
     (0, fixtures_js_1.expect)(result && (0, helper_values_js_1.record)(result.answers) ? result.answers.cue_q : null).toEqual(fixtures_js_1.expect.objectContaining({ value: 'pulse' }));
     (0, fixtures_js_1.expect)(errors).toEqual([]);
+});
+(0, fixtures_js_1.test)('an exhibit kind this build cannot show is named only: no link, and no URL carrying the tab\u2019s unlock is rendered or opened', async ({ page, fleet }) => {
+    const { self } = fleet;
+    await seedPrivate(self);
+    const uploads = path.join(self.home, '.pi/dish/uploads', `pi-${fixtures_js_1.ROOT}`);
+    fs.mkdirSync(uploads, { recursive: true });
+    fs.writeFileSync(path.join(uploads, 'shot.png'), PNG_1PX);
+    const id = await createReview(self, fixtures_js_1.ROOT, {
+        mode: 'full', title: 'Clip review', summary: 'One shot and a clip.',
+        cards: [{ id: 'look', title: 'Look', context: 'The shot.', media: [{ src: path.join(uploads, 'shot.png'), label: 'Shot' }],
+                questions: [{ id: 'ok', type: 'approve', prompt: 'Fine?', default: 'approve' }] }],
+    });
+    // A later server's kind, served from this host's asset slot like any local exhibit.
+    await page.route(url => url.pathname === `/api/reviews/${id}`, async (route) => {
+        const response = await route.fetch().catch(() => null);
+        if (!response)
+            return route.abort().catch(() => { });
+        const body = await response.json();
+        if ((0, helper_values_js_1.record)(body) && (0, helper_values_js_1.record)(body.review) && Array.isArray(body.review.cards) && (0, helper_values_js_1.record)(body.review.cards[0]) && Array.isArray(body.review.cards[0].media)) {
+            body.review.cards[0].media.push({ id: 'clip', kind: 'video', label: 'Chain clip', group: null, url: null, asset: 0, alt: null });
+        }
+        await route.fulfill({ response, json: body });
+    });
+    const unlockedRequests = [];
+    page.on('request', request => { if (request.url().includes('privateUnlock') && request.isNavigationRequest())
+        unlockedRequests.push(request.url()); });
+    const popups = [];
+    page.on('popup', popup => popups.push(popup.url()));
+    await page.goto(self.base);
+    await page.locator('#btnPrivateSessions').click();
+    await unlockInUi(page);
+    await page.locator('#btnReviewInbox').click();
+    await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Clip review' }).click();
+    const deck = page.locator(`.review-view .review-deck[data-review-id="${id}"]`);
+    const row = deck.locator('.review-file-row');
+    await (0, fixtures_js_1.expect)(row).toContainText('Chain clip');
+    await (0, fixtures_js_1.expect)(row).toContainText('video');
+    await (0, fixtures_js_1.expect)(row.locator('a, [href], [src]')).toHaveCount(0);
+    await row.click();
+    await (0, fixtures_js_1.expect)(page.locator('[href*="privateUnlock"]')).toHaveCount(0);
+    (0, fixtures_js_1.expect)(unlockedRequests).toEqual([]);
+    (0, fixtures_js_1.expect)(popups).toEqual([]);
 });

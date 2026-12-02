@@ -1809,6 +1809,31 @@ function refused(raw) {
     assert.ok('errors' in checked, JSON.stringify(checked));
     return checked.errors;
 }
+test('an answer set at the full submission cap reads back within MAX_RESULT_BYTES, whatever its delivery diagnostic says', () => {
+    const long = (prefix) => `${prefix}_${'x'.repeat(60)}`.slice(0, 64);
+    const spec = validSpec({ ...FULL, title: 'T'.repeat(120), cards: Array.from({ length: 8 }, (_, card) => section(`s${card}`, {
+            questions: Array.from({ length: 3 }, (_, index) => ({ id: long(`q${card}${index}`), type: 'text', prompt: 'Say it', default: 'fine' })),
+        })) });
+    // Escaped control characters cost six bytes each: 21 full answers fill the submission body.
+    const raw = Object.fromEntries(reviews.reviewQuestions(spec).map((question, index) => [question.id, { value: index < 21 ? '\u0007'.repeat(reviews.MAX_TEXT_ANSWER) : 'short' }]));
+    const body = { submissionId: 'sub_at_the_cap', answers: raw };
+    assert.ok(Buffer.byteLength(JSON.stringify(body)) <= reviews.MAX_FULL_SUBMIT_BYTES);
+    assert.ok(Buffer.byteLength(JSON.stringify(body)) > reviews.MAX_FULL_SUBMIT_BYTES - 16 * 1024);
+    const checked = reviews.validateReviewAnswers(spec, raw);
+    assert.ok('answers' in checked);
+    const review = {
+        id: 'rv_0123456789abcdef', sessionId: SESSION_ID, createdAt: 1, status: 'submitted', spec, media: [], assets: [], resolution: null,
+        submission: {
+            id: 'sub_at_the_cap', submittedAt: 2, answers: checked.answers, changed: reviews.changedQuestions(spec, checked.answers),
+            delivery: { state: 'failed', via: 'message', at: 3, error: '\u0001'.repeat(32 * 1024) },
+        },
+    };
+    const serialized = JSON.stringify(reviews.reviewResult(review));
+    assert.ok(Buffer.byteLength(serialized) <= reviews.MAX_RESULT_BYTES, `${Buffer.byteLength(serialized)} bytes`);
+    const read = (0, test_types_js_1.record)(JSON.parse(serialized));
+    assert.deepEqual(read.answers, checked.answers);
+    assert.match(String((0, test_types_js_1.record)(read.delivery).error), /^\u0001{1000}… \(cut\)$/);
+});
 test('full reviews: every bound, exhibit and document rule is refused with how to fix it', () => {
     const spec = validSpec({ ...FULL, priority: 'blocking', cards: [
             section('chain', { media: [
@@ -1968,6 +1993,11 @@ test('full reviews: modes=full gates browser reads and streams, documents are te
     assert.equal(normalized.status, 201, JSON.stringify(normalized.body));
     assert.equal((0, test_types_js_1.records)((0, test_types_js_1.records)((0, test_types_js_1.record)(normalized.body.review).cards)[0].media)[0].url, `${PAGE}/b.png`);
     assert.equal((await call(handlers.cancel, { method: 'POST', params: { id: SESSION_ID, reviewId: (0, test_types_js_1.record)(normalized.body.review).id } })).status, 200);
+    // A page published as one file is its bare token path: an image there is the page itself.
+    const singleFile = await pageSrc(PAGE);
+    assert.equal(singleFile.status, 201, JSON.stringify(singleFile.body));
+    assert.equal((0, test_types_js_1.records)((0, test_types_js_1.records)((0, test_types_js_1.record)(singleFile.body.review).cards)[0].media)[0].url, PAGE);
+    assert.equal((await call(handlers.cancel, { method: 'POST', params: { id: SESSION_ID, reviewId: (0, test_types_js_1.record)(singleFile.body.review).id } })).status, 200);
     // At most three full reviews open per session; quick decks still post.
     for (const title of ['Second', 'Third']) {
         assert.equal((await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...FULL, title } })).status, 201);

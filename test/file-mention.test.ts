@@ -15,6 +15,7 @@ import { normalizeMention, extractSessionPaths, resolveFileMention, readFileForV
 import { parseByteRange, sendRangedFile } from '../lib/range-response';
 import express = require('express');
 import { once } from 'node:events';
+import net = require('node:net');
 import { videoMimeForPath, isVideoPath } from '../lib/helper-media';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-mention-'));
@@ -220,7 +221,7 @@ test('videoMimeForPath and parseByteRange handle video extensions and RFC 9110 b
   assert.equal(parseByteRange(undefined, 100), null);
 });
 
-test('sendRangedFile streams no more than the checked size on a plain 200, though the file grew', async t => {
+test('sendRangedFile writes no more than the checked size on a plain 200, though the file grew', async t => {
   const file = path.join(scratch, 'grown.txt');
   fs.writeFileSync(file, `checked${'x'.repeat(64 * 1024)}`);
   const app = express();
@@ -230,9 +231,14 @@ test('sendRangedFile streams no more than the checked size on a plain 200, thoug
   t.after(() => server.close());
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const response = await fetch(`http://127.0.0.1:${address.port}/f`);
-  assert.equal(response.status, 200);
-  assert.equal(await response.text(), 'checked');
+  // A raw socket sees every byte the server writes, not just the Content-Length a client would expose.
+  const socket = net.connect(address.port, '127.0.0.1');
+  socket.write('GET /f HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n');
+  const chunks: Buffer[] = [];
+  for await (const chunk of socket) chunks.push(chunk as Buffer);
+  const raw = Buffer.concat(chunks).toString('latin1');
+  assert.match(raw, /^HTTP\/1\.1 200 /);
+  assert.equal(raw.slice(raw.indexOf('\r\n\r\n') + 4), 'checked');
 });
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -68,9 +68,12 @@ export const MAX_FULL_DOCS = 3;
 export const MAX_FULL_SPEC_BYTES = 128 * 1024;
 /** A full review's submission: its text defaults alone can pass 64 KiB under the 128 KiB spec, with room left for typed answers. */
 export const MAX_FULL_SUBMIT_BYTES = 256 * 1024;
+/** A delivery diagnostic as read back: an error text, cut so the answers it reports on always fit. At most 6 bytes a character in JSON. */
+const MAX_DIAGNOSTIC_CHARS = 1000;
 /**
  * The largest answer set read back as compact JSON: the normalized answers (at most the submission plus a
- * `default` flag and a placeholder per question), the title, the changed ids and the delivery record.
+ * `default` flag and a placeholder per question), the title, the changed ids and the delivery record with
+ * its diagnostic cut to MAX_DIAGNOSTIC_CHARS.
  */
 export const MAX_RESULT_BYTES = MAX_FULL_SUBMIT_BYTES + 16 * 1024;
 /** Of a session's MAX_OPEN_REVIEWS, how many may be full reviews. */
@@ -561,6 +564,12 @@ export function reviewDelivery(review: Pick<ReviewRecord, 'submission' | 'resolu
   return review.submission?.delivery ?? review.resolution?.delivery ?? null;
 }
 
+/** A delivery record with its error text cut to MAX_DIAGNOSTIC_CHARS (a failed send can report a whole upstream body). */
+function boundedDiagnostic(delivery: ReviewDelivery | null): ReviewDelivery | null {
+  if (!delivery?.error || delivery.error.length <= MAX_DIAGNOSTIC_CHARS) return delivery;
+  return { ...delivery, error: `${delivery.error.slice(0, MAX_DIAGNOSTIC_CHARS)}… (cut)` };
+}
+
 /** What the agent receives, from the waiting CLI or `answers`: the design's structured answer. */
 export function reviewResult(review: ReviewRecord) {
   const submission = review.submission;
@@ -577,7 +586,7 @@ export function reviewResult(review: ReviewRecord) {
     } : {}),
     changedFromDefault: submission?.changed ?? [],
     answers: submission?.answers ?? {},
-    delivery: submission?.delivery ?? resolution?.delivery ?? null,
+    delivery: boundedDiagnostic(submission?.delivery ?? resolution?.delivery ?? null),
   };
 }
 

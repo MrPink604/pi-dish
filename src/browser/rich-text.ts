@@ -143,7 +143,7 @@ function formatMarkdown(text: string) {
       const html = options.marked.parse(text);
       // Only load KaTeX when a math token was actually parsed.
       if (pendingMathRenders !== renders && !mathRuntime()) void loadMathAssets().catch(() => {});
-      return linkSessionRefs(html);
+      return linkSessionRefs(safeParsedUrls(html));
     } catch(e) {}
   }
   let html = escapeHtml(text);
@@ -152,6 +152,28 @@ function formatMarkdown(text: string) {
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   html = html.replace(/\n/g, '<br>');
   return linkSessionRefs(html);
+}
+
+const SAFE_URL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+// The token check above sees the Markdown source; the browser decodes character
+// references in the written attribute (`&#106;avascript:`), so the URL that counts
+// is the one it parsed. Anything that is not http(s), mailto or relative goes inert.
+function safeParsedUrls(html: string) {
+  if (!/\s(?:href|src)=/i.test(html)) return html;
+  const template = document.createElement('template'); template.innerHTML = html;
+  for (const el of Array.from(template.content.querySelectorAll('[href], [src]'))) {
+    for (const name of ['href', 'src']) {
+      const value = el.getAttribute(name);
+      if (value === null) continue;
+      let protocol = '';
+      try { protocol = new URL(value, document.baseURI).protocol; } catch {}
+      if (SAFE_URL_PROTOCOLS.has(protocol)) continue;
+      if (name === 'href') el.setAttribute('href', '#');
+      else el.removeAttribute(name);
+    }
+  }
+  return template.innerHTML;
 }
 
 // Resolve while rendering, not on click: retained DOM keeps the destination's

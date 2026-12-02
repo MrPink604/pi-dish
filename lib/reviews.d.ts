@@ -36,7 +36,8 @@ export declare const MAX_FULL_SPEC_BYTES: number;
 export declare const MAX_FULL_SUBMIT_BYTES: number;
 /**
  * The largest answer set read back as compact JSON: the normalized answers (at most the submission plus a
- * `default` flag and a placeholder per question), the title, the changed ids and the delivery record.
+ * `default` flag and a placeholder per question), the title, the changed ids and the delivery record with
+ * its diagnostic cut to MAX_DIAGNOSTIC_CHARS.
  */
 export declare const MAX_RESULT_BYTES: number;
 /** Of a session's MAX_OPEN_REVIEWS, how many may be full reviews. */

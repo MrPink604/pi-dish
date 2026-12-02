@@ -25,6 +25,23 @@ test('Markdown keeps HTML and unsafe links inert, literal single tildes and expl
   expect(await page.evaluate(() => window.richInjected)).toBeUndefined();
 });
 
+test('a link or image whose scheme is spelled with character references stays inert', async ({ page, fleet }) => {
+  await fleet.select(fleet.self);
+  const rendered = await page.evaluate(() => {
+    const root = document.createElement('div');
+    root.innerHTML = fixtureApp.features.richText.format('[dec](&#106;avascript:alert(1)) [hex](&#x6A;avascript:alert(1)) [tab](java&#x09;script:alert(1)) [named](javascript&colon;alert(1)) [ok](https://example.test/a) [rel](/page/x/a.md) [mail](mailto:a@example.test)\n\n![img](&#x6A;avascript:x)');
+    return {
+      links: Array.from(root.querySelectorAll('a')).map(link => [link.textContent, link.getAttribute('href')]),
+      images: Array.from(root.querySelectorAll('img')).map(img => img.getAttribute('src')),
+    };
+  });
+  expect(rendered.links).toEqual([
+    ['dec', '#'], ['hex', '#'], ['tab', '#'], ['named', '#'],
+    ['ok', 'https://example.test/a'], ['rel', '/page/x/a.md'], ['mail', 'mailto:a@example.test'],
+  ]);
+  expect(rendered.images).toEqual([null]);
+});
+
 test('session refs navigate by owning host without linking examples or ambiguous prefixes', async ({ page, fleet }) => {
   const remote = `${fleet.peer.hostId}:${CHILD}`;
   const markdown = `Open #${CHILD}. Again #${CHILD}, or \`${CHILD}\`.\n\nRemote #${remote}.\n\nUnknown #include; ambiguous #2026-09-; glued word#${CHILD}.\n\n[Existing #${CHILD}](https://example.com)\n\n\`command #${CHILD}\`\n\n\`\`\`text\n#${CHILD}\n\`\`\``;

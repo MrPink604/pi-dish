@@ -336,14 +336,40 @@ export function createReviewDecks(options: {
     return promise;
   }
 
-  function hydrateAuthMedia(owner: ActiveOwner, review: ClientReview, cardIndex: number): void {
+  // A token host's shots load as blobs: in the review view only those near the viewport, as `loading="lazy"` would.
+  let mediaObserver: IntersectionObserver | null = null;
+  const visibleLoads = new WeakMap<Element, () => void>();
+
+  function loadWhenVisible(img: HTMLImageElement, load: () => void): void {
+    if (typeof IntersectionObserver === 'undefined') { load(); return; }
+    mediaObserver ??= new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        mediaObserver?.unobserve(entry.target);
+        const pending = visibleLoads.get(entry.target);
+        visibleLoads.delete(entry.target);
+        pending?.();
+      }
+    }, { rootMargin: '400px 0px' });
+    visibleLoads.set(img, load);
+    mediaObserver.observe(img);
+  }
+
+  function hydrateAuthMedia(owner: ActiveOwner, review: ClientReview, cardIndex: number, deck: HTMLElement): void {
     // An inline full review is a stub: its exhibits load only in the review view.
     if (!needsAuthMedia(owner.endpoint) || review.status !== 'open' || (layout !== 'page' && review.mode === 'full')) return;
-    // A page shows every card at once.
-    for (const card of layout === 'page' ? review.cards : review.cards.slice(cardIndex, cardIndex + 1)) {
-      for (const item of card.media) {
-        if (item.asset !== null && item.kind === 'image') void ensureAuthMedia(owner, review.id, review.sessionId, item.asset);
+    if (layout === 'page') {
+      // A page shows every card at once: each shot reads when it nears the viewport.
+      for (const img of Array.from(deck.querySelectorAll<HTMLImageElement>('img[data-review-media-key]'))) {
+        const key = img.dataset.reviewMediaKey ?? '';
+        const asset = Number(key.slice(review.id.length + 1));
+        if (!key.startsWith(`${review.id}:`) || !Number.isSafeInteger(asset) || mediaBlobs.has(key)) continue;
+        loadWhenVisible(img, () => { void ensureAuthMedia(owner, review.id, review.sessionId, asset); });
       }
+      return;
+    }
+    for (const item of review.cards[cardIndex]?.media ?? []) {
+      if (item.asset !== null && item.kind === 'image') void ensureAuthMedia(owner, review.id, review.sessionId, item.asset);
     }
   }
 
@@ -401,7 +427,7 @@ export function createReviewDecks(options: {
     if (review) void loadDoc(activeOwner, review, Number(details.dataset.cardIndex), Number(details.dataset.mediaIndex));
   }
 
-  function renderExhibitRowHtml(hostId: string | null, review: ClientReview, item: ReviewMedia, cardIndex: number, mediaIndex: number): string {
+  function renderExhibitRowHtml(review: ClientReview, item: ReviewMedia, cardIndex: number, mediaIndex: number): string {
     const label = escapeHtml(item.label || (item.kind === 'doc' ? 'Document' : 'File'));
     if (item.kind === 'doc') {
       const key = docKey(review.id, cardIndex, mediaIndex);
@@ -410,10 +436,9 @@ export function createReviewDecks(options: {
         <div class="review-doc-body markdown-body">${docBodies.get(key) ?? '<p class="review-doc-note">Loading…</p>'}</div>
       </details>`;
     }
-    // A kind this build cannot show (a later server's): name it and open it beside the app; a token host's asset needs a newer build.
-    const href = item.asset !== null && needsAuthMedia(activeOwner?.endpoint) ? null : shotUrl(hostId, review, item);
+    // A kind this build cannot show (a later server's): named only. Opening it would navigate to a URL carrying the tab's unlock.
     return `<div class="review-file-row"><span class="review-file-label">${label}</span> <span class="review-exhibit-kind">${escapeHtml(item.kind)}</span>
-      ${href ? `<a class="review-file-open" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : '<span class="review-exhibit-kind">Reload pi-dish to open</span>'}</div>`;
+      <span class="review-exhibit-kind">Reload pi-dish to open</span></div>`;
   }
 
   /** A private (or unknown) session's reference page keeps `target=_blank`: leaving the app would drop its unlock and drafts. */
@@ -595,7 +620,7 @@ export function createReviewDecks(options: {
     // A full review's page shows up to 12 shots as a grid (the strip's classes stay, for a stylesheet without the grid).
     const grid = layout === 'page' && review.mode === 'full' ? ' review-media-grid' : '';
     const shotsHtml = shots ? `<div class="${single ? 'review-media review-media-single' : `review-media review-media-strip${grid}`}">${shots}</div>` : '';
-    const rows = card.media.map((item, mediaIndex) => item.kind === 'image' ? '' : renderExhibitRowHtml(hostId, review, item, cardIndex, mediaIndex)).join('');
+    const rows = card.media.map((item, mediaIndex) => item.kind === 'image' ? '' : renderExhibitRowHtml(review, item, cardIndex, mediaIndex)).join('');
     return shotsHtml + rows;
   }
 
@@ -954,12 +979,22 @@ export function createReviewDecks(options: {
     if (!force && !created && el.childElementCount > 0 && renderedKeys.get(review.id) === key) {
       return;
     }
+    // A re-render keeps where the section strip was scrolled and the documents as shown (math and code already hydrated).
+    const stripLeft = el.querySelector('.review-sections')?.scrollLeft ?? 0;
+    const shownDocs = new Map<string, Element>();
+    for (const body of Array.from(el.querySelectorAll('details.review-doc > .review-doc-body'))) {
+      const docId = body.parentElement?.dataset.reviewDoc;
+      if (docId && docBodies.has(docId)) shownDocs.set(docId, body);
+    }
+    if (mediaObserver) for (const img of Array.from(el.querySelectorAll('img[data-review-media-key]'))) mediaObserver.unobserve(img);
     el.innerHTML = renderDeckInnerHtml(hostId, review);
+    for (const [docId, body] of shownDocs) el.querySelector(`details.review-doc[data-review-doc="${CSS.escape(docId)}"] > .review-doc-body`)?.replaceWith(body);
+    if (stripLeft) { const strip = el.querySelector('.review-sections'); if (strip) strip.scrollLeft = stripLeft; }
     for (const input of el.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-review-input]')) syncedFields.set(input, input.value);
     renderedKeys.set(review.id, key);
     if (owner && review.status === 'open') {
       const draft = loadDraft(hostId, review);
-      hydrateAuthMedia(owner, review, draft.cardIndex);
+      hydrateAuthMedia(owner, review, draft.cardIndex, el);
       // A document left open across a re-render whose read failed or never ran reads again.
       for (const details of Array.from(el.querySelectorAll<HTMLDetailsElement>('details.review-doc[open]'))) {
         void loadDoc(owner, review, Number(details.dataset.cardIndex), Number(details.dataset.mediaIndex));
@@ -1670,6 +1705,8 @@ export function createReviewDecks(options: {
     if (disposed) return;
     disposed = true;
     if (scrollFrame !== null) cancelAnimationFrame(scrollFrame);
+    mediaObserver?.disconnect();
+    mediaObserver = null;
     domEvents.abort();
     clear();
   }

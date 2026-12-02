@@ -24,6 +24,22 @@ const katexStyles = fs.readFileSync(path.resolve(__dirname, '../../public/vendor
     await (0, fixtures_js_1.expect)(page.locator('#rich-fixture td')).toHaveText('onetwothree <br> <br onclick=x>');
     (0, fixtures_js_1.expect)(await page.evaluate(() => window.richInjected)).toBeUndefined();
 });
+(0, fixtures_js_1.test)('a link or image whose scheme is spelled with character references stays inert', async ({ page, fleet }) => {
+    await fleet.select(fleet.self);
+    const rendered = await page.evaluate(() => {
+        const root = document.createElement('div');
+        root.innerHTML = fixtureApp.features.richText.format('[dec](&#106;avascript:alert(1)) [hex](&#x6A;avascript:alert(1)) [tab](java&#x09;script:alert(1)) [named](javascript&colon;alert(1)) [ok](https://example.test/a) [rel](/page/x/a.md) [mail](mailto:a@example.test)\n\n![img](&#x6A;avascript:x)');
+        return {
+            links: Array.from(root.querySelectorAll('a')).map(link => [link.textContent, link.getAttribute('href')]),
+            images: Array.from(root.querySelectorAll('img')).map(img => img.getAttribute('src')),
+        };
+    });
+    (0, fixtures_js_1.expect)(rendered.links).toEqual([
+        ['dec', '#'], ['hex', '#'], ['tab', '#'], ['named', '#'],
+        ['ok', 'https://example.test/a'], ['rel', '/page/x/a.md'], ['mail', 'mailto:a@example.test'],
+    ]);
+    (0, fixtures_js_1.expect)(rendered.images).toEqual([null]);
+});
 (0, fixtures_js_1.test)('session refs navigate by owning host without linking examples or ambiguous prefixes', async ({ page, fleet }) => {
     const remote = `${fleet.peer.hostId}:${fixtures_js_1.CHILD}`;
     const markdown = `Open #${fixtures_js_1.CHILD}. Again #${fixtures_js_1.CHILD}, or \`${fixtures_js_1.CHILD}\`.\n\nRemote #${remote}.\n\nUnknown #include; ambiguous #2026-09-; glued word#${fixtures_js_1.CHILD}.\n\n[Existing #${fixtures_js_1.CHILD}](https://example.com)\n\n\`command #${fixtures_js_1.CHILD}\`\n\n\`\`\`text\n#${fixtures_js_1.CHILD}\n\`\`\``;

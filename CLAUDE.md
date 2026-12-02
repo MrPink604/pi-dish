@@ -1697,10 +1697,16 @@ marks the inbox entry blocked. A document is a local file (served as
 `text/plain; charset=utf-8`, at most `MAX_DOC_BYTES` 256 KiB at creation and
 at serve time; `ReviewAsset.kind`/`maxBytes`) or a `/page/<token>/…` path,
 never an https URL. A `/page/` src is checked and stored as the browser
-normalizes it (`%2e%2e` dot segments, `\`), so it stays under its token; a
+normalizes it (`%2e%2e` dot segments, `\`), so it is its token's page (the
+bare path of a single-file page, images only) or under it; a
 local file's extension is its literal name (`#`/`?` included). A full
 review's submission body may be `MAX_FULL_SUBMIT_BYTES` 256 KiB (its
-defaults alone can pass the quick 64 KiB). `requires` (`["full"]`) is on the inbox entry and on
+defaults alone can pass the quick 64 KiB); `reviewResult` cuts a delivery
+error to 1,000 characters so the answer set fits `MAX_RESULT_BYTES`. The
+browser shows an exhibit kind it cannot render by name only, never as a
+link (a media URL can carry the tab's unlock; pd-5f2o). Markdown rendered by
+`rich-text.ts` checks each href/src as the browser parsed it (http, https,
+mailto or relative), after character references are decoded. `requires` (`["full"]`) is on the inbox entry and on
 `ClientReview`. Browser reads gate full reviews on `?modes=full`: the
 per-session list and the session stream (`subscribe(…, { full })`) omit them
 without it, and `get`/`lookup`/`submit`/`reject`/`dismiss` answer with the

@@ -228,12 +228,13 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
           continue;
         }
         if (item.src.startsWith('/page/')) {
-          // The browser fetches the URL as it normalizes it (`%2e%2e` is a dot segment, `\` a slash): that path stays under the checked page.
+          // The browser fetches the URL as it normalizes it (`%2e%2e` is a dot segment, `\` a slash): that path stays the checked
+          // page (a single published file is the bare token path) or under it.
           const token = reviews.pageToken(item.src);
-          let canonical: URL | null = null;
-          try { canonical = new URL(item.src, 'http://pi-dish.invalid'); } catch {}
-          if (!token || !canonical || !canonical.pathname.startsWith(`/page/${token}/`)
-            || (item.kind === 'doc' && !reviews.DOC_EXTENSIONS.includes(path.posix.extname(canonical.pathname).toLowerCase()))) {
+          const canonical = (() => { try { return new URL(item.src, 'http://pi-dish.invalid'); } catch { return null; } })();
+          const inside = token !== null && canonical !== null
+            && (canonical.pathname === `/page/${token}` || canonical.pathname.startsWith(`/page/${token}/`));
+          if (!inside || (item.kind === 'doc' && !reviews.DOC_EXTENSIONS.includes(path.posix.extname(canonical.pathname).toLowerCase()))) {
             errors.push(`${where} is not a /page/<token>/<file> path`);
           } else if (!ports.pageExists(token)) errors.push(`${where}: no page ${token} is published on this host`);
           else row.push({ kind: 'url', url: canonical.pathname + canonical.search + canonical.hash });
