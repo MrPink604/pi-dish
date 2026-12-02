@@ -1,4 +1,4 @@
-import type { Costs, Tokens, UsageBucket, UsageDay, UsageGroup, UsageSummary, UsageLimitEntry } from './shared-helper-types';
+import type { Costs, Tokens, UsageBot, UsageBucket, UsageDay, UsageGroup, UsageSummary, UsageLimitEntry } from './shared-helper-types';
 import { record, finite, text, count } from '../core/helper-values';
 import { USAGE_MERGE_COST_KEYS, USAGE_MERGE_TOKEN_KEYS } from './helper-usage';
 const object = (value: unknown): Record<string, unknown> => record(value) ? value : {};
@@ -34,6 +34,12 @@ export function decodeUsageSummary(value: unknown, host: { hostId: string | null
       ...(kind === 'models' || kind === 'providers' ? {} : { host: host.hostId, hostLabel: host.label }),
     }];
   }) : [];
+  const bots: UsageBot[] | undefined = Array.isArray(groups.bots) ? groups.bots.flatMap((row: unknown) => {
+    if (!record(row) || typeof row.id !== 'string') return [];
+    const models = Array.isArray(row.models) ? row.models.flatMap((model: unknown) => record(model) && typeof model.ref === 'string'
+      ? [{ ...bucket(model), calls: count(model.calls), ref: model.ref, provider: text(model.provider), model: text(model.model) }] : []) : [];
+    return [{ ...bucket(row), calls: count(row.calls), id: row.id, name: text(row.name) || row.id, models, host: host.hostId, hostLabel: host.label }];
+  }) : undefined;
   const daily: UsageDay[] = Array.isArray(value.daily) ? value.daily.flatMap((row: unknown) => {
     if (!record(row) || typeof row.day !== 'string') return [];
     return [{ ...bucket(row), day: row.day, days: count(row.days) || 1, models: Array.isArray(row.models) ? row.models.flatMap((model: unknown) => {
@@ -43,7 +49,7 @@ export function decodeUsageSummary(value: unknown, host: { hostId: string | null
     }) : [] }];
   }) : [];
   return { range: text(value.range), sort: text(value.sort), models: Array.isArray(value.models) ? value.models.filter((value): value is string => typeof value === 'string') : null,
-    totals: bucket(value.totals), groups: { providers: decodeGroups(groups.providers, 'providers'), models: decodeGroups(groups.models, 'models'), workspaces: decodeGroups(groups.workspaces, 'workspaces'), sessions: decodeGroups(groups.sessions, 'sessions') }, daily,
+    totals: bucket(value.totals), groups: { providers: decodeGroups(groups.providers, 'providers'), models: decodeGroups(groups.models, 'models'), workspaces: decodeGroups(groups.workspaces, 'workspaces'), sessions: decodeGroups(groups.sessions, 'sessions'), ...(bots ? { bots } : {}) }, daily,
     headlineCosts: Object.fromEntries(Object.entries(object(value.headlineCosts)).map(([key, value]) => [key, finite(value) ? value : null])),
     headlineCostsByBucket: Object.fromEntries(Object.entries(object(value.headlineCostsByBucket)).map(([key, value]) => [key, costs(value)])),
     headlineCostUnavailable: Object.fromEntries(Object.entries(object(value.headlineCostUnavailable)).map(([key, value]) => [key, count(value)])),

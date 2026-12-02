@@ -59,6 +59,15 @@ export interface UsageGroup extends UsageBucket {
   host?: string | null;
   hostLabel?: string | null;
 }
+/** A bot's own model calls, from its host; `models` breaks them down by model ref. */
+export interface UsageBot extends UsageBucket {
+  id: string;
+  name: string;
+  calls: number;
+  models: readonly (UsageBucket & { ref: string; provider?: string; model?: string; calls: number })[];
+  host?: string | null;
+  hostLabel?: string | null;
+}
 export interface UsageSummary {
   range?: string;
   sort?: string;
@@ -69,6 +78,8 @@ export interface UsageSummary {
     models?: readonly UsageGroup[];
     workspaces?: readonly UsageGroup[];
     sessions?: readonly UsageGroup[];
+    /** Absent from servers that predate bot usage (their bots appear among sessions). */
+    bots?: readonly UsageBot[];
   };
   daily?: readonly UsageDay[];
   headlineCosts?: Readonly<Record<string, number | null>>;

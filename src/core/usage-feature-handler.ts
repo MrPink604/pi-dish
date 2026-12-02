@@ -19,6 +19,14 @@ type SessionUsage = SummaryUsage & Pick<SessionSource, 'sessionKey' | 'harnessId
   name: string;
   workspace: string | null;
 };
+type BotModelUsage = SummaryUsage & Pick<UsageModel, 'provider' | 'model'> & { ref: string };
+/** A bot's own model calls (its mirror), by model; never part of the workspace or session groups. */
+type BotUsage = SummaryUsage & Pick<SessionSource, 'sessionKey' | 'nativeSessionId'> & {
+  id: SessionSource['routeId'];
+  name: string;
+  models: BotModelUsage[];
+};
+const MAX_BOT_ROWS = 50;
 
 const emptyUsage = (): SummaryUsage => ({
   tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
@@ -53,6 +61,7 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
     const scan = sessionIndex.scanSessions(candidates);
     const cutoff = range === 'all' ? null : localDay(Number(range) - 1);
     const totals = emptyUsage(), byProvider = new Map<string, ProviderUsage>(), byModel = new Map<string, ModelUsage>(), byWorkspace = new Map<string, SummaryUsage>(), bySession = new Map<string, SessionUsage>();
+    const bots: BotUsage[] = [];
     const dailyMap = new Map<string, SummaryUsage>(), dailyModels = new Map<string, Map<string, ModelUsage>>();
     const headlineUsage = { today: emptyUsage(), days7: emptyUsage(), days30: emptyUsage(), all: emptyUsage(), month: emptyUsage() };
     const now = new Date(), monthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-`;
@@ -61,6 +70,8 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
       if (!info?.usage) continue;
       const usage = info.usage;
       const selected = emptyUsage();
+      // Bots are listed apart from interactive sessions: by bot, then by model.
+      const botModels: BotModelUsage[] | null = c.harnessId === 'bot' ? [] : null;
       for (const [day, bucket] of Object.entries(usage.days || {})) {
         const dated = day !== 'unknown';
         addUsage(headlineUsage.all, bucket);
@@ -94,10 +105,13 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
             if (!modelRow.apis?.includes(api) && (modelRow.apis?.length || 0) < 8) (modelRow.apis ||= []).push(api);
           }
           if (modelFilter?.has(ref)) addUsage(selected, modelSelected);
+          if (botModels && (!modelFilter || modelFilter.has(ref))) botModels.push({ ref, provider: bucket.provider, model: bucket.model, ...modelSelected });
         }
       }
       addUsage(totals, selected);
-      if (selected.calls && (showPrivate || !c.private)) {
+      if (selected.calls && (showPrivate || !c.private) && botModels) {
+        bots.push({ id: c.routeId, sessionKey: c.sessionKey, nativeSessionId: c.nativeSessionId, name: info.name || c.nativeSessionId, ...selected, models: botModels });
+      } else if (selected.calls && (showPrivate || !c.private)) {
         addUsage(byWorkspace.get(info.cwd || usage.cwd || '(unknown)') || (byWorkspace.set(info.cwd || usage.cwd || '(unknown)', emptyUsage()), byWorkspace.get(info.cwd || usage.cwd || '(unknown)')!), selected);
         const routeId = c.routeId;
         bySession.set(routeId, {
@@ -137,7 +151,7 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
       prov.unpricedCalls = prov.costUnavailable.total;
       prov.apis.sort();
     }
-    for (const bucket of [...byWorkspace.values(), ...bySession.values()]) {
+    for (const bucket of [...byWorkspace.values(), ...bySession.values(), ...bots, ...bots.flatMap(bot => bot.models)]) {
       bucket.priced = !bucket.costUnavailable.total;
       bucket.unpricedCalls = bucket.costUnavailable.total;
     }
@@ -145,6 +159,7 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
     // Rank by displayed tokens (excluding reasoning), or known cost then calls.
     const compare = (a: UsageTotal, b: UsageTotal) => compareUsageBuckets(a, b, sort);
     const top = <T extends UsageTotal>(map: Map<string, T>) => [...map.entries()].map(([key, value]) => ({ key, ...value })).sort(compare).slice(0, 20);
+    for (const bot of bots) bot.models.sort(compare);
     // Daily series spans the requested range ('all': earliest dated usage,
     // capped at a year), each day with a per-model breakdown for stacking.
     const DAILY_SPAN_CAP = 365;
@@ -178,6 +193,6 @@ export function createUsageSummaryHandler(privateUnlocked: (req: IncomingMessage
     // Per-component twins of the headline scalars for client-side KPI pivots.
     const headlineCostsByBucket = Object.fromEntries(Object.entries(headlineUsage).map(([key, bucket]) => [key, bucket.costs]));
     const headlineCostUnavailable = Object.fromEntries(Object.entries(headlineUsage).map(([key, bucket]) => [key, bucket.costUnavailable.total]));
-    res.json({ range, sort, models: modelFilter ? [...modelFilter] : null, totals, groups: { providers: top(byProvider), models: top(byModel), workspaces: top(byWorkspace), sessions: [...bySession.values()].sort(compare).slice(0, 20) }, headlineCosts, headlineCostsByBucket, headlineCostUnavailable, daily, unpricedModelCalls, indexing: scan.indexing, discoveryTruncated: discovery.truncated, discoverySkipped: discovery.skipped, monthlyBudgetUsd: readDishSettings().monthlyBudgetUsd ?? null });
+    res.json({ range, sort, models: modelFilter ? [...modelFilter] : null, totals, groups: { providers: top(byProvider), models: top(byModel), workspaces: top(byWorkspace), sessions: [...bySession.values()].sort(compare).slice(0, 20), bots: bots.sort(compare).slice(0, MAX_BOT_ROWS) }, headlineCosts, headlineCostsByBucket, headlineCostUnavailable, daily, unpricedModelCalls, indexing: scan.indexing, discoveryTruncated: discovery.truncated, discoverySkipped: discovery.skipped, monthlyBudgetUsd: readDishSettings().monthlyBudgetUsd ?? null });
   };
 }

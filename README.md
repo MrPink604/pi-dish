@@ -119,7 +119,8 @@ Rules of thumb:
   retention basis, and session stats count provider-confirmed hard misses.
   The global Settings → Usage view has Usage, Prompt cache timings, and Limits
   subtabs. Usage summarizes estimated spend by day, model, workspace, and
-  session, with an optional server-wide monthly warning, and pivots every
+  session, lists bots' own model calls apart in a Bots section (by bot, then
+  by model), with an optional server-wide monthly warning, and pivots every
   cost into read (uncached), cached read, output, and cache-write buckets — a
   Spend-by-bucket section, a Models/Cost-buckets chart stack toggle, and
   breakdown tooltips on the KPI tiles and rows. Known legacy totals without

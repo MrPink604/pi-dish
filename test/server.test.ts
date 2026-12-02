@@ -3585,6 +3585,48 @@ test('usage summary preserves cost availability through every grouping and filte
   }
 });
 
+test('usage summary lists bots by model apart from sessions, within totals', async () => {
+  const botId = crypto.randomUUID();
+  const botFile = path.join(tmpHome, '.pi', 'dish', 'bots', 'sessions', botId + '.jsonl');
+  const now = new Date(), old = new Date(now); old.setDate(old.getDate() - 10);
+  const assistant = (at: Date, provider: string, model: string, input: number, total: number) => ({
+    type: 'message', timestamp: at.toISOString(),
+    message: { role: 'assistant', provider, model, content: [], usage: { input, output: 1, cost: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total } } },
+  });
+  fs.mkdirSync(path.dirname(botFile), { recursive: true });
+  fs.writeFileSync(botFile, [
+    { type: 'session', version: 3, id: botId, cwd: tmpHome, timestamp: old.toISOString(), bot: { name: 'Burner' } },
+    { type: 'session_info', id: 'bot-0-name', name: 'Burner' },
+    assistant(now, 'botaudit', 'opus', 100, 3),
+    assistant(now, 'botaudit', 'opus', 100, 3),
+    assistant(now, 'botaudit', 'small', 10, 0.5),
+    assistant(old, 'botaudit', 'opus', 100, 4),
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  try {
+    const botRow = (body: unknown) => {
+      const rows = records(record(record(body).groups).bots);
+      assert.equal(records(record(record(body).groups).sessions).some(row => String(row.id).includes(botId)), false,
+        'a bot is not listed among sessions');
+      return rows.find(row => row.name === 'Burner');
+    };
+    const week = await get('/api/usage-summary?days=7');
+    const bot = present(botRow(week.body));
+    assert.equal(bot.calls, 3);
+    assert.equal(record(bot.costs).total, 6.5);
+    assert.deepEqual(records(bot.models).map(m => [m.ref, m.calls, record(m.costs).total]),
+      [['botaudit/opus', 2, 6], ['botaudit/small', 1, 0.5]], 'models of one bot, ranked by cost');
+    assert.ok(usageSummary(week.body).totals.costs.total >= 6.5, 'bot spend stays in the totals');
+    assert.equal(record(usageSummary(week.body).groups.models.find(m => m.key === 'botaudit/opus')).calls, 2);
+    const all = present(botRow((await get('/api/usage-summary?days=all')).body));
+    assert.equal(all.calls, 4, 'the range bounds bot usage like any other');
+    const small = present(botRow((await get('/api/usage-summary?days=all&models=botaudit%2Fsmall')).body));
+    assert.deepEqual(records(small.models).map(m => m.ref), ['botaudit/small'], 'a model filter narrows the bot rows');
+    assert.equal(small.calls, 1);
+  } finally {
+    fs.rmSync(botFile, { force: true });
+  }
+});
+
 test('usage limits come from the harness CLI, sanitized and failure-tolerant', async () => {
   const { status, body } = await get('/api/usage-limits');
   assert.equal(status, 200);

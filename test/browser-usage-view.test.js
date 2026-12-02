@@ -24,6 +24,20 @@ test('usage decoding preserves unavailable prices and qualifies even a single an
     assert.equal((0, test_types_js_1.present)(workspaces[0]).hostLabel, 'Peer');
     assert.throws(() => decodeUsageSummary(null, { hostId: null, label: 'Self' }), /Invalid usage summary/);
 });
+test('bot usage decodes per host and merges across hosts; older servers send none', () => {
+    const bot = (id, cost) => ({ id, name: 'Bot ' + id, calls: 1, costs: { total: cost }, models: [{ ref: 'p/opus', provider: 'p', model: 'opus', calls: 1, costs: { total: cost } }, { ref: 7 }] });
+    const hub = decodeUsageSummary({ groups: { bots: [bot('a', 1), { name: 'no id' }] } }, { hostId: 'hub', label: 'Hub' });
+    const hubBots = (0, test_types_js_1.present)((0, test_types_js_1.present)(hub.groups).bots);
+    assert.equal(hubBots.length, 1, 'a row without an id is dropped');
+    assert.equal((0, test_types_js_1.present)(hubBots[0]).host, 'hub');
+    assert.deepEqual(plain((0, test_types_js_1.present)(hubBots[0]).models.map((m) => m.ref)), ['p/opus']);
+    const old = decodeUsageSummary({ groups: { sessions: [] } }, { hostId: 'old', label: 'Old' });
+    assert.equal((0, test_types_js_1.present)(old.groups).bots, undefined, 'an older server reports no bot group');
+    const other = decodeUsageSummary({ groups: { bots: [bot('b', 5)] } }, { hostId: 'peer', label: 'Peer' });
+    const merged = (0, test_types_js_1.present)(context.PiDishHelpers.mergeUsageSummaries([{ hostId: 'hub', summary: hub }, { hostId: 'old', summary: old }, { hostId: 'peer', summary: other }]));
+    assert.deepEqual(plain((0, test_types_js_1.present)(merged.groups?.bots).map(row => [row.id, row.host])), [['b', 'peer'], ['a', 'hub']]);
+    assert.equal((0, test_types_js_1.present)(context.PiDishHelpers.mergeUsageSummaries([{ hostId: 'old', summary: old }, { hostId: 'x', summary: old }])).groups?.bots, undefined);
+});
 test('usage limits discard malformed reports and fractions', () => {
     const data = decodeUsageLimits({ harnesses: [null, { harness: 'omp', reports: [{ provider: 'service', limits: [{ label: 'bad', usedFraction: '0.5' }, { label: 'good', usedFraction: 0.5, resetsAt: null }] }] }] });
     const harness = (0, test_types_js_1.present)((0, test_types_js_1.present)(data.harnesses)[0]), report = (0, test_types_js_1.present)((0, test_types_js_1.present)(harness.reports)[0]);

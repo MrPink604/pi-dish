@@ -526,7 +526,11 @@ The usage view (bar-chart button in the sidebar's views dock; a main-pane takeov
 see the takeover section) has Usage, Prompt cache timings, and Limits subtabs.
 Only the active pane renders; limit responses never rebuild the spend chart.
 Usage aggregates the compact summaries stored in the session index by day,
-model, workspace, and session. Finite date ranges
+model, workspace, and session. Bot mirrors (harness `bot`) count toward totals,
+models and the daily series but leave the workspace and session groups for
+`groups.bots` (per bot, each with its per-model rows); a server without that
+group keeps its bots among sessions, and the client shows the Bots section only
+when a host sends it. Finite date ranges
 exclude timestamp-less `unknown` buckets; all-time totals include them. Do
 not replace this with a synchronous walk/reparse of the full JSONL corpus.
 The `/api/usage-summary` `daily` series spans the requested range ('all' from

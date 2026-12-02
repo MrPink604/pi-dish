@@ -1,4 +1,4 @@
-import type { CostKey, TokenKey, Costs, UsageBucket, MergedUsage, MergedUsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry, HostUsageLimit, UsageResetCredit } from './shared-helper-types';
+import type { CostKey, TokenKey, Costs, UsageBucket, MergedUsage, MergedUsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry, HostUsageLimit, UsageResetCredit, UsageBot } from './shared-helper-types';
 import { finite } from '../core/helper-values';
 import { escapeHtml } from '../core/helper-format';
 import { USAGE_COST_KEYS, addUsage, addUsageTokens, addUsageCosts, addUsageUnavailable, addUsageCount, addKnownUsageCost, compareUsageBuckets, compareUsageModels } from '../core/helper-usage-math';
@@ -84,6 +84,8 @@ export function mergeUsageSummaries(list?: readonly (UsageSummary | HostUsageSum
   const workspaces = new Map<string, UsageGroup & MergedUsage>();    // host + cwd -> bucket
   const sessionRows = new Map<string, UsageGroup & MergedUsage>();   // host + id -> row
   let indexing = false, discoveryTruncated = false, discoverySkipped = 0;
+  // Bots live on one host each; a host whose server predates bot usage sends none (its bots stay among sessions).
+  let bots: UsageBot[] | null = null;
   let monthlyBudgetUsd: number | null = null;
 
   for (const { summary, hostId = null, hostLabel = null } of entries) {
@@ -180,6 +182,7 @@ export function mergeUsageSummaries(list?: readonly (UsageSummary | HostUsageSum
       }
       addUsage(row, bucket);
     }
+    if (summary.groups?.bots) (bots ||= []).push(...summary.groups.bots);
     if (summary.indexing) indexing = true;
     if (summary.discoveryTruncated) discoveryTruncated = true;
     discoverySkipped += Number(summary.discoverySkipped) || 0;
@@ -217,6 +220,7 @@ export function mergeUsageSummaries(list?: readonly (UsageSummary | HostUsageSum
       models: rank(finalizeModels),
       workspaces: rank([...workspaces.values()]),
       sessions: rank([...sessionRows.values()]),
+      ...(bots ? { bots: bots.sort((a, b) => compareUsageBuckets(a, b, sort)).slice(0, 50) } : {}),
     },
     headlineCosts: Object.fromEntries([...headlineKeys].map(k => [k, headlineCosts[k] ?? null])),
     headlineCostsByBucket: Object.fromEntries([...headlineKeys].map(k => [k, headlineCostsByBucket[k] || null])),

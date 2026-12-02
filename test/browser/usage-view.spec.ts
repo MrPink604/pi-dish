@@ -123,6 +123,31 @@ test('usage partial rows navigate to the peer that answered despite a same-id se
   await expect(page.locator('.main')).not.toHaveClass(/usage-open/);
 });
 
+test('bots from the answering host list by model apart from sessions and fit a phone', async ({ page, fleet }) => {
+  const model = (key: string, cost: number) => ({ ...bucket, ref: key, provider: key.split('/')[0], model: key.split('/')[1], costs: { total: cost } });
+  const bots = [
+    { ...bucket, id: 'bot~hub-bot', name: 'Opus-heavy bot with a long name that must wrap', costs: { total: 9.5 }, models: [model('claude-code/claude-opus-5-5', 9), model('openai-codex/gpt-6.2-sol', 0.5)] },
+    { ...bucket, id: 'bot~ops-bot', name: 'ops bot', costs: { total: 0.2 }, models: [model('openai-codex/gpt-6.2-sol', 0.2)] },
+  ];
+  await page.route('**/api/usage-summary?*', route => {
+    const own = new URL(route.request().url()).origin === fleet.self.base;
+    const base = summary();
+    // The self host answers like a server that predates bot usage.
+    return route.fulfill({ json: own ? base : { ...base, groups: { ...base.groups, sessions: [], bots } } });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => fixtureApp.features.usageController.open());
+  const section = page.locator('.usage-bots');
+  await expect(section.locator('.usage-bar-row[data-session-id]')).toHaveCount(2);
+  await expect(section.locator('.usage-bar-row').first()).toHaveAttribute('data-session-host', fleet.peer.hostId);
+  await expect(section.locator('.usage-bot-model')).toHaveCount(2);
+  await expect(section).toContainText('claude-opus-5-5');
+  await expect(page.locator('.usage-section h4', { hasText: 'Interactive sessions' })).toHaveCount(1);
+  expect(await page.locator('#usageViewBody').evaluate(body => body.scrollWidth <= body.clientWidth)).toBe(true);
+  await section.locator('.usage-bar-row').first().click();
+  await expect(page.locator('.main')).not.toHaveClass(/usage-open/);
+});
+
 test('usage replaced chart and model actions retire along with closed session rows', async ({ page, fleet }) => {
   await mockSummary(page);
   await page.evaluate(() => fixtureApp.features.usageController.open());

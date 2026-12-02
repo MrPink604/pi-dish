@@ -2,7 +2,7 @@ import { errorMessage, responseError, sameCapturedHost, type ApiRequest, type Ho
 import type { HostConnectionEvent } from './host-connections';
 import { requiredElement } from './dom';
 import type { HelperHost } from '../core/helper-types';
-import type { Costs, Tokens, UsageBucket, UsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry } from './shared-helper-types';
+import type { Costs, Tokens, UsageBucket, UsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry, UsageBot, MergedUsage } from './shared-helper-types';
 import { escapeHtml } from '../core/helper-format';
 import { countLabel, formatEstimatedCost, formatUsageCost, formatTokens, formatCacheStat, formatLatency, formatTokSpeed, shortCwd } from './helper-format';
 import { hostDisplayLabel } from './helper-identity';
@@ -326,7 +326,7 @@ export function createUsageView(options: {
     if (metric === 'tokens') return usageDisplayTokens(m.tokens);
     return m.calls || 0;
   }
-  function usageGroupValue(group: UsageGroup, metric: UsageMetric) {
+  function usageGroupValue(group: UsageBucket, metric: UsageMetric) {
     return usageModelValue({ cost: group.costs?.total, calls: group.calls, tokens: group.tokens }, metric);
   }
   function usageSlot(ref: string | undefined) {
@@ -525,9 +525,10 @@ export function createUsageView(options: {
       <div id="usageDayDetail"></div>
       <div id="usageProvidersSlot"></div>
       ${usageModelShareHtml(d, metric)}
+      ${usageBotsHtml(d.groups?.bots, t, metric)}
       <div class="usage-columns">
         ${usageGroupListHtml('Workspaces', d.groups?.workspaces, 'workspace', metric)}
-        ${usageGroupListHtml('Sessions', d.groups?.sessions, 'session', metric)}
+        ${usageGroupListHtml(d.groups?.bots ? 'Interactive sessions' : 'Sessions', d.groups?.sessions, 'session', metric)}
       </div>
       ${d.unpricedModelCalls ? `<div class="usage-notice">* Known priced usage only; ${countLabel(d.unpricedModelCalls, 'call')} ${d.unpricedModelCalls === 1 ? 'has' : 'have'} unavailable pricing and ${d.unpricedModelCalls === 1 ? 'is' : 'are'} omitted.</div>` : ''}
     `;
@@ -932,6 +933,46 @@ export function createUsageView(options: {
       </div>`;
     }).join('');
     return `<section class="usage-section"><h4>${title}</h4>${items || '<small class="usage-empty">No usage in this range.</small>'}</section>`;
+  }
+
+  /**
+   * Bots' own model calls, by bot and then by model. They count toward the totals above and are
+   * absent from Workspaces and Sessions, so nothing is listed twice. Hidden when no host reports any.
+   */
+  function usageBotsHtml(bots: readonly UsageBot[] | undefined, totals: UsageBucket, metric: UsageMetric) {
+    if (!bots?.length) return '';
+    const all = emptyMergedUsage(), models = new Map<string, MergedUsage & { name: string }>();
+    for (const bot of bots) {
+      addMergedUsage(all, bot);
+      for (const m of bot.models) {
+        const row = models.get(m.ref) || models.set(m.ref, { ...emptyMergedUsage(), name: shortModelName(m.model || m.ref) }).get(m.ref)!;
+        addMergedUsage(row, m);
+      }
+    }
+    const whole = usageGroupValue(totals, metric);
+    const share = whole > 0 ? Math.min(100, Math.round(usageGroupValue(all, metric) / whole * 100)) : 0;
+    const spend = (b: UsageBucket) => `${formatUsageCost(b.costs?.total, b.costUnavailable?.total)}${b.costUnavailable?.total ? ` · ${b.costUnavailable.total} unpriced` : ''}`;
+    const byModel = [...models.values()].sort((a, b) => usageGroupValue(b, metric) - usageGroupValue(a, metric))
+      .map(m => `${escapeHtml(m.name)} ${escapeHtml(spend(m))} (${countLabel(m.calls, 'call')})`).join(' · ');
+    const maxV = Math.max(1e-9, ...bots.map(bot => usageGroupValue(bot, metric)));
+    const rows = bots.map(bot => {
+      const only = bot.models.length === 1 ? bot.models[0] : null;
+      const hostTag = isMultiHost() && bot.hostLabel ? `<small class="usage-row-host">${escapeHtml(bot.hostLabel)}</small>` : '';
+      const detail = usageDisplayTokens(bot.tokens) > 0 ? ` · ${usageTokensDetail(bot.tokens)}` : '';
+      const modelRows = only ? '' : bot.models.map(m => `<div class="usage-row usage-bot-model" title="${escapeHtml([m.ref, usageCostBreakdown(m.costs)].filter(Boolean).join('\n'))}">
+        <span class="usage-row-name">${escapeHtml(shortModelName(m.model || m.ref))}<small>${escapeHtml(m.provider || '')}</small></span>
+        <span class="usage-row-meta">${m.calls} calls · ${formatTokens(usageDisplayTokens(m.tokens))} tok · ${escapeHtml(spend(m))}</span>
+      </div>`).join('');
+      return `<div class="usage-row usage-bar-row clickable" data-session-id="${escapeHtml(bot.id)}"${bot.host ? ` data-session-host="${escapeHtml(bot.host)}"` : ''} role="button" tabindex="0" title="${escapeHtml([bot.name, usageCostBreakdown(bot.costs)].filter(Boolean).join('\n'))}">
+        <span class="usage-row-name">${escapeHtml(bot.name)}${only ? `<small>${escapeHtml(shortModelName(only.model || only.ref))}</small>` : ''}${hostTag}</span>
+        <span class="usage-row-meta">${bot.calls} calls · ${formatTokens(usageDisplayTokens(bot.tokens))} tok${detail} · ${escapeHtml(spend(bot))}</span>
+        <span class="usage-row-bar" style="width:${(usageGroupValue(bot, metric) / maxV * 100).toFixed(1)}%"></span>
+      </div>${modelRows}`;
+    }).join('');
+    return `<section class="usage-section usage-bots"><h4>Bots <small class="usage-hint">their own model calls; workers they start are listed as sessions</small></h4>
+      <div class="usage-token-line"><strong>${escapeHtml(spend(all))}</strong> · ${countLabel(all.calls, 'call')} · ${formatTokens(usageDisplayTokens(all.tokens))} tok · ${share}% of ${USAGE_METRIC_LABELS[metric].toLowerCase()} in range</div>
+      <div class="usage-token-line">${byModel}</div>
+      ${rows}</section>`;
   }
 
   function ensureUsageTooltip() {
