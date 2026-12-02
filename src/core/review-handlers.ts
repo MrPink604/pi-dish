@@ -62,8 +62,8 @@ export interface ReviewHandlers {
   dismiss: RouteHandler;
   cancel: RouteHandler;
   media: RouteHandler;
-  /** `review_updated` for a session's event stream; returns the unsubscribe. */
-  subscribe(sessionId: string, listener: (data: { review: reviews.ClientReview }) => void): () => void;
+  /** `review_updated` for a session's event stream; returns the unsubscribe. Full reviews reach only a `full` stream (`?modes=full`). */
+  subscribe(sessionId: string, listener: (data: { review: reviews.ClientReview }) => void, options?: { full?: boolean }): () => void;
   /** Purges a permanently deleted session's review store and in-memory waiters/timers. */
   removeSession(sessionId: string): void;
   /** Settles answers a restart cut off: pending ones after the grace period, delivering ones as uncertain. */
@@ -75,6 +75,8 @@ const IMAGE_TYPES: Readonly<Record<string, string>> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif',
 };
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+// Served as plain text whatever the extension, so a document never runs as markup in the app's origin.
+const DOC_MIME_TYPE = 'text/plain; charset=utf-8';
 const DEFAULT_GRACE_MS = 15_000;
 const WAIT_DEFAULT_SECS = 50;
 const WAIT_MAX_SECS = 600;
@@ -119,7 +121,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
   const graceMs = ports.graceMs ?? DEFAULT_GRACE_MS;
   const maxWriteMs = Math.max(graceMs * 4, 30_000);
   const startedAt = Date.now();
-  const listeners = new Map<string, Set<(data: { review: reviews.ClientReview }) => void>>();
+  const listeners = new Map<string, Set<{ listener: (data: { review: reviews.ClientReview }) => void; full: boolean }>>();
   const waiters = new Map<string, { sessionId: string; set: Set<Waiter> }>();
   const inFlightWrites = new Map<string, Set<InFlightWrite>>();
   const detachedAt = new Map<string, { sessionId: string; at: number }>();
@@ -127,10 +129,18 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
   let stopped = false;
 
   function emit(review: ReviewRecord): void {
-    const data = { review: reviews.clientReview(review) };
-    for (const listener of listeners.get(review.sessionId) ?? []) {
-      try { listener(data); } catch {}
+    // A quick deck projects the same for every reader; a full review reaches only streams that render it.
+    const data = { review: reviews.clientReview(review, true) };
+    const isFull = reviews.reviewMode(review.spec) === 'full';
+    for (const entry of listeners.get(review.sessionId) ?? []) {
+      if (isFull && !entry.full) continue;
+      try { entry.listener(data); } catch {}
     }
+  }
+
+  /** Whether this browser read asked for full reviews; CLI and agent routes always get them whole. */
+  function fullReader(req: ApplicationRequest): boolean {
+    return reviews.requestsFullReviews(req.query?.modes);
   }
 
   // Open reviews' metadata by session: built on first use (or by start), then kept
@@ -227,8 +237,11 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
         const expanded = item.src === '~' || item.src.startsWith('~/') ? path.join(os.homedir(), item.src.slice(1)) : item.src;
         if (!path.isAbsolute(expanded) && !cwd) { errors.push(`${where}: the session's directory is unknown; use an absolute path`); continue; }
         const absPath = path.resolve(cwd ?? '/', expanded);
-        const mimeType = IMAGE_TYPES[path.extname(absPath).toLowerCase()];
+        const doc = item.kind === 'doc';
+        const extension = path.extname(absPath).toLowerCase();
+        const mimeType = doc ? (reviews.DOC_EXTENSIONS.includes(extension) ? DOC_MIME_TYPE : undefined) : IMAGE_TYPES[extension];
         if (!mimeType) { errors.push(`${where} is not an image (${Object.keys(IMAGE_TYPES).join(', ')})`); continue; }
+        const maxBytes = doc ? reviews.MAX_DOC_BYTES : MAX_IMAGE_BYTES;
         // Exactly this file, and only within the session's reach: never a fuzzy match elsewhere.
         const notFound = `${where}: not found among this session's files (its directory, files its tools touched, uploads)`;
         if (await ports.resolveSessionFile(sessionId, absPath) !== absPath) { errors.push(notFound); continue; }
@@ -237,7 +250,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
           realPath = fs.realpathSync(absPath);
           const stat = fs.statSync(realPath);
           if (!stat.isFile()) { errors.push(`${where} is not a file`); continue; }
-          if (stat.size > MAX_IMAGE_BYTES) { errors.push(`${where} is over ${MAX_IMAGE_BYTES / 1024 / 1024} MB`); continue; }
+          if (stat.size > maxBytes) { errors.push(`${where} is over ${doc ? `${maxBytes / 1024} KiB` : `${maxBytes / 1024 / 1024} MB`}`); continue; }
         } catch { errors.push(`${where} cannot be read`); continue; }
         // A link inside the reach must not lead out of it: the real file is under the real directory, or itself in reach.
         let realCwd: string | null = null;
@@ -247,8 +260,8 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
           errors.push(notFound);
           continue;
         }
-        let slot = assets.findIndex(asset => asset.realPath === realPath);
-        if (slot < 0) slot = assets.push({ path: absPath, realPath, mimeType }) - 1;
+        let slot = assets.findIndex(asset => asset.realPath === realPath && asset.mimeType === mimeType);
+        if (slot < 0) slot = assets.push({ path: absPath, realPath, mimeType, kind: doc ? 'doc' : 'image', maxBytes }) - 1;
         row.push({ kind: 'asset', slot });
       }
       media.push(row);
@@ -267,7 +280,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     try {
       if (fs.realpathSync(asset.path) !== asset.realPath) throw new Error('moved');
       stat = fs.statSync(asset.realPath);
-      if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES) throw new Error('not a file');
+      if (!stat.isFile() || stat.size > (asset.maxBytes ?? MAX_IMAGE_BYTES)) throw new Error('not a file');
     } catch {
       return res.status(404).json({ error: 'the image is no longer there' });
     }
@@ -304,8 +317,8 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     else if (review.resolution) review.resolution.delivery = delivery;
   }
 
-  function conflictResponse(review: ReviewRecord): { code: string; error: string; review: reviews.ClientReview } {
-    const client = reviews.clientReview(review);
+  function conflictResponse(review: ReviewRecord, fullView: boolean): { code: string; error: string; review: reviews.ClientReview } {
+    const client = reviews.clientReview(review, fullView);
     if (review.status === 'submitted') return { code: 'answered', error: 'this review was already answered', review: client };
     if (review.status === 'cancelled') return { code: 'cancelled', error: 'the agent withdrew this review', review: client };
     if (review.status === 'rejected') return { code: 'rejected', error: 'this review was already rejected', review: client };
@@ -395,7 +408,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     const onClose = () => { if (!res.writableFinished) { failed = true; release(); triggerFallbackIfLast(); } };
     res.once('error', onError);
     res.once('close', onClose);
-    const body = JSON.stringify({ review: reviews.clientReview(review), result: reviews.reviewResult(review) });
+    const body = JSON.stringify({ review: reviews.clientReview(review, true), result: reviews.reviewResult(review) });
     try {
       res.end(body, () => {
         res.off('error', onError);
@@ -481,7 +494,9 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     if (!delivering) return;
     let outcome: reviews.ReviewDelivery;
     try {
-      const message = reviews.formatReviewMessage(delivering, resolveSessionRoute(sessionId).harnessId === 'omp');
+      const { harnessId } = resolveSessionRoute(sessionId);
+      // A bot has no shell for the CLI; its review_answers tool reads the same answer set.
+      const message = reviews.formatReviewMessage(delivering, harnessId === 'omp', harnessId === 'bot' ? 'review_answers' : undefined);
       const unconfirmed = await ports.deliverMessage(sessionId, message);
       outcome = { state: unconfirmed ? 'uncertain' : 'delivered', via: 'message', at: Date.now(), error: unconfirmed };
     } catch (error) {
@@ -502,8 +517,13 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     const resolved = await resolveMedia(sessionId, checked.spec);
     if ('errors' in resolved) return res.status(400).json({ error: resolved.errors.join('; '), errors: resolved.errors });
     const stored = reviews.readReviews(sessionId);
-    if (stored.filter(review => review.status === 'open').length >= reviews.MAX_OPEN_REVIEWS) {
+    const open = stored.filter(review => review.status === 'open');
+    if (open.length >= reviews.MAX_OPEN_REVIEWS) {
       return res.status(409).json({ error: `this session already has ${reviews.MAX_OPEN_REVIEWS} open reviews; wait for answers or cancel some` });
+    }
+    if (reviews.reviewMode(checked.spec) === 'full'
+      && open.filter(review => reviews.reviewMode(review.spec) === 'full').length >= reviews.MAX_OPEN_FULL_REVIEWS) {
+      return res.status(409).json({ error: `this session already has ${reviews.MAX_OPEN_FULL_REVIEWS} open full reviews; wait for answers or cancel one` });
     }
     const review: ReviewRecord = {
       id: reviews.newReviewId(), sessionId, createdAt: Date.now(), anchorMessageIndex: ports.lastMessageIndex(sessionId),
@@ -512,7 +532,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     reviews.writeReviews(sessionId, [...stored, review]);
     indexReview(review);
     emit(review);
-    res.status(201).json({ review: reviews.clientReview(review) });
+    res.status(201).json({ review: reviews.clientReview(review, true) });
     ports.reviewCreated?.(review);
   });
 
@@ -537,18 +557,22 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     res.type('application/json').send(body);
   });
 
+  // A browser read lists full reviews only with `?modes=full`; one by id without it gets the review without its cards.
   const list = guarded((req, res) => {
     const sessionId = sessionOf(req, res);
     if (!sessionId) return;
+    const full = fullReader(req);
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ reviews: reviews.readReviews(sessionId).map(reviews.clientReview) });
+    res.json({ reviews: reviews.readReviews(sessionId)
+      .filter(review => full || reviews.reviewMode(review.spec) !== 'full')
+      .map(review => reviews.clientReview(review, full)) });
   });
 
   const get = guarded((req, res) => {
     const found = load(req, res);
     if (!found) return;
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ review: reviews.clientReview(found.review), result: reviews.reviewResult(found.review) });
+    res.json({ review: reviews.clientReview(found.review, fullReader(req)), result: reviews.reviewResult(found.review) });
   });
 
   // Lookup by review id across stored sessions; enforces the same sessionKnown and private-PIN gates as session routes.
@@ -560,7 +584,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
       return res.status(404).json({ error: 'no such review' });
     }
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ review: reviews.clientReview(review), result: reviews.reviewResult(review) });
+    res.json({ review: reviews.clientReview(review, fullReader(req)), result: reviews.reviewResult(review) });
   });
 
   // Long-poll for the agent's CLI: answers with the review once it is answered,
@@ -586,7 +610,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
         return res.status(409).json({
           code: review.status,
           error: legacyOutcomeError(review),
-          review: reviews.clientReview(review),
+          review: reviews.clientReview(review, true),
           result: reviews.reviewResult(review),
         });
       }
@@ -641,10 +665,11 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     if (typeof id !== 'string' || !reviews.SUBMISSION_ID_RE.test(id)) {
       return res.status(400).json({ error: 'submissionId must be 8-64 letters, digits, "_" or "-"' });
     }
+    const full = fullReader(req);
     // Any id ever accepted answers with its receipt, never a second send.
-    if (review.submission?.id === id) return res.status(200).json({ review: reviews.clientReview(review), repeated: true });
+    if (review.submission?.id === id) return res.status(200).json({ review: reviews.clientReview(review, full), repeated: true });
     if (review.status !== 'open') {
-      return res.status(409).json(conflictResponse(review));
+      return res.status(409).json(conflictResponse(review, full));
     }
     const checked = reviews.validateReviewAnswers(review.spec, body.answers);
     if ('errors' in checked) return res.status(400).json({ error: checked.errors.join('; '), errors: checked.errors });
@@ -659,9 +684,9 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
       };
       accepted = current;
     });
-    if (raced) return res.status(409).json(conflictResponse(raced));
+    if (raced) return res.status(409).json(conflictResponse(raced, full));
     if (!accepted) return res.status(404).json({ error: 'no such review' });
-    res.status(202).json({ review: reviews.clientReview(accepted) });
+    res.status(202).json({ review: reviews.clientReview(accepted, full) });
     emit(accepted);
     void settle(sessionId, review.id).catch(error => ports.log(`[reviews] delivering ${review.id}: ${errorMessage(error)}`));
   });
@@ -687,9 +712,10 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
         }
         givenId = body.resolutionId;
       }
+      const full = fullReader(req);
       // A repeated retry with the already-accepted id returns its receipt without a second send.
       if (givenId !== null && review.status === targetStatus && review.resolution?.id === givenId) {
-        return res.status(200).json({ review: reviews.clientReview(review), repeated: true });
+        return res.status(200).json({ review: reviews.clientReview(review, full), repeated: true });
       }
       let reason: string | null = null;
       if (targetStatus === 'rejected') {
@@ -699,12 +725,12 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
       }
       if (review.status === targetStatus && review.resolution) {
         if (givenId === null && (targetStatus === 'dismissed' || reason === review.resolution.reason)) {
-          return res.status(200).json({ review: reviews.clientReview(review), repeated: true });
+          return res.status(200).json({ review: reviews.clientReview(review, full), repeated: true });
         }
-        return res.status(409).json(conflictResponse(review));
+        return res.status(409).json(conflictResponse(review, full));
       }
       if (review.status !== 'open') {
-        return res.status(409).json(conflictResponse(review));
+        return res.status(409).json(conflictResponse(review, full));
       }
       const id = givenId ?? reviews.newResolutionId();
       let accepted: ReviewRecord | null = null;
@@ -721,9 +747,9 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
         };
         accepted = current;
       });
-      if (raced) return res.status(409).json(conflictResponse(raced));
+      if (raced) return res.status(409).json(conflictResponse(raced, full));
       if (!accepted) return res.status(404).json({ error: 'no such review' });
-      res.status(202).json({ review: reviews.clientReview(accepted) });
+      res.status(202).json({ review: reviews.clientReview(accepted, full) });
       emit(accepted);
       void settle(sessionId, review.id).catch(error => ports.log(`[reviews] delivering ${review.id}: ${errorMessage(error)}`));
     });
@@ -737,30 +763,31 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     if (!sessionId || !requireClient(req, res)) return;
     const review = loadReview(sessionId, req, res);
     if (!review) return;
-    if (review.status === 'cancelled') return res.json({ review: reviews.clientReview(review) });
+    if (review.status === 'cancelled') return res.json({ review: reviews.clientReview(review, true) });
     if (review.status !== 'open') {
-      return res.status(409).json(conflictResponse(review));
+      return res.status(409).json(conflictResponse(review, true));
     }
     const cancelled = updateStored(sessionId, review.id, current => {
       if (current.status === 'open') current.status = 'cancelled';
     });
     if (!cancelled) return res.status(404).json({ error: 'no such review' });
-    if (cancelled.status !== 'cancelled') return res.status(409).json(conflictResponse(cancelled));
+    if (cancelled.status !== 'cancelled') return res.status(409).json(conflictResponse(cancelled, true));
     clearTimer(cancelled.id);
     detachedAt.delete(cancelled.id);
     for (const waiter of liveWaiters(cancelled.id)) waiter.finish(cancelled);
     emit(cancelled);
-    res.json({ review: reviews.clientReview(cancelled) });
+    res.json({ review: reviews.clientReview(cancelled, true) });
   });
 
-  function subscribe(sessionId: string, listener: (data: { review: reviews.ClientReview }) => void): () => void {
+  function subscribe(sessionId: string, listener: (data: { review: reviews.ClientReview }) => void, options: { full?: boolean } = {}): () => void {
     let key: string;
     try { key = canonicalSessionId(sessionId); } catch { return () => {}; }
     const set = listeners.get(key) ?? new Set();
     listeners.set(key, set);
-    set.add(listener);
+    const entry = { listener, full: options.full === true };
+    set.add(entry);
     return () => {
-      set.delete(listener);
+      set.delete(entry);
       if (!set.size) listeners.delete(key);
     };
   }

@@ -1683,6 +1683,33 @@ keeps the path and its real path; the media route serves only while the path
 still resolves to that real path. The browser never sees host paths, only
 `asset` slots or URLs (`clientReview`).
 
+Full reviews (`mode: "full"`, capability `reviewsFullV1`): the same record,
+routes and delivery with larger hard bounds (`MAX_FULL_*`: 12 sections, 1,500
+characters of context each and 9,000 with the required `summary`, 0-3
+questions per section and 24 in all, 12 exhibits per section and 60 in all, 3
+documents, 128 KiB of spec, at most `MAX_OPEN_FULL_REVIEWS` 3 open per
+session). A section with no question needs exhibits with `feedback` on (its
+default in full mode). Exhibits carry `id` (default `m<N>`, unique in the
+card), `kind` (`image`, or `doc` for `.md`/`.txt`, inferred from the
+extension; an unknown kind is refused) and `group`; a quick deck refuses
+documents and `summary`; `priority` (`normal`/`blocking`) works in both and
+marks the inbox entry blocked. A document is a local file (served as
+`text/plain; charset=utf-8`, at most `MAX_DOC_BYTES` 256 KiB at creation and
+at serve time; `ReviewAsset.kind`/`maxBytes`) or a `/page/<token>/…` path,
+never an https URL. `requires` (`["full"]`) is on the inbox entry and on
+`ClientReview`. Browser reads gate full reviews on `?modes=full`: the
+per-session list and the session stream (`subscribe(…, { full })`) omit them
+without it, and `get`/`lookup`/`submit`/`reject`/`dismiss` answer with the
+review stripped of its cards (`clientReview(review, false)`), so a browser from
+before full reviews drops it and one that checks `requires` shows "Reload
+pi-dish to open"; `reviewResult` is never stripped, so an older CLI still reads
+answers. CLI routes (`create`, `wait`, `cancel`) answer whole. A bot's
+`[review response: …]` footer names its `review_answers` tool (a read of
+`GET …/reviews/:id` through the hub) instead of the CLI, which a bot cannot run;
+`request_review` passes `mode`, `summary` and `priority` through. The CLI's
+`ask` reads the target host's `/api/host` (through `/hosts/<name>` for
+`--host`) and refuses a full review without `reviewsFullV1` before posting.
+
 Store: one `0600` file per canonical session under `~/.pi/dish/reviews/`,
 named by a hash, replaced durably; read fails closed (a corrupt file is a
 500, never empty, so a delivered answer is never replayed). Every review route
@@ -1755,9 +1782,9 @@ Dark and Graphite). Fallback `[review response: …]` user messages render colla
 as `.message.custom-message.review-response-notice`.
 
 Open-review inbox (`reviewInboxV1`): `GET /api/reviews` lists this host's open
-decks (`{hostId, reviews: [{id, sessionId, sessionName, title, createdAt, cards,
-questions, blocked, requires, private}]}`), blocked first (title starting "Blocked"/"Blocking")
-then oldest. It reads a metadata-only index owned by `createReviewHandlers`
+decks (`{hostId, reviews: [{id, sessionId, sessionName, title, mode, summary, createdAt, cards,
+questions, media, blocked, requires, private}]}`), blocked first (`priority: "blocking"`, or
+a title starting "Blocked"/"Blocking") then oldest. It reads a metadata-only index owned by `createReviewHandlers`
 (built by `start()` or on first use, updated by every store write and by
 `removeSession`), skips unknown sessions and private sessions locked for the
 request, and answers with an ETag hashed over that filtered body (`Cache-Control:

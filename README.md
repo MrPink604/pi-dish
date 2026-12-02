@@ -1233,6 +1233,19 @@ with the same submission id never sends again. The routes:
 advertise the `reviewsV1` capability. Pages with a form block (above) keep
 working, but the skills now steer agents to decks.
 
+When the user has to look at work to decide, an agent posts a full review
+(`"mode": "full"`, hosts advertise `reviewsFullV1`): a required summary of at
+most 600 characters, then up to 12 sections of at most 1,500 characters each
+(9,000 in all), up to 3 questions per section (24 in all) and up to 12
+labelled exhibits per section (60 in all), including up to 3 `.md`/`.txt`
+documents of at most 256 KiB. Every section needs a question or exhibits the
+user can judge. A session keeps at most 3 full reviews open. Full reviews are
+answered in the review view, never inline: a browser that cannot show them
+leaves them out of the chat, and its inbox marks them "Reload pi-dish to open". Either kind
+can carry `"priority": "blocking"`, which puts it first in the inbox and
+prefixes its notification with "Blocked:". Bots read a long answer set with
+their `review_answers` tool.
+
 Open decks across every reachable host show as a count on the sidebar's inbox
 button (and, on a phone, beside the session title or on the empty screen while
 anything waits), as `◆ N` chips on bots and as rows under the session or bot

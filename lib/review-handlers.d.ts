@@ -39,10 +39,12 @@ export interface ReviewHandlers {
     dismiss: RouteHandler;
     cancel: RouteHandler;
     media: RouteHandler;
-    /** `review_updated` for a session's event stream; returns the unsubscribe. */
+    /** `review_updated` for a session's event stream; returns the unsubscribe. Full reviews reach only a `full` stream (`?modes=full`). */
     subscribe(sessionId: string, listener: (data: {
         review: reviews.ClientReview;
-    }) => void): () => void;
+    }) => void, options?: {
+        full?: boolean;
+    }): () => void;
     /** Purges a permanently deleted session's review store and in-memory waiters/timers. */
     removeSession(sessionId: string): void;
     /** Settles answers a restart cut off: pending ones after the grace period, delivering ones as uncertain. */

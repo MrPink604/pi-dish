@@ -65,10 +65,10 @@ test('hard bounds are refused with where and how to split', () => {
         ] });
     assert.ok('errors' in result);
     assert.deepEqual(result.errors, [
-        'the review has unknown key "extra" (allowed: title, companionPage, wait, cards)',
+        'the review has unknown key "extra" (allowed: title, companionPage, wait, cards, mode, summary, priority)',
         'cards[0] ("a").questions has 4 items; max is 3 — split into separate cards or drop non-decisions',
         'cards[1] ("b").context is 501 characters; max is 500 — one short paragraph: what is being decided and what changes',
-        'cards[1] ("b").media has 5 items; max is 4 — show only the shots the decision depends on; link the rest through companionPage',
+        'cards[1] ("b").media has 5 items; max is 4 — show only the shots the decision depends on; link the rest through companionPage, or use "mode": "full"',
         'cards[2] ("c").questions[0].type must be one of choice, multi, approve, text',
         'cards[2] ("c").questions[1] ("a_q").default must be one of the option values (a, b, c)',
         'cards[2] ("c").questions[2] ("b_q").id "b_q" is repeated',
@@ -175,7 +175,7 @@ test('reject reason validation, reviewResult and fallback messages for rejected 
     assert.deepEqual(rejectedResult.answers, {});
     assert.deepEqual(rejectedResult.changedFromDefault, []);
     // Client wire view emits legacy-recognized closed status `'cancelled'` plus explicit `outcome`.
-    const rejectedClient = reviews.clientReview(rejected);
+    const rejectedClient = reviews.clientReview(rejected, true);
     assert.equal(rejectedClient.status, 'cancelled');
     assert.equal(rejectedClient.outcome, 'rejected');
     assert.equal(rejectedClient.resolution?.outcome, 'rejected');
@@ -202,7 +202,7 @@ test('reject reason validation, reviewResult and fallback messages for rejected 
     assert.equal(dismissedResult.status, 'dismissed');
     assert.equal(dismissedResult.reason, null);
     assert.deepEqual(dismissedResult.answers, {});
-    const dismissedClient = reviews.clientReview(dismissed);
+    const dismissedClient = reviews.clientReview(dismissed, true);
     assert.equal(dismissedClient.status, 'cancelled');
     assert.equal(dismissedClient.outcome, 'dismissed');
     assert.equal(dismissedClient.resolution?.outcome, 'dismissed');
@@ -443,7 +443,7 @@ test('media is served only from the session\'s reach, through the hub too', asyn
     assert.match(String((await json(outside)).error), /secret\.png.*not found among this session's files/);
     const linked = await post(api(owner), { ...DECK, cards: [card('x', { media: ['shots/link.png'] })] });
     assert.equal(linked.status, 400, 'a link inside the directory must not lead out of it');
-    const notImage = await post(api(owner), { ...DECK, cards: [card('x', { media: ['shots/mag.txt'] })] });
+    const notImage = await post(api(owner), { ...DECK, cards: [card('x', { media: ['shots/mag.pdf'] })] });
     assert.match(String((await json(notImage)).error), /is not an image/);
     const noPage = await post(api(owner), { ...DECK, cards: [card('x', { media: ['/page/missing00000000/mag.png'] })] });
     assert.equal(noPage.status, 400);
@@ -457,7 +457,7 @@ test('media is served only from the session\'s reach, through the hub too', asyn
     const withPage = await post(api(owner), { ...DECK, title: 'Page media deck', wait: false, cards: [card('x', { media: [pageShot] })] });
     assert.equal(withPage.status, 201);
     const pageReview = (0, test_types_js_1.record)((await json(withPage)).review);
-    assert.deepEqual((0, test_types_js_1.record)(pageReview.cards[0]).media[0], { label: null, alt: null, asset: null, url: pageShot });
+    assert.deepEqual((0, test_types_js_1.record)(pageReview.cards[0]).media[0], { id: 'm1', kind: 'image', group: null, label: null, alt: null, asset: null, url: pageShot });
     await post(api(owner, `/${pageReview.id}/cancel`), {});
     const events = (0, sse_reader_js_1.sseReader)(`${owner}/api/sessions/${SESSION_ID}/stream`);
     try {
@@ -465,7 +465,7 @@ test('media is served only from the session\'s reach, through the hub too', asyn
         assert.equal(created.status, 201);
         const review = (0, test_types_js_1.record)((await json(created)).review);
         const media = (0, test_types_js_1.record)((0, test_types_js_1.record)(review.cards[0]).media[0]);
-        assert.deepEqual(media, { label: '5.1 tab', alt: null, asset: 0, url: null });
+        assert.deepEqual(media, { id: 'm1', kind: 'image', group: null, label: '5.1 tab', alt: null, asset: 0, url: null });
         assert.equal(review.anchorMessageIndex, 0);
         const update = await events.waitFor(event => event.event === 'review_updated');
         assert.equal((0, test_types_js_1.record)((0, test_types_js_1.record)(update.data).review).id, review.id);
@@ -1790,4 +1790,186 @@ test('open-review inbox: blocked first then oldest, ETag 304, private ETag isola
         handlers.stop();
         process.env.HOME = prevHome;
     }
+});
+const PAGE = '/page/tok12345678';
+function section(id, extra = {}) {
+    return { id, title: `Section ${id}`, context: 'What is judged here.', media: [{ src: `${PAGE}/${id}.png`, label: id }], questions: [choice(`${id}_q`)], ...extra };
+}
+const FULL = { mode: 'full', title: 'Spells pass 5', summary: 'Pass 5 reworks chain lightning; keep or fix each spell.', cards: [section('chain')] };
+function refused(raw) {
+    const checked = reviews.validateReviewSpec(raw);
+    assert.ok('errors' in checked, JSON.stringify(checked));
+    return checked.errors;
+}
+test('full reviews: every bound, exhibit and document rule is refused with how to fix it', () => {
+    const spec = validSpec({ ...FULL, priority: 'blocking', cards: [
+            section('chain', { media: [
+                    { src: `${PAGE}/a.png`, label: 'A' }, { src: `${PAGE}/notes.md`, label: 'Notes' },
+                    { src: 'https://example.test/b.png', label: 'B', id: 'b', group: 'ab' },
+                ] }),
+            section('cue', { questions: [] }),
+        ] });
+    assert.equal(spec.mode, 'full');
+    assert.equal(spec.priority, 'blocking');
+    assert.deepEqual(spec.cards[0].media.map(item => [item.id, item.kind, item.group]), [['m1', 'image', null], ['m2', 'doc', null], ['b', 'image', 'ab']]);
+    assert.deepEqual(spec.cards.map(item => item.feedback), [true, true]);
+    assert.deepEqual([validSpec(DECK).mode, validSpec(DECK).priority, validSpec(DECK).cards[0].feedback], ['quick', 'normal', false]);
+    assert.deepEqual(refused({ ...FULL, mode: 'deep', summary: undefined }), ['mode must be "quick" or "full"']);
+    assert.deepEqual(refused({ ...FULL, summary: undefined }), ['summary is required']);
+    assert.deepEqual(refused({ ...FULL, summary: 's'.repeat(601) }), ['summary is 601 characters; max is 600']);
+    assert.deepEqual(refused({ ...DECK, summary: 'x' }), ['summary needs "mode": "full"; a quick deck leads with each card\'s context']);
+    assert.deepEqual(refused({ ...FULL, priority: 'urgent' }), ['priority must be "normal" or "blocking"']);
+    assert.deepEqual(refused({ ...FULL, cards: Array.from({ length: 13 }, (_, index) => section(`s${index}`)) }), ['cards has 13 items; max is 12 — judge fewer things now, or post a follow-up review after these answers']);
+    assert.deepEqual(refused({ ...FULL, cards: [section('chain', {
+                context: 'x'.repeat(1501),
+                questions: [choice('q1'), choice('q2'), choice('q3'), choice('q4')],
+            }), section('wall', {
+                media: Array.from({ length: 13 }, (_, index) => ({ src: `${PAGE}/${index}.png`, label: `${index}` })),
+            })] }), [
+        'cards[0] ("chain").context is 1501 characters; max is 1500 — say what this section decides; attach long text as a "doc" exhibit',
+        'cards[0] ("chain").questions has 4 items; max is 3 — split into separate sections or drop non-decisions',
+        'cards[1] ("wall").media has 13 items; max is 12 — show only the exhibits this section is judged on; split the rest into another section',
+    ]);
+    assert.deepEqual(refused({ ...FULL, cards: [section('chain', { media: [
+                    { src: `${PAGE}/a.png` },
+                    { src: `${PAGE}/b.png`, label: 'B', id: 'dup' }, { src: `${PAGE}/c.png`, label: 'C', id: 'dup' },
+                    { src: `${PAGE}/d.mp4`, label: 'D', kind: 'video' },
+                    { src: 'https://example.test/notes.md', label: 'E' },
+                    { src: `${PAGE}/f.pdf`, label: 'F', kind: 'doc' },
+                ] })] }), [
+        'cards[0] ("chain").media[0].label is required',
+        'cards[0] ("chain").media[2].id "dup" is repeated',
+        'cards[0] ("chain").media[3].kind must be one of image, doc',
+        'cards[0] ("chain").media[4].src: a document must be a file this session can reach or a /page/<token>/… path, not an https URL',
+        'cards[0] ("chain").media[5].src: a document must be a .md or .txt file',
+    ]);
+    assert.deepEqual(refused({ ...DECK, cards: [card('a', { media: [`${PAGE}/notes.md`] })] }), ['cards[0] ("a").media[0] is a document; documents need "mode": "full" (or link it through companionPage)']);
+    // No reading-only walls: a section answers a question or is judged on its exhibits.
+    assert.deepEqual(refused({ ...FULL, cards: [section('bare', { questions: [], media: [] }), section('quiet', { questions: [], feedback: false })] }), [
+        'cards[0] ("bare") has no question and no exhibit with feedback on — ask something here, attach what is judged, or drop the section',
+        'cards[1] ("quiet") has no question and no exhibit with feedback on — ask something here, attach what is judged, or drop the section',
+    ]);
+    // Whole-review totals.
+    assert.deepEqual(refused({ ...FULL, summary: 's'.repeat(100), cards: Array.from({ length: 6 }, (_, index) => section(`p${index}`, { context: 'x'.repeat(1500) })) }), ['the summary and section contexts are 9100 characters; max is 9000 — lead with the decision and attach long text as a "doc" exhibit']);
+    assert.deepEqual(refused({ ...FULL, cards: Array.from({ length: 9 }, (_, index) => section(`q${index}`, {
+            questions: [choice(`q${index}_a`), choice(`q${index}_b`), choice(`q${index}_c`)],
+        })) }), ['the review asks 27 questions; max is 24 — ask the rest in a follow-up review after these answers']);
+    assert.deepEqual(refused({ ...FULL, cards: Array.from({ length: 6 }, (_, index) => section(`m${index}`, {
+            media: Array.from({ length: 11 }, (_, shot) => ({ src: `${PAGE}/${index}-${shot}.png`, label: `${shot}` })),
+        })) }), ['the review has 66 exhibits; max is 60 — keep the ones the decisions depend on; link the rest through companionPage']);
+    assert.deepEqual(refused({ ...FULL, cards: [section('docs', {
+                media: Array.from({ length: 4 }, (_, index) => ({ src: `${PAGE}/${index}.md`, label: `Doc ${index}` })),
+            })] }), ['the review has 4 documents; max is 3 — merge them, or link the rest through companionPage']);
+    // Full reviews get 128 KiB of JSON; a quick deck keeps 64 KiB.
+    assert.deepEqual(refused({ ...DECK, cards: [card('a', { context: 'x'.repeat(70 * 1024) })] }), ['the review is over 64 KiB of JSON; shorten it']);
+    assert.match(refused({ ...FULL, cards: [section('a', { context: 'x'.repeat(70 * 1024) })] })[0], /context is 71680 characters; max is 1500/);
+    assert.deepEqual(refused({ ...FULL, cards: [section('a', { context: 'x'.repeat(130 * 1024) })] }), ['the review is over 128 KiB of JSON; shorten it']);
+});
+test('full reviews: modes=full gates browser reads and streams, documents are text assets, three open at most, bots read answers with review_answers', async (t) => {
+    const prevHome = process.env.HOME;
+    const unitHome = (0, test_env_js_1.createTestTempDir)('pi-dish-reviews-full-');
+    process.env.HOME = unitHome;
+    t.after(() => { process.env.HOME = prevHome; });
+    fs.writeFileSync(path.join(unitHome, 'notes.md'), '# Tuning\n\n<script>alert(1)</script>\n');
+    fs.writeFileSync(path.join(unitHome, 'huge.md'), 'x'.repeat(reviews.MAX_DOC_BYTES + 1));
+    const BOT_NATIVE = 'fleet';
+    assert.ok(sessionKey.validSessionId(BOT_NATIVE));
+    const BOT_ROUTE = sessionKey.encodeSessionKey('bot', BOT_NATIVE);
+    const delivered = [];
+    const handlers = reviewHandlersModule.createReviewHandlers({
+        sessionKnown: () => true,
+        sessionCwd: () => unitHome,
+        resolveSessionFile: async (_id, absPath) => absPath.startsWith(unitHome + path.sep) ? absPath : null,
+        pageExists: () => true,
+        lastMessageIndex: () => 0,
+        deliverMessage: async (sessionId, text) => { delivered.push([sessionId, text]); return null; },
+        log: () => { },
+        graceMs: 0,
+    });
+    t.after(() => handlers.stop());
+    function call(handler, overrides = {}) {
+        const out = { status: 200, body: '' };
+        const res = {
+            status(code) { out.status = code; return res; },
+            setHeader() { return res; },
+            vary() { return res; },
+            type() { return res; },
+            json(value) { out.body = JSON.stringify(value); return res; },
+            send(value) { out.body = value; return res; },
+            end() { return res; },
+        };
+        const req = { method: 'GET', params: {}, query: {}, headers: { 'x-pi-dish-client': '1' }, body: {}, ...overrides };
+        return Promise.resolve(handler(req, res, () => { }))
+            .then(() => ({ status: out.status, body: (0, test_types_js_1.record)(JSON.parse(out.body || '{}')) }));
+    }
+    const plainEvents = [];
+    const fullEvents = [];
+    handlers.subscribe(SESSION_ID, data => { plainEvents.push(data.review.title); });
+    handlers.subscribe(SESSION_ID, data => { fullEvents.push(data.review.title); }, { full: true });
+    const quick = await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...DECK, cards: [card('mags')] } });
+    assert.equal(quick.status, 201, JSON.stringify(quick.body));
+    const tooBig = await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...FULL, cards: [section('chain', {
+                    media: [{ src: 'huge.md', label: 'Huge' }],
+                })] } });
+    assert.equal(tooBig.status, 400);
+    assert.match(String(tooBig.body.error), /huge\.md" is over 256 KiB/);
+    const created = await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...FULL, priority: 'blocking', cards: [section('chain', {
+                    media: [{ src: 'notes.md', label: 'Notes' }, { src: `${PAGE}/chain.png`, label: 'Pass 5' }],
+                })] } });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const fullReview = (0, test_types_js_1.record)(created.body.review);
+    // The agent that posted it gets it whole.
+    assert.deepEqual(fullReview.requires, ['full']);
+    assert.deepEqual((0, test_types_js_1.records)((0, test_types_js_1.records)(fullReview.cards)[0].media).map(item => [item.kind, item.asset, item.url]), [['doc', 0, null], ['image', null, `${PAGE}/chain.png`]]);
+    const stored = reviews.readReviews(SESSION_ID).find(item => item.id === fullReview.id);
+    assert.deepEqual(stored?.assets.map(asset => [asset.mimeType, asset.kind, asset.maxBytes]), [['text/plain; charset=utf-8', 'doc', reviews.MAX_DOC_BYTES]]);
+    // A stream that did not ask for full reviews never hears of one.
+    assert.deepEqual(plainEvents, ['Halden part looks']);
+    assert.deepEqual(fullEvents, ['Halden part looks', 'Spells pass 5']);
+    const titles = (body) => (0, test_types_js_1.records)(body.reviews).map(item => item.title);
+    assert.deepEqual(titles((await call(handlers.list, { params: { id: SESSION_ID } })).body), ['Halden part looks']);
+    assert.deepEqual(titles((await call(handlers.list, { params: { id: SESSION_ID }, query: { modes: 'full' } })).body), ['Halden part looks', 'Spells pass 5']);
+    // By id, a reader without modes=full gets no cards to mis-render; the answer set is unchanged.
+    for (const [handler, params] of [[handlers.get, { id: SESSION_ID, reviewId: fullReview.id }], [handlers.lookup, { reviewId: fullReview.id }]]) {
+        const stripped = await call(handler, { params });
+        assert.equal(stripped.status, 200);
+        assert.deepEqual([(0, test_types_js_1.record)(stripped.body.review).cards, (0, test_types_js_1.record)(stripped.body.review).requires, (0, test_types_js_1.record)(stripped.body.result).status], [[], ['full'], 'open']);
+        const whole = await call(handler, { params, query: { modes: 'full' } });
+        assert.equal((0, test_types_js_1.records)((0, test_types_js_1.record)(whole.body.review).cards).length, 1);
+    }
+    const inbox = (0, test_types_js_1.records)((await call(handlers.inbox)).body.reviews);
+    assert.deepEqual(inbox.map(item => [item.title, item.mode, item.blocked, item.requires, item.media]), [['Spells pass 5', 'full', true, ['full'], 2], ['Halden part looks', 'quick', false, [], 0]]);
+    // At most three full reviews open per session; quick decks still post.
+    for (const title of ['Second', 'Third']) {
+        assert.equal((await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...FULL, title } })).status, 201);
+    }
+    const fourth = await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...FULL, title: 'Fourth' } });
+    assert.deepEqual([fourth.status, fourth.body.error], [409, 'this session already has 3 open full reviews; wait for answers or cancel one']);
+    assert.equal((await call(handlers.create, { method: 'POST', params: { id: SESSION_ID }, body: { ...DECK, cards: [card('more')] } })).status, 201);
+    // A bot cannot run the CLI: its message names the review_answers tool.
+    const botReview = await call(handlers.create, { method: 'POST', params: { id: BOT_ROUTE }, body: { ...FULL, wait: false } });
+    const botReviewId = String((0, test_types_js_1.record)(botReview.body.review).id);
+    assert.equal((await call(handlers.dismiss, { method: 'POST', params: { id: BOT_ROUTE, reviewId: botReviewId } })).status, 202);
+    const [, message] = await until(() => delivered.find(([sessionId]) => sessionId === BOT_ROUTE) ?? null, 'the bot\'s review message');
+    assert.match(message, new RegExp(`\\nstatus: review_answers ${botReviewId}$`));
+});
+test('CLI refuses a full review when the target host lacks reviewsFullV1, and posts nothing', async (t) => {
+    const posted = [];
+    const fake = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method === 'POST')
+            posted.push(req.url ?? '');
+        if (req.url === '/api/host')
+            return res.end(JSON.stringify({ hostId: '33333333-3333-4444-8555-666666666666', label: 'older', capabilities: { reviewsV1: true } }));
+        res.statusCode = 500;
+        res.end(JSON.stringify({ error: 'unexpected' }));
+    });
+    await new Promise(resolve => fake.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => fake.close(() => resolve())));
+    const address = fake.address();
+    assert.ok(address && typeof address !== 'string');
+    const run = cli(['ask', '-'], FULL, { PI_DISH_URL: `http://127.0.0.1:${address.port}` });
+    assert.equal(await run.exited, 1);
+    assert.match(run.stderr(), /this pi-dish does not support full reviews \(needs reviewsFullV1\); update pi-dish, or post a quick deck \(server http:\/\/127\.0\.0\.1:\d+, older \(self\)\)/);
+    assert.deepEqual(posted, []);
 });

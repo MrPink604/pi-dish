@@ -31,6 +31,7 @@ import { createFileHandlers } from './file-handlers';
 import { createSessionReadHandlers } from './session-read-handlers';
 import { createSessionCommandHandlers } from './session-command-handlers';
 import { createReviewHandlers } from './review-handlers';
+import { reviewPushTitle } from './reviews';
 import { createFeatureHandlers } from './feature-handlers';
 import { harnessCommandAvailable, runHarnessModelCommand } from './harness-feature-commands';
 import { decodeLaunchParents } from './session-catalog';
@@ -713,7 +714,7 @@ export function startServer(rootDirectory: string): Server {
     sessionPrivate: id => sessionIsPrivate(id),
     reviewCreated: review => {
       void Promise.resolve().then(() => pushNotifier.review({
-        sessionId: review.sessionId, reviewId: review.id, title: review.spec.title,
+        sessionId: review.sessionId, reviewId: review.id, title: reviewPushTitle(review.spec),
         sessionName: reviewSessionName(review.sessionId), private: sessionIsPrivate(review.sessionId),
       })).catch(error => console.error(`[push] review ${review.id}: ${errorMessage(error)}`));
     },

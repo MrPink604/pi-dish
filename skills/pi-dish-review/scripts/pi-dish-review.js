@@ -50,7 +50,7 @@ Exit codes (ask/wait): 0 answered/withdrawn/timed out, 2 rejected by user,
 
 Deck format (hard limits: 1-6 cards, 1-3 questions and 0-4 shots per card,
 context <= 500 characters):
-  { "title": "…", "companionPage": "/page/<token>", "cards": [
+  { "title": "…", "companionPage": "/page/<token>", "priority": "normal", "cards": [
     { "id": "mags", "title": "Magazines (2 of 4)", "context": "One short paragraph.",
       "media": [{ "src": "shots/mag-a.png", "label": "5.1 tab" }],
       "questions": [
@@ -59,7 +59,21 @@ context <= 500 characters):
           "default": "tab", "why": "Reads at a glance" } ] } ] }
 Question types: choice, multi (default is a list), approve (default "approve"
 or "revise"), text. Shots are image files this session can reach, /page/<token>/…
-paths, or https URLs. See skills/pi-dish-review/SKILL.md.`;
+paths, or https URLs. "priority": "blocking" marks work that has stopped.
+
+Full review ("mode": "full"), for work the user must look at to decide; it is
+answered in pi-dish's review view and needs a host with reviewsFullV1:
+  { "mode": "full", "title": "…", "summary": "What changed and what you need (<= 600)",
+    "cards": [ { "id": "chain", "title": "Chain lightning", "context": "<= 1500 characters",
+      "media": [{ "src": "/page/<token>/chain.png", "label": "Pass 5", "id": "p5" },
+                { "src": "/page/<token>/notes.md", "label": "Tuning notes", "kind": "doc" }],
+      "questions": [ … ] } ] }
+Full limits: 1-12 sections; 0-3 questions per section, 24 in all; 0-12 exhibits
+per section, 60 in all, each labelled; summary plus contexts <= 9000
+characters; at most 3 documents (.md or .txt files this session can reach or
+under /page/<token>/, <= 256 KiB each); a section needs a question or exhibits
+with "feedback" (default true) on; at most 3 open full reviews per session.
+See skills/pi-dish-review/SKILL.md.`;
 const CLIENT_HEADERS = { 'X-Pi-Dish-Client': '1' };
 const REVIEW_ID_RE = /^rv_[0-9a-f]{16}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -821,6 +835,22 @@ async function main() {
         if (!spec || typeof spec !== 'object' || Array.isArray(spec))
             return fail('the review must be a JSON object with "title" and "cards"');
         const deck = record(spec);
+        const full = deck.mode === 'full';
+        // The target host, not this server: --host and host-qualified --session post through /hosts/<name>.
+        if (full) {
+            let descriptor;
+            try {
+                descriptor = record((await api(base, host, '/api/host')).data ?? {});
+            }
+            catch (error) {
+                return await failAtHost(base, host, 'could not read the host\'s capabilities', error);
+            }
+            if (host === null && cachedSelfLabel === undefined)
+                cachedSelfLabel = typeof descriptor.label === 'string' && descriptor.label ? descriptor.label : null;
+            if (record(descriptor.capabilities ?? {}).reviewsFullV1 !== true) {
+                return fail(`this pi-dish does not support full reviews (needs reviewsFullV1); update pi-dish, or post a quick deck (${whereAsked(base, host)})`);
+            }
+        }
         const wait = waitFlag ?? deck.wait !== false;
         const postReview = async (sid) => record(record((await api(base, host, reviewsPath(sid), jsonInit({ ...deck, wait }, CLIENT_HEADERS))).data ?? {}).review ?? {});
         let review;
@@ -852,7 +882,9 @@ async function main() {
         }
         const cards = Array.isArray(review.cards) ? review.cards.length : 0;
         const page = typeof review.companionPage === 'string' ? ` Full detail: ${review.companionPage}` : '';
-        const summary = `Review "${review.title}" (${review.id}): ${cards} card${cards === 1 ? '' : 's'} for the user, inline in this session's pi-dish transcript.${page}`;
+        const summary = full
+            ? `Full review "${review.title}" (${review.id}): ${cards} section${cards === 1 ? '' : 's'} for the user, in pi-dish's review view.${page}`
+            : `Review "${review.title}" (${review.id}): ${cards} card${cards === 1 ? '' : 's'} for the user, inline in this session's pi-dish transcript.${page}`;
         if (!wait)
             return print(review, args.json, `${summary}\nThe answers arrive in this session as a "[review response: …]" message. End your turn now; do not repeat the questions in chat.`);
         if (!args.json)

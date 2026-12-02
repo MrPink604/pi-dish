@@ -199,6 +199,44 @@ test('request_review posts the deck to the bot\'s own session without waiting, a
   assert.match(textOf(results[1]), /^The review was refused: cards has 7 items; max is 6/);
 });
 
+test('request_review passes full-review fields, and review_answers reads one of the bot\'s reviews', async t => {
+  const calls: [string, unknown][] = [];
+  const result = { reviewId: 'rv_0123456789abcdef', status: 'submitted', answers: { chain_ok: { value: 'approve', default: true } } };
+  const api: HubApi = async (pathname, body) => {
+    if (pathname.startsWith('/api/knowledge/')) throw new Error('off');
+    calls.push([pathname, body]);
+    if (body !== undefined) return { review: { id: 'rv_0123456789abcdef' } };
+    if (pathname.endsWith('/rv_0123456789abcdef')) return { review: { id: 'rv_0123456789abcdef' }, result };
+    throw new Error('no such review');
+  };
+  const bot = await openTestBot(t, noSessions, { api });
+  const cards = [{ id: 'chain', title: 'Chain lightning', context: 'Arcs cut to 5.', media: [{ src: '/page/tok12345678/chain.png', label: 'Pass 5' }] }];
+  const call = (name: string, args: Parameters<Faux['fauxToolCall']>[1]) =>
+    bot.faux.fauxAssistantMessage([bot.faux.fauxToolCall(name, args)], { stopReason: 'toolUse' });
+  bot.respond(
+    call('request_review', { title: 'Spells', mode: 'full', summary: 'Pass 5.', priority: 'blocking', cards }),
+    call('review_answers', { reviewId: 'rv_0123456789abcdef' }),
+    call('review_answers', { reviewId: 'rv_ffffffffffffffff' }),
+    call('review_answers', { reviewId: 'nope' }),
+    bot.faux.fauxAssistantMessage('Read.'),
+  );
+  await bot.runtime.prompt('Show me the spells', 'followUp');
+  await until(() => bot.mirrorLines().some(line => line.type === 'message' && textOf(line.message) === 'Read.'), 'the run answers');
+  const route = encodeURIComponent(`~sk1_${Buffer.from(JSON.stringify(['bot', BOT.id])).toString('base64url')}`);
+  assert.deepEqual(calls, [
+    [`/api/sessions/${route}/reviews`, { title: 'Spells', cards, wait: false, mode: 'full', summary: 'Pass 5.', priority: 'blocking' }],
+    [`/api/sessions/${route}/reviews/rv_0123456789abcdef`, undefined],
+    [`/api/sessions/${route}/reviews/rv_ffffffffffffffff`, undefined],
+  ]);
+  const results = bot.mirrorLines().filter(line => line.type === 'message' && (line.message as Record<string, unknown>).role === 'toolResult')
+    .map(line => line.message as Record<string, unknown>);
+  assert.match(textOf(results[0]), /^Posted full review rv_0123456789abcdef: 1 section, in the user's review inbox\./);
+  assert.deepEqual(JSON.parse(textOf(results[1])), result);
+  assert.deepEqual([results[2].isError, textOf(results[2])], [true, 'Could not read review rv_ffffffffffffffff: no such review']);
+  assert.equal(results[3].isError, true);
+  assert.match(textOf(results[3]), /^reviewId must be "rv_" followed by 16 hex digits/);
+});
+
 function textOf(message: unknown): string {
   return runtimeModule.messageText(message);
 }

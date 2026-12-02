@@ -1047,7 +1047,7 @@ const PREAMBLE = [
   'one idea and at most three questions each, your recommendation preselected. Never list open questions at the end of a',
   'message, and on a status check point to the open deck instead of asking again. A "[review response:" message can also',
   'report REJECTED (stop — the user said no to the proposal, with optional reason) or DISMISSED (user declined to answer;',
-  'proceed on your own judgement or drop it).',
+  'proceed on your own judgement or drop it). When it says lines were left out, read them with review_answers.',
   '',
   'Code mode: the codemode tool runs a short JavaScript script that calls your tools as `await tools.<name>(args)`;',
   'only what the script prints or returns enters this conversation. Use it when a request takes several calls whose',
@@ -1056,7 +1056,7 @@ const PREAMBLE = [
   'for at most ten minutes and you are busy while it runs, so keep it short. In a script, sessions wait returns a',
   'session\'s answer once it settles, so a script may start short work with spawn_worker and use the answer; a',
   'worker\'s answer a script took is not reported to you again. Longer work still goes to a worker and comes back as',
-  'its report. Scripts cannot call new_context, bot_create, bot_update or request_review.',
+  'its report. Scripts cannot call new_context, bot_create, bot_update, request_review or review_answers.',
 ].join('\n');
 
 // ---------------------------------------------------------------------------
@@ -2509,15 +2509,26 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       + 'labelled shots and 1-3 questions. Pre-select your recommendation on every question with a one-line "why". The '
       + 'answers arrive later as a message starting "[review response:" (which may also report REJECTED with an optional '
       + 'reason, or DISMISSED if the user declined to answer); end your turn after posting and do not repeat the '
-      + 'questions in chat.',
+      + 'questions in chat. Use mode "full" when the user has to look at work to decide: more than 4 exhibits, or a '
+      + 'document. Never use it to ask more questions. One section (card) per thing being judged, with its question in that '
+      + 'section. Start with a summary: what changed since last time and what you need. Attach long text as a doc exhibit; '
+      + 'do not paste it. Full limits: 1-12 sections, context at most 1500 characters each and 9000 with the summary, 0-3 '
+      + 'questions per section and 24 in all, 0-12 labelled exhibits per section and 60 in all, at most 3 documents '
+      + '(.md or .txt under a /page/<token>/ path, 256 KiB each); a section needs a question or exhibits with feedback on. '
+      + 'A full review is answered in the review view, not your chat. Set priority "blocking" only when work has stopped.',
     parameters: obj({
       title: str(),
+      mode: opt(oneOf(['quick', 'full'] as const, { description: 'quick (default): a deck in your chat; full: sections and exhibits in the review view' })),
+      summary: opt(str({ description: 'Full mode only, required there: at most 600 characters, what changed and what you need' })),
+      priority: opt(oneOf(['normal', 'blocking'] as const, { description: 'blocking: work has stopped until this is answered' })),
       companionPage: opt(str({ description: 'A /page/<token> path or https URL holding the full detail' })),
       cards: arr(anyValue({
-        description: '{ id, title, context, media?: [{ src, label? }], questions: [...] }. src: an https URL or a /page/<token>/… '
-          + 'path. A question is { id, type, prompt, ... }: type "choice" or "multi" with options (2-6 of { value, label?, '
-          + 'description? } or plain strings), default (a value; a list for multi), why?, allowOther?; type "approve" with '
-          + 'default "approve" or "revise", approveLabel?, reviseLabel?, why?; type "text" with placeholder?, default?, required?',
+        description: '{ id, title, context, media?: [{ src, label?, id?, kind?, group? }], questions: [...], feedback? }. src: an '
+          + 'https URL or a /page/<token>/… path; kind "image" or "doc" (from the extension when left out); label is required '
+          + 'in full mode; feedback (default true in full mode) asks for a verdict on each exhibit. A question is { id, type, '
+          + 'prompt, ... }: type "choice" or "multi" with options (2-6 of { value, label?, description? } or plain strings), '
+          + 'default (a value; a list for multi), why?, allowOther?; type "approve" with default "approve" or "revise", '
+          + 'approveLabel?, reviseLabel?, why?; type "text" with placeholder?, default?, required?',
       })),
     }),
     // A deck is one deliberate call: scripts cannot post one, and its long description stays out of the code mode budget.
@@ -2531,12 +2542,43 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       try {
         posted = await hub(`/api/sessions/${encodeURIComponent(encodeSessionKey('bot', botId))}/reviews`, {
           title: args.title, cards: args.cards, wait: false, ...(args.companionPage ? { companionPage: args.companionPage } : {}),
+          ...(args.mode ? { mode: args.mode } : {}), ...(args.summary !== undefined ? { summary: args.summary } : {}),
+          ...(args.priority ? { priority: args.priority } : {}),
         } as ProtocolRecord) as typeof posted;
       } catch (error) {
         return refusal(`The review was refused: ${error instanceof Error ? error.message : String(error)}`);
       }
-      return text(`Posted review ${posted.review.id}: ${args.cards.length} card${args.cards.length === 1 ? '' : 's'}, shown in your chat. `
+      const count = args.cards.length;
+      if (args.mode === 'full') {
+        return text(`Posted full review ${posted.review.id}: ${count} section${count === 1 ? '' : 's'}, in the user's review inbox. `
+          + 'The answers arrive as a "[review response:" message. End your turn now without repeating the questions.');
+      }
+      return text(`Posted review ${posted.review.id}: ${count} card${count === 1 ? '' : 's'}, shown in your chat. `
         + 'The answers arrive as a "[review response:" message. End your turn now without repeating the questions.');
+    },
+  });
+
+  // The answer message is capped at 32 KiB; a bot has no shell for `pi-dish-review answers`, so this reads the rest.
+  const reviewAnswers = durable.defineTool({
+    name: 'review_answers',
+    description: 'Read the full answer set of one of your reviews as JSON: its status, every answer with its note and "other" text, '
+      + 'which answers changed from your defaults, and a reject reason. Use it when a "[review response:" message says lines '
+      + 'were left out, or to check a review you posted.',
+    parameters: obj({ reviewId: str({ description: 'The review id from "[review response:", such as rv_0123456789abcdef' }) }),
+    // Read by the model when a response says it was cut; kept out of scripts and so out of the code mode budget.
+    callers: ['model'],
+    replay: 'safe',
+    execute: async (args) => {
+      if (!/^rv_[0-9a-f]{16}$/.test(args.reviewId)) return refusal('reviewId must be "rv_" followed by 16 hex digits, as in the "[review response:" header.');
+      const botId = bot.id;
+      if (!validSessionId(botId)) return refusal(`This bot's id ${botId} cannot name a session.`);
+      let found: { result: unknown };
+      try {
+        found = await hub(`/api/sessions/${encodeURIComponent(encodeSessionKey('bot', botId))}/reviews/${args.reviewId}`) as typeof found;
+      } catch (error) {
+        return refusal(`Could not read review ${args.reviewId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return text(JSON.stringify(found.result, null, 2));
     },
   });
 
@@ -2854,7 +2896,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   const BotExtension = durable.defineExtension({
     name: 'bot',
     sections: [durable.section('bot-rules', () => PREAMBLE, { tag: false })],
-    tools: [spawnWorker, sessionsTool, contextNotes, newContext, history, kbSearch, kbRead, kbWrite, botsTool, botUpdate, botCreate, roomPost, roomRead, requestReview, askBot, scheduleTool],
+    tools: [spawnWorker, sessionsTool, contextNotes, newContext, history, kbSearch, kbRead, kbWrite, botsTool, botUpdate, botCreate, roomPost, roomRead, requestReview, reviewAnswers, askBot, scheduleTool],
     tasks: [WorkerWatch],
     hooks: [reminder, draftGuard],
   });

@@ -7,7 +7,10 @@
  * media, waiters and delivery.
  *
  * The bounds are hard: a deck over them is refused at creation with an error
- * that says how to split it, because prompt guidance alone drifts.
+ * that says how to split it, because prompt guidance alone drifts. A full
+ * review (`mode: "full"`) has larger bounds, a summary and document exhibits,
+ * and is answered only in the review view; readers that did not ask for it
+ * (`?modes=full`) never see its cards (`clientReview`).
  */
 import crypto = require('crypto');
 import fs = require('fs');
@@ -20,6 +23,8 @@ export const REVIEWS_CAPABILITY = 'reviewsV1';
 export const REVIEWS_DISMISS_CAPABILITY = 'reviewsDismissV1';
 /** `GET /api/reviews`: the host-wide list of open reviews. */
 export const REVIEW_INBOX_CAPABILITY = 'reviewInboxV1';
+/** `mode: "full"` reviews: sections, document exhibits, `requires: ["full"]` and the `modes=full` read gate. */
+export const REVIEWS_FULL_CAPABILITY = 'reviewsFullV1';
 export const REVIEW_CLIENT_HEADER = 'x-pi-dish-client';
 export const REVIEW_CLIENT_VALUE = '1';
 export const MAX_CARDS = 6;
@@ -50,6 +55,28 @@ const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 export const REVIEW_ID_RE = /^rv_[0-9a-f]{16}$/;
 export const SUBMISSION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
+// Full reviews (`mode: "full"`): larger hard bounds, still refused with a 400 that says how to fix it.
+export const MAX_FULL_CARDS = 12;
+export const MAX_FULL_CONTEXT_CHARS = 1500;
+export const MAX_SUMMARY_CHARS = 600;
+/** Summary plus every section's context. */
+export const MAX_FULL_PROSE_CHARS = 9000;
+export const MAX_FULL_QUESTIONS = 24;
+export const MAX_FULL_MEDIA_PER_CARD = 12;
+export const MAX_FULL_MEDIA = 60;
+export const MAX_FULL_DOCS = 3;
+export const MAX_FULL_SPEC_BYTES = 128 * 1024;
+/** Of a session's MAX_OPEN_REVIEWS, how many may be full reviews. */
+export const MAX_OPEN_FULL_REVIEWS = 3;
+/** A document exhibit: a short text file, attached rather than pasted into a context. */
+export const MAX_DOC_BYTES = 256 * 1024;
+export const DOC_EXTENSIONS: readonly string[] = ['.md', '.txt'];
+
+export type ReviewMode = 'quick' | 'full';
+export type ReviewPriority = 'normal' | 'blocking';
+export type MediaKind = 'image' | 'doc';
+export const MEDIA_KINDS: readonly MediaKind[] = ['image', 'doc'];
+
 export type QuestionType = 'choice' | 'multi' | 'approve' | 'text';
 export const QUESTION_TYPES: readonly QuestionType[] = ['choice', 'multi', 'approve', 'text'];
 
@@ -77,15 +104,23 @@ export interface TextQuestion extends QuestionBase {
 }
 export type ReviewQuestion = ChoiceQuestion | ApproveQuestion | TextQuestion;
 
-/** A shot as the agent named it: a local file, a `/page/<token>/…` path or an https URL. */
-export interface ReviewMediaSpec { src: string; label: string | null; alt: string | null }
-export interface ReviewCard { id: string; title: string; context: string; media: ReviewMediaSpec[]; questions: ReviewQuestion[] }
-export interface ReviewSpec { title: string; companionPage: string | null; wait: boolean; cards: ReviewCard[] }
+/**
+ * A shot or exhibit as the agent named it: a local file, a `/page/<token>/…` path or an https URL.
+ * `id`, `kind` and `group` are absent on decks stored before full reviews; read them through `mediaId`/`mediaKind`.
+ */
+export interface ReviewMediaSpec { src: string; label: string | null; alt: string | null; id?: string; kind?: MediaKind; group?: string | null }
+/** `feedback` (verdicts on exhibits, answered from slice 4) is absent on decks stored before full reviews. */
+export interface ReviewCard { id: string; title: string; context: string; media: ReviewMediaSpec[]; questions: ReviewQuestion[]; feedback?: boolean }
+/** `mode`, `summary` and `priority` are absent on decks stored before full reviews; read them through `reviewMode`. */
+export interface ReviewSpec {
+  title: string; companionPage: string | null; wait: boolean; cards: ReviewCard[];
+  mode?: ReviewMode; summary?: string | null; priority?: ReviewPriority;
+}
 
 /** How a shot is served: one of the review's resolved local files, or a URL the browser loads itself. */
 export type MediaSource = { kind: 'asset'; slot: number } | { kind: 'url'; url: string };
-/** A local file a shot resolved to when the deck was created. */
-export interface ReviewAsset { path: string; realPath: string; mimeType: string }
+/** A local file a shot resolved to when the deck was created; `kind`/`maxBytes` are absent on images stored before full reviews. */
+export interface ReviewAsset { path: string; realPath: string; mimeType: string; kind?: MediaKind; maxBytes?: number }
 
 export type AnswerValue = string | string[] | null;
 export interface QuestionAnswer { value: AnswerValue; default: boolean; note?: string; other?: string }
@@ -195,17 +230,43 @@ function companionPage(value: unknown, errors: string[]): string | null {
   return null;
 }
 
-function validateMedia(raw: unknown, where: string, errors: string[]): ReviewMediaSpec | null {
+/** The extension of a src's path part, lowercased; `''` when it has none. */
+function srcExtension(src: string): string {
+  return path.extname(src.split(/[?#]/)[0]).toLowerCase();
+}
+
+/** A `kind` the agent left out: a document by extension (.md, .txt), otherwise an image as before full reviews. */
+export function inferMediaKind(src: string): MediaKind {
+  return DOC_EXTENSIONS.includes(srcExtension(src)) ? 'doc' : 'image';
+}
+
+function validateMedia(raw: unknown, where: string, index: number, ids: Set<string>, full: boolean, errors: string[]): ReviewMediaSpec | null {
   if (typeof raw === 'string') raw = { src: raw };
   if (!record(raw)) { errors.push(`${where} must be an object with "src"`); return null; }
-  unknownKeys(raw, ['src', 'label', 'alt'], where, errors);
+  unknownKeys(raw, ['src', 'label', 'alt', 'id', 'kind', 'group'], where, errors);
+  const before = errors.length;
   const src = text(raw.src, `${where}.src`, MAX_URL, errors, true);
   if (src && /[\0\n]/.test(src)) { errors.push(`${where}.src must be one line`); return null; }
   if (src && /^[a-z][a-z0-9+.-]*:/i.test(src) && !/^https:\/\//i.test(src)) {
     errors.push(`${where}.src must be a file path, a /page/<token>/… path or an https URL`);
     return null;
   }
-  return src ? { src, label: text(raw.label, `${where}.label`, MAX_LABEL, errors, false), alt: text(raw.alt, `${where}.alt`, MAX_SHORT, errors, false) } : null;
+  // Feedback keys are `<cardId>.<mediaId>`, so an exhibit always has an id.
+  const id = claimId(raw.id ?? `m${index + 1}`, `${where}.id`, ids, errors);
+  let kind: MediaKind | null = src ? inferMediaKind(src) : null;
+  if (raw.kind !== undefined) {
+    kind = MEDIA_KINDS.includes(raw.kind as MediaKind) ? raw.kind as MediaKind : null;
+    if (!kind) errors.push(`${where}.kind must be one of ${MEDIA_KINDS.join(', ')}`);
+  }
+  const group = raw.group === undefined || raw.group === null ? null : claimId(raw.group, `${where}.group`, new Set(), errors);
+  const label = text(raw.label, `${where}.label`, MAX_LABEL, errors, full);
+  if (src && kind === 'doc') {
+    if (!full) errors.push(`${where} is a document; documents need "mode": "full" (or link it through companionPage)`);
+    else if (/^https:\/\//i.test(src)) errors.push(`${where}.src: a document must be a file this session can reach or a /page/<token>/… path, not an https URL`);
+    else if (!DOC_EXTENSIONS.includes(srcExtension(src))) errors.push(`${where}.src: a document must be a ${DOC_EXTENSIONS.join(' or ')} file`);
+  }
+  if (!src || !id || !kind || errors.length !== before) return null;
+  return { src, label, alt: text(raw.alt, `${where}.alt`, MAX_SHORT, errors, false), id, kind, group };
 }
 
 function validateOptions(raw: unknown, where: string, errors: string[]): ReviewOption[] | null {
@@ -294,50 +355,107 @@ function validateQuestion(raw: unknown, where: string, ids: Set<string>, errors:
   return errors.length === before && id && prompt ? question : null;
 }
 
-function validateCard(raw: unknown, where: string, cardIds: Set<string>, questionIds: Set<string>, errors: string[]): ReviewCard | null {
+function validateCard(raw: unknown, where: string, cardIds: Set<string>, questionIds: Set<string>, full: boolean, errors: string[]): ReviewCard | null {
   if (!record(raw)) { errors.push(`${where} must be an object`); return null; }
   const named = typeof raw.id === 'string' ? `${where} ("${raw.id}")` : where;
-  unknownKeys(raw, ['id', 'title', 'context', 'media', 'questions'], named, errors);
+  unknownKeys(raw, ['id', 'title', 'context', 'media', 'questions', 'feedback'], named, errors);
   const before = errors.length;
   const id = claimId(raw.id, `${named}.id`, cardIds, errors);
   const title = text(raw.title, `${named}.title`, MAX_TITLE, errors, true);
+  const maxContext = full ? MAX_FULL_CONTEXT_CHARS : MAX_CONTEXT_CHARS;
   let context: string | null = null;
-  if (typeof raw.context === 'string' && raw.context.trim().length > MAX_CONTEXT_CHARS) {
-    errors.push(`${named}.context is ${raw.context.trim().length} characters; max is ${MAX_CONTEXT_CHARS} — one short paragraph: what is being decided and what changes`);
+  if (typeof raw.context === 'string' && raw.context.trim().length > maxContext) {
+    errors.push(`${named}.context is ${raw.context.trim().length} characters; max is ${maxContext} — ${full
+      ? 'say what this section decides; attach long text as a "doc" exhibit'
+      : 'one short paragraph: what is being decided and what changes'}`);
   } else {
-    context = text(raw.context, `${named}.context`, MAX_CONTEXT_CHARS, errors, true);
+    context = text(raw.context, `${named}.context`, maxContext, errors, true);
   }
-  const mediaItems = list(raw.media, `${named}.media`, 0, MAX_MEDIA_PER_CARD, errors,
-    'show only the shots the decision depends on; link the rest through companionPage');
-  const media = (mediaItems ?? []).map((item, index) => validateMedia(item, `${named}.media[${index}]`, errors));
-  const questionItems = list(raw.questions, `${named}.questions`, 1, MAX_QUESTIONS_PER_CARD, errors,
-    'split into separate cards or drop non-decisions');
+  const mediaItems = list(raw.media, `${named}.media`, 0, full ? MAX_FULL_MEDIA_PER_CARD : MAX_MEDIA_PER_CARD, errors, full
+    ? 'show only the exhibits this section is judged on; split the rest into another section'
+    : 'show only the shots the decision depends on; link the rest through companionPage, or use "mode": "full"');
+  const mediaIds = new Set<string>();
+  const media = (mediaItems ?? []).map((item, index) => validateMedia(item, `${named}.media[${index}]`, index, mediaIds, full, errors));
+  const questionItems = list(raw.questions, `${named}.questions`, full ? 0 : 1, MAX_QUESTIONS_PER_CARD, errors,
+    full ? 'split into separate sections or drop non-decisions' : 'split into separate cards or drop non-decisions');
   const questions = (questionItems ?? []).map((item, index) => validateQuestion(item, `${named}.questions[${index}]`, questionIds, errors));
+  const feedback = flag(raw.feedback, `${named}.feedback`, full, errors);
+  // No reading-only walls: a section is there to be answered or judged.
+  if (full && questionItems && mediaItems && !questionItems.length && !(feedback && mediaItems.length)) {
+    errors.push(`${named} has no question and no exhibit with feedback on — ask something here, attach what is judged, or drop the section`);
+  }
   if (errors.length !== before || !id || !title || !context) return null;
   return {
     id, title, context,
     media: media.filter((item): item is ReviewMediaSpec => item !== null),
     questions: questions.filter((item): item is ReviewQuestion => item !== null),
+    feedback,
   };
+}
+
+/** A full review's whole-review totals, checked once every section is valid. */
+function checkFullTotals(summary: string | null, cards: readonly ReviewCard[], errors: string[]): void {
+  const prose = (summary?.length ?? 0) + cards.reduce((sum, card) => sum + card.context.length, 0);
+  if (prose > MAX_FULL_PROSE_CHARS) {
+    errors.push(`the summary and section contexts are ${prose} characters; max is ${MAX_FULL_PROSE_CHARS} — lead with the decision and attach long text as a "doc" exhibit`);
+  }
+  const questions = cards.reduce((sum, card) => sum + card.questions.length, 0);
+  if (questions > MAX_FULL_QUESTIONS) {
+    errors.push(`the review asks ${questions} questions; max is ${MAX_FULL_QUESTIONS} — ask the rest in a follow-up review after these answers`);
+  }
+  const exhibits = cards.flatMap(card => card.media);
+  if (exhibits.length > MAX_FULL_MEDIA) {
+    errors.push(`the review has ${exhibits.length} exhibits; max is ${MAX_FULL_MEDIA} — keep the ones the decisions depend on; link the rest through companionPage`);
+  }
+  const docs = exhibits.filter(item => item.kind === 'doc').length;
+  if (docs > MAX_FULL_DOCS) errors.push(`the review has ${docs} documents; max is ${MAX_FULL_DOCS} — merge them, or link the rest through companionPage`);
 }
 
 /** The deck as posted, checked against the format and its hard bounds; every problem is listed with where it is. */
 export function validateReviewSpec(raw: unknown): { spec: ReviewSpec } | { errors: string[] } {
   const errors: string[] = [];
   if (!record(raw)) return { errors: ['the review must be a JSON object with "title" and "cards"'] };
-  if (Buffer.byteLength(JSON.stringify(raw)) > MAX_SPEC_BYTES) {
-    return { errors: [`the review is over ${MAX_SPEC_BYTES / 1024} KiB of JSON; shorten it`] };
+  const full = raw.mode === 'full';
+  const maxBytes = full ? MAX_FULL_SPEC_BYTES : MAX_SPEC_BYTES;
+  if (Buffer.byteLength(JSON.stringify(raw)) > maxBytes) {
+    return { errors: [`the review is over ${maxBytes / 1024} KiB of JSON; shorten it`] };
   }
-  unknownKeys(raw, ['title', 'companionPage', 'wait', 'cards'], 'the review', errors);
+  unknownKeys(raw, ['title', 'companionPage', 'wait', 'cards', 'mode', 'summary', 'priority'], 'the review', errors);
+  if (raw.mode !== undefined && raw.mode !== 'quick' && !full) errors.push('mode must be "quick" or "full"');
   const title = text(raw.title, 'title', MAX_TITLE, errors, true);
   const page = companionPage(raw.companionPage, errors);
   const wait = flag(raw.wait, 'wait', true, errors);
-  const items = list(raw.cards, 'cards', 1, MAX_CARDS, errors, 'ask fewer things now, or post a follow-up deck after these answers');
+  let summary: string | null = null;
+  if (full) summary = text(raw.summary, 'summary', MAX_SUMMARY_CHARS, errors, true);
+  else if (raw.summary !== undefined) errors.push('summary needs "mode": "full"; a quick deck leads with each card\'s context');
+  let priority: ReviewPriority = 'normal';
+  if (raw.priority === 'blocking') priority = 'blocking';
+  else if (raw.priority !== undefined && raw.priority !== 'normal') errors.push('priority must be "normal" or "blocking"');
+  const items = list(raw.cards, 'cards', 1, full ? MAX_FULL_CARDS : MAX_CARDS, errors, full
+    ? 'judge fewer things now, or post a follow-up review after these answers'
+    : 'ask fewer things now, or post a follow-up deck after these answers');
   const cardIds = new Set<string>();
   const questionIds = new Set<string>();
-  const cards = (items ?? []).map((item, index) => validateCard(item, `cards[${index}]`, cardIds, questionIds, errors));
+  const validated = (items ?? []).map((item, index) => validateCard(item, `cards[${index}]`, cardIds, questionIds, full, errors));
+  const cards = validated.filter((card): card is ReviewCard => card !== null);
+  if (full && !errors.length) checkFullTotals(summary, cards, errors);
   if (errors.length || !title) return { errors: errors.length ? errors : ['title is required'] };
-  return { spec: { title, companionPage: page, wait, cards: cards.filter((card): card is ReviewCard => card !== null) } };
+  return { spec: { title, companionPage: page, wait, cards, mode: full ? 'full' : 'quick', summary, priority } };
+}
+
+export function reviewMode(spec: Pick<ReviewSpec, 'mode'>): ReviewMode {
+  return spec.mode === 'full' ? 'full' : 'quick';
+}
+
+/** Browser features needed to answer the review; a browser lacking one shows "Reload pi-dish to open". */
+export function reviewRequires(spec: Pick<ReviewSpec, 'mode'>): string[] {
+  return reviewMode(spec) === 'full' ? ['full'] : [];
+}
+
+/** Whether a read asked for full reviews (`?modes=full`); a browser that cannot render them never sends it. */
+export function requestsFullReviews(modes: unknown): boolean {
+  const values = Array.isArray(modes) ? modes : [modes];
+  return values.some(value => typeof value === 'string' && value.split(',').some(mode => mode.trim() === 'full'));
 }
 
 export function reviewQuestions(spec: ReviewSpec): ReviewQuestion[] {
@@ -471,9 +589,10 @@ function block(label: string, value: string): string[] {
  * the full answer set. Rejected and dismissed decks produce unambiguous
  * machine-readable notices instead of answers. The whole message fits
  * MAX_MESSAGE_BYTES. In an OMP session every line has OMP prompt syntax
- * defused (see page-forms).
+ * defused (see page-forms). The footer names how the recipient reads the full
+ * answer set: the CLI, or a bot's `review_answers` tool.
  */
-export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean): string {
+export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean, answersCommand = 'pi-dish-review answers'): string {
   const literal = ompRecipient ? literalPrompt : (line: string) => line;
   const title = visibleText(review.spec.title.replace(/\s+/g, ' '));
   if (review.status === 'rejected') {
@@ -487,7 +606,7 @@ export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean)
     } else {
       raw.push('The user rejected this proposal (no answers were submitted; no reason given). Do not proceed with it as proposed.');
     }
-    const footer = `status: pi-dish-review answers ${review.id}`;
+    const footer = `status: ${answersCommand} ${review.id}`;
     return [header, ...raw.map(literal), footer].join('\n');
   }
   if (review.status === 'dismissed') {
@@ -495,7 +614,7 @@ export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean)
     if (!resolution) throw new Error('the dismissed review has no resolution');
     const header = literal(`[review response: ${title} (${review.id}), DISMISSED by the user (no answers) at ${isoSeconds(resolution.resolvedAt)}]`);
     const body = literal('The user declined to answer this review. Proceed on your own judgement or drop it.');
-    const footer = `status: pi-dish-review answers ${review.id}`;
+    const footer = `status: ${answersCommand} ${review.id}`;
     return [header, body, footer].join('\n');
   }
   const submission = review.submission;
@@ -530,7 +649,7 @@ export function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean)
   }
   if (unanswered.length) raw.push(`unanswered: ${unanswered.join(', ')}`);
   const lines = raw.map(literal);
-  const footer = `full answer set: pi-dish-review answers ${review.id}`;
+  const footer = `full answer set: ${answersCommand} ${review.id}`;
   const omitted = (count: number) => `… (${count} more lines in the full answer set)`;
   let used = Buffer.byteLength(header) + Buffer.byteLength(footer) + Buffer.byteLength(omitted(lines.length)) + 3;
   const kept: string[] = [];
@@ -727,22 +846,37 @@ export interface InboxReview {
   id: string;
   sessionId: string;
   title: string;
+  mode: ReviewMode;
+  /** A full review's summary; null for a quick deck. */
+  summary: string | null;
   createdAt: number;
   cards: number;
   questions: number;
+  media: number;
   blocked: boolean;
   /** Browser features needed to answer it; a browser that lacks one shows "Reload pi-dish to open". */
   requires: string[];
 }
 
-// Until the spec gains a priority field, a title that leads with "Blocked"/"Blocking" (optionally bracketed) marks it.
+// Decks from before `priority` (and agents that never set it) mark it with a title leading "Blocked"/"Blocking", optionally bracketed.
 const BLOCKED_TITLE_RE = /^\s*\[?\s*block(?:ed|ing)\b/i;
+
+export function reviewBlocked(spec: Pick<ReviewSpec, 'priority' | 'title'>): boolean {
+  return spec.priority === 'blocking' || BLOCKED_TITLE_RE.test(spec.title);
+}
+
+/** The title a push notification shows: "Blocked: " leads when `priority` says so and the title does not already. */
+export function reviewPushTitle(spec: Pick<ReviewSpec, 'priority' | 'title'>): string {
+  return spec.priority === 'blocking' && !BLOCKED_TITLE_RE.test(spec.title) ? `Blocked: ${spec.title}` : spec.title;
+}
 
 export function inboxReview(review: ReviewRecord): InboxReview {
   return {
-    id: review.id, sessionId: review.sessionId, title: review.spec.title, createdAt: review.createdAt,
+    id: review.id, sessionId: review.sessionId, title: review.spec.title,
+    mode: reviewMode(review.spec), summary: review.spec.summary ?? null, createdAt: review.createdAt,
     cards: review.spec.cards.length, questions: reviewQuestions(review.spec).length,
-    blocked: BLOCKED_TITLE_RE.test(review.spec.title), requires: [],
+    media: review.spec.cards.reduce((sum, card) => sum + card.media.length, 0),
+    blocked: reviewBlocked(review.spec), requires: reviewRequires(review.spec),
   };
 }
 
@@ -753,9 +887,15 @@ export function compareInbox(a: InboxReview, b: InboxReview): number {
 
 // ---- the browser's view -------------------------------------------------------------
 
-/** A shot as the browser loads it: `asset` is a slot under the review's media route; otherwise `url`. */
-export interface ClientMedia { label: string | null; alt: string | null; asset: number | null; url: string | null }
-export interface ClientCard { id: string; title: string; context: string; questions: ReviewQuestion[]; media: ClientMedia[] }
+/**
+ * A shot or exhibit as the browser loads it: `asset` is a slot under the review's media route; otherwise `url`.
+ * A browser that does not know a `kind` shows a labelled file row with an Open link.
+ */
+export interface ClientMedia {
+  id: string; kind: MediaKind; group: string | null;
+  label: string | null; alt: string | null; asset: number | null; url: string | null;
+}
+export interface ClientCard { id: string; title: string; context: string; feedback: boolean; questions: ReviewQuestion[]; media: ClientMedia[] }
 /** What the inline deck renders: the spec with each shot resolved, plus status and answers. */
 export interface ClientReview {
   id: string;
@@ -763,6 +903,11 @@ export interface ClientReview {
   createdAt: number;
   anchorMessageIndex: number | null;
   title: string;
+  mode: ReviewMode;
+  summary: string | null;
+  priority: ReviewPriority;
+  /** Browser features needed to answer it; a browser that lacks one shows "Reload pi-dish to open" and never its cards. */
+  requires: string[];
   companionPage: string | null;
   wait: boolean;
   /** Legacy-safe closed status (`cancelled` for rejected/dismissed); capable clients read `outcome`/`resolution`. */
@@ -773,24 +918,37 @@ export interface ClientReview {
   resolution?: ReviewResolution | null;
 }
 
-export function clientReview(review: ReviewRecord): ClientReview {
+/**
+ * The browser's view of a review. A reader that did not ask for full reviews
+ * (`fullReader` false: no `?modes=full`) gets a full review without its cards:
+ * a browser from before full reviews drops a review with no cards, and one
+ * that checks `requires` shows "Reload pi-dish to open". Answers and status
+ * (and `reviewResult`) are unchanged, so an older CLI still reads them.
+ */
+export function clientReview(review: ReviewRecord, fullReader: boolean): ClientReview {
   const status: ClientReviewWireStatus = review.status === 'rejected' || review.status === 'dismissed' ? 'cancelled' : review.status;
   const outcome: ReviewOutcome | undefined = review.status === 'rejected' || review.status === 'dismissed' ? review.status : undefined;
+  const mode = reviewMode(review.spec);
   return {
     id: review.id,
     sessionId: review.sessionId,
     createdAt: review.createdAt,
     anchorMessageIndex: review.anchorMessageIndex,
     title: review.spec.title,
+    mode,
+    summary: review.spec.summary ?? null,
+    priority: review.spec.priority ?? 'normal',
+    requires: reviewRequires(review.spec),
     companionPage: review.spec.companionPage,
     wait: review.spec.wait,
     status,
     ...(outcome ? { outcome } : {}),
-    cards: review.spec.cards.map((card, cardIndex) => ({
-      id: card.id, title: card.title, context: card.context, questions: card.questions,
+    cards: mode === 'full' && !fullReader ? [] : review.spec.cards.map((card, cardIndex) => ({
+      id: card.id, title: card.title, context: card.context, feedback: card.feedback ?? false, questions: card.questions,
       media: card.media.map((item, index) => {
         const source = review.media[cardIndex]?.[index];
         return {
+          id: item.id ?? `m${index + 1}`, kind: item.kind ?? 'image', group: item.group ?? null,
           label: item.label, alt: item.alt,
           asset: source?.kind === 'asset' ? source.slot : null,
           url: source?.kind === 'url' ? source.url : null,

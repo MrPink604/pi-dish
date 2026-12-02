@@ -33,12 +33,45 @@ Types: `choice`, `multi` (`default` is a list), `approve` (`default`
 `"approve"`/`"revise"`), `text`. Hard limits, refused with a 400: 1-6 cards,
 1-3 questions and 0-4 shots per card, `context` at most 500 characters. Shots
 are image files this session can reach (its directory, files your tools
-touched), `/page/<token>/…` paths or https URLs.
+touched), `/page/<token>/…` paths or https URLs. `"priority": "blocking"`
+marks a review that work has stopped on (both modes).
+
+## Full reviews
+
+Use `"mode": "full"` when the user has to look at work to decide: more than 4
+exhibits, or a document. Never use it to ask more questions. A full review is
+answered in pi-dish's review view, not inline in the chat, and needs a host
+advertising `reviewsFullV1`; `ask` checks the target host and stops otherwise.
+
+```json
+{ "mode": "full", "title": "Spells pass 5 verdict", "priority": "normal",
+  "summary": "Pass 5 reworks chain lightning after your pass-4 notes. I need a keep-or-fix on each spell.",
+  "cards": [{ "id": "chain", "title": "Chain lightning",
+    "context": "Arcs cut from 9 to 5 and each arc now forks once. Damage is unchanged.",
+    "media": [{ "src": "/page/<token>/chain_p5.png", "label": "Pass 5", "id": "p5" },
+              { "src": "/page/<token>/chain.md", "label": "Tuning notes", "kind": "doc" }],
+    "questions": [{ "id": "chain_ok", "type": "approve", "prompt": "Ship chain lightning as in pass 5?",
+      "default": "approve", "why": "It reads at 30 m and no longer hides the target." }] }] }
+```
+
+- One section (card) per thing being judged, its question in that section.
+  Start with a `summary` (required, at most 600 characters): what changed
+  since last time and what you need.
+- Every exhibit needs a `label`; `id` defaults to `m1`…`mN`; `kind` is
+  `image` or `doc` (from the extension when left out). Attach long text as a
+  `.md`/`.txt` doc exhibit (a file this session can reach or under
+  `/page/<token>/`, at most 256 KiB); do not paste it into a context.
+- Hard limits: 1-12 sections; context at most 1,500 characters, summary plus
+  contexts at most 9,000; 0-3 questions per section, 24 in all; 0-12 exhibits
+  per section, 60 in all; at most 3 documents; at most 3 open full reviews per
+  session. A section needs a question, or exhibits with `feedback` on (the
+  default in full mode): no reading-only sections.
 
 ## Rules for readable reviews
 
-1. **Pages show; cards ask.** Full turnarounds, proof runs and deep reference
-   go on a `/page/<token>` (`companionPage`); every decision goes in a deck.
+1. **Exhibits show; questions ask.** Work the user must see to decide goes in
+   the review as exhibits. Publish a page only for things meant to be kept or
+   shared (`companionPage`); every decision goes in a review.
 2. **One idea per card, at most 3 questions.** Group by one coherent slice
    ("Barrels", "Sight ADS"); never one list of unrelated questions.
 3. **Lead with the decision and restate context on each card.** One short

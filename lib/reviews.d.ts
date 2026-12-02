@@ -3,6 +3,8 @@ export declare const REVIEWS_CAPABILITY = "reviewsV1";
 export declare const REVIEWS_DISMISS_CAPABILITY = "reviewsDismissV1";
 /** `GET /api/reviews`: the host-wide list of open reviews. */
 export declare const REVIEW_INBOX_CAPABILITY = "reviewInboxV1";
+/** `mode: "full"` reviews: sections, document exhibits, `requires: ["full"]` and the `modes=full` read gate. */
+export declare const REVIEWS_FULL_CAPABILITY = "reviewsFullV1";
 export declare const REVIEW_CLIENT_HEADER = "x-pi-dish-client";
 export declare const REVIEW_CLIENT_VALUE = "1";
 export declare const MAX_CARDS = 6;
@@ -20,6 +22,25 @@ export declare const MAX_SUBMIT_BYTES: number;
 export declare const MAX_OPEN_REVIEWS = 10;
 export declare const REVIEW_ID_RE: RegExp;
 export declare const SUBMISSION_ID_RE: RegExp;
+export declare const MAX_FULL_CARDS = 12;
+export declare const MAX_FULL_CONTEXT_CHARS = 1500;
+export declare const MAX_SUMMARY_CHARS = 600;
+/** Summary plus every section's context. */
+export declare const MAX_FULL_PROSE_CHARS = 9000;
+export declare const MAX_FULL_QUESTIONS = 24;
+export declare const MAX_FULL_MEDIA_PER_CARD = 12;
+export declare const MAX_FULL_MEDIA = 60;
+export declare const MAX_FULL_DOCS = 3;
+export declare const MAX_FULL_SPEC_BYTES: number;
+/** Of a session's MAX_OPEN_REVIEWS, how many may be full reviews. */
+export declare const MAX_OPEN_FULL_REVIEWS = 3;
+/** A document exhibit: a short text file, attached rather than pasted into a context. */
+export declare const MAX_DOC_BYTES: number;
+export declare const DOC_EXTENSIONS: readonly string[];
+export type ReviewMode = 'quick' | 'full';
+export type ReviewPriority = 'normal' | 'blocking';
+export type MediaKind = 'image' | 'doc';
+export declare const MEDIA_KINDS: readonly MediaKind[];
 export type QuestionType = 'choice' | 'multi' | 'approve' | 'text';
 export declare const QUESTION_TYPES: readonly QuestionType[];
 export interface ReviewOption {
@@ -52,24 +73,36 @@ export interface TextQuestion extends QuestionBase {
     required: boolean;
 }
 export type ReviewQuestion = ChoiceQuestion | ApproveQuestion | TextQuestion;
-/** A shot as the agent named it: a local file, a `/page/<token>/…` path or an https URL. */
+/**
+ * A shot or exhibit as the agent named it: a local file, a `/page/<token>/…` path or an https URL.
+ * `id`, `kind` and `group` are absent on decks stored before full reviews; read them through `mediaId`/`mediaKind`.
+ */
 export interface ReviewMediaSpec {
     src: string;
     label: string | null;
     alt: string | null;
+    id?: string;
+    kind?: MediaKind;
+    group?: string | null;
 }
+/** `feedback` (verdicts on exhibits, answered from slice 4) is absent on decks stored before full reviews. */
 export interface ReviewCard {
     id: string;
     title: string;
     context: string;
     media: ReviewMediaSpec[];
     questions: ReviewQuestion[];
+    feedback?: boolean;
 }
+/** `mode`, `summary` and `priority` are absent on decks stored before full reviews; read them through `reviewMode`. */
 export interface ReviewSpec {
     title: string;
     companionPage: string | null;
     wait: boolean;
     cards: ReviewCard[];
+    mode?: ReviewMode;
+    summary?: string | null;
+    priority?: ReviewPriority;
 }
 /** How a shot is served: one of the review's resolved local files, or a URL the browser loads itself. */
 export type MediaSource = {
@@ -79,11 +112,13 @@ export type MediaSource = {
     kind: 'url';
     url: string;
 };
-/** A local file a shot resolved to when the deck was created. */
+/** A local file a shot resolved to when the deck was created; `kind`/`maxBytes` are absent on images stored before full reviews. */
 export interface ReviewAsset {
     path: string;
     realPath: string;
     mimeType: string;
+    kind?: MediaKind;
+    maxBytes?: number;
 }
 export type AnswerValue = string | string[] | null;
 export interface QuestionAnswer {
@@ -136,12 +171,19 @@ export interface ReviewRecord {
 }
 /** The token a `/page/<token>[/asset]` reference names, or null. */
 export declare function pageToken(src: string): string | null;
+/** A `kind` the agent left out: a document by extension (.md, .txt), otherwise an image as before full reviews. */
+export declare function inferMediaKind(src: string): MediaKind;
 /** The deck as posted, checked against the format and its hard bounds; every problem is listed with where it is. */
 export declare function validateReviewSpec(raw: unknown): {
     spec: ReviewSpec;
 } | {
     errors: string[];
 };
+export declare function reviewMode(spec: Pick<ReviewSpec, 'mode'>): ReviewMode;
+/** Browser features needed to answer the review; a browser lacking one shows "Reload pi-dish to open". */
+export declare function reviewRequires(spec: Pick<ReviewSpec, 'mode'>): string[];
+/** Whether a read asked for full reviews (`?modes=full`); a browser that cannot render them never sends it. */
+export declare function requestsFullReviews(modes: unknown): boolean;
 export declare function reviewQuestions(spec: ReviewSpec): ReviewQuestion[];
 /**
  * The owner's answers checked against the deck: `{ [questionId]: { value?, note?, other? } }`.
@@ -182,9 +224,10 @@ export declare function reviewResult(review: ReviewRecord): {
  * the full answer set. Rejected and dismissed decks produce unambiguous
  * machine-readable notices instead of answers. The whole message fits
  * MAX_MESSAGE_BYTES. In an OMP session every line has OMP prompt syntax
- * defused (see page-forms).
+ * defused (see page-forms). The footer names how the recipient reads the full
+ * answer set: the CLI, or a bot's `review_answers` tool.
  */
-export declare function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean): string;
+export declare function formatReviewMessage(review: ReviewRecord, ompRecipient: boolean, answersCommand?: string): string;
 export declare function newReviewId(): string;
 export declare function newResolutionId(): string;
 /** A session's decks, oldest first; a store that exists but cannot be read throws. */
@@ -203,18 +246,31 @@ export interface InboxReview {
     id: string;
     sessionId: string;
     title: string;
+    mode: ReviewMode;
+    /** A full review's summary; null for a quick deck. */
+    summary: string | null;
     createdAt: number;
     cards: number;
     questions: number;
+    media: number;
     blocked: boolean;
     /** Browser features needed to answer it; a browser that lacks one shows "Reload pi-dish to open". */
     requires: string[];
 }
+export declare function reviewBlocked(spec: Pick<ReviewSpec, 'priority' | 'title'>): boolean;
+/** The title a push notification shows: "Blocked: " leads when `priority` says so and the title does not already. */
+export declare function reviewPushTitle(spec: Pick<ReviewSpec, 'priority' | 'title'>): string;
 export declare function inboxReview(review: ReviewRecord): InboxReview;
 /** Inbox order: blocked first, then oldest. */
 export declare function compareInbox(a: InboxReview, b: InboxReview): number;
-/** A shot as the browser loads it: `asset` is a slot under the review's media route; otherwise `url`. */
+/**
+ * A shot or exhibit as the browser loads it: `asset` is a slot under the review's media route; otherwise `url`.
+ * A browser that does not know a `kind` shows a labelled file row with an Open link.
+ */
 export interface ClientMedia {
+    id: string;
+    kind: MediaKind;
+    group: string | null;
     label: string | null;
     alt: string | null;
     asset: number | null;
@@ -224,6 +280,7 @@ export interface ClientCard {
     id: string;
     title: string;
     context: string;
+    feedback: boolean;
     questions: ReviewQuestion[];
     media: ClientMedia[];
 }
@@ -234,6 +291,11 @@ export interface ClientReview {
     createdAt: number;
     anchorMessageIndex: number | null;
     title: string;
+    mode: ReviewMode;
+    summary: string | null;
+    priority: ReviewPriority;
+    /** Browser features needed to answer it; a browser that lacks one shows "Reload pi-dish to open" and never its cards. */
+    requires: string[];
     companionPage: string | null;
     wait: boolean;
     /** Legacy-safe closed status (`cancelled` for rejected/dismissed); capable clients read `outcome`/`resolution`. */
@@ -243,5 +305,12 @@ export interface ClientReview {
     submission: ReviewSubmission | null;
     resolution?: ReviewResolution | null;
 }
-export declare function clientReview(review: ReviewRecord): ClientReview;
+/**
+ * The browser's view of a review. A reader that did not ask for full reviews
+ * (`fullReader` false: no `?modes=full`) gets a full review without its cards:
+ * a browser from before full reviews drops a review with no cards, and one
+ * that checks `requires` shows "Reload pi-dish to open". Answers and status
+ * (and `reviewResult`) are unchanged, so an older CLI still reads them.
+ */
+export declare function clientReview(review: ReviewRecord, fullReader: boolean): ClientReview;
 export {};

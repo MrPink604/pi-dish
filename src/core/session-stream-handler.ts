@@ -8,6 +8,7 @@ import { createNestedSubsessionResolver } from './session-discovery';
 import { sessionSwitchRouteData } from './session-ownership';
 import { createToolEventStream, sanitizeAssistantTaskBlocks } from './tool-event-stream';
 import { record as isRecord } from './helper-values';
+import { requestsFullReviews } from './reviews';
 import type { LiveSession } from './session-ownership';
 import type { LiveSourceObservation, SessionSource } from './session-source';
 
@@ -21,8 +22,8 @@ export interface SessionStreamPorts {
   viewers: Map<string, number>;
   /** Interval for observable SSE heartbeats, also below reverse-proxy idle timeouts. */
   heartbeatMs?: number;
-  /** A session's review deck changes (`review_updated`); returns the unsubscribe. */
-  reviewUpdates?(sessionId: string, listener: (data: unknown) => void): () => void;
+  /** A session's review deck changes (`review_updated`); returns the unsubscribe. `full`: the stream asked for full reviews (`?modes=full`). */
+  reviewUpdates?(sessionId: string, listener: (data: unknown) => void, options: { full: boolean }): () => void;
   /** True while a session is restarting transparently (e.g. stale bot relay) and SSE should reconnect instead of ending. */
   isRestarting?(sessionId: string): boolean;
   /** Wait for an in-flight transparent restart to finish before resolving the live session. */
@@ -266,7 +267,9 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     sub('compaction_end', (data) => send('compaction_end', data));
     sub('auto_retry_start', (data) => send('auto_retry_start', data));
     sub('auto_retry_end', (data) => send('auto_retry_end', data));
-    if (ports.reviewUpdates) offs.push(ports.reviewUpdates(sessionId, data => send('review_updated', data)));
+    if (ports.reviewUpdates) {
+      offs.push(ports.reviewUpdates(sessionId, data => send('review_updated', data), { full: requestsFullReviews(req.query?.modes) }));
+    }
 
     let heartbeat: NodeJS.Timeout | null = null;
     const stopHeartbeat = () => {
