@@ -364,11 +364,20 @@ test('a bot relay claims with its launch token, and a process it starts does not
     const claim = (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(path.join(home, '.pi', 'dish', 'sessions', `bot-${fleet.id}.json`), 'utf8')));
     const token = String(claim.spawnToken);
     assert.match(token, /^[0-9a-f]{32}$/, 'the relay kept the launch token for its claim');
-    const spawns = (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(path.join(home, '.pi', 'dish', 'tmux-spawns.json'), 'utf8')));
-    assert.ok(Object.values(spawns).some(spawn => (0, test_types_js_1.record)(spawn).spawnToken === token), 'the claim correlates with the launch');
+    // The relay can publish its claim before the launcher records the placement; wait for this route's own record.
+    const placement = () => {
+        try {
+            return (0, test_types_js_1.record)((0, test_types_js_1.record)(JSON.parse(fs.readFileSync(path.join(home, '.pi', 'dish', 'tmux-spawns.json'), 'utf8')))[fleet.route]);
+        }
+        catch {
+            return null;
+        }
+    };
+    await until(() => placement() !== null, 'the launch records the bot\u2019s placement');
+    assert.equal(placement().spawnToken, token, 'the claim correlates with the launch');
     await prompt(server.base, fleet.route, 'Probe a child.');
     await until(() => chat(home, fleet.id).some(entry => entry.kind === 'assistant' && entry.text.startsWith('child token: ')), 'the bot answers');
-    assert.equal(said(home, fleet.id, 'child token: none'), 1, 'the relay\u2019s child has no launch token');
+    assert.equal(said(home, fleet.id, 'child token: absent'), 1, 'a shell under the relay has no launch token');
     await server.stop();
 });
 test('prompt and steer to a busy bot report queued: false so the UI does not enter compaction mode', { timeout: 180_000 }, async () => {
