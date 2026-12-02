@@ -29,7 +29,7 @@ async function mockSummary(page, indexing = false) {
         });
         window.testUsage = PiDishBrowser.createUsageView({ root: fixtureElement(document.querySelector('.main'), '.main'), storage: localStorage,
             hosts: () => [host], host: () => host, fleetReady: async () => { }, multiHost: () => false,
-            connection: () => { }, closeOtherViews: () => { }, selectSession: async () => { }, findSession: () => true, loadPrevious: async () => { },
+            connection: () => { }, closeOtherViews: () => { }, selectSession: async () => { }, findSession: () => true, loadHostPrevious: async () => { },
             request: async (endpoint, url, options) => {
                 if (!url.startsWith('/api/usage-limits'))
                     return fixtureApp.features.apiTransport.request(endpoint, url, options);

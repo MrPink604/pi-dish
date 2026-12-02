@@ -1012,7 +1012,7 @@ const usageController: ReturnType<typeof createUsageView> = createUsageView({
   connection: noteHost,
   selectSession,
   findSession: (id, host) => !!sessionState.findSession(id, host),
-  loadPrevious,
+  loadHostPrevious: host => sidebarLists.loadHost(host, true),
 });
 
 const sessionInfo: ReturnType<typeof createSessionInfo> = createSessionInfo({

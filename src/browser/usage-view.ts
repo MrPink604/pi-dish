@@ -22,9 +22,9 @@ export function createUsageView(options: {
   multiHost: () => boolean; closeOtherViews: () => void;
   connection: (host: UsageHost, event: HostConnectionEvent) => void;
   selectSession: (id: string, options: { host: string | null }) => Promise<unknown>;
-  /** Whether the session list holds this host-qualified session; `loadPrevious` adds stopped and retired ones. */
+  /** Whether the session list holds this host-qualified session; `loadHostPrevious` adds that host's stopped and retired ones. */
   findSession: (id: string, host: string | null) => boolean;
-  loadPrevious: () => Promise<unknown>;
+  loadHostPrevious: (host: string | null) => Promise<unknown>;
 }) {
   const document = options.root.ownerDocument, window = document.defaultView!;
   const localStorage = options.storage, isMultiHost = options.multiHost;
@@ -567,7 +567,7 @@ export function createUsageView(options: {
    */
   async function openUsageSession(id: string, host: string | null, captured: UsageHost): Promise<void> {
     const navigation = ++usageNavigation;
-    if (!options.findSession(id, host)) await options.loadPrevious();
+    if (!options.findSession(id, host)) await options.loadHostPrevious(host);
     if (disposed || navigation !== usageNavigation || !isUsageViewOpen() || !sameHost(captured) || !options.findSession(id, host)) return;
     closeUsageView(); void options.selectSession(id, { host });
   }

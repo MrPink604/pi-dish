@@ -533,7 +533,7 @@ share and model split come from `botTotals`, summed before that cap and merged
 across hosts from each host's own `botTotals`, never from listed rows. A server
 without these keeps its bots among sessions: the list stays "Sessions" and the
 Bots subtotal is marked partial unless every answering host separates bots.
-A usage row resolves a stopped session (`loadPrevious`) before leaving Usage. Finite date ranges
+A usage row resolves a stopped session from its own host's history (`loadHost(host, true)`, not every peer) before leaving Usage. Finite date ranges
 exclude timestamp-less `unknown` buckets; all-time totals include them. Do
 not replace this with a synchronous walk/reparse of the full JSONL corpus.
 The `/api/usage-summary` `daily` series spans the requested range ('all' from
