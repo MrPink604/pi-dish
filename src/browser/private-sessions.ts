@@ -30,6 +30,8 @@ export function createPrivateSessions(options: {
   hosts: () => readonly Readonly<PrivateHost>[]; label: (host: Readonly<PrivateHost>) => string;
   /** Reload the session lists once rows may have appeared. */
   refresh: () => unknown; reload: () => void;
+  /** A PIN change revoked this tab's unlock: private views must not outlive it. */
+  revoked: () => void;
 }): PrivateSessions {
   const element = requiredElement(options.document, 'private sessions');
   const tokens = new Map<string, string>();
@@ -111,8 +113,8 @@ export function createPrivateSessions(options: {
         sendJson(options.request, host, '/api/private-sessions/pin', { pin, currentPin }, 'PUT')));
       const failures = failuresOf(hosts, results);
       // A host that accepted the PIN revoked this tab's unlock whether or not Settings is still open:
-      // drop the tokens and refresh regardless; only the Settings DOM updates need the modal.
-      if (failures.length < hosts.length && tokens.size) { tokens.clear(); renderButton(); void options.refresh(); }
+      // drop the tokens and revoke its private views regardless; only the Settings DOM updates need the modal.
+      if (failures.length < hosts.length && tokens.size) { tokens.clear(); renderButton(); options.revoked(); }
       if (signal.aborted) return;
       save.disabled = false;
       if (failures.length < hosts.length) { current.value = ''; next.value = ''; current.style.display = ''; }

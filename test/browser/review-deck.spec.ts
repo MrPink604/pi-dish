@@ -1141,6 +1141,7 @@ test('two decks over one draft store: an idle deck\'s flush never overwrites or 
       document, sessionState: state, drafts: store, root: () => root,
       request: async () => new Response(JSON.stringify({ reviews: [raw] }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
       host: () => ({ base: 'http://harness.test' }), mediaUrl: (_host, apiPath) => apiPath, pageUrl: (_host, url) => url, markdown: text => text,
+      privacy: () => 'public',
     }));
     for (const deck of decks) { deck.mount(); await deck.load(); }
     const field = (index: number, question: string) => {

@@ -13,7 +13,7 @@ const { createHostSessionLoader, createSessionState, createSidebarLists, ApiHttp
 const at = (values, index) => (0, test_types_js_1.present)(values[index]);
 function fixture() {
     let sequence = 1;
-    const calls = [], events = [];
+    const calls = [], events = [], answers = [];
     const loader = createHostSessionLoader({
         requestList: (host, requestPath, options) => new Promise((resolve, reject) => calls.push({
             host, path: requestPath, options, resolve: (wire) => resolve(decodeSessionList(wire)), reject,
@@ -23,10 +23,11 @@ function fixture() {
         onConnection: (currentHost, event) => { events.push({ type: 'connection', host: currentHost, event }); },
         onIndexing: () => { events.push({ type: 'indexing' }); },
         beforePublish: (currentHost, lists, wireQuery) => { events.push({ type: 'before', host: currentHost, lists, wireQuery }); },
+        onAnswer: (_host, ids, complete) => { answers.push({ ids, complete }); },
         onPublish: query => { events.push({ type: 'publish', query }); },
         onError: (currentHost, error) => { events.push({ type: 'error', host: currentHost, error }); },
     });
-    return { loader, calls, events, setSequence: (value) => { sequence = value; } };
+    return { loader, calls, events, answers, setSequence: (value) => { sequence = value; } };
 }
 const host = { hostId: 'peer', base: '/hosts/peer' };
 const rows = (name) => ({ active: [{ id: 'one', name }], previous: [] });
@@ -79,12 +80,12 @@ test('hosts publish independently and an obsolete fan-out cannot change cached r
     assert.equal(loader.getCache(host), undefined);
     assert.equal(events.filter(event => event.type === 'publish').length, 1);
 });
-test('only a finished, unfiltered full catalog counts as complete', async () => {
-    const { loader, calls } = fixture();
+test('each fresh answer names its sessions; only a finished, unfiltered full catalog counts as complete', async () => {
+    const { loader, calls, answers } = fixture();
     const cases = [
         [undefined, true, {}, true],
         ['needle', true, {}, false],
-        [undefined, false, {}, false],
+        [undefined, false, { children: [{ id: 'kid' }] }, false],
         [undefined, true, { indexing: true }, false],
         [undefined, true, { discoveryTruncated: true }, false],
     ];
@@ -92,8 +93,9 @@ test('only a finished, unfiltered full catalog counts as complete', async () => 
         const pending = loader.load(host, query, withPrevious, 1);
         at(calls, index).resolve({ ...rows('one'), ...extra });
         await pending;
-        assert.equal(loader.isComplete(host), complete, JSON.stringify({ query, withPrevious, extra }));
+        assert.equal(at(answers, index).complete, complete, JSON.stringify({ query, withPrevious, extra }));
     }
+    assert.deepEqual([...at(answers, 2).ids], ['one', 'kid']);
 });
 test('active polls preserve advisory family hints and merge live children until a full refresh', async () => {
     const { loader, calls, events } = fixture();

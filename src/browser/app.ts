@@ -70,7 +70,7 @@ import { createStreamingRenderer } from './streaming-render';
 import { createMood } from './mood';
 import { createExtensionUI } from './extension-ui';
 import { createReviewDecks, type ReviewPending } from './review-deck';
-import { createReviewDraftStore } from './review-drafts';
+import { createReviewDraftStore, reviewSessionPrivacy } from './review-drafts';
 import { createReviewInbox } from './review-inbox';
 import { createReviewView, parseReviewRoute } from './review-view';
 import { sameWindowArtifactUrl } from './pwa-navigation';
@@ -144,9 +144,16 @@ const upload: ApiUpload = (host, path, body, onProgress) => apiTransport.upload(
 const privateSessions: PrivateSessions = createPrivateSessions({
   document, request, label: host => hostDisplayLabel(host),
   hosts: () => effectiveHosts().filter(host => hostSupportsCapability(host, 'privateUnlock', appConfig)),
-  refresh: () => { reviewInbox.reset(); reviewView.reload(); return sidebarLists.load(sidebarQuery.query || undefined); },
+  refresh: () => refreshPrivateViews(),
+  // A PIN change revoked the unlock: a selection not known public may show private views (its inline
+  // deck's decoded shots), so it reloads as a lock does; otherwise the private rows just leave.
+  revoked: () => {
+    const current = sessionState.currentSession;
+    if (current && reviewPrivacy(current.host || null, current.id) !== 'public') location.reload(); else void refreshPrivateViews();
+  },
   reload: () => location.reload(),
 });
+function refreshPrivateViews() { reviewInbox.reset(); reviewView.reload(); return sidebarLists.load(sidebarQuery.query || undefined); }
 function resolveHost(host?: HostTarget) { return hostDirectory.resolveHost(host); }
 function selectSession(...args: Parameters<ReturnType<typeof createSessionView>['select']>) { return sessionView.select(...args); }
 function refreshSessions() { return sidebarLists.refresh(); }
@@ -1262,28 +1269,24 @@ const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
   changed: () => { renderSessions(); reviewView.queueChanged(); purgePrivateDrafts(); },
 });
 
-// Stored review drafts outlive the gate in sessionStorage: drop them once a session is seen private or
-// its host's full catalog omits the selection (pd-c474); the self host's drafts may be keyed without its id.
+// Stored review drafts outlive the gate in sessionStorage. Each one goes once its session is stated private or a
+// fresh complete catalog from its host omits it (pd-c474); an unknown verdict (Active tab, search, a failed or
+// partial scan, an inbox that does not say) deletes nothing.
 const reviewDrafts = createReviewDraftStore();
+function reviewPrivacy(hostId: string | null, sessionId: string) {
+  return reviewSessionPrivacy(sessionState, reviewInbox.list(), hostDirectory.self.hostId, hostId, sessionId);
+}
 function purgePrivateDrafts(): void {
-  const keys = new Set<string>(), self = hostDirectory.self.hostId;
-  const add = (hostId: string | null | undefined, sessionId: string) => {
-    keys.add(sessionKey(hostId, sessionId));
-    if ((hostId || null) === self) keys.add(sessionKey(null, sessionId));
-  };
-  for (const row of [...sessionState.sessions.active, ...sessionState.sessions.previous]) if (row.private === true) add(row.host, row.id);
-  const current = sessionState.currentSession;
-  if (current && (current.private === true || sessionState.selectionUnlisted)) add(current.host, current.id);
-  for (const entry of reviewInbox.list()) if (entry.private) add(entry.hostId, entry.sessionId);
-  reviewDrafts.purge(keys);
+  reviewDrafts.purge((hostId, sessionId) => {
+    const verdict = reviewPrivacy(hostId, sessionId);
+    return verdict === 'private' || verdict === 'unlisted';
+  });
 }
 
 // The inline decks and the review view's deck share one draft store, pending sends, transport and URL policy.
 const reviewDeckOptions = {
   document, sessionState, drafts: reviewDrafts, pending: new Map() as ReviewPending, request: readHostApi, host: hostEntryFor,
-  // The inbox lists each review's session privacy: a session missing from the sidebar can still be known public.
-  publicSession: (hostId: string | null, sessionId: string) =>
-    reviewInbox.list().some(entry => entry.hostId === hostId && entry.sessionId === sessionId && !entry.private),
+  privacy: reviewPrivacy,
   // A send settled in one instance: every other one showing that review becomes editable (or answered) again.
   settled: () => { reviewDecks.sync(); reviewView.sync(); void reviewInbox.refresh(); },
   supports: (endpoint: HostEndpoint) => {

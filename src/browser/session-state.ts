@@ -14,11 +14,7 @@ export function sessionEntryFromRow(row: SessionRow): SessionEntry {
   return { ...row.fields, id: row.id, extras: row.extras };
 }
 export interface SessionLists { readonly active: readonly SessionEntry[]; readonly previous: readonly SessionEntry[] }
-export interface HostSessionLists {
-  readonly hostId?: string | null; readonly active?: readonly SessionEntry[]; readonly previous?: readonly SessionEntry[];
-  /** The host's full, unfiltered catalog: a selection it does not name is no longer known listed. */
-  readonly complete?: boolean;
-}
+export interface HostSessionLists { readonly hostId?: string | null; readonly active?: readonly SessionEntry[]; readonly previous?: readonly SessionEntry[] }
 type MutableSessionEntry = { -readonly [K in keyof SessionEntry]: SessionEntry[K] };
 interface MutableSessionLists { active: MutableSessionEntry[]; previous: MutableSessionEntry[] }
 
@@ -36,8 +32,11 @@ export interface SessionStateOptions {
 export function createSessionState(options: SessionStateOptions) {
   let sessions: MutableSessionLists = { active: [], previous: [] };
   let currentSession: MutableSessionEntry | null = null;
-  // The selection is retained across lists that omit it; an authoritative miss stops it counting as listed.
-  let currentUnlisted = false;
+  // Host-qualified visibility from fresh host answers only (never a republished cache): the sequence of each
+  // host's last complete catalog, and of the last answer from its host that named each session.
+  let answers = 0;
+  const catalogs = new Map<string, number>(), sightings = new Map<string, number>();
+  const hostKey = (host: string | null | undefined) => host || options.getSelfHostId() || '';
   const publishedRows = new WeakMap<SessionEntry, MutableSessionEntry>();
   let generation = 0;
 
@@ -88,7 +87,7 @@ export function createSessionState(options: SessionStateOptions) {
   function setSessionLists(next: readonly HostSessionLists[]): readonly SessionLists[];
   function setSessionLists(next: HostSessionLists | readonly HostSessionLists[], hostId = options.getSelfHostId()): SessionLists | readonly SessionLists[] {
     const fanout = isHostSessionListsArray(next);
-    const parts = fanout ? next : [{ hostId, active: next.active, previous: next.previous, complete: next.complete }];
+    const parts = fanout ? next : [{ hostId, active: next.active, previous: next.previous }];
     const merged: MutableSessionLists = { active: [], previous: [] };
     const published: SessionLists[] = [];
     for (const part of parts) {
@@ -113,10 +112,9 @@ export function createSessionState(options: SessionStateOptions) {
         if (fresh.cuOwnerId === undefined) delete mergedCurrent.cuOwnerId;
         if (fresh.cuDesktopAccessLost === undefined) delete mergedCurrent.cuDesktopAccessLost;
         if (fresh.cuDesktopChecking === undefined) delete mergedCurrent.cuDesktopChecking;
+        // A public row omits `private`: a fresh row without it clears an old `true`.
+        if (fresh.private === undefined) delete mergedCurrent.private;
         currentSession = mergedCurrent;
-        currentUnlisted = false;
-      } else if (parts.some(part => part.complete && (part.hostId || null) === (currentSession?.host || null))) {
-        currentUnlisted = true;
       }
     }
     options.onListsChanged();
@@ -128,8 +126,20 @@ export function createSessionState(options: SessionStateOptions) {
   function setCurrentSession(id: string | null, host?: string | null): SessionEntry | null {
     const entry = findSession(id, host);
     currentSession = entry ? stampSessionHost({ ...entry }, entry.host || options.getSelfHostId()) : null;
-    currentUnlisted = false;
     return currentSession;
+  }
+
+  /** One fresh answer from a host: the sessions it named and whether it was that host's complete catalog. */
+  function noteAnswer(host: string | null | undefined, ids: readonly string[], complete: boolean): void {
+    const at = ++answers, key = hostKey(host);
+    for (const id of ids) sightings.set(`${key}\n${id}`, at);
+    if (complete) catalogs.set(key, at);
+  }
+
+  /** The host's newest complete catalog omits the session and no later answer from it named it: hidden as private, or gone. */
+  function isUnlisted(host: string | null | undefined, id: string): boolean {
+    const key = hostKey(host), catalog = catalogs.get(key);
+    return catalog !== undefined && (sightings.get(`${key}\n${id}`) ?? 0) < catalog;
   }
 
   /**
@@ -196,9 +206,7 @@ export function createSessionState(options: SessionStateOptions) {
     get sessions(): SessionLists { return sessions; },
     get currentSession(): SessionEntry | null { return currentSession; },
     get selectionGeneration() { return generation; },
-    /** The host's last full catalog omitted the retained selection (hidden as private, or gone). */
-    get selectionUnlisted() { return !!currentSession && currentUnlisted; },
-    findSession, sessionHostId, setSessionLists, setCurrentSession, ensureSession,
+    findSession, sessionHostId, setSessionLists, setCurrentSession, ensureSession, noteAnswer, isUnlisted,
     patchSession, patchSessionActivity, mergeCurrentSession, advanceSelection,
     captureSelection, ownsSelection,
   };

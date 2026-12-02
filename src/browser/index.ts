@@ -87,7 +87,7 @@ export { copyTextToClipboard } from './clipboard';
 export { createExtensionUI } from './extension-ui';
 export { decodeExtensionRequest } from './extension-ui-data';
 export { createReviewDecks } from './review-deck';
-export { createReviewDraftStore } from './review-drafts';
+export { createReviewDraftStore, reviewSessionPrivacy } from './review-drafts';
 export { viewHistory } from './view-history';
 export { parseReviewRoute, reviewRouteUrl } from './review-view';
 export { decodeClientReview, decodeReviewList, initialDraft, hydrateDraft, buildSubmitAnswers, reviewReceiptSummary, parseReviewResponseMessage } from './review-deck-data';

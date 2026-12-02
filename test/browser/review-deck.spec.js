@@ -1030,6 +1030,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
             document, sessionState: state, drafts: store, root: () => root,
             request: async () => new Response(JSON.stringify({ reviews: [raw] }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
             host: () => ({ base: 'http://harness.test' }), mediaUrl: (_host, apiPath) => apiPath, pageUrl: (_host, url) => url, markdown: text => text,
+            privacy: () => 'public',
         }));
         for (const deck of decks) {
             deck.mount();

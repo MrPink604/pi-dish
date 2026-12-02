@@ -68,6 +68,7 @@ export function createSidebarLists(options: {
       if (selected && !document.hidden && (selected.host || null) === hostId) { const fresh = next.active.find(row => row.id === selected.id) || next.previous.find(row => row.id === selected.id); if (fresh) options.activity.mark(selected, fresh.lastActivity); }
       if (!wireQuery) options.activity.prune(hostId, next.active);
     },
+    onAnswer: (host, ids, complete) => { if (!disposed) sessionState.noteAnswer(host.hostId || null, ids, complete); },
     onPublish: query => { if (disposed) return; if (query !== undefined) queriedFor = query; publish(); },
     onError: (host, error) => { if (!disposed && host.self) console.error('Failed to load sessions:', error); },
   });
@@ -92,7 +93,7 @@ export function createSidebarLists(options: {
     if (disposed) return; indexing = loader.isIndexing(); const parts: HostSessionLists[] = [], hosts: SessionHost[] = [];
     for (const host of options.hosts()) {
       const cache = loader.getCache(host);
-      if (cache) { hosts.push(host); parts.push({ hostId: host.hostId || null, ...cache, complete: loader.isComplete(host) }); }
+      if (cache) { hosts.push(host); parts.push({ hostId: host.hostId || null, ...cache }); }
     }
     const published = sessionState.setSessionLists(parts.length ? parts : [{ hostId: options.selfId(), active: [], previous: [] }]);
     hosts.forEach((host, index) => loader.retainPublished(host, published[index]));

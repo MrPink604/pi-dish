@@ -102,22 +102,27 @@ test('browser state keeps selected metadata when filtered lists omit it and clea
   assert.deepEqual(renders, [], 'the selection caller owns its broader rendering/reset');
 });
 
-test('browser state marks a retained selection unlisted only when its host\u2019s full catalog omits it', () => {
+test('browser state counts a session unlisted only from its own host\u2019s fresh complete answers, newest sighting first', () => {
   const { state } = fixture();
-  state.setSessionLists([{ hostId: 'self', active: [{ id: 'one' }], complete: true }, { hostId: 'peer', active: [] }]);
-  state.setCurrentSession('one', 'self');
-  state.setSessionLists([{ hostId: 'self', active: [] }, { hostId: 'peer', active: [], complete: true }]);
-  assert.equal(state.selectionUnlisted, false, 'a filtered list, or another host\u2019s full one, proves nothing');
-  state.setSessionLists([{ hostId: 'self', active: [], previous: [], complete: true }]);
-  assert.equal(current(state).id, 'one');
-  assert.equal(state.selectionUnlisted, true);
-  state.setSessionLists([{ hostId: 'self', active: [] }]);
-  assert.equal(state.selectionUnlisted, true, 'a later partial list keeps the miss');
-  state.setSessionLists([{ hostId: 'self', previous: [{ id: 'one' }] }]);
-  assert.equal(state.selectionUnlisted, false, 'listed again');
-  state.setSessionLists([{ hostId: 'self', active: [], complete: true }]);
-  state.setCurrentSession(null);
-  assert.equal(state.selectionUnlisted, false);
+  state.noteAnswer('self', ['one'], false);
+  assert.equal(state.isUnlisted('self', 'two'), false, 'a partial answer proves nothing');
+  state.noteAnswer('peer', [], true);
+  assert.equal(state.isUnlisted('self', 'one'), false, 'another host\u2019s catalog proves nothing');
+  state.noteAnswer('self', ['one'], true);
+  assert.equal(state.isUnlisted('self', 'two'), true, 'never named by the newest catalog');
+  assert.equal(state.isUnlisted('self', 'one'), false);
+  state.noteAnswer('self', ['two'], false);
+  assert.equal(state.isUnlisted('self', 'two'), false, 'a later answer naming it outranks the older catalog');
+  state.noteAnswer('self', ['one'], true);
+  assert.equal(state.isUnlisted('self', 'two'), true, 'a newer catalog omitting it is a miss again');
+});
+
+test('browser state drops a selection\u2019s stale private flag when a fresh public row omits it', () => {
+  const { state } = fixture();
+  state.setSessionLists({ active: [{ id: 'one', private: true }] });
+  state.setCurrentSession('one');
+  state.setSessionLists({ active: [{ id: 'one' }] });
+  assert.equal(current(state).private, undefined);
 });
 
 test('browser state stamps discovered host identity and rejects peer-provided host claims', () => {

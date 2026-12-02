@@ -1,10 +1,31 @@
-import { sessionKey } from './helper-identity';
+import { parseSessionKey, sessionKey } from './helper-identity';
 import { hydrateDraft, initialDraft, type ClientReview, type ReviewDraft } from './review-deck-data';
+import type { InboxEntry } from './review-inbox';
+import type { SessionState } from './session-state';
 
 type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
 const DRAFT_PREFIX = 'pi-dish-review-draft:';
 
-/** Whose review a draft answers; `isPublic` must be true only for a session known not to be private. */
+/** `unlisted`: its host's fresh complete catalog omits it (hidden as private while locked, or gone). */
+export type SessionPrivacy = 'public' | 'private' | 'unlisted' | 'unknown';
+
+/**
+ * The one host-qualified privacy verdict for review drafts and media. Stated private (a sidebar row,
+ * the selection, an inbox entry) beats everything; an authoritative miss beats any public evidence;
+ * only then does a listing make the session public. An inbox entry that does not state its privacy is no evidence.
+ */
+export function reviewSessionPrivacy(state: SessionState, inbox: readonly Pick<InboxEntry, 'hostId' | 'sessionId' | 'private' | 'privacyKnown'>[],
+  selfHostId: string | null, hostId: string | null, sessionId: string): SessionPrivacy {
+  const host = hostId || selfHostId;
+  const current = state.currentSession;
+  const rows = [state.findSession(sessionId, host), current?.id === sessionId && (current.host || selfHostId) === host ? current : undefined];
+  const entries = inbox.filter(entry => entry.privacyKnown && entry.sessionId === sessionId && (entry.hostId || selfHostId) === host);
+  if (rows.some(row => row?.private === true) || entries.some(entry => entry.private)) return 'private';
+  if (state.isUnlisted(host, sessionId)) return 'unlisted';
+  return rows.some(Boolean) || entries.length ? 'public' : 'unknown';
+}
+
+/** Whose review a draft answers; `isPublic` must be true only for a session known not to be private, and is asked at every write. */
 export interface DraftOwner { readonly hostId: string | null; readonly sessionId: string; isPublic(): boolean }
 
 export interface ReviewDraftStore {
@@ -12,8 +33,8 @@ export interface ReviewDraftStore {
   load(owner: DraftOwner, review: ClientReview): ReviewDraft;
   save(owner: DraftOwner, review: ClientReview, draft: ReviewDraft): void;
   clear(owner: DraftOwner, reviewId: string): void;
-  /** Drops the stored copies of these sessions' drafts (by `sessionKey`); their in-memory drafts stay. */
-  purge(sessionKeys: ReadonlySet<string>): void;
+  /** Drops every stored draft whose session `stale` names (from storage, not the visible rows); in-memory drafts stay. */
+  purge(stale: (hostId: string | null, sessionId: string) => boolean): void;
 }
 
 /**
@@ -30,7 +51,10 @@ export function createReviewDraftStore(storage: DraftStorage | null = (() => { t
   // first load that knows the owner public.
   const unsaved = new WeakSet<ReviewDraft>();
   const keyOf = (owner: DraftOwner, reviewId: string) => `${DRAFT_PREFIX}${sessionKey(owner.hostId, owner.sessionId)}:${reviewId}`;
-  const write = (key: string, draft: ReviewDraft) => { try { storage?.setItem(key, JSON.stringify(draft)); } catch {} };
+  // Every storage write asks the owner at that moment: a private or unresolved session is never written, however a purge fell.
+  const write = (owner: DraftOwner, key: string, draft: ReviewDraft) => {
+    if (owner.isPublic()) try { storage?.setItem(key, JSON.stringify(draft)); } catch {}
+  };
   return {
     load(owner, review) {
       const key = keyOf(owner, review.id);
@@ -38,7 +62,7 @@ export function createReviewDraftStore(storage: DraftStorage | null = (() => { t
       const isPublic = owner.isPublic();
       if (known && isPublic && unsaved.has(known)) {
         unsaved.delete(known);
-        write(key, known);
+        write(owner, key, known);
         return known;
       }
       if (known && !(isPublic && unread.has(known))) return known;
@@ -58,7 +82,7 @@ export function createReviewDraftStore(storage: DraftStorage | null = (() => { t
       unread.delete(draft);
       if (!owner.isPublic()) { unsaved.add(draft); return; }
       unsaved.delete(draft);
-      write(key, draft);
+      write(owner, key, draft);
     },
     clear(owner, reviewId) {
       const key = keyOf(owner, reviewId);
@@ -66,16 +90,18 @@ export function createReviewDraftStore(storage: DraftStorage | null = (() => { t
       // Removing writes nothing, so it runs for every owner, as before.
       try { storage?.removeItem(key); } catch {}
     },
-    purge(sessionKeys) {
-      if (!storage || !sessionKeys.size) return;
+    purge(stale) {
+      if (!storage) return;
       try {
-        const stale: string[] = [];
+        const doomed: string[] = [];
         for (let index = 0; index < storage.length; index++) {
           const key = storage.key(index);
+          if (!key?.startsWith(DRAFT_PREFIX)) continue;
           // Review ids hold no `:`, so the session key is everything between the prefix and the last one.
-          if (key?.startsWith(DRAFT_PREFIX) && sessionKeys.has(key.slice(DRAFT_PREFIX.length, key.lastIndexOf(':')))) stale.push(key);
+          const { hostId, sessionId } = parseSessionKey(key.slice(DRAFT_PREFIX.length, key.lastIndexOf(':')));
+          if (stale(hostId, sessionId)) doomed.push(key);
         }
-        for (const key of stale) storage.removeItem(key);
+        for (const key of doomed) storage.removeItem(key);
       } catch {}
     },
   };

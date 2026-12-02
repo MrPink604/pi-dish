@@ -4,7 +4,7 @@ import { record } from '../core/helper-values';
 import { classifyOriginError, type OriginFailure } from './origin-reachability';
 import { ApiHttpError, errorMessage, readJson, responseError, sameEndpoint, type ApiRequest, type HostEndpoint } from './api-client';
 import { viewHistory } from './view-history';
-import type { DraftOwner, ReviewDraftStore } from './review-drafts';
+import type { DraftOwner, ReviewDraftStore, SessionPrivacy } from './review-drafts';
 import type { SelectionOwner, SessionState } from './session-state';
 import {
   buildSubmitAnswers, decodeClientReview, decodeReviewList, firstMissingRequired, MAX_REVIEW_DOC_BYTES, readTextCapped, sectionAnswered, withReviewModes,
@@ -117,8 +117,8 @@ export function createReviewDecks(options: {
   answered?: (review: ClientReview, elsewhere: boolean) => void;
   /** Shared by every instance: while one surface sends a review, every other shows it read-only. */
   pending?: ReviewPending;
-  /** Whether a listing names this host's session public (the inbox), when the sidebar does not know it. */
-  publicSession?: (hostId: string | null, sessionId: string) => boolean;
+  /** The one privacy verdict (`reviewSessionPrivacy`): drafts persist and shots load by URL only for `public`. */
+  privacy: (hostId: string | null, sessionId: string) => SessionPrivacy;
   request: ApiRequest;
   host: (id: string | null) => HostEndpoint | null;
   /** Whether the host is known to lack `reviewsV1` (returns false only when definitely absent). */
@@ -216,14 +216,9 @@ export function createReviewDecks(options: {
     if (dismissArmedId === reviewId) disarmDismiss(false);
   }
 
-  /** Persisted only when known public: selected, listed or in the inbox, and nothing says private. */
+  /** Persisted, and shot URLs plain, only when the shared verdict says public. */
   function isPublicSession(hostId: string | null, sessionId: string): boolean {
-    const current = sessionState.currentSession;
-    const selected = current && current.id === sessionId && (current.host || null) === hostId ? current : undefined;
-    const listed = sessionState.findSession(sessionId, hostId);
-    if (selected?.private === true || listed?.private === true) return false;
-    // A selection the host's full catalog no longer names (hidden as private while locked) proves nothing.
-    return (!!selected && !sessionState.selectionUnlisted) || !!listed || !!options.publicSession?.(hostId, sessionId);
+    return options.privacy(hostId, sessionId) === 'public';
   }
 
   function draftOwner(hostId: string | null, sessionId: string): DraftOwner {

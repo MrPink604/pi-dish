@@ -599,10 +599,16 @@ function movePrivate(self, id) {
     fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
     fs.renameSync(path.join(self.home, '.pi/agent/sessions/project', `${id}.jsonl`), path.join(privateDir, `${id}.jsonl`));
 }
-(0, fixtures_js_1.test)('a selection its host\u2019s full list stops naming is no longer public: its stored draft goes and later text stays in memory', async ({ page, fleet }) => {
+/** Polls the inbox (and sidebar) now, as a returning tab does. */
+const poll = (page) => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+(0, fixtures_js_1.test)('a complete list that stops naming a session outranks the inbox\u2019s stale public entry: its stored draft goes, later text stays in memory', async ({ page, fleet }) => {
     const { self } = fleet;
     await seedPrivate(self);
     const notes = await typeIdleDraft(page, self, 'typed while listed');
+    await poll(page);
+    await (0, fixtures_js_1.expect)(page.locator('#btnReviewInbox .review-inbox-badge')).toHaveText('1');
+    // The inbox keeps its public entry: every later poll fails.
+    await page.route(url => url.pathname === '/api/reviews', route => route.abort());
     movePrivate(self, EXTRA);
     await page.locator('#tabAll').click();
     await (0, fixtures_js_1.expect)(page.locator(`.session-item[data-id="${EXTRA}"]`)).toHaveCount(0);
@@ -611,18 +617,52 @@ function movePrivate(self, id) {
     await (0, fixtures_js_1.expect)(notes).toHaveValue('typed after the miss');
     (0, fixtures_js_1.expect)(await storedDrafts(page)).toEqual([]);
 });
-(0, fixtures_js_1.test)('a session seen private loses its stored draft, and a PIN lock leaves none behind', async ({ page, fleet }) => {
+(0, fixtures_js_1.test)('the inbox stating a session private outranks its stale public sidebar row, and a PIN lock leaves no draft behind', async ({ page, fleet }) => {
     const { self } = fleet;
     await seedPrivate(self);
     await page.locator('#btnPrivateSessions').click();
     await unlockInUi(page);
     const notes = await typeIdleDraft(page, self, 'typed while public');
+    // The sidebar keeps its public row: every later list poll fails.
+    const lists = (url) => url.pathname === '/api/sessions';
+    await page.route(lists, route => route.abort());
     movePrivate(self, EXTRA);
-    await page.locator('#tabAll').click();
+    await poll(page);
     await fixtures_js_1.expect.poll(() => storedDrafts(page)).toEqual([]);
     await notes.fill('typed once private');
     (0, fixtures_js_1.expect)(await storedDrafts(page)).toEqual([]);
+    await page.unroute(lists);
     await Promise.all([page.waitForNavigation(), page.locator('#btnPrivateSessions').click()]);
     (0, fixtures_js_1.expect)(await storedDrafts(page)).toEqual([]);
     (0, fixtures_js_1.expect)(await page.evaluate(() => Object.values(sessionStorage).some(value => value.includes('typed')))).toBe(false);
+});
+(0, fixtures_js_1.test)('a draft stored before its session went private goes on the next load, once its host\u2019s complete list omits it', async ({ page, fleet }) => {
+    const { self } = fleet;
+    await seedPrivate(self);
+    await typeIdleDraft(page, self, 'typed before the move');
+    movePrivate(self, EXTRA);
+    await page.reload();
+    await fixtures_js_1.expect.poll(() => storedDrafts(page)).toEqual([]);
+    await (0, fixtures_js_1.expect)(page.getByText('typed before the move')).toHaveCount(0);
+});
+(0, fixtures_js_1.test)('a PIN change with a private session open reloads: its decoded shot does not outlive the unlock', async ({ page, fleet }) => {
+    const { self } = fleet;
+    const { privateId, unlockToken } = await seedPrivate(self);
+    const uploads = path.join(self.home, '.pi/dish/uploads', `pi-${privateId}`);
+    fs.mkdirSync(uploads, { recursive: true });
+    fs.writeFileSync(path.join(uploads, 'shot.png'), PNG_1PX);
+    const id = await createReview(self, privateId, { title: 'Private shot', cards: [{ id: 'look', title: 'Look', context: 'The shot.',
+                media: [{ src: path.join(uploads, 'shot.png'), label: 'Shot' }], questions: [{ id: 'ok', type: 'approve', prompt: 'Fine?', default: 'approve' }] }] }, { 'x-pi-dish-private-unlock': unlockToken });
+    await page.locator('#btnPrivateSessions').click();
+    await unlockInUi(page);
+    await page.locator('#tabAll').click();
+    await page.locator(`.session-item[data-id="${privateId}"]`).click();
+    const shot = page.locator(`#messages .review-deck[data-review-id="${id}"] img.review-shot-img`);
+    await fixtures_js_1.expect.poll(() => shot.evaluate(img => img instanceof HTMLImageElement && img.src.startsWith('blob:') && img.naturalWidth > 0)).toBe(true);
+    await page.locator('.global-settings-btn').click();
+    await page.locator('#privatePinCurrent').fill('4321');
+    await page.locator('#privatePinNew').fill('987654');
+    await Promise.all([page.waitForNavigation(), page.locator('#privatePinSave').click()]);
+    await (0, fixtures_js_1.expect)(page.locator('img[src^="blob:"]')).toHaveCount(0);
+    await (0, fixtures_js_1.expect)(page.locator(`.review-deck[data-review-id="${id}"]`)).toHaveCount(0);
 });

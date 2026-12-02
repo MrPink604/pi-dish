@@ -16,8 +16,10 @@ export interface InboxEntry {
   readonly cards: number; readonly questions: number; readonly blocked: boolean; readonly openable: boolean;
   /** A full review: its summary and exhibit count show in the row. */
   readonly full: boolean; readonly summary: string | null; readonly media: number;
-  /** From a private session (listed only while this tab holds its host's unlock); unknown counts as private. */
+  /** From a private session (listed only while this tab holds its host's unlock); unknown counts as private for display. */
   readonly private: boolean;
+  /** The host stated `private` (an older one omits it): only a stated value is evidence either way. */
+  readonly privacyKnown: boolean;
 }
 export type ReviewTarget = Pick<InboxEntry, 'hostId' | 'sessionId' | 'reviewId'>;
 
@@ -34,7 +36,7 @@ export function decodeInbox(value: unknown, hostId: string | null): InboxEntry[]
       blocked: row.blocked === true, openable: reviewFeaturesKnown(requires),
       full: row.mode === 'full', summary: typeof row.summary === 'string' && row.summary ? row.summary : null,
       media: typeof row.media === 'number' ? row.media : 0,
-      private: row.private !== false,
+      private: row.private !== false, privacyKnown: typeof row.private === 'boolean',
     }];
   });
 }
