@@ -561,4 +561,33 @@ test('an exhibit kind this build cannot show is named only: no link, and no URL 
   expect(popups).toEqual([]);
 });
 
+test('review images never carry the tab\u2019s unlock: a public review\u2019s grid and lightbox images', async ({ page, fleet }) => {
+  // pd-7awq: every review asset URL gets ?privateUnlock while the tab holds an unlock (already so on main for quick decks).
+  test.fail(true, 'pd-7awq: review asset URLs carry privateUnlock for public reviews');
+  const { self } = fleet;
+  await seedPrivate(self);
+  const uploads = path.join(self.home, '.pi/dish/uploads', `pi-${ROOT}`);
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, 'public.png'), PNG_1PX);
+  const id = await createReview(self, ROOT, {
+    mode: 'full', title: 'Public shot review', summary: 'One shot.',
+    cards: [{ id: 'look', title: 'Look', context: 'The shot.', media: [{ src: path.join(uploads, 'public.png'), label: 'Shot' }],
+      questions: [{ id: 'ok', type: 'approve', prompt: 'Fine?', default: 'approve' }] }],
+  });
+  await page.goto(self.base);
+  await page.locator('#btnPrivateSessions').click();
+  await unlockInUi(page);
+  await page.locator('#btnReviewInbox').click();
+  await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Public shot review' }).click();
+  const deck = page.locator(`.review-view .review-deck[data-review-id="${id}"]`);
+  const grid = deck.locator('img.review-shot-img');
+  await expect(grid).toHaveAttribute('src', /\S/);
+  const gridSrc = await grid.getAttribute('src');
+  await deck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+  const lightbox = page.locator('.lightbox-overlay.review-lightbox img.review-lightbox-img');
+  await expect(lightbox).toHaveAttribute('src', /\S/);
+  const lightboxSrc = await lightbox.getAttribute('src');
+  expect({ gridSrc, lightboxSrc }).toEqual({ gridSrc: expect.not.stringContaining('privateUnlock'), lightboxSrc: expect.not.stringContaining('privateUnlock') });
+});
+
 export {};

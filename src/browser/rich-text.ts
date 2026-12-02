@@ -156,21 +156,41 @@ function formatMarkdown(text: string) {
 
 const SAFE_URL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
 
+/** `file:///abs/path#L12` as the file viewer's `path:line`; null for any other file: URL. */
+function fileUriPath(href: string): string | null {
+  const match = /^file:\/\/(\/[^#?]+)(?:#L(\d+)(?:-L?\d+)?)?$/i.exec(href);
+  if (!match) return null;
+  let decoded = match[1];
+  try { decoded = decodeURIComponent(decoded); } catch {}
+  return match[2] ? `${decoded}:${match[2]}` : decoded;
+}
+
 // The token check above sees the Markdown source; the browser decodes character
 // references in the written attribute (`&#106;avascript:`), so the URL that counts
-// is the one it parsed. Anything that is not http(s), mailto or relative goes inert.
+// is the one it parsed. Anything that is not http(s), mailto or relative goes inert;
+// a file: reference stays only as metadata the session-scoped file viewer reads
+// (a file link's data-file-path, an image's data-file-src), never as a URL.
 function safeParsedUrls(html: string) {
   if (!/\s(?:href|src)=/i.test(html)) return html;
   const template = document.createElement('template'); template.innerHTML = html;
-  for (const el of Array.from(template.content.querySelectorAll('[href], [src]'))) {
+  for (const el of Array.from(template.content.querySelectorAll<HTMLElement>('[href], [src]'))) {
     for (const name of ['href', 'src']) {
       const value = el.getAttribute(name);
       if (value === null) continue;
       let protocol = '';
       try { protocol = new URL(value, document.baseURI).protocol; } catch {}
       if (SAFE_URL_PROTOCOLS.has(protocol)) continue;
-      if (name === 'href') el.setAttribute('href', '#');
-      else el.removeAttribute(name);
+      el.removeAttribute(name);
+      const filePath = protocol === 'file:' ? fileUriPath(value.trim()) : null;
+      if (filePath && el.tagName === 'A' && name === 'href') {
+        el.classList.add('file-link');
+        el.title = 'Open file';
+        el.dataset.filePath = filePath;
+      } else if (protocol === 'file:' && el.tagName === 'IMG' && name === 'src') {
+        el.dataset.fileSrc = value;
+      } else if (name === 'href') {
+        el.setAttribute('href', '#');
+      }
     }
   }
   return template.innerHTML;
@@ -330,12 +350,10 @@ function linkifyFilePaths(root: ParentNode) {
       link.rel = 'noopener';
       return;
     }
-    const fileUriMatch = /^file:\/\/(\/[^#?]+)(?:#L(\d+)(?:-L?\d+)?)?$/i.exec(href);
+    const fileUriTarget = fileUriPath(href);
     let targetPath: string | null = null;
-    if (fileUriMatch) {
-      let decoded = fileUriMatch[1];
-      try { decoded = decodeURIComponent(decoded); } catch {}
-      targetPath = fileUriMatch[2] ? `${decoded}:${fileUriMatch[2]}` : decoded;
+    if (fileUriTarget) {
+      targetPath = fileUriTarget;
     } else if (looksLikeFilePath(href)) {
       targetPath = href;
     }

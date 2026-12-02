@@ -436,9 +436,8 @@ export function createReviewDecks(options: {
         <div class="review-doc-body markdown-body">${docBodies.get(key) ?? '<p class="review-doc-note">Loading…</p>'}</div>
       </details>`;
     }
-    // A kind this build cannot show (a later server's): named only. Opening it would navigate to a URL carrying the tab's unlock.
-    return `<div class="review-file-row"><span class="review-file-label">${label}</span> <span class="review-exhibit-kind">${escapeHtml(item.kind)}</span>
-      <span class="review-exhibit-kind">Reload pi-dish to open</span></div>`;
+    // A kind this build cannot show (a later server's): its name and kind only, never a link (a media URL can carry the tab's unlock).
+    return `<div class="review-file-row"><span class="review-file-label">${label}</span> <span class="review-exhibit-kind">${escapeHtml(item.kind)}</span></div>`;
   }
 
   /** A private (or unknown) session's reference page keeps `target=_blank`: leaving the app would drop its unlock and drafts. */

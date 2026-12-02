@@ -526,3 +526,31 @@ const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUl
     (0, fixtures_js_1.expect)(unlockedRequests).toEqual([]);
     (0, fixtures_js_1.expect)(popups).toEqual([]);
 });
+(0, fixtures_js_1.test)('review images never carry the tab\u2019s unlock: a public review\u2019s grid and lightbox images', async ({ page, fleet }) => {
+    // pd-7awq: every review asset URL gets ?privateUnlock while the tab holds an unlock (already so on main for quick decks).
+    fixtures_js_1.test.fail(true, 'pd-7awq: review asset URLs carry privateUnlock for public reviews');
+    const { self } = fleet;
+    await seedPrivate(self);
+    const uploads = path.join(self.home, '.pi/dish/uploads', `pi-${fixtures_js_1.ROOT}`);
+    fs.mkdirSync(uploads, { recursive: true });
+    fs.writeFileSync(path.join(uploads, 'public.png'), PNG_1PX);
+    const id = await createReview(self, fixtures_js_1.ROOT, {
+        mode: 'full', title: 'Public shot review', summary: 'One shot.',
+        cards: [{ id: 'look', title: 'Look', context: 'The shot.', media: [{ src: path.join(uploads, 'public.png'), label: 'Shot' }],
+                questions: [{ id: 'ok', type: 'approve', prompt: 'Fine?', default: 'approve' }] }],
+    });
+    await page.goto(self.base);
+    await page.locator('#btnPrivateSessions').click();
+    await unlockInUi(page);
+    await page.locator('#btnReviewInbox').click();
+    await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Public shot review' }).click();
+    const deck = page.locator(`.review-view .review-deck[data-review-id="${id}"]`);
+    const grid = deck.locator('img.review-shot-img');
+    await (0, fixtures_js_1.expect)(grid).toHaveAttribute('src', /\S/);
+    const gridSrc = await grid.getAttribute('src');
+    await deck.locator('.review-shot-btn[data-card-index="0"][data-shot-index="0"]').click();
+    const lightbox = page.locator('.lightbox-overlay.review-lightbox img.review-lightbox-img');
+    await (0, fixtures_js_1.expect)(lightbox).toHaveAttribute('src', /\S/);
+    const lightboxSrc = await lightbox.getAttribute('src');
+    (0, fixtures_js_1.expect)({ gridSrc, lightboxSrc }).toEqual({ gridSrc: fixtures_js_1.expect.not.stringContaining('privateUnlock'), lightboxSrc: fixtures_js_1.expect.not.stringContaining('privateUnlock') });
+});

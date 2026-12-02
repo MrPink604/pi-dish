@@ -277,8 +277,9 @@ export function createFileViews(options: {
         body.innerHTML = `<div class="markdown-body">${options.markdown(data.content)}</div>`;
         // Rewrite local markdown image/video paths (absolute, file://, or relative to the
         // opened file) to the session-scoped file content endpoint so brain media loads.
-        body.querySelectorAll<HTMLImageElement>('img[src]').forEach(img => {
-          const rawSrc = (img.getAttribute('src') || '').trim();
+        body.querySelectorAll<HTMLImageElement>('img[src], img[data-file-src]').forEach(img => {
+          // A file: src reaches here as inert data-file-src metadata (the renderer never keeps it as a URL).
+          const rawSrc = (img.getAttribute('src') || img.dataset.fileSrc || '').trim();
           if (!rawSrc || /^(?:https?:|data:|blob:|\/\/|\/api\/)/i.test(rawSrc)) return;
           let localPath = rawSrc;
           if (/^file:\/\//i.test(localPath)) {
