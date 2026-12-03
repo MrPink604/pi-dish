@@ -675,7 +675,10 @@ OMP's `ExtensionUiController`, whose `showCollabAwareSelector` the wrapper patch
 issue-report consent reach the web, and OMP's html-form parser, which turns
 the `ask` tool's `ui.formDialog(html)` into a structured `form` request the
 browser renders natively (`src/browser/extension-form.ts`). Those prompts and `ui.approve` tool
-approvals set the registry's `askPending`. The bridge advertises capability `login` only when its
+approvals set the registry's `askPending`. OMP 19.4+ hands each extension
+`Object.create(sharedUI)` while tools read the shared UI, so the bridge wraps
+each UI method on the object that owns it (`uiMethodOwner` in
+`extensions/pi-dish-bridge/core.ts`), never on the extension's view. The bridge advertises capability `login` only when its
 adapter finds that host surface (`available(ctx)`). The `/command` route
 returns 409 otherwise. Each step is an extension-UI request with
 `method: "auth"`. Every step gets a **new** dialog id and keeps one `loginId`.

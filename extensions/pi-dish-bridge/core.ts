@@ -907,11 +907,27 @@ export function createBridge(descriptor: BridgeDescriptor) {
     return ui[name];
   }
 
+  // OMP 19.4 hands each extension Object.create(sharedUI, { setWidget }) so its
+  // widgets stay its own. Assigning on that view would shadow the method for
+  // this extension only, while tools (ask's formDialog, approve) read the shared
+  // object. Wrap the nearest object owning the method as a data property; the
+  // extension's own setWidget is its own and is wrapped there.
+  function uiMethodOwner(ui: Record<string, unknown>, name: string): Record<string, unknown> {
+    try {
+      for (let owner: object | null = ui; owner; owner = Reflect.getPrototypeOf(owner)) {
+        const property = Reflect.getOwnPropertyDescriptor(owner, name);
+        if (property) return "value" in property ? owner as Record<string, unknown> : ui;
+      }
+    } catch {}
+    return ui;
+  }
+
   function installUIWrapper(
-    ui: Record<string, unknown>,
+    view: Record<string, unknown>,
     name: string,
     build: (original: HostMethod) => HostMethod,
   ): void {
+    const ui = uiMethodOwner(view, name);
     const original = underlyingUIMethod(ui, name);
     if (!isHostMethod(original) || field(original, UI_METHOD_WRAPPER)) return;
     const wrapped = build(original);

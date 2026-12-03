@@ -68,8 +68,21 @@ const pi = {
   },
 };
 
+// OMP 19.4 gives each extension its own view, Object.create(sharedUI) with an
+// own setWidget, and each handler a fresh Proxy over that view. Tools such as
+// ask read the shared UI, so a wrapper only on the view never sees them.
+const extensionViews = new WeakMap<FixtureUI, FixtureUI>();
+function extensionView(shared: FixtureUI): FixtureUI {
+  let view = extensionViews.get(shared);
+  if (!view) {
+    view = Object.create(shared, { setWidget: { value() {}, writable: true, enumerable: true, configurable: true } }) as FixtureUI;
+    extensionViews.set(shared, view);
+  }
+  return view;
+}
+
 function createHandlerContext(ctx: FixtureContext): FixtureContext {
-  const baseUI = ctx.ui;
+  const baseUI = extensionView(ctx.ui);
   const delegated = new Map<PropertyKey, unknown>();
   const handlerUI = new Proxy(baseUI, {
     get(target, property) {
@@ -77,8 +90,7 @@ function createHandlerContext(ctx: FixtureContext): FixtureContext {
       if (cached) return cached;
       const value = Reflect.get(target, property, target);
       if (typeof value !== 'function') return value;
-      // OMP gives each extension handler a fresh Proxy whose methods delegate
-      // to the shared UI target. Assignment still writes through to that target.
+      // Methods delegate to the view; assignment writes through to the view.
       const delegate = value.bind(target);
       delegated.set(property, delegate);
       return delegate;
