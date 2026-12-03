@@ -1387,7 +1387,7 @@ It is on by default and fires at most once per window:
 - **Before expiry:** the bot is idle (no run, no queued input, no worker
   report being posted), its cache has a documented TTL (`fixed` or `minimum`,
   including `cacheTtlOverrides`) of at least 30 minutes, the window holds at
-  least 100k tokens or half the window limit, whichever is lower, and the
+  least 60k tokens or half the window limit, whichever is lower, and the
   cache expires within max(3 min, 10% of the TTL): 54 minutes into a 1h TTL.
 - **Early:** a window at least 75% full rolls over after 10 minutes idle while
   the cache is warm.
@@ -1441,14 +1441,14 @@ disarms a pending rollover or ends a draft the same way:
 {
   "botIdleRollover": {
     "enabled": true,
-    "minTokens": 100000,
+    "minTokens": 60000,
     "minPercent": 50,
     "minRetentionMinutes": 30,
     "leadMinutes": 3,
     "leadPercent": 10,
     "earlyPercent": 75,
     "earlyIdleMinutes": 10,
-    "bots": { "Fleet": false, "pi-dish": { "minTokens": 60000 } }
+    "bots": { "Fleet": false, "pi-dish": { "minTokens": 100000 } }
   }
 }
 ```

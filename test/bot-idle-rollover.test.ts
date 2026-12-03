@@ -76,16 +76,16 @@ test('a 5m cache never triggers the expiry rollover; a 30m one fires 3 min befor
   assert.equal(half.action === 'wait' && half.at, at(27));
 });
 
-test('the window floor: 100k tokens or half the window, whichever is lower, and a percentage knob lowers it', () => {
-  const small = planIdleRollover(state({ tokens: 99_000 }));
-  assert.match(small.action === 'skip' ? small.reason : '', /99k tokens is under the 100k floor/);
-  assert.equal(planIdleRollover(state({ tokens: 100_000 })).action, 'wait');
-  // On a 128k model half the window is the floor.
-  assert.equal(planIdleRollover(state({ tokens: 64_000, windowLimit: 128_000 })).action, 'wait');
-  assert.equal(planIdleRollover(state({ tokens: 63_000, windowLimit: 128_000 })).action, 'skip');
-  const forty = { ...IDLE_ROLLOVER_DEFAULTS, minPercent: 40 };
-  assert.equal(planIdleRollover(state({ tokens: 80_000, config: forty })).action, 'wait');
-  assert.equal(planIdleRollover(state({ tokens: 79_000, config: forty })).action, 'skip');
+test('the window floor: 60k tokens or half the window, whichever is lower, and a percentage knob lowers it', () => {
+  const small = planIdleRollover(state({ tokens: 59_000 }));
+  assert.match(small.action === 'skip' ? small.reason : '', /59k tokens is under the 60k floor/);
+  assert.equal(planIdleRollover(state({ tokens: 60_000 })).action, 'wait');
+  // On a 100k model half the window is the floor.
+  assert.equal(planIdleRollover(state({ tokens: 50_000, windowLimit: 100_000 })).action, 'wait');
+  assert.equal(planIdleRollover(state({ tokens: 49_000, windowLimit: 100_000 })).action, 'skip');
+  const twenty = { ...IDLE_ROLLOVER_DEFAULTS, minPercent: 20 };
+  assert.equal(planIdleRollover(state({ tokens: 40_000, config: twenty })).action, 'wait');
+  assert.equal(planIdleRollover(state({ tokens: 39_000, config: twenty })).action, 'skip');
 });
 
 test('the early rollover: a window 75% full rolls over after 10 min idle while warm, on any TTL that outlasts that', () => {

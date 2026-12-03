@@ -39,7 +39,7 @@ export interface IdleRolloverConfig {
 
 export const IDLE_ROLLOVER_DEFAULTS: Readonly<IdleRolloverConfig> = Object.freeze({
   enabled: true,
-  minTokens: 100_000,
+  minTokens: 60_000,
   minPercent: 50,
   minRetentionMs: 30 * 60_000,
   leadMs: 3 * 60_000,
