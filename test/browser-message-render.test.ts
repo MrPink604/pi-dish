@@ -115,6 +115,16 @@ test('parseInjectedBotMessage handles every injected bot kind (custom and user-r
   const aborted = parseInjectedBotMessage('bot-worker-report', '[worker report] "audit" (desktop/01a1fbe8) was aborted.\n\nInterrupted');
   assert.equal(aborted?.status, 'aborted');
   assert.equal(aborted?.statusTone, 'warn');
+  // A direct report: its header becomes the status and the preview; a short one opens, a long one stays collapsed.
+  const directText = (body: string) => `[worker report] "probe" (desktop/01a1fbe8) finished (shown to the user directly).\n\nSTATUS: done\nSUMMARY: sda has 40% free\n\n${body}`;
+  const directDetails = { botEvent: { name: 'probe', ref: 'desktop/01a1fbe8', state: 'finished', direct: true, status: 'done', summary: 'sda has 40% free' } };
+  const direct = parseInjectedBotMessage('bot-worker-report', directText('Checked with df.'), directDetails);
+  assert.deepEqual([direct?.status, direct?.statusTone, direct?.preview, direct?.body, direct?.defaultOpen],
+    ['done · direct', 'ok', 'sda has 40% free', '**sda has 40% free**\n\nChecked with df.', true]);
+  assert.equal(parseInjectedBotMessage('bot-worker-report', directText('line\n'.repeat(20)), directDetails)?.defaultOpen, false);
+  // A page without direct details shows the same text as an ordinary finished report.
+  const plain = parseInjectedBotMessage('bot-worker-report', directText('Checked with df.'));
+  assert.deepEqual([plain?.status, plain?.preview], ['finished', undefined]);
   // Legacy user-role [worker report] (old messages without customType or details) still parses as a collapsed report card.
   const legacyReport = parseInjectedBotMessage(undefined, '[worker report] "old-worker" (desktop/01a1fbe8) finished.\n\nOld message format.');
   assert.ok(legacyReport && legacyReport.kind === 'worker-report');

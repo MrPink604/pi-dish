@@ -231,3 +231,37 @@ test('bot transcript renders injected cards, source chips, codemode and bot tool
   await expect(page.locator('#messages')).toContainText('self child transcript');
   await expect(fleet.row(fleet.self, CHILD)).toHaveClass(/\bactive\b/);
 });
+
+test('a direct worker report shows its status and summary, opens when short and fits a 390×844 phone', async ({ page, fleet }) => {
+  const summary = 'sda has 40% free, nothing to do';
+  const direct = (index: number, body: string) => ({
+    index, role: 'custom', customType: 'bot-worker-report', display: true, timestamp: `2026-11-21T02:2${index}:00.000Z`,
+    content: [{ type: 'text', text: `[worker report] "disk-probe" (${CHILD}) finished (shown to the user directly).\n\nSTATUS: done\nSUMMARY: ${summary}\n\n${body}` }],
+    details: { ref: CHILD, name: 'disk-probe', state: 'finished', report: index, direct: true, status: 'done', summary },
+  });
+  const long = ['# Disk check', '', ...'abcdefghijklmnopqrst'.split('').map((disk, i) => `- /dev/sd${disk}: ${40 + i}% free`)].join('\n');
+  await page.route(`${fleet.self.base}/api/sessions/${ROOT}/messages?**`, route => route.fulfill({
+    json: { messages: [{ index: 0, role: 'user', timestamp: '2026-11-21T02:18:00.000Z', content: 'Check the disks.' }, direct(1, 'Checked with `df -h`.'), direct(2, long)], session: {} },
+  }));
+  await fleet.select(fleet.self);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(600);
+  const cards = page.locator('#messages .message.bot-worker-report');
+  await expect(cards).toHaveCount(2);
+  for (const card of [cards.nth(0), cards.nth(1)]) {
+    await expect(card.locator('.agent-ref-name')).toHaveText('self child transcript');
+    await expect(card.locator('.agent-ref-state')).toHaveText('done · direct');
+    await expect(card.locator('.agent-ref-preview')).toContainText(summary);
+  }
+  await expect(cards.nth(0).locator('details.agent-ref-details')).toHaveAttribute('open', '');
+  await expect(cards.nth(0).locator('.agent-ref-body strong')).toHaveText(summary);
+  await expect(cards.nth(0).locator('.agent-ref-body code')).toHaveText('df -h');
+  await expect(cards.nth(0).locator('.agent-ref-body')).not.toContainText('STATUS:');
+  await expect(cards.nth(1).locator('details.agent-ref-details')).not.toHaveAttribute('open', '');
+  await page.screenshot({ path: test.info().outputPath('direct-report-390x844.png') });
+  await cards.nth(1).locator('.agent-ref-toggle').click();
+  await expect(cards.nth(1).locator('.agent-ref-body h1')).toHaveText('Disk check');
+  const overflow = await page.evaluate(() => { const m = document.getElementById('messages')!; return m.scrollWidth - m.clientWidth; });
+  expect(overflow).toBeLessThanOrEqual(0);
+  await page.screenshot({ path: test.info().outputPath('direct-report-390x844-open.png') });
+});

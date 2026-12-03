@@ -16,6 +16,8 @@ export interface BotEventDetails {
   readonly expiresAt?: number; readonly idleRollover?: boolean;
   /** Context-limit rescue warning metadata before forced rollover. */
   readonly window?: number; readonly percent?: number;
+  /** A direct worker report: shown to the user without waking the bot, with the worker's STATUS and SUMMARY header. */
+  readonly direct?: boolean; readonly status?: string; readonly summary?: string;
 }
 export interface MessageDetails { readonly notes?: readonly AdvisorNote[]; readonly jobs?: readonly { readonly label?: string; readonly jobId?: string; readonly type?: string; readonly status?: string; readonly agentId?: string; readonly durationMs?: number }[]; readonly from?: string; readonly message?: string; readonly botChange?: BotChange; readonly botEvent?: BotEventDetails }
 export interface RenderMessage {
@@ -82,6 +84,7 @@ function decodeBotEvent(details: Record<string, unknown>): BotEventDetails | und
     question: string(details.question), routineName: string(details.routineName), parentName: string(details.parentName), to: string(details.to),
     expiresAt: number(details.expiresAt), idleRollover: details.idleRollover === true ? true : undefined,
     window: number(details.window), percent: number(details.percent),
+    direct: details.direct === true ? true : undefined, status: string(details.status), summary: string(details.summary),
   };
   return Object.values(event).some(v => v !== undefined) ? event : undefined;
 }

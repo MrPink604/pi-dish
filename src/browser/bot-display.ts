@@ -122,6 +122,8 @@ export interface ParsedBotNotice {
   readonly meta?: string;
   readonly question?: string;
   readonly body: string;
+  /** The collapsed card's one-line preview, when the sender gave one; else the body's first line. */
+  readonly preview?: string;
   readonly footer?: string;
   readonly collapsible: boolean;
   readonly defaultOpen: boolean;
@@ -172,7 +174,13 @@ export function parseInjectedBotMessage(customType: string | undefined, rawText:
       footers.push(note);
       return '';
     }).trim();
-    const status = normalizeWorkerStatus(heading, ev?.state);
+    // A direct report was shown without waking the bot: its header becomes the status and the preview.
+    const direct = ev?.direct === true;
+    if (direct) {
+      const rest = body.replace(/^STATUS:[^\n]*\n(?:VERDICT:[^\n]*\n)?SUMMARY:[^\n]*\n*/i, '').trim();
+      body = ev?.summary ? `**${ev.summary}**${rest ? `\n\n${rest}` : ''}` : rest;
+    }
+    const status = direct ? { label: `${ev?.status || 'done'} · direct`, tone: 'ok' as const } : normalizeWorkerStatus(heading, ev?.state);
     return {
       kind: 'worker-report',
       icon: '⚙',
@@ -182,9 +190,10 @@ export function parseInjectedBotMessage(customType: string | undefined, rawText:
       status: status.label,
       statusTone: status.tone,
       body,
+      preview: direct ? ev?.summary : undefined,
       footer: footers.join(' ') || undefined,
       collapsible: true,
-      defaultOpen: status.label === 'waiting',
+      defaultOpen: status.label === 'waiting' || (direct && !isLongBody(body, 12, 800)),
     };
   }
 
@@ -405,7 +414,7 @@ export function renderBotNoticeHtml(notice: ParsedBotNotice, opts: {
   if (notice.kind === 'worker-report') {
     const session = notice.ref ? opts.matchRef(notice.ref) : null;
     const bodyHtml = notice.body ? `<div class="markdown-body">${opts.markdown(notice.body)}</div>` : '';
-    const preview = bodyPreview(notice.body) || (notice.footer ? truncate(notice.footer, 120) : '');
+    const preview = (notice.preview ? truncate(notice.preview, 120) : '') || bodyPreview(notice.body) || (notice.footer ? truncate(notice.footer, 120) : '');
     return `<div${opts.attrs} class="message custom-message bot-card bot-worker-report agent-ref-message" data-timestamp="${escapeHtml(opts.timestamp)}">` +
       renderAgentRefCard({
         ref: notice.ref,

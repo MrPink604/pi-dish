@@ -345,7 +345,7 @@ export function deriveAgentState(session: AgentRefSession | null | undefined, hi
     const tone = hint.reportTone || 'muted';
     if (hint.reportStatus === 'waiting') return { state: 'waiting', label: 'waiting', tone: 'warn' };
     if (hint.reportStatus === 'still working') return { state: 'working', label: 'still working', tone: 'warn' };
-    if (hint.reportStatus === 'finished' || hint.reportStatus === 'new turn') {
+    if (hint.reportStatus === 'finished' || hint.reportStatus === 'new turn' || tone === 'ok') {
       return { state: 'finished', label: hint.reportStatus, tone: 'ok' };
     }
     if (tone === 'warn') return { state: 'closed', label: hint.reportStatus, tone: 'warn' };

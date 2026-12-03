@@ -92,9 +92,24 @@ export declare function botImageRefusal(images: readonly BotImage[], held: Image
  * `window` is `/messages?limit=1`. Null means keep waiting.
  */
 export declare function settledWorker(session: unknown, window: unknown, since: number): SettledWorker | null;
-export type WorkerReportMode = 'all' | 'none';
+export type WorkerReportMode = 'all' | 'none' | 'direct';
 /** Report delivery mode for a spawned worker; absent or unknown values default to 'all'. */
 export declare function normalizeWorkerReportMode(value: unknown): WorkerReportMode;
+/** The status header a direct worker's final answer starts with. */
+export interface WorkerStatusHeader {
+    status: 'done' | 'needs-attention' | 'blocked';
+    verdict?: 'SHIP' | 'SHIP WITH NITS' | 'BLOCK';
+    summary: string;
+}
+/** Appended to a direct worker's brief: the header its answer must start with, and what each status means. */
+export declare const DIRECT_REPORT_CONTRACT: string;
+/** The header at the start of `text`: STATUS, an optional VERDICT, then SUMMARY; null when missing or malformed. */
+export declare function parseWorkerStatus(text: string): WorkerStatusHeader | null;
+/**
+ * Whether a direct worker's report is shown without waking the bot: an answered turn (not failed, aborted or asking),
+ * within the report cut and the watch's 24 hours, whose header says done with no verdict. Anything else wakes the bot.
+ */
+export declare function quietReportHeader(answered: SettledWorker | null, expired: boolean): WorkerStatusHeader | null;
 export interface WorkerRecord {
     name: string;
     /** The full session id, host-qualified for a remote worker. */
@@ -278,6 +293,8 @@ export interface HandoffInput {
     idle?: boolean;
     /** True when the bot called new_context in response to a bot.limit rescue notice after answering its last request. */
     afterLimit?: boolean;
+    /** Direct reports the bot has not had a turn since, oldest first: their text is in no other part of the new window. */
+    unread?: readonly string[];
 }
 /** An idle rollover's handoff quotes at most this much of the latest request; history has the rest. */
 export declare const IDLE_HANDOFF_REQUEST_CHARS = 1500;
@@ -290,7 +307,7 @@ export declare function cutText(text: string, chars: number): string;
  * shown with what became of it: a rollover the bot made while handling it is done, and must not be read as a request
  * to roll over again. An idle rollover quotes only the start of a long request, so the new window stays small.
  */
-export declare function composeHandoff({ windowNumber, closed, tail, request, workers, forced, notebookUnsaved, idle, afterLimit }: HandoffInput): string;
+export declare function composeHandoff({ windowNumber, closed, tail, request, workers, forced, notebookUnsaved, idle, afterLimit, unread }: HandoffInput): string;
 /** A sub-bot's start, written by its parent into the sub-bot's directory and read once by its first relay. */
 export declare const FORK_SEED = "fork.json";
 /** A sub-bot that starts from a copy of its parent's conversation. */
