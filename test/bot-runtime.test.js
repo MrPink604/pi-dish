@@ -454,8 +454,15 @@ function scriptedWorker() {
         if (args[0] === 'resolve') {
             return JSON.stringify({ session: { id: WORKER_ID, isActive: state.active, turnInProgress: state.busy, askPending: state.ask } });
         }
-        if (args[0] === 'show')
-            return JSON.stringify({ totalMessages: state.messages.length, messages: state.messages.slice(-1) });
+        if (args[0] === 'show') {
+            // Like the CLI, show clips long strings unless --max-chars 0 asks for all of them.
+            const full = args.includes('--max-chars') && args[args.indexOf('--max-chars') + 1] === '0';
+            const clip = (message) => full || !Array.isArray(message.content) ? message : {
+                ...message, content: message.content.map(block => typeof block.text === 'string' && block.text.length > 2000
+                    ? { ...block, text: `${block.text.slice(0, 2000)}…[+${block.text.length - 2000} chars]` } : block),
+            };
+            return JSON.stringify({ totalMessages: state.messages.length, messages: state.messages.slice(-1).map(clip) });
+        }
         if (args[0] === 'close') {
             state.active = false;
             state.busy = false;
@@ -3430,6 +3437,7 @@ const agentStarts = (bot) => bot.events.filter(event => event.event === 'agent_s
 const directCards = (bot) => bot.mirrorLines()
     .filter(line => line.customType === 'bot-worker-report' && line.details?.direct === true);
 const occurrences = (messages, text) => messages.filter(message => textOf(message).includes(text)).length;
+const relayedReport = (bot) => bot.mirrorLines().some(line => line.type === 'message' && textOf(line.message).startsWith('Relayed: [worker report]'));
 /** A bot that started one direct worker, "probe", and is idle again. */
 async function directWorker(t, options = {}) {
     const worker = scriptedWorker();
@@ -3507,20 +3515,35 @@ test('parseWorkerStatus reads STATUS, an optional VERDICT and SUMMARY at the sta
     assert.deepEqual(parseWorkerStatus(DONE('disks fine', 'Details')), { status: 'done', summary: 'disks fine' });
     assert.deepEqual(parseWorkerStatus('\n status: Needs-Attention\r\nverdict: ship with nits\nSUMMARY:  two nits \n\nbody'), { status: 'needs-attention', verdict: 'SHIP WITH NITS', summary: 'two nits' });
     for (const text of ['Done.\nSTATUS: done\nSUMMARY: x', 'STATUS: done\n\nSUMMARY: x', 'STATUS: finished\nSUMMARY: x', 'STATUS: done\nVERDICT: maybe\nSUMMARY: x',
-        'STATUS: done', 'STATUS: done\nSUMMARY:', '**STATUS: done**\nSUMMARY: x', '']) {
+        'STATUS: done', 'STATUS: done\nSUMMARY:', '**STATUS: done**\nSUMMARY: x', '', 'STATUS: done\nSUMMARY: ok\nVERDICT: BLOCK',
+        'SUMMARY: ok\nSTATUS: done', 'VERDICT: BLOCK\nSTATUS: done\nSUMMARY: ok', 'STATUS: done\nSTATUS: done\nSUMMARY: ok', 'STATUS: done\nSUMMARY: ok\nSUMMARY: more']) {
         assert.equal(parseWorkerStatus(text), null, JSON.stringify(text));
     }
-    const finished = (text, extra = {}) => ({ state: 'finished', totalMessages: 2, text, ...extra });
+    const finished = (text, extra = {}) => ({ state: 'finished', totalMessages: 2, text, end: 'stop', ...extra });
     assert.deepEqual(quietReportHeader(finished(DONE('ok', 'body')), false), { status: 'done', summary: 'ok' });
     assert.equal(quietReportHeader(finished(DONE('ok', 'body')), true), null, 'the 24-hour last report');
-    assert.equal(quietReportHeader(finished(DONE('ok', 'body'), { failed: 'error' }), false), null, 'a failed turn');
-    assert.equal(quietReportHeader(finished(DONE('ok', 'body'), { failed: 'aborted' }), false), null, 'an aborted turn');
+    assert.equal(quietReportHeader(finished(DONE('ok', 'body'), { failed: 'error', end: 'error' }), false), null, 'a failed turn');
+    assert.equal(quietReportHeader(finished(DONE('ok', 'body'), { failed: 'aborted', end: 'aborted' }), false), null, 'an aborted turn');
+    assert.equal(quietReportHeader(finished(DONE('ok', 'body'), { end: 'length' }), false), null, 'an answer cut at its output limit');
+    assert.equal(quietReportHeader(finished('STATUS: done\nSUMMARY: ok\nVERDICT: BLOCK'), false), null, 'a misplaced verdict');
     assert.equal(quietReportHeader({ ...finished(DONE('ok', 'body')), state: 'waiting' }, false), null, 'a question');
     assert.equal(quietReportHeader(finished('STATUS: done\nVERDICT: SHIP\nSUMMARY: ok'), false), null, 'a verdict');
     assert.equal(quietReportHeader(finished('STATUS: blocked\nSUMMARY: no access'), false), null, 'another status');
     assert.equal(quietReportHeader(finished(DONE('ok', 'x'.repeat(8_000))), false), null, 'cut at 8,000 characters');
     assert.equal(quietReportHeader(finished('All fine.'), false), null, 'no header');
     assert.equal(quietReportHeader(null, false), null);
+});
+test('quietReportFits: at most 5 unread reports and 12,000 unread characters, and the window stays under the forced threshold', () => {
+    const { quietReportFits } = runtimeModule;
+    const load = { usage: 0, afterChars: 0, unreadReports: 0, unreadChars: 0 };
+    assert.equal(quietReportFits(load, 400, 100_000), true);
+    assert.equal(quietReportFits({ ...load, unreadReports: 4 }, 400, 100_000), true);
+    assert.equal(quietReportFits({ ...load, unreadReports: 5 }, 400, 100_000), false, 'a sixth unread report');
+    assert.equal(quietReportFits({ ...load, unreadChars: 11_600 }, 400, 100_000), true);
+    assert.equal(quietReportFits({ ...load, unreadChars: 11_601 }, 400, 100_000), false, 'over 12,000 unread characters');
+    // 90% of 100k is 90,000 tokens; the text after the newest answer counts at four characters a token.
+    assert.equal(quietReportFits({ ...load, usage: 89_000, afterChars: 3_596 }, 400, 100_000), true);
+    assert.equal(quietReportFits({ ...load, usage: 89_000, afterChars: 3_600 }, 400, 100_000), false, 'at the forced threshold');
 });
 test('direct done reports start no run; after a restart the next message reads them once, in order, in a valid request', async (t) => {
     const { bot, worker } = await directWorker(t);
@@ -3552,40 +3575,31 @@ test('direct done reports start no run; after a restart the next message reads t
     await bot.runtime.prompt('And now?', 'followUp');
     await until(() => said(bot, 'Still fine.'), 'answered again');
     assert.deepEqual(['REPORT-ONE', 'REPORT-TWO'].map(text => occurrences(bot.requests.at(-1), text)), [1, 1], 'each report is in the context once');
-    // The worker closes with nothing new after a direct report: its watch ends without waking the bot.
-    const settled = agentStarts(bot);
+    // A direct worker that stops after its report reports that it stopped, as every worker does.
+    bot.respond(relay(bot));
     worker.state.active = false;
-    await until(() => { const polls = worker.polls(); return polls > 0 && !worker.state.active; }, 'closed');
-    await severalPolls();
-    const polls = worker.polls();
-    await severalPolls();
-    assert.equal(worker.polls(), polls, 'the watch ended');
-    assert.equal(reportsOf(bot).length, 2, 'no "has stopped" report');
-    assert.equal(agentStarts(bot), settled);
+    await until(() => reportsOf(bot).some(text => /"probe" \([^)]+\) has stopped\./.test(text)), 'the stop is reported');
+    await until(() => relayedReport(bot), 'and wakes the bot');
 });
-test('a direct report that arrives mid-turn joins that turn after its tool results and starts no other run', async (t) => {
+test('a direct report that arrives mid-turn waits for the turn to end, then lands without a run and is read once', async (t) => {
     const { bot, worker } = await directWorker(t);
     const runs = agentStarts(bot);
     const step = held(() => toolCall(bot, 'history', { action: 'windows' }));
-    bot.respond(step.response, bot.faux.fauxAssistantMessage('Windows listed.'));
+    bot.respond(step.response, bot.faux.fauxAssistantMessage('Windows listed.'), bot.faux.fauxAssistantMessage('Seen.'));
     await bot.runtime.prompt('List your windows', 'followUp');
     await until(() => step.started(), 'the turn is in its first request');
     worker.answer(DONE('sda fine', 'REPORT-MID'));
-    await untilQueued(bot);
-    assert.equal(directCards(bot).length, 0, 'it waits for the turn\u2019s next boundary');
+    await severalPolls();
+    assert.equal(directCards(bot).length, 0, 'it waits for the turn to end');
     step.open();
-    await until(() => said(bot, 'Windows listed.'), 'the turn ends');
-    const last = bot.requests.at(-1);
-    assert.deepEqual(last.slice(-2).map(message => [message.role, /REPORT-MID/.test(textOf(message))]), [['toolResult', false], ['user', true]]);
-    assert.equal(directCards(bot).length, 1);
-    await untilSettled(bot, 'the turn settles');
+    await until(() => directCards(bot).length === 1, 'shown after the turn');
+    assert.equal(occurrences(bot.requests.at(-1), 'REPORT-MID'), 0, 'not in the turn it arrived during');
     await severalPolls();
     assert.equal(agentStarts(bot), runs + 1, 'only the user\u2019s turn ran');
-    await assertValidRequest(bot.contexts.at(-1), ['List your windows', 'REPORT-MID']);
-    // The check has teeth: the same report placed between the tool call and its result breaks the rules.
-    const context = bot.contexts.at(-1);
-    const [result, report] = context.messages.slice(-2);
-    await assert.rejects(assertValidRequest({ ...context, messages: [...context.messages.slice(0, -2), report, result] }, ['REPORT-MID']));
+    await bot.runtime.prompt('Next?', 'followUp');
+    await until(() => said(bot, 'Seen.'), 'answered');
+    assert.equal(occurrences(bot.requests.at(-1), 'REPORT-MID'), 1);
+    await assertValidRequest(bot.contexts.at(-1), ['List your windows', 'Windows listed.', 'REPORT-MID', 'Next?']);
 });
 test('a direct worker\u2019s other reports wake the bot: no header, another status, a verdict, a failed turn and a question', async (t) => {
     const { bot, worker } = await directWorker(t);
@@ -3616,26 +3630,25 @@ test('a direct worker\u2019s other reports wake the bot: no header, another stat
     assert.equal(directCards(bot).length, 0);
     assert.equal(agentStarts(bot), runs + 5);
 });
-test('a direct report queued while the bot calls new_context lands in the new window after the handoff, once, and counts as work', async (t) => {
+test('a direct report that arrives while the bot calls new_context lands in the new window after the turn, once, not in the handoff', async (t) => {
     const { bot, worker } = await directWorker(t);
     const step = held(() => toolCall(bot, 'new_context', { summary: 'Disk checks' }));
-    const notes = () => toolCall(bot, 'context_notes', { action: 'write', text: 'probe checks the disks.' });
-    // In the new window the report is the only work: the bot may roll that window over too.
-    bot.respond(notes(), step.response, notes(), toolCall(bot, 'new_context', { summary: 'Read the report' }), bot.faux.fauxAssistantMessage('Third window.'));
+    const notes = toolCall(bot, 'context_notes', { action: 'write', text: 'probe checks the disks.' });
+    bot.respond(notes, step.response, bot.faux.fauxAssistantMessage('Window two.'), bot.faux.fauxAssistantMessage('Read it.'));
     await bot.runtime.prompt('Save and roll over', 'followUp');
     await until(() => step.started(), 'new_context is being called');
     worker.answer(DONE('sda fine', 'REPORT-QUEUED'));
-    await untilQueued(bot);
+    await severalPolls();
     step.open();
-    await until(() => said(bot, 'Third window.'), 'the third window answers');
-    const index = bot.requests.findIndex(request => request.some(message => message.role === 'user' && textOf(message).startsWith('[Context window 2.')));
-    const users = bot.requests[index].filter(message => message.role === 'user').map(textOf);
-    assert.equal(users.length, 2);
+    await until(() => said(bot, 'Window two.') && directCards(bot).length === 1, 'shown after the turn');
+    await bot.runtime.prompt('Next?', 'followUp');
+    await until(() => said(bot, 'Read it.'), 'answered');
+    const users = bot.requests.at(-1).filter(message => message.role === 'user').map(textOf);
+    assert.match(users[0], /^\[Context window 2\./);
     assert.match(users[0], /- probe: .*reports: direct/);
     assert.ok(!users[0].includes('REPORT-QUEUED'), 'not repeated in the handoff');
-    assert.match(users[1], /REPORT-QUEUED/);
-    await assertValidRequest(bot.contexts[index], ['Context window 2', 'REPORT-QUEUED']);
-    assert.match(textOf(toolResults(bot).at(-1)), /new context window starts/);
+    assert.equal(occurrences(bot.requests.at(-1), 'REPORT-QUEUED'), 1);
+    await assertValidRequest(bot.contexts.at(-1), ['Context window 2', 'Window two.', 'REPORT-QUEUED', 'Next?']);
 });
 test('idle rollover: a direct report the bot has not had a turn since is carried in the handoff, once', async (t) => {
     const time = fakeClock();
@@ -3655,4 +3668,74 @@ test('idle rollover: a direct report the bot has not had a turn since is carried
     await bot.runtime.prompt('Back again', 'followUp');
     await until(() => said(bot, 'Hello again.'), 'answered');
     assert.equal(occurrences(liveRequests(bot).at(-1), 'REPORT-IDLE'), 1, 'once, in the handoff');
+});
+/** The tokens the bot's newest answer reported. */
+function lastUsage(bot) {
+    const answer = bot.mirrorLines().filter(line => line.type === 'message' && line.message.role === 'assistant').at(-1);
+    const usage = answer.message.usage;
+    return usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+}
+test('a direct done answer past the 8,000-character cut wakes the bot with the cut report, judged on the whole answer', async (t) => {
+    const { bot, worker } = await directWorker(t);
+    bot.respond(relay(bot));
+    worker.answer(DONE('big', `${'x'.repeat(15_000)}END-OF-ANSWER`));
+    await until(() => relayedReport(bot), 'the report wakes the bot');
+    assert.equal(directCards(bot).length, 0);
+    const report = reportsOf(bot)[0];
+    assert.match(report, /\n\[cut at 8000 characters; read the rest with sessions read /);
+    assert.ok(!report.includes('chars]'), 'cut once, from the whole answer');
+});
+test('a quiet report that would crowd a small window wakes the bot instead', async (t) => {
+    const { bot, worker } = await directWorker(t, { contextWindow: 30_000 });
+    const before = lastUsage(bot);
+    assert.ok(before < 20_000, `the window starts at ${before} tokens`);
+    bot.respond(bot.faux.fauxAssistantMessage('Big noted.'), relay(bot));
+    await bot.runtime.prompt('w'.repeat((25_500 - before) * 4), 'followUp');
+    await until(() => said(bot, 'Big noted.'), 'answered');
+    const usage = lastUsage(bot);
+    assert.ok(usage > 24_000 && usage < 26_500, `the window holds ${usage} tokens, under the forced 27,000`);
+    const runs = agentStarts(bot);
+    nextTurn(worker, DONE('small', 'REPORT-SMALL'));
+    await until(() => directCards(bot).length === 1, 'a small report is quiet');
+    nextTurn(worker, DONE('large', `REPORT-LARGE ${'y'.repeat(7_700)}`));
+    await until(() => reportsOf(bot).length === 2, 'a large one is reported');
+    assert.equal(directCards(bot).length, 1, 'not quietly');
+    await until(() => agentStarts(bot) > runs, 'it wakes the bot');
+});
+test('a direct report that arrives during a turn that fails lands once the run ends, without a new run, and is read once', async (t) => {
+    const { bot, worker } = await directWorker(t);
+    const step = held(() => bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'provider down' }));
+    bot.respond(step.response);
+    await bot.runtime.prompt('Try this', 'followUp');
+    await until(() => step.started(), 'the turn is in its request');
+    const runs = agentStarts(bot);
+    worker.answer(DONE('sda fine', 'REPORT-FAILED-TURN'));
+    await severalPolls();
+    step.open();
+    await until(() => directCards(bot).length === 1, 'shown once the failed run ends');
+    await severalPolls();
+    assert.equal(agentStarts(bot), runs, 'no run started');
+    bot.respond(bot.faux.fauxAssistantMessage('Seen.'));
+    await bot.runtime.prompt('Next?', 'followUp');
+    await until(() => said(bot, 'Seen.'), 'answered');
+    assert.equal(occurrences(bot.requests.at(-1), 'REPORT-FAILED-TURN'), 1);
+});
+test('a direct report that arrives during a failed turn over the forced threshold reaches the model once', async (t) => {
+    const { bot, worker } = await directWorker(t, { contextWindow: 100_000 });
+    const step = held(() => bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'provider down' }));
+    bot.respond(step.response, relay(bot), relay(bot));
+    await bot.runtime.prompt('w'.repeat((92_000 - lastUsage(bot)) * 4), 'followUp');
+    await until(() => step.started(), 'the turn is in its request');
+    worker.answer(DONE('sda fine', 'REPORT-OVER'));
+    await severalPolls();
+    step.open();
+    await until(() => customs(bot, 'bot-context-window').length === 1 && reportsOf(bot).length === 1, 'the window is reset and the report delivered');
+    await untilSettled(bot, 'settled');
+    await bot.runtime.prompt('Next?', 'followUp');
+    await until(() => bot.requests.some(request => occurrences(request, 'Next?') === 1), 'asked');
+    // Shown quietly in the new window or woken in either: the first request that reads it reads it once.
+    const first = bot.requests.find(request => occurrences(request, 'REPORT-OVER') > 0);
+    assert.ok(first, 'the model reads the report');
+    assert.equal(occurrences(first, 'REPORT-OVER'), 1);
+    assert.ok(occurrences(bot.requests.at(-1), 'REPORT-OVER') <= 1);
 });

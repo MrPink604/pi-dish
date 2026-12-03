@@ -3,6 +3,7 @@ import type * as Durable from '@earendil-works/pi-durable' with { 'resolution-mo
 import type { Message, Models, AssistantMessage } from '@earendil-works/pi-ai' with { 'resolution-mode': 'import' };
 import type { BotPlace, BotRow } from './bot-registry';
 import type { BotMirror } from './bot-mirror';
+import { type TurnEnd } from './session-api';
 import { type KnowledgeScope } from './knowledge';
 import type { ProtocolRecord } from './wire-protocol';
 import { type CacheRetentionConfig } from './cache-retention';
@@ -31,6 +32,8 @@ export interface SettledWorker {
     text: string;
     /** A finished turn that failed: its answer is the error, not a result. */
     failed?: 'error' | 'aborted';
+    /** How a finished turn ended. */
+    end?: TurnEnd;
 }
 /** Text blocks of a Pi message, joined; tool calls and thinking are left out. */
 export declare function messageText(message: unknown): string;
@@ -103,13 +106,32 @@ export interface WorkerStatusHeader {
 }
 /** Appended to a direct worker's brief: the header its answer must start with, and what each status means. */
 export declare const DIRECT_REPORT_CONTRACT: string;
-/** The header at the start of `text`: STATUS, an optional VERDICT, then SUMMARY; null when missing or malformed. */
+/**
+ * The header at the start of `text`: its leading `KEY: value` lines must be exactly STATUS, an optional VERDICT, then
+ * SUMMARY, each valid; null when missing, misordered or malformed.
+ */
 export declare function parseWorkerStatus(text: string): WorkerStatusHeader | null;
 /**
- * Whether a direct worker's report is shown without waking the bot: an answered turn (not failed, aborted or asking),
- * within the report cut and the watch's 24 hours, whose header says done with no verdict. Anything else wakes the bot.
+ * Whether a direct worker's report may be shown without waking the bot: a turn that stopped normally (not cut off at
+ * its output limit, failed, aborted or asking), within the report cut and the watch's 24 hours, whose header says done
+ * with no verdict. Anything else wakes the bot.
  */
 export declare function quietReportHeader(answered: SettledWorker | null, expired: boolean): WorkerStatusHeader | null;
+/** Unread direct reports a window takes before the next one wakes the bot. */
+export declare const QUIET_UNREAD_REPORTS = 5;
+export declare const QUIET_UNREAD_CHARS = 12000;
+/** The window a quiet report joins: its newest answer's usage, the text after it, and the direct reports in that text. */
+export interface QuietLoad {
+    usage: number;
+    afterChars: number;
+    unreadReports: number;
+    unreadChars: number;
+}
+/**
+ * Whether a quiet report of `chars` fits: the unread reports stay within the caps, and the newest answer's usage plus
+ * the text after it (about four characters a token) stays under the forced rollover threshold.
+ */
+export declare function quietReportFits(load: QuietLoad, chars: number, windowLimit: number): boolean;
 export interface WorkerRecord {
     name: string;
     /** The full session id, host-qualified for a remote worker. */
