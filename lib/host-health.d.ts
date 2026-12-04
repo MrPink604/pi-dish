@@ -89,6 +89,8 @@ export interface HostHealthDeps {
     createWaylandIdleMonitor?(): WaylandIdleMonitor | null;
     hasUserDbus?(): boolean;
     hasX11Display?(): boolean;
+    /** Overall deadline for a single sample() call (default 5000 ms; override for tests). */
+    sampleTimeoutMs?: number;
     statfs(path: string): {
         bsize: number;
         blocks: number;

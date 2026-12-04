@@ -693,9 +693,9 @@ test('createWaylandIdleMonitor enforces wire guards, handles >64 KiB valid burst
         await closed;
         assert.equal(mon.read(), null);
     }
-    // 2. Oversize unparsed remainder (>32 KiB incomplete frame) disconnects cleanly.
+    // 2. Legal large partial frame (65532 B header, 40 KiB sent first) waits rather than disconnecting.
     {
-        const sockPath = path.join(tmp, 'wl-oversize');
+        const sockPath = path.join(tmp, 'wl-large-partial');
         let activeSock = null;
         let bound;
         const ready = new Promise(resolve => { bound = resolve; });
@@ -706,14 +706,17 @@ test('createWaylandIdleMonitor enforces wire guards, handles >64 KiB valid burst
         const mon = createWaylandIdleMonitor(() => sockPath, () => 1_000_000, 2000);
         monitors.push(mon);
         await ready;
-        const closed = waitClose(activeSock);
-        // Header advertises 65532-byte frame, send 40 KiB incomplete remainder (> 32 KiB cap).
+        // Header advertises a legal 65532-byte frame (uint16 max <= 65535); send 40 KiB first.
         const partial = Buffer.alloc(40 * 1024);
-        partial.writeUInt32LE(6, 0);
+        partial.writeUInt32LE(99, 0);
         partial.writeUInt32LE((65532 << 16) >>> 0, 4);
         activeSock.write(partial);
-        await closed;
-        assert.equal(mon.read(), null);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(activeSock.destroyed, false, '40 KiB of a 65532 B partial frame stays connected waiting for remainder');
+        // Finish the remaining bytes followed by probe resumed -> parsed cleanly.
+        activeSock.write(Buffer.concat([Buffer.alloc(65532 - partial.length), wlMsg(7, 1)]));
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(mon.read(), 0, 'completed 65532 B frame yields cleanly to following events');
     }
     // 3. wl_display.error disconnects cleanly, and close -> reconnect recovers after 10 s backoff
     //    (also covers deferred socket appearance when resolveSocketPath starts as null).
@@ -850,6 +853,37 @@ test('in-flight sample is shared past SHARE_MS without overlapping samples, and 
     assert.equal(execCalls, 2);
     releaseExec();
     assert.notEqual(await third, res);
+});
+test('a hanging probe settles at sampleTimeoutMs, clears shared, and a later read starts fresh', async () => {
+    let hang = true;
+    let psCalls = 0;
+    const fake = fakeDeps({
+        sampleTimeoutMs: 50,
+        execCommand: async (file) => {
+            if (file === 'ps') {
+                psCalls++;
+                if (hang)
+                    return new Promise(() => { });
+                return '/bin/bash\n';
+            }
+            return null;
+        },
+    });
+    const health = createHostHealth(fake.deps);
+    await assert.rejects(health.read(), /timed out/);
+    assert.equal(psCalls, 1);
+    hang = false;
+    const recovered = await health.read();
+    assert.equal(psCalls, 2, 'later read after expiry starts a fresh sample');
+    assert.equal(recovered.cpu.cores, 2);
+    assert.deepEqual(recovered.activity, { known: false });
+});
+test('defaultHostHealthDeps.execCommand SIGKILLs and settles when a child ignores SIGTERM', async () => {
+    const started = Date.now();
+    const out = await defaultHostHealthDeps.execCommand(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], 100);
+    const elapsed = Date.now() - started;
+    assert.equal(out, null);
+    assert.ok(elapsed < 3000, `hard deadline settled in ${elapsed}ms`);
 });
 test('createSessionBrowseHandlers initializes hostHealth lazily and accepts injected hostHealthDeps', async () => {
     let monitorCreations = 0;

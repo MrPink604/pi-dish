@@ -102,6 +102,8 @@ export interface HostHealthDeps {
   createWaylandIdleMonitor?(): WaylandIdleMonitor | null;
   hasUserDbus?(): boolean;
   hasX11Display?(): boolean;
+  /** Overall deadline for a single sample() call (default 5000 ms; override for tests). */
+  sampleTimeoutMs?: number;
   statfs(path: string): { bsize: number; blocks: number; bavail: number } | null;
   homedir(): string;
   platform: string;
@@ -116,15 +118,16 @@ const MAX_WINDOW_MS = 5 * 60_000;
 const SHARE_MS = 2000;
 const CMD_TIMEOUT_MS = 2000;
 const PROBE_TIMEOUT_MS = 1500;
+const SAMPLE_DEADLINE_MS = 5000;
 const MIB = 1024 * 1024;
 /** Threshold for ownerBusy: local input within the last 5 minutes counts as busy. */
 export const OWNER_BUSY_IDLE_SECONDS = 300;
 const WAYLAND_IDLE_TIMEOUT_MS = 2000;
 const WAYLAND_RECONNECT_MS = 10_000;
 const WAYLAND_UNSUPPORTED_RETRY_MS = 5 * 60_000;
-// Wayland frame sizes are uint16 (<= 65535); cap unparsed partial-frame remainder at 32 KiB
-// (8x libwayland's 4 KiB buffer) after draining complete frames so valid bursts >64 KiB pass.
-const WAYLAND_MAX_REMAINDER_BYTES = 32 * 1024;
+// Wayland frame sizes are uint16 (<= 65535); allow any legal partial frame up to 65535 B
+// after draining complete frames so valid bursts >64 KiB and large partial frames both pass.
+const WAYLAND_MAX_REMAINDER_BYTES = 65535;
 const GPU_PROCESS_MIN_VRAM_MIB = 512;
 
 const LOCAL_FS_TYPES = new Set([
@@ -762,9 +765,26 @@ export const defaultHostHealthDeps: HostHealthDeps = {
   readMounts: () => { try { return fs.readFileSync('/proc/mounts', 'utf8'); } catch { return null; } },
   readDrmGpus: () => readLinuxDrmGpus(),
   execCommand: (file, args, timeoutMs) => new Promise(resolve => {
-    childProcess.execFile(file, [...args], { timeout: timeoutMs, maxBuffer: 4 * MIB, windowsHide: true }, (error, stdout) => {
-      resolve(error ? null : String(stdout));
-    });
+    let settled = false;
+    const finish = (out: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve(out);
+    };
+    const child = childProcess.execFile(
+      file,
+      [...args],
+      { timeout: timeoutMs, maxBuffer: 4 * MIB, windowsHide: true },
+      (error, stdout) => finish(error ? null : String(stdout)),
+    );
+    // execFile's timeout only sends SIGTERM and waits for close; SIGKILL + settle on a hard
+    // deadline so a SIGTERM-ignoring or D-state probe (e.g. nvidia-smi fault) cannot hang reads.
+    const hardTimer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* child already gone */ }
+      finish(null);
+    }, timeoutMs + 500);
+    hardTimer.unref();
   }),
   // Always create on LE Linux even if wayland-* does not exist yet (e.g. systemd user service starting
   // before the graphical session); connect() retries every 10 s once the socket appears.
@@ -1002,16 +1022,32 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
     };
   }
 
-  /** Concurrent callers share an in-flight sample; once settled, it is cached for SHARE_MS. */
+  /** Concurrent callers share an in-flight sample (bounded by a hard deadline); once settled, cached for SHARE_MS. */
   function read(): Promise<HostHealth> {
     const now = deps.now();
     if (shared && (shared.settledAt === null || now - shared.settledAt < SHARE_MS)) return shared.value;
-    const value = sample();
-    const entry: { settledAt: number | null; value: Promise<HostHealth> } = { settledAt: null, value };
+    const deadlineMs = deps.sampleTimeoutMs ?? SAMPLE_DEADLINE_MS;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let entry: { settledAt: number | null; value: Promise<HostHealth> } | null = null;
+    const value = new Promise<HostHealth>((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (entry && shared === entry) shared = null;
+        reject(new Error('host health sample timed out'));
+      }, deadlineMs);
+      timer.unref();
+      sample().then(resolve, reject);
+    });
+    entry = { settledAt: null, value };
     shared = entry;
     value.then(
-      () => { if (shared === entry) entry.settledAt = deps.now(); },
-      () => { if (shared === entry) shared = null; },
+      () => {
+        if (timer) clearTimeout(timer);
+        if (shared === entry) entry.settledAt = deps.now();
+      },
+      () => {
+        if (timer) clearTimeout(timer);
+        if (shared === entry) shared = null;
+      },
     );
     return value;
   }
