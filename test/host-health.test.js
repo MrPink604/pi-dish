@@ -870,7 +870,14 @@ test('a hanging probe settles at sampleTimeoutMs, clears shared, and a later rea
         },
     });
     const health = createHostHealth(fake.deps);
-    await assert.rejects(health.read(), /timed out/);
+    // Keep Node 22's event loop ref'd while awaiting read()'s unref'd deadline against a handle-less fake promise.
+    const keepAlive = setTimeout(() => { }, 2000);
+    try {
+        await assert.rejects(health.read(), /timed out/);
+    }
+    finally {
+        clearTimeout(keepAlive);
+    }
     assert.equal(psCalls, 1);
     hang = false;
     const recovered = await health.read();
