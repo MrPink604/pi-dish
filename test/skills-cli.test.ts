@@ -275,7 +275,7 @@ test('search --all-hosts works on a fleet of one', async () => {
 
 test('load reports this host\'s sessions, CPU, memory and disk', async () => {
   const { stdout } = await run(['load']);
-  assert.match(stdout, /^\(self\)\t\d+ live, \d+ working\tcpu (\d+%|\?) load [\d.?]+\/\d+\tmem \d+% of [\d.]+G\tdisk (\d+% of [\d.]+G|\?)\n$/);
+  assert.match(stdout, /^\(self\)\t\d+ live, \d+ working\tcpu (\d+%|\?) load [\d.?]+\/\d+\tmem \d+% of [\d.]+G\tdisk (\d+% of [\d.]+G|\?)(\tgpu [^\t\n]+)?(\towner (busy|idle)[^\t\n]*)?\n$/);
 
   const parsed = record(JSON.parse((await run(['load', '--json'])).stdout));
   assert.equal(typeof parsed.sampledAt, 'string');
@@ -283,6 +283,7 @@ test('load reports this host\'s sessions, CPU, memory and disk', async () => {
   assert.ok(typeof record(parsed.cpu).cores === 'number' && Number(record(parsed.cpu).cores) > 0);
   assert.ok(Number(record(parsed.memory).totalBytes) > 0);
   assert.equal(typeof record(parsed.sessions).live, 'number');
+  assert.equal(typeof record(parsed.activity).known, 'boolean');
 });
 
 test('load --all-hosts works on a fleet of one and rejects --host', async () => {

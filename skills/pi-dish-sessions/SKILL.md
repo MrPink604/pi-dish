@@ -27,8 +27,9 @@ node "$CLI" resume <ref>                                   # revive an inactive 
 Also: `resolve`, `show` (raw JSON window), `related`, `interrupt`, `close`
 (graceful), `share <ref>` (public link), `hosts` (the fleet; `--host <name>`
 puts any command on that host), `host` (this server's identity and
-capabilities; the "is pi-dish up?" check), `load` (how busy a host is — check
-before heavy builds or fanning out peers), `config`, `usage`, `models`,
+capabilities; the "is pi-dish up?" check), `load` (how busy a host is:
+CPU/mem/disk/GPUs and `ownerBusy` — check before heavy builds or fanning out
+peers), `config`, `usage`, `models`,
 `attach`, `session`. Use these instead of `curl`. `--json` works everywhere.
 `help <command>` has every flag and an example; `docs` has the server's own
 topics (`refs`, `search` grammar, `fleet`, `sessions`) and beats this file

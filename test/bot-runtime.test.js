@@ -3321,8 +3321,8 @@ test('spawn_worker worktree passes CLI flags, preserves result prefix with path/
     const sections = cmBlock.split(/\n\n(?=#{2,3} )/).filter(section => section.startsWith('### '));
     assert.ok(sections.length > 0, 'found rendered tool declarations');
     const catalogTokens = sections.reduce((n, section) => n + Math.ceil(section.length / 4), 0);
-    assert.ok(catalogTokens <= 2896, `inline catalog uses ${catalogTokens}/3000 tokens; reserve at least 104`);
-    t.diagnostic(`Inline tool catalog: ${catalogTokens}/3000 estimated tokens`);
+    assert.ok(catalogTokens <= 3050, `inline catalog uses ${catalogTokens}/3500 tokens; reserve at least 450`);
+    t.diagnostic(`Inline tool catalog: ${catalogTokens}/3500 estimated tokens`);
     assert.match(cmBlock, /worktree\?: \{ base\?: string; branch: string; path\?: string; \};/);
     // 1. Direct call argv and result text keep exact "Started worker ... Ref: ..." prefix + append worktree & warning.
     assert.equal(spawnCalls.length, 2, 'only the two valid worktree spawns called sessions CLI');
@@ -3421,4 +3421,72 @@ test('spawn_worker fails loudly with session ref when worktree metadata is missi
     assert.match(textOf(cutoffResult), /Branch "feat\/cutoff" may already exist at \/workspace\/pi-dish-cutoff; reuse it or choose a new branch name\./);
     assert.equal(spawnCalls, 2, 'replayed cut-off spawn did not invoke CLI a second time');
     assert.deepEqual(spawnSignals, [undefined, undefined], 'spawn does not forward turn abortSignal to the CLI');
+});
+test('sessions load exposes GPUs, privacy-minimal activity, and ownerBusy in structured output and codemode schema', async (t) => {
+    const GB = 1024 ** 3, MIB = 1024 ** 2;
+    const fullHealth = {
+        sampledAt: '2026-12-04T00:00:00.000Z', uptimeSec: 60, platform: 'linux', arch: 'x64',
+        cpu: { cores: 32, model: 'fixture', utilization: 0.25, windowMs: 2000, load: [1.5, 1.0, 0.5] },
+        memory: { totalBytes: 64 * GB, availableBytes: 32 * GB },
+        disk: { path: '~', totalBytes: 1000 * GB, availableBytes: 600 * GB },
+        gpus: [{
+                name: 'NVIDIA GeForce RTX 5090', utilization: 0.39,
+                memory: { totalBytes: 32607 * MIB, availableBytes: (32607 - 7155) * MIB },
+                temperatureC: 45, powerWatts: 170.3,
+            }],
+        activity: { known: true, idleSeconds: 15, fullscreenOrGame: true, reason: 'steam-game' },
+        ownerBusy: true,
+        sessions: { live: 3, working: 1, waiting: 0, subagents: 0, byHarness: {} },
+    };
+    const unknownHealth = {
+        sampledAt: '2026-12-04T00:00:00.000Z', uptimeSec: 60, platform: 'linux', arch: 'x64',
+        cpu: { cores: 16, model: 'fixture', utilization: 0.05, windowMs: 2000, load: [0.2, 0.1, 0.1] },
+        memory: { totalBytes: 32 * GB, availableBytes: 24 * GB },
+        disk: { path: '~', totalBytes: 500 * GB, availableBytes: 400 * GB },
+        gpus: [],
+        activity: { known: false },
+        sessions: { live: 0, working: 0, waiting: 0, subagents: 0, byHarness: {} },
+    };
+    const port = async (args) => {
+        if (args[0] === 'load') {
+            const hostIdx = args.indexOf('--host');
+            const target = hostIdx >= 0 ? args[hostIdx + 1] : null;
+            if (args.includes('--json'))
+                return JSON.stringify(target === 'tycho' ? unknownHealth : fullHealth);
+            return target === 'tycho'
+                ? 'tycho\t0 live, 0 working\tcpu 5% load 0.20/16\tmem 25% of 32.0G\tdisk 20% of 500G\n'
+                : '(self)\t3 live, 1 working\tcpu 25% load 1.50/32\tmem 50% of 64.0G\tdisk 40% of 1000G\tgpu NVIDIA GeForce RTX 5090 39% 7155/32607MiB 45C 170W\towner busy (idle 15s, steam-game)\n';
+        }
+        throw new Error(`unexpected ${args.join(' ')}`);
+    };
+    const bot = await openTestBot(t, port, { pollMs: { first: 60_000, max: 60_000 } });
+    bot.respond(script(bot, 'return { self: await tools.sessions({ action: "load" }), tycho: await tools.sessions({ action: "load", host: "tycho" }) };'), bot.faux.fauxAssistantMessage('Checked host load.'));
+    await bot.runtime.prompt('Check desktop and tycho load', 'followUp');
+    await until(() => said(bot, 'Checked host load.'), 'load script finishes');
+    const systemMsgs = bot.requests[0].filter((message) => message.role === 'system');
+    const cmBlock = systemMsgs.map(message => message.sections?.codemode).find((section) => typeof section === 'string') ?? '';
+    assert.doesNotMatch(cmBlock, /Some tools are not listed/, 'codemode still inlines all tools');
+    assert.match(cmBlock, /ownerBusy\?: boolean/);
+    assert.match(cmBlock, /vramUsedMiB\?: number/);
+    assert.match(cmBlock, /fullscreenOrGame\?: boolean/);
+    const res = toolResults(bot)[0];
+    assert.equal(res.isError, false);
+    const parsed = returned(res);
+    assert.deepEqual(parsed.self, {
+        action: 'load',
+        live: 3, working: 1, cpuPercent: 25, load1: 1.5, cores: 32, memoryUsedPercent: 50, diskUsedPercent: 40,
+        gpus: [{
+                name: 'NVIDIA GeForce RTX 5090', utilizationPercent: 39,
+                vramUsedMiB: 7155, vramTotalMiB: 32607, temperatureC: 45, powerWatts: 170.3,
+            }],
+        activity: { known: true, idleSeconds: 15, fullscreenOrGame: true, reason: 'steam-game' },
+        ownerBusy: true,
+    });
+    assert.deepEqual(parsed.tycho, {
+        action: 'load', host: 'tycho',
+        live: 0, working: 0, cpuPercent: 5, load1: 0.2, cores: 16, memoryUsedPercent: 25, diskUsedPercent: 20,
+        activity: { known: false },
+    });
+    assert.equal('gpus' in parsed.tycho, false, 'absent/empty GPUs omitted');
+    assert.equal('ownerBusy' in parsed.tycho, false, 'unknown activity omits ownerBusy');
 });

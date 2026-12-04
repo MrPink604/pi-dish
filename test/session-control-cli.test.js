@@ -393,6 +393,36 @@ test('peer-session CLI load reports each capable host and names skipped ones', a
     const hosts = await run(['hosts'], base);
     assert.match(hosts.stdout, /^\(self\)\treachable\tself\tsessions,hostHealth$/m);
 });
+test('peer-session CLI load prints GPU and ownerBusy segments when reported and omits them when unknown', async (t) => {
+    const GB = 1024 ** 3, MIB = 1024 ** 2;
+    const payload = {
+        sampledAt: '2026-12-04T00:00:00.000Z', uptimeSec: 60, platform: 'linux', arch: 'x64',
+        cpu: { cores: 32, model: 'fixture', utilization: 0.12, windowMs: 10000, load: [2.1, 1.5, 1] },
+        memory: { totalBytes: 64 * GB, availableBytes: 32 * GB },
+        disk: { path: '~', totalBytes: 1000 * GB, availableBytes: 500 * GB },
+        gpus: [{
+                name: 'NVIDIA GeForce RTX 5090', utilization: 0.39,
+                memory: { totalBytes: 32607 * MIB, availableBytes: (32607 - 7155) * MIB },
+                temperatureC: 45, powerWatts: 170.3,
+            }],
+        activity: { known: true, idleSeconds: 0, fullscreenOrGame: true, reason: 'steam-game' },
+        ownerBusy: true,
+        sessions: { live: 2, working: 1, waiting: 0, subagents: 0, byHarness: {} },
+    };
+    const server = http.createServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/api/host/health') {
+            res.end(JSON.stringify(payload));
+            return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: 'not found' }));
+    });
+    const base = await listenServer(server);
+    t.after(() => new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+    const res = await run(['load'], base);
+    assert.equal(res.stdout, '(self)\t2 live, 1 working\tcpu 12% load 2.10/32\tmem 50% of 64.0G\tdisk 50% of 1000G\tgpu NVIDIA GeForce RTX 5090 39% 7155/32607MiB 45C 170W\towner busy (idle 0s, steam-game)\n');
+});
 test('peer-session CLI models lists GET /api/models as lines and as the route JSON', async (t) => {
     const catalog = [
         { id: 'big', provider: 'acme', name: 'Acme Big', selector: 'acme/big', contextWindow: 200000, reasoning: true, thinking: ['low', 'high'], pricing: null, free: false, enabled: true },

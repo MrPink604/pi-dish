@@ -135,7 +135,8 @@ fields). Without them the response is unchanged.
 - `host` — `GET /api/host`: host id, label, version and capabilities. It is
   the "is pi-dish up?" check: it needs no token and fails naming the URL
   when nothing answers. There is no `/api/health`; `load` reads
-  `GET /api/host/health` (CPU, memory, disk, live sessions).
+  `GET /api/host/health` (CPU, memory, disk, GPUs, live sessions, and
+  privacy-minimal local owner activity / `ownerBusy`).
 - `config` — `GET /api/config`: terminal, tmux and speech-to-text availability.
 - `usage [--days 1|7|30|all] [--sort cost|tokens]` — `GET /api/usage-summary`:
   totals, spend by period and the top rows per model, provider, workspace and

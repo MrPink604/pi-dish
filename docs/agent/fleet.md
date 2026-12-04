@@ -24,20 +24,29 @@ hosts
 ## Host load
 
 `load` reports how busy a host is: live and working sessions, CPU
-utilization and load average, memory and home-disk use. `load --all-hosts`
+utilization and load average, memory and home-disk use, GPUs (name,
+utilization, VRAM, temperature, power when available), and privacy-minimal
+local owner activity (`activity` and `ownerBusy`). `load --all-hosts`
 gives one line per reachable host that advertises `hostHealth`.
 
 ```bash
 load --all-hosts
-# (self)  3 live, 1 working   cpu 12% load 2.10/32   mem 34% of 125G   disk 41% of 1.8T
+# (self)  3 live, 1 working   cpu 12% load 2.10/32   mem 34% of 125G   disk 41% of 1.8T   gpu NVIDIA GeForce RTX 5090 39% 7155/32607MiB 45C 170W   owner busy (idle 0s, steam-game)
 # tycho   0 live, 0 working   cpu 1% load 0.05/16    mem 12% of 64G    disk 20% of 931G
 ```
 
+`ownerBusy` is `true` when `activity.fullscreenOrGame` is `true` (e.g.
+`gamescope`, `steam-game`, or a non-allowlisted GPU graphics process) or
+`activity.idleSeconds < 300` (local graphical input within the last 5 minutes).
+When local activity cannot be determined (e.g. headless hosts or unavailable
+probes), `activity` is `{ "known": false }` and `ownerBusy` is omitted.
+Window titles, URLs and command lines are never exposed.
+
 Check it before starting heavy work — a full build or test suite, or
-spawning several peers — and prefer an idler host with the same project
-checkout when the work can run there. It is a coarse snapshot, not
-monitoring: CPU is the busy share since the previous reading (or a short
-sample), so don't poll it in a loop.
+spawning several peers — and prefer an idler host (or one where `ownerBusy`
+is not `true`) with the same project checkout when the work can run there.
+It is a coarse snapshot, not monitoring: CPU is the busy share since the
+previous reading (or a short sample), so don't poll it in a loop.
 
 ## Capability skew
 

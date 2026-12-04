@@ -9,11 +9,14 @@
 import test = require('node:test');
 import assert = require('node:assert/strict');
 import fs = require('node:fs');
+import net = require('node:net');
 import os = require('node:os');
 import path = require('node:path');
 const {
   createHostHealth, parseMemAvailable, parseProcMounts, parseMacOsDf,
   parseNvidiaSmi, parseMacOsGpus, readLinuxDrmGpus, defaultHostHealthDeps,
+  parseLoginctlSession, parseIdleMillisToSeconds, parseNvidiaSmiPids,
+  detectFullscreenOrGame, deriveOwnerBusy, createWaylandIdleMonitor,
 }: typeof import('../lib/host-health.js') = require('../lib/host-health.js');
 type HostHealthDeps = import('../lib/host-health.js').HostHealthDeps;
 
@@ -86,6 +89,8 @@ test('a first read takes its own short sample and reports the full snapshot shap
   assert.deepEqual(health.disk, { path: '~', totalBytes: 4096 * 1000, availableBytes: 4096 * 250 });
   assert.deepEqual(health.disks, [{ path: '~', fsType: null, totalBytes: 4096 * 1000, availableBytes: 4096 * 250 }]);
   assert.deepEqual(health.gpus, []);
+  assert.deepEqual(health.activity, { known: false });
+  assert.equal(health.ownerBusy, undefined);
   assert.deepEqual(fake.calls.statfs, ['/home/fixture']);
 });
 
@@ -249,6 +254,29 @@ test('parseNvidiaSmi reads single/multi GPUs, unified memory N/A and clamps rang
     },
   ]);
   assert.deepEqual(parseNvidiaSmi(null), []);
+
+  const smiWithPower = [
+    '0, NVIDIA GeForce RTX 5090, 39, 7155, 32607, 44.71, 170.29',
+    '1, NVIDIA GB10, 50, [N/A], [Not Supported], 48, [N/A]',
+    '2, Card, Rev 2, 10, 1024, 4096, 61.6, 45.24',
+  ].join('\n');
+  assert.deepEqual(parseNvidiaSmi(smiWithPower), [
+    {
+      name: 'NVIDIA GeForce RTX 5090',
+      utilization: 0.39,
+      memory: { totalBytes: 32607 * MIB, availableBytes: (32607 - 7155) * MIB },
+      temperatureC: 45,
+      powerWatts: 170.3,
+    },
+    { name: 'NVIDIA GB10', utilization: 0.5, memory: null, temperatureC: 48 },
+    {
+      name: 'Card, Rev 2',
+      utilization: 0.1,
+      memory: { totalBytes: 4096 * MIB, availableBytes: 3072 * MIB },
+      temperatureC: 62,
+      powerWatts: 45.2,
+    },
+  ]);
 });
 
 test('parseMacOsGpus reads Apple Silicon and discrete macOS IOAccelerator entries', () => {
@@ -295,6 +323,7 @@ test('readLinuxDrmGpus reads AMD sysfs metrics, skips NVIDIA and skips headless 
     write('card1/device/mem_info_vram_total', String(8 * GB));
     write('card1/device/mem_info_vram_used', String(2 * GB));
     write('card1/device/hwmon/hwmon3/temp1_input', '63400\n');
+    write('card1/device/hwmon/hwmon3/power1_average', '185400000\n');
     // card2: BMC VGA without busy% or VRAM (skipped)
     write('card2/device/uevent', 'DRIVER=ast\n');
     // card10: AMD discrete GPU with explicit product_name (numeric sort after card1)
@@ -311,6 +340,7 @@ test('readLinuxDrmGpus reads AMD sysfs metrics, skips NVIDIA and skips headless 
         utilization: 0.42,
         memory: { totalBytes: 8 * GB, availableBytes: 6 * GB },
         temperatureC: 63,
+        powerWatts: 185.4,
       },
       { name: 'AMD Radeon RX 7900 XTX', utilization: 0.85, memory: null, temperatureC: null },
     ]);
@@ -390,22 +420,258 @@ test('macOS host health reads partitions from df and GPUs from ioreg', async () 
 });
 
 test('default dependencies read this machine without throwing', async () => {
-  const health = await createHostHealth(defaultHostHealthDeps).read();
-  assert.ok(health.cpu.cores > 0);
-  assert.ok(health.memory.totalBytes > 0);
-  assert.ok(health.memory.availableBytes >= 0 && health.memory.availableBytes <= health.memory.totalBytes);
-  assert.equal(health.platform, process.platform);
-  assert.ok(health.disk === null || health.disk.totalBytes > 0);
-  assert.ok(Array.isArray(health.disks));
-  for (const d of health.disks) {
-    assert.ok(typeof d.path === 'string' && d.path.length > 0);
-    assert.ok(d.totalBytes > 0 && d.availableBytes >= 0 && d.availableBytes <= d.totalBytes);
+  const monitor = createHostHealth(defaultHostHealthDeps);
+  try {
+    const health = await monitor.read();
+    assert.ok(health.cpu.cores > 0);
+    assert.ok(health.memory.totalBytes > 0);
+    assert.ok(health.memory.availableBytes >= 0 && health.memory.availableBytes <= health.memory.totalBytes);
+    assert.equal(health.platform, process.platform);
+    assert.ok(health.disk === null || health.disk.totalBytes > 0);
+    assert.ok(Array.isArray(health.disks));
+    for (const d of health.disks) {
+      assert.ok(typeof d.path === 'string' && d.path.length > 0);
+      assert.ok(d.totalBytes > 0 && d.availableBytes >= 0 && d.availableBytes <= d.totalBytes);
+    }
+    assert.ok(Array.isArray(health.gpus));
+    for (const g of health.gpus) {
+      assert.ok(g.utilization === null || (g.utilization >= 0 && g.utilization <= 1));
+      assert.ok(g.memory === null || (g.memory.totalBytes > 0 && g.memory.availableBytes >= 0));
+    }
+    assert.equal(typeof health.activity?.known, 'boolean');
+    if (health.activity?.known) assert.equal(typeof health.ownerBusy, 'boolean');
+  } finally {
+    monitor.close();
   }
-  assert.ok(Array.isArray(health.gpus));
-  for (const g of health.gpus) {
-    assert.ok(g.utilization === null || (g.utilization >= 0 && g.utilization <= 1));
-    assert.ok(g.memory === null || (g.memory.totalBytes > 0 && g.memory.availableBytes >= 0));
-  }
+});
+
+test('parseLoginctlSession and parseIdleMillisToSeconds parse idle hints and tolerate non-graphical or missing output', () => {
+  const nowMs = 1_700_000_600_000;
+  const idleSinceUsec = (nowMs - 420_500) * 1000;
+  const idleSession = [
+    'Seat=seat0',
+    'Type=wayland',
+    'Class=user',
+    'Active=yes',
+    'IdleHint=yes',
+    `IdleSinceHint=${idleSinceUsec}`,
+    'LockedHint=no',
+  ].join('\n');
+  assert.deepEqual(parseLoginctlSession(idleSession, nowMs), {
+    graphical: true, active: true, idleHint: true, idleSeconds: 420, locked: false,
+  });
+
+  // IdleHint=no does not fabricate idleSeconds=0 (inhibitors on desktop keep IdleHint=no).
+  const activeSession = 'Seat=seat0\nType=wayland\nClass=user\nActive=yes\nIdleHint=no\nIdleSinceHint=0\nLockedHint=no\n';
+  assert.deepEqual(parseLoginctlSession(activeSession, nowMs), {
+    graphical: true, active: true, idleHint: false, idleSeconds: null, locked: false,
+  });
+
+  const ttySession = 'Seat=seat0\nType=tty\nClass=user\nActive=yes\nIdleHint=yes\nIdleSinceHint=1000\n';
+  assert.equal(parseLoginctlSession(ttySession, nowMs)?.graphical, false);
+  assert.equal(parseLoginctlSession('', nowMs), null);
+  assert.equal(parseLoginctlSession(null, nowMs), null);
+
+  assert.equal(parseIdleMillisToSeconds('t 125400\n'), 125);
+  assert.equal(parseIdleMillisToSeconds('u 5900\n'), 5);
+  assert.equal(parseIdleMillisToSeconds('42999\n'), 42);
+  assert.equal(parseIdleMillisToSeconds('Call failed: not supported'), null);
+  assert.equal(parseIdleMillisToSeconds(null), null);
+});
+
+test('parseNvidiaSmiPids and detectFullscreenOrGame classify games without leaking titles or cmdlines', () => {
+  const nvidiaPids = [
+    '    Processes',
+    '        Process ID                        : 5780',
+    '            Type                          : C+G',
+    '            Name                          : /usr/bin/kwin_wayland',
+    '            Used GPU Memory               : 182 MiB',
+    '        Process ID                        : 6680',
+    '            Type                          : G',
+    '            Name                          : /opt/google/chrome/chrome --type=gpu-process --user-data-dir=/secret',
+    '            Used GPU Memory               : 502 MiB',
+    '        Process ID                        : 9001',
+    '            Type                          : C',
+    '            Name                          : /usr/bin/python3 train.py --secret-flag',
+    '            Used GPU Memory               : 20480 MiB',
+    '        Process ID                        : 9002',
+    '            Type                          : G',
+    '            Name                          : /usr/bin/tiny-widget',
+    '            Used GPU Memory               : 16 MiB',
+    '        Process ID                        : 18571',
+    '            Type                          : G',
+    '            Name                          : C:\\windows\\system32\\explorer.exe',
+    '            Used GPU Memory               : 6 MiB',
+  ].join('\n');
+  assert.equal(parseNvidiaSmiPids(nvidiaPids).length, 5);
+  // Desktop shell, browser GPU helper, pure compute CUDA job, tiny widget, and Wine explorer do not trigger.
+  const quietPs = [
+    'oom_reaper      [oom_reaper]',
+    'steam           /home/u/.local/share/Steam/steamrt64/steam',
+    'steamwebhelper  ./steamwebhelper',
+    'rg              rg /usr/bin/gamescope',
+    'grep            grep reaper SteamLaunch',
+  ].join('\n');
+  assert.deepEqual(detectFullscreenOrGame(quietPs, nvidiaPids), { fullscreenOrGame: false, checked: true });
+
+  // Non-allowlisted graphics app >= 128 MiB triggers gpu-process (no process path leaked).
+  const gamePids = nvidiaPids + '\n' + [
+    '        Process ID                        : 3561214',
+    '            Type                          : C+G',
+    '            Name                          : C:\\Games\\Secret Title\\Game.exe',
+    '            Used GPU Memory               : 3178 MiB',
+  ].join('\n');
+  const gpuHit = detectFullscreenOrGame(quietPs, gamePids);
+  assert.deepEqual(gpuHit, { fullscreenOrGame: true, reason: 'gpu-process', checked: true });
+  assert.doesNotMatch(JSON.stringify(gpuHit), /Secret Title|Game\.exe/);
+
+  // Steam reaper SteamLaunch takes precedence as steam-game; gamescope takes precedence over both.
+  const steamPs = `${quietPs}\nreaper /home/u/.local/share/Steam/steamrt64/reaper SteamLaunch AppId=12345 -- proton run\n`;
+  assert.deepEqual(detectFullscreenOrGame(steamPs, gamePids), { fullscreenOrGame: true, reason: 'steam-game', checked: true });
+  assert.deepEqual(detectFullscreenOrGame(`${steamPs}gamescope /usr/bin/gamescope -f\n`, gamePids), {
+    fullscreenOrGame: true, reason: 'gamescope', checked: true,
+  });
+  assert.deepEqual(detectFullscreenOrGame(null, null), { fullscreenOrGame: false, checked: false });
+});
+
+test('deriveOwnerBusy applies the 5-minute idle or fullscreenOrGame rule and omits when unknown', () => {
+  assert.equal(deriveOwnerBusy({ known: false }), undefined);
+  assert.equal(deriveOwnerBusy({ known: true, idleSeconds: 0, fullscreenOrGame: false }), true);
+  assert.equal(deriveOwnerBusy({ known: true, idleSeconds: 299, fullscreenOrGame: false }), true);
+  assert.equal(deriveOwnerBusy({ known: true, idleSeconds: 300, fullscreenOrGame: false }), false);
+  assert.equal(deriveOwnerBusy({ known: true, idleSeconds: 3600, fullscreenOrGame: true, reason: 'steam-game' }), true);
+  assert.equal(deriveOwnerBusy({ known: true, fullscreenOrGame: true, reason: 'gamescope' }), true);
+});
+
+test('createWaylandIdleMonitor speaks ext_idle_notifier_v1 over a Unix socket and degrades on error', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-wl-'));
+  const sockPath = path.join(tmp, 'wayland-0');
+
+  const wlMsg = (objId: number, opcode: number, payload = Buffer.alloc(0)) => {
+    const b = Buffer.allocUnsafe(8 + payload.length);
+    b.writeUInt32LE(objId, 0);
+    b.writeUInt32LE((((8 + payload.length) << 16) | opcode) >>> 0, 4);
+    payload.copy(b, 8);
+    return b;
+  };
+  const wlGlobal = (name: number, iface: string, ver: number) => {
+    const s = Buffer.from(iface + '\0', 'utf8');
+    const pad = (4 - (s.length % 4)) % 4;
+    const p = Buffer.alloc(8 + s.length + pad + 4);
+    p.writeUInt32LE(name, 0); p.writeUInt32LE(s.length, 4); s.copy(p, 8);
+    p.writeUInt32LE(ver, 8 + s.length + pad);
+    return wlMsg(2, 0, p);
+  };
+
+  let clientSock: net.Socket | null = null;
+  let destroyedProbe = false;
+  let boundReady!: () => void;
+  const ready = new Promise<void>(resolve => { boundReady = resolve; });
+  const server = net.createServer(sock => {
+    clientSock = sock;
+    let buf: Buffer = Buffer.alloc(0);
+    sock.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 8) {
+        const objId = buf.readUInt32LE(0);
+        const word = buf.readUInt32LE(4);
+        const size = word >>> 16;
+        const opcode = word & 0xffff;
+        if (buf.length < size) break;
+        buf = buf.subarray(size);
+        if (objId === 1 && opcode === 0) { // sync -> advertise globals + callback.done
+          sock.write(Buffer.concat([
+            wlGlobal(11, 'wl_seat', 7),
+            wlGlobal(21, 'ext_idle_notifier_v1', 2),
+            wlMsg(3, 0, Buffer.alloc(4)),
+          ]));
+        } else if (objId === 5 && opcode === 2) {
+          boundReady();
+        } else if (objId === 7 && opcode === 0) {
+          destroyedProbe = true;
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => server.listen(sockPath, resolve));
+
+  let nowMs = 1_000_000;
+  const monitor = createWaylandIdleMonitor(() => sockPath, () => nowMs, 2000);
+  t.after(async () => {
+    monitor.close();
+    clientSock?.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  await ready;
+
+  // Warming up before any event -> unknown (null).
+  assert.equal(monitor.read(), null);
+  // Startup probe sees resumed -> immediately active (0s) and destroys the 0ms probe.
+  clientSock!.write(wlMsg(7, 1));
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(monitor.read(), 0);
+  assert.equal(destroyedProbe, true);
+
+  // Main notification idles -> idleSeconds advances from 2s with clock.
+  nowMs += 10_000;
+  clientSock!.write(wlMsg(6, 0));
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(monitor.read(), 2);
+  nowMs += 305_000;
+  assert.equal(monitor.read(), 307);
+
+  // Resumed -> back to 0s.
+  clientSock!.write(wlMsg(6, 1));
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(monitor.read(), 0);
+});
+
+test('activity probes fall back from loginctl to Wayland/D-Bus/xprintidle and probe failures degrade cleanly', async () => {
+  // 1. Desktop with loginctl IdleHint=no, Wayland idle=12s, and Steam game running -> ownerBusy: true.
+  const busy = fakeDeps({
+    execCommand: async (file, args) => {
+      if (file === 'nvidia-smi' && args[0]?.startsWith('--query-gpu')) {
+        return '0, NVIDIA GeForce RTX 5090, 42, 8192, 32607, 51, 210.4\n';
+      }
+      if (file === 'nvidia-smi' && args.includes('PIDS')) return 'Processes : None\n';
+      if (file === 'loginctl' && args[0] === 'show-seat') return '3\n';
+      if (file === 'loginctl' && args[0] === 'show-session') {
+        return 'Seat=seat0\nType=wayland\nClass=user\nActive=yes\nIdleHint=no\nIdleSinceHint=0\n';
+      }
+      if (file === 'ps') return 'reaper /home/u/Steam/reaper SteamLaunch AppId=99 -- proton\n';
+      return null;
+    },
+    createWaylandIdleMonitor: () => ({ read: () => 12, close() {} }),
+  });
+  const desktopHealth = await createHostHealth(busy.deps).read();
+  assert.equal(desktopHealth.gpus[0]?.powerWatts, 210.4);
+  assert.deepEqual(desktopHealth.activity, {
+    known: true, idleSeconds: 12, fullscreenOrGame: true, reason: 'steam-game',
+  });
+  assert.equal(desktopHealth.ownerBusy, true);
+
+  // 2. X11 fallback via xprintidle >= 5 min and no game -> ownerBusy: false.
+  const x11 = fakeDeps({
+    hasX11Display: () => true,
+    execCommand: async file => file === 'xprintidle' ? '600000\n' : file === 'ps' ? 'bash /bin/bash\n' : null,
+  });
+  const idleHealth = await createHostHealth(x11.deps).read();
+  assert.deepEqual(idleHealth.activity, { known: true, idleSeconds: 600, fullscreenOrGame: false });
+  assert.equal(idleHealth.ownerBusy, false);
+
+  // 3. All optional GPU & activity probes throwing/failing degrade to empty/unknown without throwing.
+  const failing = fakeDeps({
+    hasUserDbus: () => true,
+    hasX11Display: () => true,
+    readDrmGpus: () => { throw new Error('sysfs unreadable'); },
+    createWaylandIdleMonitor: () => { throw new Error('wayland socket refused'); },
+    execCommand: async () => { throw new Error('probe timed out'); },
+  });
+  const degraded = await createHostHealth(failing.deps).read();
+  assert.deepEqual(degraded.gpus, []);
+  assert.deepEqual(degraded.activity, { known: false });
+  assert.equal(degraded.ownerBusy, undefined);
 });
 
 export {};

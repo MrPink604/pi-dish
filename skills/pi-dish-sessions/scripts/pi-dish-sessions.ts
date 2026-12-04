@@ -310,13 +310,14 @@ const COMMANDS: CommandSpec[] = [
   {
     name: 'load',
     usage: 'load [--all-hosts | --host NAME] [--json]',
-    summary: "How busy a host is: live/working sessions, CPU, memory and disk.",
+    summary: "How busy a host is: live/working sessions, CPU, memory, disk, GPUs and owner activity.",
     flags: [
       ['--all-hosts', 'every reachable host advertising `hostHealth`, one line each'],
     ],
     example: 'load --all-hosts',
     notes: [
       'A coarse snapshot, not monitoring: CPU is the busy share since the previous reading (or a short sample).',
+      'ownerBusy is true when a game/fullscreen GPU app is running or local graphical input occurred within the last 5 minutes (omitted when activity is unknown).',
       'Before starting heavy work (builds, test suites, spawning several peers), check whether another host is idler.',
     ],
   },
@@ -1119,13 +1120,57 @@ function usedShare(value: unknown) {
   if (!(total > 0) || !Number.isFinite(available)) return '?';
   return `${percent((total - available) / total)} of ${gib(total)}`;
 }
+function formatIdleDuration(seconds: number) {
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return m ? `${h}h${m}m` : `${h}h`;
+}
+function gpuSegment(value: unknown) {
+  const gpus = wireArray(value);
+  if (!gpus.length) return '';
+  const MIB = 1024 * 1024;
+  const parts: string[] = [];
+  for (const item of gpus) {
+    const gpu = core.record(item ?? {});
+    const name = typeof gpu.name === 'string' && gpu.name.trim() ? gpu.name.trim() : 'GPU';
+    const pieces = [name];
+    if (typeof gpu.utilization === 'number' && Number.isFinite(gpu.utilization)) pieces.push(percent(gpu.utilization));
+    const mem = gpu.memory && typeof gpu.memory === 'object' ? core.record(gpu.memory) : null;
+    if (mem && Number(mem.totalBytes) > 0 && Number.isFinite(Number(mem.availableBytes))) {
+      const totalMiB = Math.round(Number(mem.totalBytes) / MIB);
+      const usedMiB = Math.max(0, Math.round((Number(mem.totalBytes) - Number(mem.availableBytes)) / MIB));
+      pieces.push(`${usedMiB}/${totalMiB}MiB`);
+    }
+    if (typeof gpu.temperatureC === 'number' && Number.isFinite(gpu.temperatureC)) pieces.push(`${Math.round(gpu.temperatureC)}C`);
+    if (typeof gpu.powerWatts === 'number' && Number.isFinite(gpu.powerWatts) && gpu.powerWatts >= 0) {
+      pieces.push(`${gpu.powerWatts >= 10 ? Math.round(gpu.powerWatts) : gpu.powerWatts.toFixed(1)}W`);
+    }
+    if (pieces.length > 1) parts.push(pieces.join(' '));
+  }
+  return parts.length ? `\tgpu ${parts.join(', ')}` : '';
+}
+function ownerSegment(health: Record<string, unknown>) {
+  const activity = health.activity && typeof health.activity === 'object' ? core.record(health.activity) : null;
+  if (!activity || activity.known !== true) return '';
+  const idle = typeof activity.idleSeconds === 'number' && Number.isFinite(activity.idleSeconds) ? formatIdleDuration(activity.idleSeconds) : null;
+  const reason = activity.fullscreenOrGame === true && typeof activity.reason === 'string' && activity.reason ? activity.reason : null;
+  if (health.ownerBusy === true) {
+    const details = [idle ? `idle ${idle}` : '', reason || (activity.fullscreenOrGame === true ? 'fullscreen/game' : '')].filter(Boolean);
+    return `\towner busy${details.length ? ` (${details.join(', ')})` : ''}`;
+  }
+  if (health.ownerBusy === false) return `\towner idle${idle ? ` ${idle}` : ''}`;
+  return '';
+}
 function loadLine(data: unknown) {
   const health = core.record(data ?? {});
   const cpu = core.record(health.cpu ?? {}), sessions = core.record(health.sessions ?? {});
   const load = Array.isArray(cpu.load) ? Number(cpu.load[0]).toFixed(2) : '?';
   const live = `${Number(sessions.live) || 0} live, ${Number(sessions.working) || 0} working`;
   return `${live}\tcpu ${percent(cpu.utilization)} load ${load}/${Number(cpu.cores) || '?'}` +
-    `\tmem ${usedShare(health.memory)}\tdisk ${usedShare(health.disk)}`;
+    `\tmem ${usedShare(health.memory)}\tdisk ${usedShare(health.disk)}` +
+    `${gpuSegment(health.gpus)}${ownerSegment(health)}`;
 }
 
 function compactCount(value: unknown) {

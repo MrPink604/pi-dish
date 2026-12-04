@@ -9,6 +9,7 @@
  */
 import childProcess = require('child_process');
 import fs = require('fs');
+import net = require('net');
 import os = require('os');
 import path = require('path');
 
@@ -26,12 +27,26 @@ export interface HostHealthDisk extends HostHealthBytes {
   readonly path: string;
   readonly fsType: string | null;
 }
+export type HostActivityReason = 'gamescope' | 'steam-game' | 'gpu-process';
+
 export interface HostHealthGpu {
   readonly name: string | null;
   /** Busy share 0..1; null when utilization could not be read. */
   readonly utilization: number | null;
   readonly memory: HostHealthBytes | null;
   readonly temperatureC: number | null;
+  /** Instantaneous board power draw in watts, when reported. */
+  readonly powerWatts?: number | null;
+}
+export interface HostHealthActivity {
+  /** True when at least one local activity signal (idle time or game/fullscreen check) succeeded. */
+  readonly known: boolean;
+  /** Seconds since last local graphical user input, when measurable. */
+  readonly idleSeconds?: number;
+  /** True when a game, gamescope, or non-allowlisted GPU graphics app is running. */
+  readonly fullscreenOrGame?: boolean;
+  /** Short privacy-safe category explaining fullscreenOrGame (never window titles or command lines). */
+  readonly reason?: HostActivityReason;
 }
 export interface HostHealth {
   readonly sampledAt: string;
@@ -43,6 +58,26 @@ export interface HostHealth {
   readonly disk: (HostHealthBytes & { readonly path: string }) | null;
   readonly disks: readonly HostHealthDisk[];
   readonly gpus: readonly HostHealthGpu[];
+  readonly activity?: HostHealthActivity;
+  /** Derived hint: true when fullscreenOrGame is true or idleSeconds < 300 (5 min); omitted when unknown. */
+  readonly ownerBusy?: boolean;
+}
+
+export interface LoginctlSessionInfo {
+  readonly graphical: boolean;
+  readonly active: boolean;
+  readonly idleHint: boolean;
+  readonly idleSeconds: number | null;
+  readonly locked: boolean;
+}
+export interface NvidiaGpuProcess {
+  readonly type: string;
+  readonly name: string;
+  readonly usedMiB: number | null;
+}
+export interface WaylandIdleMonitor {
+  read(): number | null;
+  close(): void;
 }
 
 export interface MountEntry {
@@ -62,6 +97,9 @@ export interface HostHealthDeps {
   readMounts?(): string | null;
   readDrmGpus?(): readonly HostHealthGpu[];
   execCommand?(file: string, args: readonly string[], timeoutMs: number): Promise<string | null>;
+  createWaylandIdleMonitor?(): WaylandIdleMonitor | null;
+  hasUserDbus?(): boolean;
+  hasX11Display?(): boolean;
   statfs(path: string): { bsize: number; blocks: number; bavail: number } | null;
   homedir(): string;
   platform: string;
@@ -75,7 +113,13 @@ const MIN_WINDOW_MS = 1000;
 const MAX_WINDOW_MS = 5 * 60_000;
 const SHARE_MS = 2000;
 const CMD_TIMEOUT_MS = 2000;
+const PROBE_TIMEOUT_MS = 1500;
 const MIB = 1024 * 1024;
+/** Threshold for ownerBusy: local input within the last 5 minutes counts as busy. */
+export const OWNER_BUSY_IDLE_SECONDS = 300;
+const WAYLAND_IDLE_TIMEOUT_MS = 2000;
+const WAYLAND_RECONNECT_MS = 10_000;
+const GPU_PROCESS_MIN_VRAM_MIB = 128;
 
 const LOCAL_FS_TYPES = new Set([
   'ext2', 'ext3', 'ext4',
@@ -93,9 +137,39 @@ const DRM_VENDORS: Readonly<Record<string, string>> = {
 };
 
 const NVIDIA_SMI_ARGS = [
-  '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu',
+  '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw',
   '--format=csv,noheader,nounits',
 ] as const;
+
+const GPU_PROCESS_ALLOWLIST = new Set([
+  // Compositors, display servers, desktop shells, portals and greeters
+  'xorg', 'xwayland', 'kwin_wayland', 'kwin_x11', 'plasmashell', 'krunner',
+  'kded5', 'kded6', 'ksmserver', 'kscreenlocker_greet', 'ksplashqml',
+  'systemsettings', 'dolphin', 'gnome-shell', 'mutter', 'gjs', 'sway',
+  'hyprland', 'niri', 'wayfire', 'labwc', 'weston', 'river', 'cage',
+  'picom', 'compton', 'xfwm4', 'xfdesktop', 'cinnamon', 'marco', 'openbox',
+  'i3', 'bspwm', 'awesome', 'dwm', 'waybar', 'polybar', 'rofi', 'wofi',
+  'dunst', 'mako', 'sddm-greeter', 'sddm-greeter-qt6', 'gdm', 'lightdm',
+  'xdg-desktop-portal', 'xdg-desktop-portal-kde', 'xdg-desktop-portal-gtk',
+  'xdg-desktop-portal-gnome', 'xdg-desktop-portal-hyprland', 'xdg-desktop-portal-wlr',
+  // Browsers and web engines
+  'chrome', 'google-chrome', 'chromium', 'chromium-browser', 'firefox',
+  'firefox-bin', 'firefox-esr', 'librewolf', 'waterfox', 'zen', 'zen-bin',
+  'brave', 'brave-browser', 'vivaldi-bin', 'vivaldi', 'opera', 'msedge',
+  'epiphany', 'webkitwebprocess', 'webkitnetworkprocess', 'qtwebengineprocess', 'wpewebprocess',
+  // Terminals, editors, Electron/chat desktop apps, Steam client UI, remote viewers
+  'ghostty', 'alacritty', 'kitty', 'wezterm', 'wezterm-gui', 'foot', 'konsole',
+  'gnome-terminal', 'gnome-terminal-server', 'xfce4-terminal', 'terminator',
+  'tilix', 'xterm', 'urxvt', 'st', 'rio', 'warp-terminal', 'code', 'code-insiders',
+  'codium', 'cursor', 'zed', 'zed-editor', 'sublime_text', 'discord', 'slack',
+  'telegram-desktop', 'signal-desktop', 'element-desktop', 'obsidian', 'spotify',
+  'claude-desktop', 'codex', 'electron', 'steam', 'steamwebhelper',
+  'workspacesclient', 'remmina', 'rustdesk', 'moonlight', 'parsec',
+  // Wine/Proton background OS helpers (not games)
+  'explorer.exe', 'services.exe', 'winedevice.exe', 'plugplay.exe', 'svchost.exe',
+  'lsass.exe', 'rpcss.exe', 'conhost.exe', 'tabtip.exe', 'winecfg.exe',
+  'rundll32.exe', 'msiexec.exe', 'steam.exe', 'steamerrorreporter.exe', 'xalia.exe',
+]);
 
 function readTrimmed(filePath: string): string | null {
   try {
@@ -189,26 +263,37 @@ export function parseMacOsDf(text: string | null): MountEntry[] {
   return [...byMount.values()];
 }
 
-/** Parse `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` output. */
+/** Parse `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` output (6 or 7 fields). */
 export function parseNvidiaSmi(text: string | null): HostHealthGpu[] {
   if (!text) return [];
+  const isFieldToken = (raw: string): boolean => parseOptionalNumber(raw) !== null || /^\[.*\]$/.test(raw.trim());
   const gpus: HostHealthGpu[] = [];
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const parts = trimmed.split(',');
     if (parts.length < 6) continue;
-    const temp = parseOptionalNumber(parts[parts.length - 1]);
-    const memTotalMiB = parseOptionalNumber(parts[parts.length - 2]);
-    const memUsedMiB = parseOptionalNumber(parts[parts.length - 3]);
-    const utilPct = parseOptionalNumber(parts[parts.length - 4]);
-    const name = parts.slice(1, parts.length - 4).join(',').trim() || null;
+    const hasPower = parts.length >= 7 && isFieldToken(parts[parts.length - 5]);
+    const offset = hasPower ? 1 : 0;
+    const power = hasPower ? parseOptionalNumber(parts[parts.length - 1]) : null;
+    const temp = parseOptionalNumber(parts[parts.length - 1 - offset]);
+    const memTotalMiB = parseOptionalNumber(parts[parts.length - 2 - offset]);
+    const memUsedMiB = parseOptionalNumber(parts[parts.length - 3 - offset]);
+    const utilPct = parseOptionalNumber(parts[parts.length - 4 - offset]);
+    const name = parts.slice(1, parts.length - 4 - offset).join(',').trim() || null;
     const utilization = utilPct !== null ? Math.min(1, Math.max(0, utilPct / 100)) : null;
     const memory = memTotalMiB !== null && memUsedMiB !== null
       ? bytesFromUsedTotal(memUsedMiB * MIB, memTotalMiB * MIB)
       : null;
     if (utilization === null && memory === null) continue;
-    gpus.push({ name, utilization, memory, temperatureC: temp !== null ? Math.round(temp) : null });
+    const powerWatts = power !== null && power >= 0 ? Math.round(power * 10) / 10 : null;
+    gpus.push({
+      name,
+      utilization,
+      memory,
+      temperatureC: temp !== null ? Math.round(temp) : null,
+      ...(powerWatts !== null ? { powerWatts } : {}),
+    });
   }
   return gpus;
 }
@@ -266,16 +351,355 @@ export function readLinuxDrmGpus(drmDir = '/sys/class/drm'): HostHealthGpu[] {
     const vendor = readTrimmed(path.join(devDir, 'vendor'))?.toLowerCase() || '';
     const name = product || DRM_VENDORS[vendor] || (driver ? `${driver} GPU` : 'GPU');
     let temperatureC: number | null = null;
+    let powerWatts: number | null = null;
     try {
       const hwmonRoot = path.join(devDir, 'hwmon');
       for (const mon of fs.readdirSync(hwmonRoot)) {
-        const milliC = parseOptionalNumber(readTrimmed(path.join(hwmonRoot, mon, 'temp1_input')));
-        if (milliC !== null) { temperatureC = Math.round(milliC / 1000); break; }
+        const monDir = path.join(hwmonRoot, mon);
+        if (temperatureC === null) {
+          const milliC = parseOptionalNumber(readTrimmed(path.join(monDir, 'temp1_input')));
+          if (milliC !== null) temperatureC = Math.round(milliC / 1000);
+        }
+        if (powerWatts === null) {
+          const microW = parseOptionalNumber(readTrimmed(path.join(monDir, 'power1_average')))
+            ?? parseOptionalNumber(readTrimmed(path.join(monDir, 'power1_input')));
+          if (microW !== null && microW >= 0) powerWatts = Math.round((microW / 1_000_000) * 10) / 10;
+        }
       }
-    } catch { /* no hwmon temperature sensor */ }
-    gpus.push({ name, utilization, memory, temperatureC });
+    } catch { /* no hwmon sensors */ }
+    gpus.push({ name, utilization, memory, temperatureC, ...(powerWatts !== null ? { powerWatts } : {}) });
   }
   return gpus;
+}
+
+/** Parse `loginctl show-session` key=value output for a local graphical session. */
+export function parseLoginctlSession(text: string | null, nowMs: number): LoginctlSessionInfo | null {
+  if (!text) return null;
+  const props: Record<string, string> = {};
+  for (const line of text.split('\n')) {
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    props[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  if (!Object.keys(props).length) return null;
+  const type = (props.Type || '').toLowerCase();
+  const cls = (props.Class || '').toLowerCase();
+  const graphical = (type === 'wayland' || type === 'x11') && (!cls || cls === 'user');
+  const active = props.Active === 'yes';
+  const idleHint = props.IdleHint === 'yes';
+  const locked = props.LockedHint === 'yes';
+  let idleSeconds: number | null = null;
+  if (idleHint) {
+    const sinceUsec = parseOptionalNumber(props.IdleSinceHint);
+    if (sinceUsec !== null && sinceUsec > 0) {
+      idleSeconds = Math.max(0, Math.floor((nowMs - sinceUsec / 1000) / 1000));
+    }
+  }
+  return { graphical, active, idleHint, idleSeconds, locked };
+}
+
+/** Parse idle milliseconds from `busctl --user call ...` (`t 42000` / `u 42000`) or `xprintidle` (`42000`). */
+export function parseIdleMillisToSeconds(text: string | null): number | null {
+  if (!text) return null;
+  const match = /^(?:[tu]\s+)?(\d+)$/.exec(text.trim());
+  if (!match) return null;
+  const ms = Number(match[1]);
+  return Number.isFinite(ms) && ms >= 0 ? Math.floor(ms / 1000) : null;
+}
+
+/** Parse `nvidia-smi -q -d PIDS` output into GPU process entries. */
+export function parseNvidiaSmiPids(text: string | null): NvidiaGpuProcess[] {
+  if (!text) return [];
+  const entries: NvidiaGpuProcess[] = [];
+  let current: { type: string; name: string; usedMiB: number | null } | null = null;
+  const flush = () => {
+    if (current && current.type && current.name) entries.push(current);
+    current = null;
+  };
+  for (const line of text.split('\n')) {
+    if (/^\s*Process ID\s*:\s*\d+/.test(line)) {
+      flush();
+      current = { type: '', name: '', usedMiB: null };
+      continue;
+    }
+    if (!current) continue;
+    const typeMatch = /^\s*Type\s*:\s*(\S+)/.exec(line);
+    if (typeMatch) { current.type = typeMatch[1]; continue; }
+    const nameMatch = /^\s*Name\s*:\s*(.+)$/.exec(line);
+    if (nameMatch) { current.name = nameMatch[1].trim(); continue; }
+    const memMatch = /^\s*Used GPU Memory\s*:\s*(.+)$/.exec(line);
+    if (memMatch) {
+      const mib = /^(\d+(?:\.\d+)?)\s*MiB$/i.exec(memMatch[1].trim());
+      current.usedMiB = mib ? Number(mib[1]) : null;
+    }
+  }
+  flush();
+  return entries;
+}
+
+function gpuProcessBasename(rawName: string): string {
+  const trimmed = rawName.trim();
+  // Windows paths under Wine/Proton can contain spaces before the filename.
+  if (/^[A-Za-z]:\\/.test(trimmed) || (trimmed.includes('\\') && !trimmed.startsWith('/'))) {
+    const exeMatch = /([^\\]+?\.exe)(?:\s|$)/i.exec(trimmed);
+    if (exeMatch) return exeMatch[1].toLowerCase();
+    const tail = trimmed.slice(trimmed.lastIndexOf('\\') + 1);
+    return tail.split(/\s+/)[0].toLowerCase();
+  }
+  const firstToken = trimmed.split(/\s+/)[0];
+  return firstToken.slice(firstToken.lastIndexOf('/') + 1).toLowerCase();
+}
+
+/**
+ * Privacy-minimal fullscreen/game heuristic from `ps -eo comm=,args=` and
+ * `nvidia-smi -q -d PIDS`. Returns only a short category, never titles or cmdlines.
+ */
+export function detectFullscreenOrGame(
+  psOutput: string | null,
+  nvidiaPidsOutput: string | null,
+): { readonly fullscreenOrGame: boolean; readonly reason?: HostActivityReason; readonly checked: boolean } {
+  let foundGamescope = false;
+  let foundSteamGame = false;
+  if (psOutput !== null) {
+    for (const line of psOutput.split('\n')) {
+      const match = /^\s*(\S+)(?:\s+(.*))?$/.exec(line);
+      if (!match) continue;
+      const comm = match[1].toLowerCase();
+      const args = match[2] ?? '';
+      const firstArg = args.split(/\s+/, 1)[0] ?? '';
+      if (comm === 'gamescope' || comm === 'gamescope-wl' || /(?:^|\/)gamescope(?:-wl)?$/.test(firstArg)) {
+        foundGamescope = true;
+      }
+      if (((comm === 'reaper' || /(?:^|\/)reaper$/.test(firstArg)) && /\bSteamLaunch\b/.test(args))
+        || (/(?:^|\/)steam-launch-wrapper$/.test(firstArg) && /\bAppId=\d+/.test(args))) {
+        foundSteamGame = true;
+      }
+    }
+  }
+  if (foundGamescope) return { fullscreenOrGame: true, reason: 'gamescope', checked: true };
+  if (foundSteamGame) return { fullscreenOrGame: true, reason: 'steam-game', checked: true };
+  if (nvidiaPidsOutput !== null) {
+    for (const proc of parseNvidiaSmiPids(nvidiaPidsOutput)) {
+      if (proc.type !== 'G' && proc.type !== 'C+G') continue;
+      if (/--type=gpu-process\b/.test(proc.name)) continue;
+      const base = gpuProcessBasename(proc.name);
+      if (!base || GPU_PROCESS_ALLOWLIST.has(base)) continue;
+      if (proc.usedMiB !== null && proc.usedMiB < GPU_PROCESS_MIN_VRAM_MIB) continue;
+      return { fullscreenOrGame: true, reason: 'gpu-process', checked: true };
+    }
+  }
+  return { fullscreenOrGame: false, checked: psOutput !== null || nvidiaPidsOutput !== null };
+}
+
+/** Derived busy hint: true when fullscreenOrGame is true or idleSeconds < 5 min; undefined when unknown. */
+export function deriveOwnerBusy(activity: HostHealthActivity): boolean | undefined {
+  if (!activity.known) return undefined;
+  if (activity.fullscreenOrGame === true) return true;
+  if (typeof activity.idleSeconds === 'number') return activity.idleSeconds < OWNER_BUSY_IDLE_SECONDS;
+  return undefined;
+}
+
+function discoverWaylandSocketPath(): string | null {
+  if (process.platform !== 'linux' || os.endianness() !== 'LE') return null;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const runtimeDir = process.env.XDG_RUNTIME_DIR || (uid !== null ? `/run/user/${uid}` : '');
+  if (!runtimeDir) return null;
+  const envDisplay = process.env.WAYLAND_DISPLAY;
+  if (envDisplay) {
+    const candidate = path.isAbsolute(envDisplay) ? envDisplay : path.join(runtimeDir, envDisplay);
+    try { if (fs.statSync(candidate).isSocket()) return candidate; } catch { /* fall through */ }
+  }
+  try {
+    const sockets = fs.readdirSync(runtimeDir)
+      .filter(name => /^wayland-\d+$/.test(name))
+      .sort((a, b) => Number(a.slice(8)) - Number(b.slice(8)));
+    for (const name of sockets) {
+      const candidate = path.join(runtimeDir, name);
+      try { if (fs.statSync(candidate).isSocket()) return candidate; } catch { /* ignore */ }
+    }
+  } catch { /* no runtime dir */ }
+  return null;
+}
+
+function waylandMessage(objId: number, opcode: number, payload: Buffer): Buffer {
+  const buf = Buffer.allocUnsafe(8 + payload.length);
+  buf.writeUInt32LE(objId, 0);
+  buf.writeUInt32LE((((8 + payload.length) << 16) | (opcode & 0xffff)) >>> 0, 4);
+  payload.copy(buf, 8);
+  return buf;
+}
+
+function waylandString(value: string): Buffer {
+  const bytes = Buffer.from(value + '\0', 'utf8');
+  const pad = (4 - (bytes.length % 4)) % 4;
+  const buf = Buffer.alloc(4 + bytes.length + pad);
+  buf.writeUInt32LE(bytes.length, 0);
+  bytes.copy(buf, 4);
+  return buf;
+}
+
+function waylandUints(...values: number[]): Buffer {
+  const buf = Buffer.allocUnsafe(values.length * 4);
+  values.forEach((v, i) => buf.writeUInt32LE(v >>> 0, i * 4));
+  return buf;
+}
+
+/**
+ * Passive Wayland `ext_idle_notifier_v1` client (pure Unix socket, `unref()`'d).
+ * Tracks local keyboard/mouse input idle duration on KDE Plasma 6 Wayland and
+ * other modern Wayland compositors without polling or spawning subprocesses.
+ */
+export function createWaylandIdleMonitor(
+  resolveSocketPath: () => string | null = discoverWaylandSocketPath,
+  now: () => number = () => Date.now(),
+  idleTimeoutMs = WAYLAND_IDLE_TIMEOUT_MS,
+): WaylandIdleMonitor {
+  let socket: net.Socket | null = null;
+  let state: 'disconnected' | 'warming' | 'active' | 'idle' = 'disconnected';
+  let idleSince: number | null = null;
+  let readyAt: number | null = null;
+  let probeActive = false;
+  let unsupported = false;
+  let closed = false;
+  let lastAttemptAt = -Infinity;
+  let rxBuf: Buffer = Buffer.alloc(0);
+  let seatGlobal: { name: number; version: number } | null = null;
+  let notifierGlobal: { name: number; version: number } | null = null;
+
+  const send = (objId: number, opcode: number, payload: Buffer) => {
+    if (!socket || socket.destroyed) return;
+    try { socket.write(waylandMessage(objId, opcode, payload)); } catch { disconnect(); }
+  };
+
+  const destroyProbe = () => {
+    if (!probeActive) return;
+    probeActive = false;
+    send(7, 0, Buffer.alloc(0)); // ext_idle_notification_v1#7.destroy
+  };
+
+  const disconnect = () => {
+    const active = socket;
+    socket = null;
+    state = 'disconnected';
+    idleSince = null;
+    readyAt = null;
+    probeActive = false;
+    rxBuf = Buffer.alloc(0);
+    seatGlobal = null;
+    notifierGlobal = null;
+    if (active && !active.destroyed) active.destroy();
+  };
+
+  const handleMessage = (objId: number, opcode: number, payload: Buffer) => {
+    if (objId === 1 && opcode === 0) { disconnect(); return; } // wl_display.error
+    if (objId === 2 && opcode === 0 && payload.length >= 12) {
+      // wl_registry.global(name, interface, version)
+      const name = payload.readUInt32LE(0);
+      const slen = payload.readUInt32LE(4);
+      const pad = (4 - (slen % 4)) % 4;
+      if (slen > 0 && 8 + slen + pad + 4 <= payload.length) {
+        const iface = payload.subarray(8, 8 + slen - 1).toString('utf8');
+        const version = payload.readUInt32LE(8 + slen + pad);
+        if (iface === 'wl_seat' && !seatGlobal) seatGlobal = { name, version };
+        if (iface === 'ext_idle_notifier_v1' && !notifierGlobal) notifierGlobal = { name, version };
+      }
+      return;
+    }
+    if (objId === 3 && opcode === 0) {
+      // wl_callback.done — all initial globals received.
+      if (!seatGlobal || !notifierGlobal) { unsupported = true; disconnect(); return; }
+      send(2, 0, Buffer.concat([waylandUints(seatGlobal.name), waylandString('wl_seat'), waylandUints(1, 4)]));
+      const ver = Math.min(notifierGlobal.version, 2);
+      send(2, 0, Buffer.concat([waylandUints(notifierGlobal.name), waylandString('ext_idle_notifier_v1'), waylandUints(ver, 5)]));
+      // Opcode 2 (v2) tracks pure input ignoring idle inhibitors; opcode 1 (v1) is the fallback.
+      const op = ver >= 2 ? 2 : 1;
+      send(5, op, waylandUints(6, idleTimeoutMs, 4));
+      send(5, op, waylandUints(7, 0, 4)); // one-shot startup activity probe
+      readyAt = now();
+      probeActive = true;
+      state = 'warming';
+      return;
+    }
+    if (objId === 7 && opcode === 1 && probeActive) {
+      // One-shot probe saw real user input during warmup.
+      destroyProbe();
+      if (state === 'warming') { state = 'active'; idleSince = null; }
+      return;
+    }
+    if (objId === 6) {
+      if (opcode === 0) { // idled
+        destroyProbe();
+        state = 'idle';
+        idleSince = now() - idleTimeoutMs;
+      } else if (opcode === 1) { // resumed
+        destroyProbe();
+        state = 'active';
+        idleSince = null;
+      }
+    }
+  };
+
+  const connect = () => {
+    if (closed || unsupported || socket) return;
+    const t = now();
+    if (t - lastAttemptAt < WAYLAND_RECONNECT_MS) return;
+    lastAttemptAt = t;
+    const sockPath = resolveSocketPath();
+    if (!sockPath) return;
+    try {
+      const conn = net.createConnection(sockPath);
+      conn.unref();
+      socket = conn;
+      conn.on('connect', () => {
+        if (socket !== conn) return;
+        send(1, 1, waylandUints(2)); // wl_display.get_registry(2)
+        send(1, 0, waylandUints(3)); // wl_display.sync(3)
+      });
+      conn.on('data', chunk => {
+        if (socket !== conn) return;
+        rxBuf = rxBuf.length ? Buffer.concat([rxBuf, chunk]) : Buffer.from(chunk);
+        if (rxBuf.length > 64 * 1024) { disconnect(); return; }
+        while (rxBuf.length >= 8) {
+          const objId = rxBuf.readUInt32LE(0);
+          const word = rxBuf.readUInt32LE(4);
+          const size = word >>> 16;
+          const opcode = word & 0xffff;
+          if (size < 8) { disconnect(); return; }
+          if (rxBuf.length < size) break;
+          const payload = rxBuf.subarray(8, size);
+          rxBuf = rxBuf.subarray(size);
+          handleMessage(objId, opcode, payload);
+          if (socket !== conn) return;
+        }
+      });
+      conn.on('error', () => { if (socket === conn) disconnect(); });
+      conn.on('close', () => { if (socket === conn) disconnect(); });
+    } catch {
+      disconnect();
+    }
+  };
+
+  connect();
+
+  return {
+    read(): number | null {
+      if (closed) return null;
+      if (!socket && !unsupported) connect();
+      if (state === 'active') return 0;
+      if (state === 'idle' && idleSince !== null) return Math.max(0, Math.floor((now() - idleSince) / 1000));
+      if (state === 'warming' && readyAt !== null && now() - readyAt >= idleTimeoutMs + 500) {
+        destroyProbe();
+        state = 'active';
+        idleSince = null;
+        return 0;
+      }
+      return null;
+    },
+    close() {
+      closed = true;
+      disconnect();
+    },
+  };
 }
 
 function displayMountPath(mount: string, home: string): string {
@@ -307,10 +731,19 @@ export const defaultHostHealthDeps: HostHealthDeps = {
   readMounts: () => { try { return fs.readFileSync('/proc/mounts', 'utf8'); } catch { return null; } },
   readDrmGpus: () => readLinuxDrmGpus(),
   execCommand: (file, args, timeoutMs) => new Promise(resolve => {
-    childProcess.execFile(file, [...args], { timeout: timeoutMs, maxBuffer: MIB, windowsHide: true }, (error, stdout) => {
+    childProcess.execFile(file, [...args], { timeout: timeoutMs, maxBuffer: 4 * MIB, windowsHide: true }, (error, stdout) => {
       resolve(error ? null : String(stdout));
     });
   }),
+  createWaylandIdleMonitor: () => discoverWaylandSocketPath() ? createWaylandIdleMonitor() : null,
+  hasUserDbus: () => {
+    if (process.platform !== 'linux') return false;
+    if (process.env.DBUS_SESSION_BUS_ADDRESS) return true;
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const runtimeDir = process.env.XDG_RUNTIME_DIR || (uid !== null ? `/run/user/${uid}` : '');
+    return Boolean(runtimeDir && fs.existsSync(path.join(runtimeDir, 'bus')));
+  },
+  hasX11Display: () => Boolean(process.platform === 'linux' && process.env.DISPLAY),
   statfs: target => {
     try { const s = fs.statfsSync(target); return { bsize: s.bsize, blocks: s.blocks, bavail: s.bavail }; }
     catch { return null; }
@@ -347,6 +780,14 @@ export function parseMemAvailable(text: string | null): number | null {
 export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
   let previous: CpuTimes | null = null;
   let shared: { at: number; value: Promise<HostHealth> } | null = null;
+  let waylandIdle: WaylandIdleMonitor | null = null;
+  try { waylandIdle = deps.createWaylandIdleMonitor?.() ?? null; } catch { waylandIdle = null; }
+
+  async function safeExec(file: string, args: readonly string[], timeoutMs: number): Promise<string | null> {
+    if (!deps.execCommand) return null;
+    try { return await deps.execCommand(file, args, timeoutMs); }
+    catch { return null; }
+  }
 
   async function measureCpu(): Promise<{ utilization: number | null; windowMs: number | null }> {
     const current = cpuTimes(deps);
@@ -366,8 +807,8 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
     let mounts: MountEntry[] = [];
     if (deps.platform === 'linux') {
       mounts = parseProcMounts(deps.readMounts ? deps.readMounts() : null);
-    } else if (deps.platform === 'darwin' && deps.execCommand) {
-      mounts = parseMacOsDf(await deps.execCommand('df', ['-kPl'], CMD_TIMEOUT_MS));
+    } else if (deps.platform === 'darwin') {
+      mounts = parseMacOsDf(await safeExec('df', ['-kPl'], CMD_TIMEOUT_MS));
     }
     const disks: HostHealthDisk[] = [];
     for (const entry of mounts) {
@@ -384,15 +825,65 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
     return fallback ? [{ path: fallback.path, fsType: null, totalBytes: fallback.totalBytes, availableBytes: fallback.availableBytes }] : [];
   }
 
-  async function readGpus(): Promise<HostHealthGpu[]> {
+  async function readGpus(): Promise<{ gpus: HostHealthGpu[]; hasNvidia: boolean }> {
     if (deps.platform === 'darwin') {
-      const out = deps.execCommand ? await deps.execCommand('ioreg', ['-r', '-d', '1', '-w', '0', '-c', 'IOAccelerator'], CMD_TIMEOUT_MS) : null;
-      return parseMacOsGpus(out);
+      const out = await safeExec('ioreg', ['-r', '-d', '1', '-w', '0', '-c', 'IOAccelerator'], CMD_TIMEOUT_MS);
+      return { gpus: parseMacOsGpus(out), hasNvidia: false };
     }
-    const nvidiaOut = deps.execCommand ? await deps.execCommand('nvidia-smi', NVIDIA_SMI_ARGS, CMD_TIMEOUT_MS) : null;
+    const nvidiaOut = await safeExec('nvidia-smi', NVIDIA_SMI_ARGS, CMD_TIMEOUT_MS);
     const nvidia = parseNvidiaSmi(nvidiaOut);
-    const drm = deps.platform === 'linux' && deps.readDrmGpus ? deps.readDrmGpus() : [];
-    return [...nvidia, ...drm];
+    let drm: readonly HostHealthGpu[] = [];
+    if (deps.platform === 'linux' && deps.readDrmGpus) {
+      try { drm = deps.readDrmGpus(); } catch { drm = []; }
+    }
+    return { gpus: [...nvidia, ...drm], hasNvidia: nvidiaOut !== null };
+  }
+
+  async function readLoginctlIdle(): Promise<number | null> {
+    if (deps.platform !== 'linux') return null;
+    const sid = (await safeExec('loginctl', ['show-seat', 'seat0', '-p', 'ActiveSession', '--value'], PROBE_TIMEOUT_MS))?.trim();
+    if (!sid || !/^[A-Za-z0-9_.-]+$/.test(sid)) return null;
+    const raw = await safeExec('loginctl', [
+      'show-session', sid,
+      '-p', 'Active', '-p', 'Type', '-p', 'Class', '-p', 'Seat',
+      '-p', 'IdleHint', '-p', 'IdleSinceHint', '-p', 'LockedHint',
+    ], PROBE_TIMEOUT_MS);
+    const info = parseLoginctlSession(raw, deps.now());
+    return info && info.graphical && info.active ? info.idleSeconds : null;
+  }
+
+  async function readFallbackIdle(): Promise<number | null> {
+    if (deps.platform !== 'linux') return null;
+    try {
+      const wl = waylandIdle?.read() ?? null;
+      if (wl !== null) return wl;
+    } catch { /* fall through */ }
+    if (deps.hasUserDbus?.()) {
+      const mutter = parseIdleMillisToSeconds(await safeExec('busctl', [
+        '--user', 'call', 'org.gnome.Mutter.IdleMonitor',
+        '/org/gnome/Mutter/IdleMonitor/Core', 'org.gnome.Mutter.IdleMonitor', 'GetIdletime',
+      ], PROBE_TIMEOUT_MS));
+      if (mutter !== null) return mutter;
+      const saver = parseIdleMillisToSeconds(await safeExec('busctl', [
+        '--user', 'call', 'org.freedesktop.ScreenSaver',
+        '/ScreenSaver', 'org.freedesktop.ScreenSaver', 'GetSessionIdleTime',
+      ], PROBE_TIMEOUT_MS));
+      if (saver !== null) return saver;
+    }
+    if (deps.hasX11Display?.()) {
+      const x11 = parseIdleMillisToSeconds(await safeExec('xprintidle', [], PROBE_TIMEOUT_MS));
+      if (x11 !== null) return x11;
+    }
+    return null;
+  }
+
+  async function readActivityProbes(): Promise<{ loginctlIdle: number | null; psOutput: string | null }> {
+    if (deps.platform !== 'linux') return { loginctlIdle: null, psOutput: null };
+    const [loginctlIdle, psOutput] = await Promise.all([
+      readLoginctlIdle(),
+      safeExec('ps', ['-eo', 'comm=,args='], PROBE_TIMEOUT_MS),
+    ]);
+    return { loginctlIdle, psOutput };
   }
 
   async function sample(): Promise<HostHealth> {
@@ -404,11 +895,40 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
       totalBytes: fsStats.bsize * fsStats.blocks,
       availableBytes: fsStats.bsize * fsStats.bavail,
     } : null;
-    const [{ utilization, windowMs }, disks, gpus] = await Promise.all([
+    const [{ utilization, windowMs }, disks, gpuResult, activityProbes] = await Promise.all([
       measureCpu(),
       readDisks(home, disk),
       readGpus(),
+      readActivityProbes(),
     ]);
+    const [nvidiaPids, fallbackIdle] = await Promise.all([
+      deps.platform === 'linux' && gpuResult.hasNvidia
+        ? safeExec('nvidia-smi', ['-q', '-d', 'PIDS'], PROBE_TIMEOUT_MS)
+        : Promise.resolve(null),
+      activityProbes.loginctlIdle === null ? readFallbackIdle() : Promise.resolve(null),
+    ]);
+    const idleSeconds = activityProbes.loginctlIdle ?? fallbackIdle;
+    const game = deps.platform === 'linux'
+      ? detectFullscreenOrGame(activityProbes.psOutput, nvidiaPids)
+      : { fullscreenOrGame: false, checked: false };
+    let activity: HostHealthActivity;
+    if (game.fullscreenOrGame) {
+      activity = {
+        known: true,
+        ...(idleSeconds !== null ? { idleSeconds } : {}),
+        fullscreenOrGame: true,
+        ...(game.reason ? { reason: game.reason } : {}),
+      };
+    } else if (idleSeconds !== null) {
+      activity = {
+        known: true,
+        idleSeconds,
+        ...(game.checked ? { fullscreenOrGame: false } : {}),
+      };
+    } else {
+      activity = { known: false };
+    }
+    const ownerBusy = deriveOwnerBusy(activity);
     const load = deps.loadavg();
     // Windows reports [0, 0, 0]: no load average rather than an idle one.
     const hasLoad = deps.platform !== 'win32' && load.length === 3 && load.every(Number.isFinite);
@@ -428,7 +948,9 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
       memory: { totalBytes: totalmem, availableBytes: Math.min(totalmem, Math.max(0, available)) },
       disk,
       disks,
-      gpus,
+      gpus: gpuResult.gpus,
+      activity,
+      ...(ownerBusy !== undefined ? { ownerBusy } : {}),
     };
   }
 
@@ -442,5 +964,9 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
     return value;
   }
 
-  return { read };
+  function close() {
+    waylandIdle?.close();
+  }
+
+  return { read, close };
 }

@@ -243,13 +243,14 @@ test('search --all-hosts works on a fleet of one', async () => {
 });
 test('load reports this host\'s sessions, CPU, memory and disk', async () => {
     const { stdout } = await run(['load']);
-    assert.match(stdout, /^\(self\)\t\d+ live, \d+ working\tcpu (\d+%|\?) load [\d.?]+\/\d+\tmem \d+% of [\d.]+G\tdisk (\d+% of [\d.]+G|\?)\n$/);
+    assert.match(stdout, /^\(self\)\t\d+ live, \d+ working\tcpu (\d+%|\?) load [\d.?]+\/\d+\tmem \d+% of [\d.]+G\tdisk (\d+% of [\d.]+G|\?)(\tgpu [^\t\n]+)?(\towner (busy|idle)[^\t\n]*)?\n$/);
     const parsed = (0, test_types_js_1.record)(JSON.parse((await run(['load', '--json'])).stdout));
     assert.equal(typeof parsed.sampledAt, 'string');
     assert.equal(typeof parsed.uptimeSec, 'number');
     assert.ok(typeof (0, test_types_js_1.record)(parsed.cpu).cores === 'number' && Number((0, test_types_js_1.record)(parsed.cpu).cores) > 0);
     assert.ok(Number((0, test_types_js_1.record)(parsed.memory).totalBytes) > 0);
     assert.equal(typeof (0, test_types_js_1.record)(parsed.sessions).live, 'number');
+    assert.equal(typeof (0, test_types_js_1.record)(parsed.activity).known, 'boolean');
 });
 test('load --all-hosts works on a fleet of one and rejects --host', async () => {
     const { stdout } = await run(['load', '--all-hosts']);
