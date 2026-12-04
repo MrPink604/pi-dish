@@ -1160,7 +1160,10 @@ function ownerSegment(health: Record<string, unknown>) {
     const details = [idle ? `idle ${idle}` : '', reason || (activity.fullscreenOrGame === true ? 'fullscreen/game' : '')].filter(Boolean);
     return `\towner busy${details.length ? ` (${details.join(', ')})` : ''}`;
   }
-  if (health.ownerBusy === false) return `\towner idle${idle ? ` ${idle}` : ''}`;
+  if (health.ownerBusy === false) {
+    const locked = activity.locked === true ? ' (locked)' : '';
+    return `\towner idle${idle ? ` ${idle}` : ''}${locked}`;
+  }
   return '';
 }
 function loadLine(data: unknown) {

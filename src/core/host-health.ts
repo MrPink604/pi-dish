@@ -39,10 +39,12 @@ export interface HostHealthGpu {
   readonly powerWatts?: number | null;
 }
 export interface HostHealthActivity {
-  /** True when at least one local activity signal (idle time or game/fullscreen check) succeeded. */
+  /** True when at least one local activity signal (idle time, lock state, or game/fullscreen check) succeeded. */
   readonly known: boolean;
   /** Seconds since last local graphical user input, when measurable. */
   readonly idleSeconds?: number;
+  /** True when the active local graphical session is locked (logind LockedHint). */
+  readonly locked?: boolean;
   /** True when a game, gamescope, or non-allowlisted GPU graphics app is running. */
   readonly fullscreenOrGame?: boolean;
   /** Short privacy-safe category explaining fullscreenOrGame (never window titles or command lines). */
@@ -119,7 +121,11 @@ const MIB = 1024 * 1024;
 export const OWNER_BUSY_IDLE_SECONDS = 300;
 const WAYLAND_IDLE_TIMEOUT_MS = 2000;
 const WAYLAND_RECONNECT_MS = 10_000;
-const GPU_PROCESS_MIN_VRAM_MIB = 128;
+const WAYLAND_UNSUPPORTED_RETRY_MS = 5 * 60_000;
+// Wayland frame sizes are uint16 (<= 65535); cap unparsed partial-frame remainder at 32 KiB
+// (8x libwayland's 4 KiB buffer) after draining complete frames so valid bursts >64 KiB pass.
+const WAYLAND_MAX_REMAINDER_BYTES = 32 * 1024;
+const GPU_PROCESS_MIN_VRAM_MIB = 512;
 
 const LOCAL_FS_TYPES = new Set([
   'ext2', 'ext3', 'ext4',
@@ -451,7 +457,7 @@ function gpuProcessBasename(rawName: string): string {
 }
 
 /**
- * Privacy-minimal fullscreen/game heuristic from `ps -eo comm=,args=` and
+ * Privacy-minimal fullscreen/game heuristic from `ps -eo args=` and
  * `nvidia-smi -q -d PIDS`. Returns only a short category, never titles or cmdlines.
  */
 export function detectFullscreenOrGame(
@@ -462,16 +468,14 @@ export function detectFullscreenOrGame(
   let foundSteamGame = false;
   if (psOutput !== null) {
     for (const line of psOutput.split('\n')) {
-      const match = /^\s*(\S+)(?:\s+(.*))?$/.exec(line);
-      if (!match) continue;
-      const comm = match[1].toLowerCase();
-      const args = match[2] ?? '';
-      const firstArg = args.split(/\s+/, 1)[0] ?? '';
-      if (comm === 'gamescope' || comm === 'gamescope-wl' || /(?:^|\/)gamescope(?:-wl)?$/.test(firstArg)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const firstArg = trimmed.split(/\s+/, 1)[0] ?? '';
+      if (/(?:^|\/)gamescope(?:-wl)?$/i.test(firstArg)) {
         foundGamescope = true;
       }
-      if (((comm === 'reaper' || /(?:^|\/)reaper$/.test(firstArg)) && /\bSteamLaunch\b/.test(args))
-        || (/(?:^|\/)steam-launch-wrapper$/.test(firstArg) && /\bAppId=\d+/.test(args))) {
+      if ((/(?:^|\/)reaper$/i.test(firstArg) && /\bSteamLaunch\b/.test(trimmed))
+        || (/(?:^|\/)steam-launch-wrapper$/i.test(firstArg) && /\bAppId=\d+/.test(trimmed))) {
         foundSteamGame = true;
       }
     }
@@ -491,10 +495,11 @@ export function detectFullscreenOrGame(
   return { fullscreenOrGame: false, checked: psOutput !== null || nvidiaPidsOutput !== null };
 }
 
-/** Derived busy hint: true when fullscreenOrGame is true or idleSeconds < 5 min; undefined when unknown. */
+/** Derived busy hint: true when fullscreenOrGame; false when locked (and no game); else idleSeconds < 5 min; undefined when unknown. */
 export function deriveOwnerBusy(activity: HostHealthActivity): boolean | undefined {
   if (!activity.known) return undefined;
   if (activity.fullscreenOrGame === true) return true;
+  if (activity.locked === true) return false;
   if (typeof activity.idleSeconds === 'number') return activity.idleSeconds < OWNER_BUSY_IDLE_SECONDS;
   return undefined;
 }
@@ -544,6 +549,15 @@ function waylandUints(...values: number[]): Buffer {
   return buf;
 }
 
+function waylandSocketIdentity(sockPath: string): string {
+  try {
+    const st = fs.statSync(sockPath);
+    return `${sockPath}:${st.dev}:${st.ino}`;
+  } catch {
+    return sockPath;
+  }
+}
+
 /**
  * Passive Wayland `ext_idle_notifier_v1` client (pure Unix socket, `unref()`'d).
  * Tracks local keyboard/mouse input idle duration on KDE Plasma 6 Wayland and
@@ -559,7 +573,9 @@ export function createWaylandIdleMonitor(
   let idleSince: number | null = null;
   let readyAt: number | null = null;
   let probeActive = false;
-  let unsupported = false;
+  let connectedIdentity: string | null = null;
+  let unsupportedKey: string | null = null;
+  let unsupportedAt = -Infinity;
   let closed = false;
   let lastAttemptAt = -Infinity;
   let rxBuf: Buffer = Buffer.alloc(0);
@@ -584,6 +600,7 @@ export function createWaylandIdleMonitor(
     idleSince = null;
     readyAt = null;
     probeActive = false;
+    connectedIdentity = null;
     rxBuf = Buffer.alloc(0);
     seatGlobal = null;
     notifierGlobal = null;
@@ -607,7 +624,12 @@ export function createWaylandIdleMonitor(
     }
     if (objId === 3 && opcode === 0) {
       // wl_callback.done — all initial globals received.
-      if (!seatGlobal || !notifierGlobal) { unsupported = true; disconnect(); return; }
+      if (!seatGlobal || !notifierGlobal) {
+        unsupportedKey = connectedIdentity;
+        unsupportedAt = now();
+        disconnect();
+        return;
+      }
       send(2, 0, Buffer.concat([waylandUints(seatGlobal.name), waylandString('wl_seat'), waylandUints(1, 4)]));
       const ver = Math.min(notifierGlobal.version, 2);
       send(2, 0, Buffer.concat([waylandUints(notifierGlobal.name), waylandString('ext_idle_notifier_v1'), waylandUints(ver, 5)]));
@@ -640,16 +662,25 @@ export function createWaylandIdleMonitor(
   };
 
   const connect = () => {
-    if (closed || unsupported || socket) return;
+    if (closed || socket) return;
     const t = now();
     if (t - lastAttemptAt < WAYLAND_RECONNECT_MS) return;
-    lastAttemptAt = t;
     const sockPath = resolveSocketPath();
-    if (!sockPath) return;
+    if (!sockPath) {
+      lastAttemptAt = t;
+      return;
+    }
+    const ident = waylandSocketIdentity(sockPath);
+    if (unsupportedKey !== null) {
+      if (ident === unsupportedKey && t - unsupportedAt < WAYLAND_UNSUPPORTED_RETRY_MS) return;
+      unsupportedKey = null;
+    }
+    lastAttemptAt = t;
     try {
       const conn = net.createConnection(sockPath);
       conn.unref();
       socket = conn;
+      connectedIdentity = ident;
       conn.on('connect', () => {
         if (socket !== conn) return;
         send(1, 1, waylandUints(2)); // wl_display.get_registry(2)
@@ -658,7 +689,6 @@ export function createWaylandIdleMonitor(
       conn.on('data', chunk => {
         if (socket !== conn) return;
         rxBuf = rxBuf.length ? Buffer.concat([rxBuf, chunk]) : Buffer.from(chunk);
-        if (rxBuf.length > 64 * 1024) { disconnect(); return; }
         while (rxBuf.length >= 8) {
           const objId = rxBuf.readUInt32LE(0);
           const word = rxBuf.readUInt32LE(4);
@@ -671,6 +701,7 @@ export function createWaylandIdleMonitor(
           handleMessage(objId, opcode, payload);
           if (socket !== conn) return;
         }
+        if (rxBuf.length > WAYLAND_MAX_REMAINDER_BYTES) { disconnect(); return; }
       });
       conn.on('error', () => { if (socket === conn) disconnect(); });
       conn.on('close', () => { if (socket === conn) disconnect(); });
@@ -684,7 +715,7 @@ export function createWaylandIdleMonitor(
   return {
     read(): number | null {
       if (closed) return null;
-      if (!socket && !unsupported) connect();
+      if (!socket) connect();
       if (state === 'active') return 0;
       if (state === 'idle' && idleSince !== null) return Math.max(0, Math.floor((now() - idleSince) / 1000));
       if (state === 'warming' && readyAt !== null && now() - readyAt >= idleTimeoutMs + 500) {
@@ -735,7 +766,9 @@ export const defaultHostHealthDeps: HostHealthDeps = {
       resolve(error ? null : String(stdout));
     });
   }),
-  createWaylandIdleMonitor: () => discoverWaylandSocketPath() ? createWaylandIdleMonitor() : null,
+  // Always create on LE Linux even if wayland-* does not exist yet (e.g. systemd user service starting
+  // before the graphical session); connect() retries every 10 s once the socket appears.
+  createWaylandIdleMonitor: () => process.platform === 'linux' && os.endianness() === 'LE' ? createWaylandIdleMonitor() : null,
   hasUserDbus: () => {
     if (process.platform !== 'linux') return false;
     if (process.env.DBUS_SESSION_BUS_ADDRESS) return true;
@@ -779,9 +812,19 @@ export function parseMemAvailable(text: string | null): number | null {
 
 export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
   let previous: CpuTimes | null = null;
-  let shared: { at: number; value: Promise<HostHealth> } | null = null;
+  let shared: { settledAt: number | null; value: Promise<HostHealth> } | null = null;
   let waylandIdle: WaylandIdleMonitor | null = null;
-  try { waylandIdle = deps.createWaylandIdleMonitor?.() ?? null; } catch { waylandIdle = null; }
+  let waylandInitialized = false;
+  let closed = false;
+
+  function ensureWaylandIdle(): WaylandIdleMonitor | null {
+    if (closed) return null;
+    if (!waylandInitialized) {
+      waylandInitialized = true;
+      try { waylandIdle = deps.createWaylandIdleMonitor?.() ?? null; } catch { waylandIdle = null; }
+    }
+    return waylandIdle;
+  }
 
   async function safeExec(file: string, args: readonly string[], timeoutMs: number): Promise<string | null> {
     if (!deps.execCommand) return null;
@@ -839,7 +882,7 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
     return { gpus: [...nvidia, ...drm], hasNvidia: nvidiaOut !== null };
   }
 
-  async function readLoginctlIdle(): Promise<number | null> {
+  async function readLoginctlSession(): Promise<LoginctlSessionInfo | null> {
     if (deps.platform !== 'linux') return null;
     const sid = (await safeExec('loginctl', ['show-seat', 'seat0', '-p', 'ActiveSession', '--value'], PROBE_TIMEOUT_MS))?.trim();
     if (!sid || !/^[A-Za-z0-9_.-]+$/.test(sid)) return null;
@@ -849,13 +892,13 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
       '-p', 'IdleHint', '-p', 'IdleSinceHint', '-p', 'LockedHint',
     ], PROBE_TIMEOUT_MS);
     const info = parseLoginctlSession(raw, deps.now());
-    return info && info.graphical && info.active ? info.idleSeconds : null;
+    return info && info.graphical && info.active ? info : null;
   }
 
   async function readFallbackIdle(): Promise<number | null> {
     if (deps.platform !== 'linux') return null;
     try {
-      const wl = waylandIdle?.read() ?? null;
+      const wl = ensureWaylandIdle()?.read() ?? null;
       if (wl !== null) return wl;
     } catch { /* fall through */ }
     if (deps.hasUserDbus?.()) {
@@ -877,16 +920,17 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
     return null;
   }
 
-  async function readActivityProbes(): Promise<{ loginctlIdle: number | null; psOutput: string | null }> {
-    if (deps.platform !== 'linux') return { loginctlIdle: null, psOutput: null };
-    const [loginctlIdle, psOutput] = await Promise.all([
-      readLoginctlIdle(),
-      safeExec('ps', ['-eo', 'comm=,args='], PROBE_TIMEOUT_MS),
+  async function readActivityProbes(): Promise<{ session: LoginctlSessionInfo | null; psOutput: string | null }> {
+    if (deps.platform !== 'linux') return { session: null, psOutput: null };
+    const [session, psOutput] = await Promise.all([
+      readLoginctlSession(),
+      safeExec('ps', ['-eo', 'args='], PROBE_TIMEOUT_MS),
     ]);
-    return { loginctlIdle, psOutput };
+    return { session, psOutput };
   }
 
   async function sample(): Promise<HostHealth> {
+    if (deps.platform === 'linux') ensureWaylandIdle();
     const cpus = deps.cpus();
     const home = deps.homedir();
     const fsStats = deps.statfs(home);
@@ -901,13 +945,15 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
       readGpus(),
       readActivityProbes(),
     ]);
+    const loginctlIdle = activityProbes.session?.idleSeconds ?? null;
+    const locked = activityProbes.session?.locked === true;
     const [nvidiaPids, fallbackIdle] = await Promise.all([
       deps.platform === 'linux' && gpuResult.hasNvidia
         ? safeExec('nvidia-smi', ['-q', '-d', 'PIDS'], PROBE_TIMEOUT_MS)
         : Promise.resolve(null),
-      activityProbes.loginctlIdle === null ? readFallbackIdle() : Promise.resolve(null),
+      loginctlIdle === null ? readFallbackIdle() : Promise.resolve(null),
     ]);
-    const idleSeconds = activityProbes.loginctlIdle ?? fallbackIdle;
+    const idleSeconds = loginctlIdle ?? fallbackIdle;
     const game = deps.platform === 'linux'
       ? detectFullscreenOrGame(activityProbes.psOutput, nvidiaPids)
       : { fullscreenOrGame: false, checked: false };
@@ -916,13 +962,15 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
       activity = {
         known: true,
         ...(idleSeconds !== null ? { idleSeconds } : {}),
+        ...(locked ? { locked: true } : {}),
         fullscreenOrGame: true,
         ...(game.reason ? { reason: game.reason } : {}),
       };
-    } else if (idleSeconds !== null) {
+    } else if (locked || idleSeconds !== null) {
       activity = {
         known: true,
-        idleSeconds,
+        ...(idleSeconds !== null ? { idleSeconds } : {}),
+        ...(locked ? { locked: true } : {}),
         ...(game.checked ? { fullscreenOrGame: false } : {}),
       };
     } else {
@@ -954,18 +1002,24 @@ export function createHostHealth(deps: HostHealthDeps = defaultHostHealthDeps) {
     };
   }
 
-  /** Concurrent and closely spaced callers share one snapshot. */
+  /** Concurrent callers share an in-flight sample; once settled, it is cached for SHARE_MS. */
   function read(): Promise<HostHealth> {
     const now = deps.now();
-    if (shared && now - shared.at < SHARE_MS) return shared.value;
+    if (shared && (shared.settledAt === null || now - shared.settledAt < SHARE_MS)) return shared.value;
     const value = sample();
-    shared = { at: now, value };
-    value.catch(() => { if (shared?.value === value) shared = null; });
+    const entry: { settledAt: number | null; value: Promise<HostHealth> } = { settledAt: null, value };
+    shared = entry;
+    value.then(
+      () => { if (shared === entry) entry.settledAt = deps.now(); },
+      () => { if (shared === entry) shared = null; },
+    );
     return value;
   }
 
   function close() {
+    closed = true;
     waylandIdle?.close();
+    waylandIdle = null;
   }
 
   return { read, close };

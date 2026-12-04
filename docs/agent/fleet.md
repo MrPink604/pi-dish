@@ -37,10 +37,16 @@ load --all-hosts
 
 `ownerBusy` is `true` when `activity.fullscreenOrGame` is `true` (e.g.
 `gamescope`, `steam-game`, or a non-allowlisted GPU graphics process) or
-`activity.idleSeconds < 300` (local graphical input within the last 5 minutes).
-When local activity cannot be determined (e.g. headless hosts or unavailable
-probes), `activity` is `{ "known": false }` and `ownerBusy` is omitted.
-Window titles, URLs and command lines are never exposed.
+`activity.idleSeconds < 300` (local graphical input within the last 5 minutes),
+and `false` when the local graphical session is locked (`LockedHint`) with no
+game running or idle ≥ 5 minutes. When local activity cannot be determined
+(e.g. headless hosts or unavailable probes), `activity` is `{ "known": false }`
+and `ownerBusy` is omitted. On Wayland (`ext_idle_notifier_v1`), the idle clock
+starts when the server connects, so after a server restart `idleSeconds` is a
+lower bound until the next input event and `ownerBusy` errs toward busy;
+compositors implementing only v1 (without `get_input_idle_notification`)
+respect idle inhibitors. Window titles, URLs and command lines are never
+exposed.
 
 Check it before starting heavy work — a full build or test suite, or
 spawning several peers — and prefer an idler host (or one where `ownerBusy`

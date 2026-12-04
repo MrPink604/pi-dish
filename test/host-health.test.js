@@ -16,6 +16,7 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { createHostHealth, parseMemAvailable, parseProcMounts, parseMacOsDf, parseNvidiaSmi, parseMacOsGpus, readLinuxDrmGpus, defaultHostHealthDeps, parseLoginctlSession, parseIdleMillisToSeconds, parseNvidiaSmiPids, detectFullscreenOrGame, deriveOwnerBusy, createWaylandIdleMonitor, } = require('../lib/host-health.js');
+const { createSessionBrowseHandlers } = require('../lib/session-browse-handlers.js');
 const GB = 1024 ** 3;
 const MIB = 1024 ** 2;
 const MEMINFO = 'MemTotal:       16384000 kB\nMemFree:         1024000 kB\nMemAvailable:    8192000 kB\nBuffers:          100 kB\n';
@@ -468,24 +469,25 @@ test('parseNvidiaSmiPids and detectFullscreenOrGame classify games without leaki
         '            Used GPU Memory               : 20480 MiB',
         '        Process ID                        : 9002',
         '            Type                          : G',
-        '            Name                          : /usr/bin/tiny-widget',
-        '            Used GPU Memory               : 16 MiB',
+        '            Name                          : /usr/bin/mpv-or-obs',
+        '            Used GPU Memory               : 400 MiB',
         '        Process ID                        : 18571',
         '            Type                          : G',
         '            Name                          : C:\\windows\\system32\\explorer.exe',
         '            Used GPU Memory               : 6 MiB',
     ].join('\n');
     assert.equal(parseNvidiaSmiPids(nvidiaPids).length, 5);
-    // Desktop shell, browser GPU helper, pure compute CUDA job, tiny widget, and Wine explorer do not trigger.
+    // Desktop shell, browser GPU helper, pure compute CUDA job, sub-512 MiB graphics app, and Wine explorer do not trigger.
     const quietPs = [
-        'oom_reaper      [oom_reaper]',
-        'steam           /home/u/.local/share/Steam/steamrt64/steam',
-        'steamwebhelper  ./steamwebhelper',
-        'rg              rg /usr/bin/gamescope',
-        'grep            grep reaper SteamLaunch',
+        '[oom_reaper]',
+        '/home/u/.local/share/Steam/steamrt64/steam',
+        './steamwebhelper',
+        '/usr/lib/firefox/firefox -contentproc -parentBuildID 123',
+        'rg /usr/bin/gamescope',
+        'grep reaper SteamLaunch',
     ].join('\n');
     assert.deepEqual(detectFullscreenOrGame(quietPs, nvidiaPids), { fullscreenOrGame: false, checked: true });
-    // Non-allowlisted graphics app >= 128 MiB triggers gpu-process (no process path leaked).
+    // Non-allowlisted graphics app >= 512 MiB triggers gpu-process (no process path leaked).
     const gamePids = nvidiaPids + '\n' + [
         '        Process ID                        : 3561214',
         '            Type                          : C+G',
@@ -496,18 +498,21 @@ test('parseNvidiaSmiPids and detectFullscreenOrGame classify games without leaki
     assert.deepEqual(gpuHit, { fullscreenOrGame: true, reason: 'gpu-process', checked: true });
     assert.doesNotMatch(JSON.stringify(gpuHit), /Secret Title|Game\.exe/);
     // Steam reaper SteamLaunch takes precedence as steam-game; gamescope takes precedence over both.
-    const steamPs = `${quietPs}\nreaper /home/u/.local/share/Steam/steamrt64/reaper SteamLaunch AppId=12345 -- proton run\n`;
+    const steamPs = `${quietPs}\n/home/u/.local/share/Steam/steamrt64/reaper SteamLaunch AppId=12345 -- proton run\n`;
     assert.deepEqual(detectFullscreenOrGame(steamPs, gamePids), { fullscreenOrGame: true, reason: 'steam-game', checked: true });
-    assert.deepEqual(detectFullscreenOrGame(`${steamPs}gamescope /usr/bin/gamescope -f\n`, gamePids), {
+    assert.deepEqual(detectFullscreenOrGame(`${steamPs}/usr/bin/gamescope -f\n`, gamePids), {
         fullscreenOrGame: true, reason: 'gamescope', checked: true,
     });
     assert.deepEqual(detectFullscreenOrGame(null, null), { fullscreenOrGame: false, checked: false });
 });
-test('deriveOwnerBusy applies the 5-minute idle or fullscreenOrGame rule and omits when unknown', () => {
+test('deriveOwnerBusy applies the 5-minute idle, locked, or fullscreenOrGame rule and omits when unknown', () => {
     assert.equal(deriveOwnerBusy({ known: false }), undefined);
     assert.equal(deriveOwnerBusy({ known: true, idleSeconds: 0, fullscreenOrGame: false }), true);
     assert.equal(deriveOwnerBusy({ known: true, idleSeconds: 299, fullscreenOrGame: false }), true);
     assert.equal(deriveOwnerBusy({ known: true, idleSeconds: 300, fullscreenOrGame: false }), false);
+    assert.equal(deriveOwnerBusy({ known: true, locked: true, fullscreenOrGame: false }), false);
+    assert.equal(deriveOwnerBusy({ known: true, locked: true, idleSeconds: 10, fullscreenOrGame: false }), false);
+    assert.equal(deriveOwnerBusy({ known: true, locked: true, fullscreenOrGame: true, reason: 'steam-game' }), true);
     assert.equal(deriveOwnerBusy({ known: true, idleSeconds: 3600, fullscreenOrGame: true, reason: 'steam-game' }), true);
     assert.equal(deriveOwnerBusy({ known: true, fullscreenOrGame: true, reason: 'gamescope' }), true);
 });
@@ -593,7 +598,290 @@ test('createWaylandIdleMonitor speaks ext_idle_notifier_v1 over a Unix socket an
     await new Promise(resolve => setTimeout(resolve, 25));
     assert.equal(monitor.read(), 0);
 });
-test('activity probes fall back from loginctl to Wayland/D-Bus/xprintidle and probe failures degrade cleanly', async () => {
+test('createWaylandIdleMonitor enforces wire guards, handles >64 KiB valid bursts, reconnects, and clears unsupported', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-wl-guards-'));
+    const wlMsg = (objId, opcode, payload = Buffer.alloc(0)) => {
+        const b = Buffer.allocUnsafe(8 + payload.length);
+        b.writeUInt32LE(objId, 0);
+        b.writeUInt32LE((((8 + payload.length) << 16) | opcode) >>> 0, 4);
+        payload.copy(b, 8);
+        return b;
+    };
+    const wlGlobal = (name, iface, ver) => {
+        const s = Buffer.from(iface + '\0', 'utf8');
+        const pad = (4 - (s.length % 4)) % 4;
+        const p = Buffer.alloc(8 + s.length + pad + 4);
+        p.writeUInt32LE(name, 0);
+        p.writeUInt32LE(s.length, 4);
+        s.copy(p, 8);
+        p.writeUInt32LE(ver, 8 + s.length + pad);
+        return wlMsg(2, 0, p);
+    };
+    const waitClose = (sock) => new Promise((resolve, reject) => {
+        if (sock.destroyed) {
+            resolve();
+            return;
+        }
+        const timer = setTimeout(() => reject(new Error('socket did not close')), 2000);
+        sock.once('close', () => { clearTimeout(timer); resolve(); });
+    });
+    const servers = [];
+    const sockets = new Set();
+    const startServer = async (sockPath, onSync, onBind) => {
+        let connections = 0;
+        const server = net.createServer(sock => {
+            const idx = ++connections;
+            sockets.add(sock);
+            sock.on('close', () => sockets.delete(sock));
+            let buf = Buffer.alloc(0);
+            sock.on('data', chunk => {
+                buf = Buffer.concat([buf, chunk]);
+                while (buf.length >= 8) {
+                    const objId = buf.readUInt32LE(0);
+                    const word = buf.readUInt32LE(4);
+                    const size = word >>> 16;
+                    const opcode = word & 0xffff;
+                    if (size < 8 || buf.length < size)
+                        break;
+                    buf = buf.subarray(size);
+                    if (objId === 1 && opcode === 0)
+                        onSync(sock, idx);
+                    else if (objId === 5 && (opcode === 1 || opcode === 2))
+                        onBind?.(sock, idx);
+                }
+            });
+        });
+        await new Promise(resolve => server.listen(sockPath, resolve));
+        servers.push(server);
+        return { connections: () => connections };
+    };
+    const monitors = [];
+    t.after(async () => {
+        for (const m of monitors)
+            m.close();
+        for (const s of sockets)
+            s.destroy();
+        await Promise.all(servers.map(s => new Promise(resolve => s.close(() => resolve()))));
+        fs.rmSync(tmp, { recursive: true, force: true });
+    });
+    // 1. Valid >64 KiB burst of globals succeeds, then size<8 frame disconnects cleanly without hanging.
+    {
+        const sockPath = path.join(tmp, 'wl-burst-and-short');
+        let activeSock = null;
+        let bound;
+        const ready = new Promise(resolve => { bound = resolve; });
+        await startServer(sockPath, sock => {
+            activeSock = sock;
+            // >70 KiB burst of valid wl_registry.global messages before callback.done.
+            const paddingGlobals = Array.from({ length: 1600 }, (_, i) => wlGlobal(100 + i, `zwp_dummy_protocol_v1_${i}`, 1));
+            const burst = Buffer.concat([...paddingGlobals, wlGlobal(11, 'wl_seat', 7), wlGlobal(21, 'ext_idle_notifier_v1', 2), wlMsg(3, 0, Buffer.alloc(4))]);
+            assert.ok(burst.length > 64 * 1024);
+            sock.write(burst);
+        }, () => bound());
+        const mon = createWaylandIdleMonitor(() => sockPath, () => 1_000_000, 2000);
+        monitors.push(mon);
+        await ready;
+        activeSock.write(wlMsg(7, 1));
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(mon.read(), 0, '>64 KiB valid global burst parses cleanly');
+        // Malformed frame with size=0 (< 8) must disconnect rather than looping forever.
+        const bad = Buffer.alloc(8);
+        bad.writeUInt32LE(6, 0);
+        bad.writeUInt32LE(0, 4);
+        const closed = waitClose(activeSock);
+        activeSock.write(bad);
+        await closed;
+        assert.equal(mon.read(), null);
+    }
+    // 2. Oversize unparsed remainder (>32 KiB incomplete frame) disconnects cleanly.
+    {
+        const sockPath = path.join(tmp, 'wl-oversize');
+        let activeSock = null;
+        let bound;
+        const ready = new Promise(resolve => { bound = resolve; });
+        await startServer(sockPath, sock => {
+            activeSock = sock;
+            sock.write(Buffer.concat([wlGlobal(11, 'wl_seat', 7), wlGlobal(21, 'ext_idle_notifier_v1', 2), wlMsg(3, 0, Buffer.alloc(4))]));
+        }, () => bound());
+        const mon = createWaylandIdleMonitor(() => sockPath, () => 1_000_000, 2000);
+        monitors.push(mon);
+        await ready;
+        const closed = waitClose(activeSock);
+        // Header advertises 65532-byte frame, send 40 KiB incomplete remainder (> 32 KiB cap).
+        const partial = Buffer.alloc(40 * 1024);
+        partial.writeUInt32LE(6, 0);
+        partial.writeUInt32LE((65532 << 16) >>> 0, 4);
+        activeSock.write(partial);
+        await closed;
+        assert.equal(mon.read(), null);
+    }
+    // 3. wl_display.error disconnects cleanly, and close -> reconnect recovers after 10 s backoff
+    //    (also covers deferred socket appearance when resolveSocketPath starts as null).
+    {
+        const sockPath = path.join(tmp, 'wl-err-reconnect');
+        let activePath = null;
+        let nowMs = 1_000_000;
+        const socks = [];
+        let bindCount = 0;
+        let waitBind;
+        let boundPromise = new Promise(resolve => { waitBind = resolve; });
+        const srv = await startServer(sockPath, sock => {
+            socks.push(sock);
+            sock.write(Buffer.concat([wlGlobal(11, 'wl_seat', 7), wlGlobal(21, 'ext_idle_notifier_v1', 2), wlMsg(3, 0, Buffer.alloc(4))]));
+        }, () => { bindCount++; waitBind(); });
+        // Start with no socket yet (simulates systemd user service booting before graphical session).
+        const mon = createWaylandIdleMonitor(() => activePath, () => nowMs, 2000);
+        monitors.push(mon);
+        assert.equal(mon.read(), null);
+        assert.equal(srv.connections(), 0);
+        // Socket appears after 11 s -> monitor connects lazily on read().
+        activePath = sockPath;
+        nowMs += 11_000;
+        assert.equal(mon.read(), null);
+        await boundPromise;
+        assert.equal(srv.connections(), 1);
+        // wl_display.error (object 1, opcode 0) disconnects cleanly.
+        const errClosed = waitClose(socks[0]);
+        socks[0].write(wlMsg(1, 0, Buffer.alloc(12)));
+        await errClosed;
+        assert.equal(mon.read(), null);
+        // Reconnect after 10 s backoff, then verify server close -> reconnect recovers too.
+        boundPromise = new Promise(resolve => { waitBind = resolve; });
+        nowMs += 11_000;
+        mon.read();
+        await boundPromise;
+        assert.equal(srv.connections(), 2);
+        const dropClosed = waitClose(socks[1]);
+        socks[1].destroy();
+        await dropClosed;
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(mon.read(), null);
+        boundPromise = new Promise(resolve => { waitBind = resolve; });
+        nowMs += 11_000;
+        mon.read();
+        await boundPromise;
+        assert.equal(srv.connections(), 3);
+        assert.equal(bindCount, 6, 'each of the 3 connections registers both the 2s notification and the 0ms probe');
+        socks[2].write(wlMsg(7, 1));
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(mon.read(), 0);
+    }
+    // 4. Missing globals marks socket unsupported (suppressed for 5 min on same socket,
+    //    retried after 5 min, and cleared immediately on a new socket path/inode).
+    {
+        const sockA = path.join(tmp, 'wl-unsup-a');
+        const sockB = path.join(tmp, 'wl-unsup-b');
+        let activePath = sockA;
+        let nowMs = 1_000_000;
+        const closedA = [];
+        const srvA = await startServer(sockA, sock => {
+            closedA.push(waitClose(sock));
+            // Advertise wl_seat only (no ext_idle_notifier_v1).
+            sock.write(Buffer.concat([wlGlobal(11, 'wl_seat', 7), wlMsg(3, 0, Buffer.alloc(4))]));
+        });
+        let boundB;
+        const readyB = new Promise(resolve => { boundB = resolve; });
+        let sockBConn = null;
+        const srvB = await startServer(sockB, sock => {
+            sockBConn = sock;
+            sock.write(Buffer.concat([wlGlobal(11, 'wl_seat', 7), wlGlobal(21, 'ext_idle_notifier_v1', 2), wlMsg(3, 0, Buffer.alloc(4))]));
+        }, () => boundB());
+        const mon = createWaylandIdleMonitor(() => activePath, () => nowMs, 2000);
+        monitors.push(mon);
+        await new Promise(resolve => setTimeout(resolve, 40));
+        await closedA[0];
+        assert.equal(srvA.connections(), 1);
+        // Same socket within 5 min: suppressed even after 10 s reconnect window.
+        nowMs += 30_000;
+        assert.equal(mon.read(), null);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(srvA.connections(), 1, 'unsupported socket is not hammered within 5 min');
+        // Same socket after 5 min: retries once.
+        nowMs += 5 * 60_000;
+        assert.equal(mon.read(), null);
+        await new Promise(resolve => setTimeout(resolve, 40));
+        await closedA[1];
+        assert.equal(srvA.connections(), 2, 'unsupported socket retries after 5 min backoff');
+        // New socket path/inode clears unsupported immediately (after 10 s connect backoff).
+        activePath = sockB;
+        nowMs += 11_000;
+        mon.read();
+        await readyB;
+        assert.equal(srvB.connections(), 1);
+        sockBConn.write(wlMsg(7, 1));
+        await new Promise(resolve => setTimeout(resolve, 25));
+        assert.equal(mon.read(), 0);
+    }
+});
+test('in-flight sample is shared past SHARE_MS without overlapping samples, and Wayland monitor is created lazily', async () => {
+    let monitorCreations = 0;
+    let releaseExec;
+    let execCalls = 0;
+    const fake = fakeDeps({
+        createWaylandIdleMonitor: () => { monitorCreations++; return { read: () => 5, close() { } }; },
+        execCommand: async (file) => {
+            if (file === 'ps') {
+                execCalls++;
+                await new Promise(resolve => { releaseExec = resolve; });
+                return '/bin/bash\n';
+            }
+            return null;
+        },
+    });
+    const health = createHostHealth(fake.deps);
+    assert.equal(monitorCreations, 0, 'Wayland monitor is not created until first read()');
+    const first = health.read();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(monitorCreations, 1, 'first read initializes Wayland monitor lazily');
+    // Advance clock well past SHARE_MS (2000 ms) while first sample is still in flight.
+    fake.clock.now += 5000;
+    const second = health.read();
+    assert.equal(second, first, 'in-flight sample is shared even past SHARE_MS');
+    assert.equal(execCalls, 1, 'no overlapping sample started');
+    releaseExec();
+    const res = await first;
+    assert.equal(await second, res);
+    // Cache window starts from settlement: 1000 ms later is still cached; +1000 ms expires.
+    fake.clock.now += 1000;
+    assert.equal(await health.read(), res);
+    fake.clock.now += 1000;
+    const third = health.read();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(execCalls, 2);
+    releaseExec();
+    assert.notEqual(await third, res);
+});
+test('createSessionBrowseHandlers initializes hostHealth lazily and accepts injected hostHealthDeps', async () => {
+    let monitorCreations = 0;
+    const fake = fakeDeps({
+        createWaylandIdleMonitor: () => { monitorCreations++; return { read: () => 45, close() { } }; },
+        execCommand: async (file) => file === 'ps' ? '/bin/bash\n' : null,
+    });
+    const catalog = {
+        buildSessionCatalog: () => ({
+            active: [], children: [], previous: [], list: [], byPath: new Map(),
+            deferred: [], indexing: false, discoveryTruncated: false, discoverySkipped: 0,
+        }),
+    };
+    const handlers = createSessionBrowseHandlers({
+        catalog,
+        hibernated: () => new Map(),
+        privateUnlocked: () => false,
+        hostHealthDeps: fake.deps,
+    });
+    assert.equal(monitorCreations, 0, 'constructing browse handlers does not probe hostHealth or Wayland');
+    let body = null;
+    const req = {};
+    const res = {
+        json(payload) { body = payload; return res; },
+        status() { return res; },
+    };
+    await handlers.hostHealth(req, res, () => { });
+    assert.equal(monitorCreations, 1, 'first /api/host/health request initializes hostHealth lazily');
+    assert.deepEqual(body?.['activity'], { known: true, idleSeconds: 45, fullscreenOrGame: false });
+    assert.equal(body?.['ownerBusy'], true);
+});
+test('activity probes fall back from loginctl to Wayland/D-Bus/xprintidle, honor LockedHint, and degrade on failures', async () => {
     // 1. Desktop with loginctl IdleHint=no, Wayland idle=12s, and Steam game running -> ownerBusy: true.
     const busy = fakeDeps({
         execCommand: async (file, args) => {
@@ -605,10 +893,10 @@ test('activity probes fall back from loginctl to Wayland/D-Bus/xprintidle and pr
             if (file === 'loginctl' && args[0] === 'show-seat')
                 return '3\n';
             if (file === 'loginctl' && args[0] === 'show-session') {
-                return 'Seat=seat0\nType=wayland\nClass=user\nActive=yes\nIdleHint=no\nIdleSinceHint=0\n';
+                return 'Seat=seat0\nType=wayland\nClass=user\nActive=yes\nIdleHint=no\nIdleSinceHint=0\nLockedHint=no\n';
             }
             if (file === 'ps')
-                return 'reaper /home/u/Steam/reaper SteamLaunch AppId=99 -- proton\n';
+                return '/home/u/Steam/reaper SteamLaunch AppId=99 -- proton\n';
             return null;
         },
         createWaylandIdleMonitor: () => ({ read: () => 12, close() { } }),
@@ -619,15 +907,31 @@ test('activity probes fall back from loginctl to Wayland/D-Bus/xprintidle and pr
         known: true, idleSeconds: 12, fullscreenOrGame: true, reason: 'steam-game',
     });
     assert.equal(desktopHealth.ownerBusy, true);
-    // 2. X11 fallback via xprintidle >= 5 min and no game -> ownerBusy: false.
+    // 2. Locked graphical session with no game and unknown idle -> ownerBusy: false.
+    const locked = fakeDeps({
+        execCommand: async (file, args) => {
+            if (file === 'loginctl' && args[0] === 'show-seat')
+                return '3\n';
+            if (file === 'loginctl' && args[0] === 'show-session') {
+                return 'Seat=seat0\nType=wayland\nClass=user\nActive=yes\nIdleHint=no\nIdleSinceHint=0\nLockedHint=yes\n';
+            }
+            if (file === 'ps')
+                return '/bin/bash\n';
+            return null;
+        },
+    });
+    const lockedHealth = await createHostHealth(locked.deps).read();
+    assert.deepEqual(lockedHealth.activity, { known: true, locked: true, fullscreenOrGame: false });
+    assert.equal(lockedHealth.ownerBusy, false);
+    // 3. X11 fallback via xprintidle >= 5 min and no game -> ownerBusy: false.
     const x11 = fakeDeps({
         hasX11Display: () => true,
-        execCommand: async (file) => file === 'xprintidle' ? '600000\n' : file === 'ps' ? 'bash /bin/bash\n' : null,
+        execCommand: async (file) => file === 'xprintidle' ? '600000\n' : file === 'ps' ? '/bin/bash\n' : null,
     });
     const idleHealth = await createHostHealth(x11.deps).read();
     assert.deepEqual(idleHealth.activity, { known: true, idleSeconds: 600, fullscreenOrGame: false });
     assert.equal(idleHealth.ownerBusy, false);
-    // 3. All optional GPU & activity probes throwing/failing degrade to empty/unknown without throwing.
+    // 4. All optional GPU & activity probes throwing/failing degrade to empty/unknown without throwing.
     const failing = fakeDeps({
         hasUserDbus: () => true,
         hasX11Display: () => true,

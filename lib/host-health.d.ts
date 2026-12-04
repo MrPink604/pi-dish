@@ -28,10 +28,12 @@ export interface HostHealthGpu {
     readonly powerWatts?: number | null;
 }
 export interface HostHealthActivity {
-    /** True when at least one local activity signal (idle time or game/fullscreen check) succeeded. */
+    /** True when at least one local activity signal (idle time, lock state, or game/fullscreen check) succeeded. */
     readonly known: boolean;
     /** Seconds since last local graphical user input, when measurable. */
     readonly idleSeconds?: number;
+    /** True when the active local graphical session is locked (logind LockedHint). */
+    readonly locked?: boolean;
     /** True when a game, gamescope, or non-allowlisted GPU graphics app is running. */
     readonly fullscreenOrGame?: boolean;
     /** Short privacy-safe category explaining fullscreenOrGame (never window titles or command lines). */
@@ -117,7 +119,7 @@ export declare function parseIdleMillisToSeconds(text: string | null): number | 
 /** Parse `nvidia-smi -q -d PIDS` output into GPU process entries. */
 export declare function parseNvidiaSmiPids(text: string | null): NvidiaGpuProcess[];
 /**
- * Privacy-minimal fullscreen/game heuristic from `ps -eo comm=,args=` and
+ * Privacy-minimal fullscreen/game heuristic from `ps -eo args=` and
  * `nvidia-smi -q -d PIDS`. Returns only a short category, never titles or cmdlines.
  */
 export declare function detectFullscreenOrGame(psOutput: string | null, nvidiaPidsOutput: string | null): {
@@ -125,7 +127,7 @@ export declare function detectFullscreenOrGame(psOutput: string | null, nvidiaPi
     readonly reason?: HostActivityReason;
     readonly checked: boolean;
 };
-/** Derived busy hint: true when fullscreenOrGame is true or idleSeconds < 5 min; undefined when unknown. */
+/** Derived busy hint: true when fullscreenOrGame; false when locked (and no game); else idleSeconds < 5 min; undefined when unknown. */
 export declare function deriveOwnerBusy(activity: HostHealthActivity): boolean | undefined;
 /**
  * Passive Wayland `ext_idle_notifier_v1` client (pure Unix socket, `unref()`'d).

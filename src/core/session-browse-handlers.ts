@@ -1,7 +1,7 @@
 import path = require('path');
 import type { RouteHandler } from './http-boundary';
 import { errorMessage } from './http-boundary';
-import { createHostHealth } from './host-health';
+import { createHostHealth, type HostHealthDeps } from './host-health';
 import {
   buildSnippets, evaluateSessionQuery, isAutomationSession, parseSessionQuery,
   positiveQueryTokens, queryAsksForAutomation, scoreSessionMatch,
@@ -26,6 +26,8 @@ export interface SessionBrowsePorts {
   cuDesktopAccessLost?(sessionId: string): boolean;
   /** True while startup reconciliation is still checking this session's CU lease. */
   cuDesktopChecking?(sessionId: string): boolean;
+  /** Optional host-health dependency overrides (for tests). */
+  hostHealthDeps?: HostHealthDeps;
 }
 
 const SEARCH_RESULT_CAP = 100;
@@ -79,7 +81,8 @@ export function boundCatalog<T extends object>(groups: { active: readonly T[]; p
 
 export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
   const { catalog: runtime } = ports;
-  const hostHealth = createHostHealth();
+  let hostHealth: ReturnType<typeof createHostHealth> | null = null;
+  const getHostHealth = () => (hostHealth ??= createHostHealth(ports.hostHealthDeps));
 
   const list: RouteHandler = async (req, res) => {
     const bounds = parseCatalogBounds(req.query.limit, req.query.fields);
@@ -123,7 +126,7 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
 
   const health: RouteHandler = async (_req, res) => {
     try {
-      const healthSnapshot = await hostHealth.read();
+      const healthSnapshot = await getHostHealth().read();
       const { active, children } = runtime.buildSessionCatalog({ activeOnly: true });
       const byHarness: Record<string, number> = {};
       for (const session of active) byHarness[session.harnessId] = (byHarness[session.harnessId] || 0) + 1;

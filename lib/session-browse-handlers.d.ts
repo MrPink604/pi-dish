@@ -1,5 +1,6 @@
 // Generated from src/core/session-browse-handlers.ts; edit that source and run npm run build:core.
 import type { RouteHandler } from './http-boundary';
+import { type HostHealthDeps } from './host-health';
 import type { HibernationState } from './session-api';
 import { type CatalogRuntime } from './session-catalog-runtime';
 import type { IncomingMessage } from 'http';
@@ -14,6 +15,8 @@ export interface SessionBrowsePorts {
     cuDesktopAccessLost?(sessionId: string): boolean;
     /** True while startup reconciliation is still checking this session's CU lease. */
     cuDesktopChecking?(sessionId: string): boolean;
+    /** Optional host-health dependency overrides (for tests). */
+    hostHealthDeps?: HostHealthDeps;
 }
 /** Opt-in `/api/sessions` bounds for agent callers; the browser sends neither, so its payload is unchanged. */
 export interface CatalogBounds {

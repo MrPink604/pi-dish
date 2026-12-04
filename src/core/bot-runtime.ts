@@ -1993,6 +1993,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         ? {
           known: true,
           ...(typeof rawActivity.idleSeconds === 'number' && Number.isFinite(rawActivity.idleSeconds) ? { idleSeconds: Math.max(0, Math.floor(rawActivity.idleSeconds)) } : {}),
+          ...(rawActivity.locked === true ? { locked: true } : {}),
           ...(typeof rawActivity.fullscreenOrGame === 'boolean' ? { fullscreenOrGame: rawActivity.fullscreenOrGame } : {}),
           ...(rawActivity.reason === 'gamescope' || rawActivity.reason === 'steam-game' || rawActivity.reason === 'gpu-process' ? { reason: rawActivity.reason } : {}),
         }
@@ -2052,7 +2053,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           temperatureC: opt(num()), powerWatts: opt(num()),
         }))),
         activity: opt(obj({
-          known: bool(), idleSeconds: opt(num()), fullscreenOrGame: opt(bool()),
+          known: bool(), idleSeconds: opt(num()), locked: opt(bool()), fullscreenOrGame: opt(bool()),
           reason: opt(oneOf(['gamescope', 'steam-game', 'gpu-process'] as const)),
         })),
         ownerBusy: opt(bool({ description: 'true when fullscreenOrGame or idleSeconds < 300' })),
@@ -2969,6 +2970,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   }
   const sandbox = new CappedSandbox({ memoryLimitBytes: SCRIPT_MEMORY_BYTES });
   // Scripts reach only the bot's own tools, and start no model calls of their own.
+  // Raised from the 3000-token default so the sessions load GPU/activity schema stays inline with headroom.
   registry.install(createCodemodeExtension({ sandbox, models: false, inlineBudget: 3500 }));
 
   fs.mkdirSync(path.dirname(options.storageFile), { recursive: true });
