@@ -1,5 +1,6 @@
 // Generated from src/core/session-operations.ts; edit that source and run npm run build:core.
 import type { ProcessIdentity } from './contracts';
+import { type FastModeState, type FastModeValue } from './session-api';
 import type { SessionSource } from './session-source';
 import type { BeforeLifecycleAction, LiveSession, SessionOwnership } from './session-ownership';
 import type { HarnessLaunchTarget, SessionLaunch } from './session-launch';
@@ -34,6 +35,7 @@ export interface CreateSessionOptions {
     name?: string | null;
     model?: unknown;
     thinking?: unknown;
+    fastMode?: FastModeValue | null;
     cwd?: unknown;
     target?: HarnessLaunchTarget | null;
     sourceSessionId?: string | null;
@@ -46,6 +48,7 @@ export interface CreateSessionOptions {
 export interface CreateSessionResult {
     id: string;
     worktree?: PreparedWorktree;
+    fastMode?: FastModeState | null;
 }
 export interface ResumeSessionOptions {
     model?: unknown;
@@ -68,6 +71,7 @@ export type SessionSpawnOperation = {
     createdAt: number;
     sessionId: string;
     worktree?: PreparedWorktree;
+    fastMode?: FastModeState | null;
 } | {
     status: 'error';
     createdAt: number;

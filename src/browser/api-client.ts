@@ -1,6 +1,6 @@
 import { decodeSessionList, decodeModelCatalog, decodeMutationResult, decodeThinkingResult, decodeFastModeResult,
   decodeEnabledModelsResult } from '../core/session-api';
-import type { ModelChangeRequest, ThinkingChangeRequest, EnabledModelsRequest } from '../core/session-api';
+import type { FastModeValue, ModelChangeRequest, ThinkingChangeRequest, EnabledModelsRequest } from '../core/session-api';
 import { record } from '../core/helper-values';
 
 export interface HostEndpoint { base: string; token?: string | null }
@@ -125,8 +125,10 @@ export async function setSessionThinking(request: ApiRequest, endpoint: HostEndp
   return decodeThinkingResult(await sendJson(request, endpoint, `/api/sessions/${encodeURIComponent(sessionId)}/thinking`, body));
 }
 
-export async function setSessionFast(request: ApiRequest, endpoint: HostEndpoint, sessionId: string, enabled: boolean) {
-  return decodeFastModeResult(await sendJson(request, endpoint, `/api/sessions/${encodeURIComponent(sessionId)}/fast`, { enabled }));
+export async function setSessionFast(request: ApiRequest, endpoint: HostEndpoint, sessionId: string, target: FastModeValue | boolean) {
+  const mode: FastModeValue = typeof target === 'boolean' ? (target ? 'fast' : 'off') : target;
+  const body = mode === 'ultrafast' ? { mode } : { mode, enabled: mode === 'fast' };
+  return decodeFastModeResult(await sendJson(request, endpoint, `/api/sessions/${encodeURIComponent(sessionId)}/fast`, body));
 }
 
 export async function renameSession(request: ApiRequest, endpoint: HostEndpoint, sessionId: string, name: string) {

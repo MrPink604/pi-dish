@@ -3140,7 +3140,7 @@ test('OMP command discovery includes pane-backed host commands and API aliases s
 
     const commands = await getArray(`/api/commands?sessionId=${encodeURIComponent(routeId)}`);
     assert.equal(commands.status, 200, JSON.stringify(commands.body));
-    const hostNames = ['shake', 'retry', 'fresh', 'clear', 'advisor', 'prewalk', 'fast',
+    const hostNames = ['shake', 'retry', 'fresh', 'clear', 'advisor', 'prewalk', 'fast', 'ultrafast',
       'extended-context', 'vision', 'computer', 'loop', 'goal', 'guided-goal', 'reload'];
     assert.deepEqual(commands.body.map(command => command.name),
       ['tree', 'compact', 'model', 'name', 'abort', 'skill:review', 'daily', 'dish-push',

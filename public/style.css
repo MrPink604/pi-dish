@@ -3664,6 +3664,10 @@ pre.tool-code code.hljs {
   color: var(--warning);
 }
 
+.composer-tools .tool-fast.ultra {
+  color: var(--accent);
+}
+
 .composer-tools .tool-fast.on svg {
   fill: currentColor;
 }

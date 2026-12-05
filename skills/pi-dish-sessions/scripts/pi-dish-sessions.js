@@ -111,7 +111,7 @@ const COMMANDS = [
     },
     {
         name: 'spawn',
-        usage: 'spawn [--cwd DIR] [--name NAME] [--harness ID] [--model REF] [--thinking-level LEVEL] [--prompt TEXT] [--worktree-branch BRANCH [--worktree-base REF] [--worktree-path DIR]] [--private] [--no-wait] [--host NAME] [--json]',
+        usage: 'spawn [--cwd DIR] [--name NAME] [--harness ID] [--model REF] [--thinking-level LEVEL] [--fast-mode MODE] [--prompt TEXT] [--worktree-branch BRANCH [--worktree-base REF] [--worktree-path DIR]] [--private] [--no-wait] [--host NAME] [--json]',
         summary: 'Start an ordinary, durable session (not a subagent) and optionally give it its first prompt.',
         flags: [
             ['--cwd DIR', 'working directory for the new session (must be inside a git repo when --worktree-branch is used)'],
@@ -119,6 +119,7 @@ const COMMANDS = [
             ['--harness ID', 'coding agent to run (default: the harness this session itself runs on)'],
             ['--model REF', 'canonical provider/id model ref (default: the host default)'],
             ['--thinking-level LEVEL', 'reasoning level for the model, such as low, high or max (default: the harness default)'],
+            ['--fast-mode MODE', 'OMP service tier: off, fast (priority), or ultrafast (OpenAI); requires an OMP session'],
             ['--prompt TEXT', 'first prompt, sent once the session is ready'],
             ['--worktree-branch BRANCH', 'create a new git worktree on this branch from --cwd and start the session inside it'],
             ['--worktree-base REF', 'base commit/ref for the worktree branch (default: origin/main; requires --worktree-branch)'],
@@ -171,6 +172,18 @@ const COMMANDS = [
             'count from before the send (`show <ref> --limit 1 --json` reports `totalMessages`), since a held or queued',
             'prompt has not reached the transcript yet.',
             'Exits non-zero on a timeout, or when the session is not running and has nothing new.',
+        ],
+    },
+    {
+        name: 'fast',
+        aliases: ['fast-mode'],
+        usage: 'fast <ref> <off|fast|ultrafast> [--host NAME] [--json]',
+        summary: 'Toggle fast mode (priority or OpenAI ultrafast service tier) on an active OMP session.',
+        flags: [],
+        example: 'fast 8f3ab2c1 ultrafast',
+        notes: [
+            'Modes: off (or false), fast (or on/priority), ultrafast (or ultra).',
+            'Refuses when the session is not an active OMP session or the model does not support the requested tier.',
         ],
     },
     {
@@ -398,7 +411,7 @@ const VALUE_FLAGS = new Map([
     ['--url', 'url'], ['--session', 'session'], ['--cwd', 'cwd'], ['--harness', 'harness'],
     ['--model', 'model'], ['--name', 'name'], ['--prompt', 'prompt'], ['--limit', 'limit'],
     ['--host', 'host'], ['--before', 'before'], ['--max-chars', 'max_chars'], ['--fields', 'fields'],
-    ['--days', 'days'], ['--sort', 'sort'], ['--thinking-level', 'thinking_level'],
+    ['--days', 'days'], ['--sort', 'sort'], ['--thinking-level', 'thinking_level'], ['--fast-mode', 'fast_mode'],
     ['--since', 'since'], ['--timeout', 'timeout'], ['--scope', 'scope'],
     ['--worktree-branch', 'worktree_branch'], ['--worktree-base', 'worktree_base'], ['--worktree-path', 'worktree_path'],
 ]);
@@ -1376,7 +1389,17 @@ async function runAttach(args) {
         return print(selected, true);
     attachToTmux(selected.socket, selected.pane);
 }
-const REF_COMMANDS = new Set(['resolve', 'read', 'show', 'wait', 'related', 'send', 'steer', 'follow-up', 'interrupt', 'resume', 'close', 'share']);
+function parseFastModeArg(raw) {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'off' || normalized === 'false')
+        return 'off';
+    if (normalized === 'fast' || normalized === 'on' || normalized === 'true' || normalized === 'priority')
+        return 'fast';
+    if (normalized === 'ultrafast' || normalized === 'ultra')
+        return 'ultrafast';
+    throw new Error(`fast mode must be one of: off, fast, ultrafast (got "${raw}")`);
+}
+const REF_COMMANDS = new Set(['resolve', 'read', 'show', 'wait', 'related', 'send', 'steer', 'follow-up', 'fast', 'interrupt', 'resume', 'close', 'share']);
 async function main() {
     let args;
     try {
@@ -1591,6 +1614,8 @@ async function main() {
                 body.model = args.model;
             if (args.thinking_level)
                 body.thinking = args.thinking_level;
+            if (args.fast_mode !== undefined)
+                body.fastMode = parseFastModeArg(args.fast_mode);
             if (hasWorktree) {
                 body.worktree = {
                     branch: args.worktree_branch,
@@ -1804,6 +1829,15 @@ async function main() {
                     body.sender = sender;
             }
             const { data } = await api(base, host, `/api/sessions/${encodeURIComponent(id)}/${route}`, jsonInit(body));
+            return print(data, args.json);
+        }
+        if (spec.name === 'fast') {
+            const rawMode = args.positional.shift();
+            if (!rawMode)
+                throw new Error('fast needs a mode: off, fast, or ultrafast');
+            const mode = parseFastModeArg(rawMode);
+            const body = mode === 'ultrafast' ? { mode } : { mode, enabled: mode === 'fast' };
+            const { data } = await api(base, host, `/api/sessions/${encodeURIComponent(id)}/fast`, jsonInit(body));
             return print(data, args.json);
         }
         if (spec.name === 'close') {

@@ -154,13 +154,24 @@ export function createSessionControls(options: {
     if (!owner || !session?.isActive || !sessionSupports(session, 'fastMode')) return;
     const fast = session.fastMode;
     if (!fast?.available) return;
-    const enabled = !fast.enabled;
+    const nextMode = fast.mode === 'off'
+      ? 'fast'
+      : fast.mode === 'fast' && fast.ultrafastAvailable
+        ? 'ultrafast'
+        : 'off';
     const current = mutation(owner, 'fast');
     try {
-      const result = await setSessionFast(options.request, mutationEndpoint(owner), owner.selection.id, enabled);
+      const result = await setSessionFast(options.request, mutationEndpoint(owner), owner.selection.id, nextMode);
       if (!current()) return;
       sessionState.patchSession(owner.selection.id, { fastMode: result.fastMode }, owner.selection.host);
-      if (owns(owner)) options.status(result.fastMode?.enabled ? 'Fast mode on — priority service tier' : 'Fast mode off');
+      if (owns(owner)) {
+        const applied = result.fastMode?.mode ?? 'off';
+        options.status(
+          applied === 'ultrafast' ? 'Ultrafast mode on — ultrafast service tier'
+            : applied === 'fast' ? 'Fast mode on — priority service tier'
+              : 'Fast mode off',
+        );
+      }
     } catch (error) { if (current() && owns(owner)) options.status('Fast mode failed: ' + errorMessage(error), 'error'); }
   }
   function cancelRename() { renameOwner = null; renameEvents.abort(); element('sessionNameInput').style.display = 'none'; element('sessionName').style.display = ''; }

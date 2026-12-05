@@ -1,6 +1,7 @@
 import { errorMessage, errorStatus, requestBody, type RouteHandler } from './http-boundary';
 import { getHarness } from './harnesses';
 import { CuBrokerUnavailableError, CuSeatBusyError, cuBrokerUnavailableResponseFields } from './cu-agent-leases';
+import { parseFastModeValue, type FastModeValue } from './session-api';
 import sessionProvenance = require('./session-provenance');
 import type { HarnessLaunchTarget, SessionLaunch } from './session-launch';
 import type { SessionOperations } from './session-operations';
@@ -23,6 +24,17 @@ export function createSessionCreateHandlers(ports: SessionCreatePorts) {
     if (!descriptor) return res.status(400).json({ error: `Unknown harness: ${harness}` });
     const name = typeof body.name === 'string' ? body.name.trim() : body.name;
     const { model, thinking, cwd, target, private: isPrivate } = body;
+    let fastMode: FastModeValue | undefined;
+    if (body.fastMode !== undefined) {
+      const parsed = parseFastModeValue(body.fastMode);
+      if (!parsed) {
+        return res.status(400).json({ error: 'fastMode must be off, fast, ultrafast, or a boolean' });
+      }
+      fastMode = parsed;
+    }
+    if (fastMode && fastMode !== 'off' && descriptor.id !== 'omp') {
+      return res.status(400).json({ error: `${descriptor.label} does not support fast mode.` });
+    }
     if (isPrivate !== undefined && typeof isPrivate !== 'boolean') {
       return res.status(400).json({ error: 'private must be a boolean' });
     }
@@ -73,6 +85,7 @@ export function createSessionCreateHandlers(ports: SessionCreatePorts) {
       name: name as string | undefined,
       model,
       thinking,
+      ...(fastMode ? { fastMode } : {}),
       cwd,
       target: target as HarnessLaunchTarget | null | undefined,
       private: isPrivate === true,
@@ -90,7 +103,7 @@ export function createSessionCreateHandlers(ports: SessionCreatePorts) {
       return res.status(errorStatus(error, 500)).json({ error: errorMessage(error) });
     }
     try {
-      const { id, worktree: preparedWorktree } = await ports.sessionOperations.createSessionWithDetails(selected);
+      const { id, worktree: preparedWorktree, fastMode: appliedFastMode } = await ports.sessionOperations.createSessionWithDetails(selected);
       const operationId = sourceSessionId
         ? ports.sessionOperations.recordSessionLaunch(id, sourceSessionId, undefined, sourceBasis) : null;
       res.json({
@@ -98,6 +111,7 @@ export function createSessionCreateHandlers(ports: SessionCreatePorts) {
         id,
         ...(operationId ? { operationId } : {}),
         ...(preparedWorktree ? { worktree: preparedWorktree } : {}),
+        ...(appliedFastMode !== undefined ? { fastMode: appliedFastMode } : {}),
       });
     } catch (error) {
       if (error instanceof CuSeatBusyError) {

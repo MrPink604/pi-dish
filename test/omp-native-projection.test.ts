@@ -229,18 +229,83 @@ test('OMP bridge reports and toggles fast mode over the socket', async () => {
       return isRecord(state.fastMode) && state.fastMode.available === true ? state : null;
     });
     assert.ok(off, 'get_state reports the initial fast-mode state');
-    assert.deepEqual(isRecord(off.fastMode) ? off.fastMode : null, { available: true, enabled: false, active: false });
+    assert.deepEqual(isRecord(off.fastMode) ? off.fastMode : null, {
+      available: true, enabled: false, active: false, mode: 'off', ultrafastAvailable: false,
+    });
 
     const toggled = await session.setFastMode(true) as unknown;
     const enabled = isRecord(toggled) && isRecord(toggled.fastMode) ? toggled.fastMode : null;
-    assert.deepEqual(enabled, { available: true, enabled: true, active: true });
+    assert.deepEqual(enabled, {
+      available: true, enabled: true, active: true, mode: 'fast', ultrafastAvailable: false,
+    });
 
     // The registry entry republishes the new state for /api/sessions polls.
     const registry = await waitFor(() => {
       const entry = JSON.parse(fs.readFileSync(host.registryPath, 'utf8')) as Record<string, unknown>;
       return isRecord(entry.fastMode) && entry.fastMode.enabled === true ? entry : null;
     });
-    assert.deepEqual(isRecord(registry.fastMode) ? registry.fastMode : null, { available: true, enabled: true, active: true });
+    assert.deepEqual(isRecord(registry.fastMode) ? registry.fastMode : null, {
+      available: true, enabled: true, active: true, mode: 'fast', ultrafastAvailable: false,
+    });
+
+    // Anthropic models refuse ultrafast mode.
+    const refusedUltra = await session.setFastMode('ultrafast').then(() => null, (error: Error) => error.message);
+    assert.match(String(refusedUltra), /Ultrafast mode is unavailable for the current model/);
+
+    // Switching to an OpenAI model advertises ultrafast and lets set_fast_mode switch tiers.
+    await host.step({
+      fastModeModel: { api: 'openai-responses', provider: 'openai', id: 'gpt-5.4' },
+      fastMode: false,
+    });
+    const ultraReady = await waitFor(async (): Promise<Record<string, unknown> | null> => {
+      const state = await session.send('get_state') as Record<string, unknown>;
+      return isRecord(state.fastMode) && state.fastMode.ultrafastAvailable === true ? state : null;
+    });
+    assert.ok(ultraReady, 'get_state advertises ultrafast for OpenAI models');
+    assert.deepEqual(isRecord(ultraReady.fastMode) ? ultraReady.fastMode : null, {
+      available: true, enabled: false, active: false, mode: 'off', ultrafastAvailable: true,
+    });
+
+    const ultraOn = await session.setFastMode('ultrafast') as unknown;
+    assert.deepEqual(isRecord(ultraOn) && isRecord(ultraOn.fastMode) ? ultraOn.fastMode : null, {
+      available: true, enabled: true, active: true, mode: 'ultrafast', ultrafastAvailable: true,
+    });
+
+    const ultraRegistry = await waitFor(() => {
+      const entry = JSON.parse(fs.readFileSync(host.registryPath, 'utf8')) as Record<string, unknown>;
+      return isRecord(entry.fastMode) && entry.fastMode.mode === 'ultrafast' ? entry : null;
+    });
+    assert.deepEqual(isRecord(ultraRegistry.fastMode) ? ultraRegistry.fastMode : null, {
+      available: true, enabled: true, active: true, mode: 'ultrafast', ultrafastAvailable: true,
+    });
+
+    const ultraOff = await session.setFastMode('off') as unknown;
+    assert.deepEqual(isRecord(ultraOff) && isRecord(ultraOff.fastMode) ? ultraOff.fastMode : null, {
+      available: true, enabled: false, active: false, mode: 'off', ultrafastAvailable: true,
+    });
+
+    // Codex models require "ultrafast" in serviceTiers to advertise ultrafast.
+    await host.step({
+      fastModeModel: { api: 'openai-codex-responses', provider: 'openai-codex', id: 'gpt-5.4', serviceTiers: ['priority'] },
+      fastMode: false,
+    });
+    const codexNoUltra = await waitFor(async (): Promise<Record<string, unknown> | null> => {
+      const state = await session.send('get_state') as Record<string, unknown>;
+      return isRecord(state.fastMode) && state.fastMode.ultrafastAvailable === false ? state : null;
+    });
+    assert.ok(codexNoUltra, 'codex model without ultrafast in serviceTiers hides ultrafast');
+    const refusedCodexUltra = await session.setFastMode('ultrafast').then(() => null, (error: Error) => error.message);
+    assert.match(String(refusedCodexUltra), /Ultrafast mode is unavailable for the current model/);
+
+    await host.step({
+      fastModeModel: { api: 'openai-codex-responses', provider: 'openai-codex', id: 'gpt-5.4', serviceTiers: ['priority', 'ultrafast'] },
+      fastMode: false,
+    });
+    const codexUltra = await waitFor(async (): Promise<Record<string, unknown> | null> => {
+      const state = await session.send('get_state') as Record<string, unknown>;
+      return isRecord(state.fastMode) && state.fastMode.ultrafastAvailable === true ? state : null;
+    });
+    assert.ok(codexUltra, 'codex model advertising ultrafast enables it');
 
     // An ineligible model refuses the enable with the host's own message.
     await host.step({ fastModeModel: { provider: 'zai', id: 'glm-5.3' }, fastMode: false });

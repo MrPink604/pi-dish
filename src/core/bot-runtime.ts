@@ -1603,6 +1603,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       harness: opt(str({ description: 'pi (default), omp or agy' })),
       model: opt(str({ description: 'provider/model-id (default harness)' })),
       thinking: opt(str({ description: 'Thinking level' })),
+      fastMode: opt(oneOf(['off', 'fast', 'ultrafast'] as const, { description: 'OMP tier' })),
       report: opt(oneOf(['all', 'none'] as const, { description: 'Reports: "all" (default) or "none"' })),
       worktree: opt(obj({
         branch: str(),
@@ -1620,6 +1621,9 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     // A rerun finds its own dispatch id and never launches twice (below).
     replay: 'safe',
     execute: async (args, api, callContext) => {
+      if (args.fastMode && args.fastMode !== 'off' && (args.harness || 'pi') !== 'omp') {
+        return refusal(`Refused: fastMode "${args.fastMode}" requires harness "omp".`);
+      }
       if (args.worktree) {
         if (!args.cwd || !args.cwd.trim()) {
           return refusal('Refused: worktree requires cwd inside a git repository.');
@@ -1647,6 +1651,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         if (args.host) argv.push('--host', args.host);
         if (args.model) argv.push('--model', args.model);
         if (args.thinking) argv.push('--thinking-level', args.thinking);
+        if (args.fastMode) argv.push('--fast-mode', args.fastMode);
         if (args.worktree) {
           argv.push('--worktree-branch', args.worktree.branch);
           if (args.worktree.base !== undefined) argv.push('--worktree-base', args.worktree.base);
@@ -2020,12 +2025,13 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   };
   const sessionsTool = durable.defineTool({
     name: 'sessions',
-    description: 'pi-dish sessions and hosts: list, read/search transcripts, send, close own workers or idle descendants, list hosts, show load (CPU/mem/disk/GPU/ownerBusy); in scripts, wait blocks until settled.',
+    description: 'pi-dish sessions and hosts: list, read/search, send, fast, close own workers or idle descendants, hosts, load (CPU/mem/disk/GPU/ownerBusy), wait.',
     parameters: obj({
-      action: oneOf(['list', 'read', 'search', 'send', 'close', 'hosts', 'load', 'wait'] as const),
-      ref: opt(str({ description: 'Session ref (read, send, close, wait)' })),
+      action: oneOf(['list', 'read', 'search', 'send', 'fast', 'close', 'hosts', 'load', 'wait'] as const),
+      ref: opt(str({ description: 'Session ref (read, send, fast, close, wait)' })),
       query: opt(str({ description: 'Search terms (search)' })),
       message: opt(str({ description: 'Text to send (send)' })),
+      mode: opt(oneOf(['off', 'fast', 'ultrafast'] as const, { description: 'OMP tier (fast)' })),
       host: opt(str({ description: 'Host filter (list, search) or target (load)' })),
       limit: opt(num({ description: 'Rows or messages to show' })),
       since: opt(num({ description: 'wait: settle once transcript has >N messages (omitted: a fresh worker\'s first answer, else an idle session\'s last)' })),
@@ -2059,6 +2065,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         ownerBusy: opt(bool({ description: 'true when fullscreenOrGame or idleSeconds < 300' })),
       }),
       obj({ action: lit('send'), ref: str(), response: anyValue({ description: 'The host\'s answer: held and until when it holds the message' }) }),
+      obj({ action: lit('fast'), ref: str(), fastMode: anyValue() }),
       obj({ action: lit('close'), ref: str(), alreadyClosed: bool() }),
       obj({
         action: lit('wait'), ref: str(), state: oneOf(['finished', 'waiting'] as const), totalMessages: num(),
@@ -2078,6 +2085,15 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       };
       if (args.action === 'close') return closeWorker(need(args.ref, 'ref'), api, callContext);
       if (args.action === 'wait') return waitFor(need(args.ref, 'ref'), args.since, args.timeout, api, callContext);
+      if (args.action === 'fast') {
+        const rawRef = need(args.ref, 'ref');
+        const mode = need(args.mode, 'mode');
+        const ref = ownWorker(await api.snapshot(MemoryDoc, api.conversationId, callContext), rawRef, { openOnly: true })?.[1].ref ?? rawRef;
+        const shown = (await sessions(['fast', ref, mode, '--json'], signal)).trim();
+        const parsed = JSON.parse(shown || 'null') as unknown;
+        const fastMode = isRecord(parsed) ? (parsed.fastMode ?? null) : null;
+        return both(shown || '(no output)', { action: 'fast', ref, fastMode: fastMode as JsonValue });
+      }
       if (args.action === 'send') {
         const rawRef = need(args.ref, 'ref');
         const ref = ownWorker(await api.snapshot(MemoryDoc, api.conversationId, callContext), rawRef, { openOnly: true })?.[1].ref ?? rawRef;

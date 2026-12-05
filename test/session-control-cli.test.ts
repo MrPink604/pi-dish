@@ -1001,4 +1001,73 @@ test('peer-session CLI spawn --worktree-* forwards worktree payload and refuses 
   assert.equal(requests.some(r => r.url?.includes('/prompt')), false, 'must not send prompt when server omitted worktree metadata');
 });
 
+test('peer-session CLI supports spawn --fast-mode and fast <ref> <off|fast|ultrafast>', async t => {
+  const seen: Array<{ method?: string; url?: string; body?: unknown }> = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
+    seen.push({ method: req.method, url: req.url, body });
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/hosts') {
+      res.end(JSON.stringify({ hosts: [{ self: true, hostId: 'self-id', label: 'self', reachable: true, capabilities: { sessions: true, resolve: true, refAliases: true } }] }));
+      return;
+    }
+    if (req.url === '/api/sessions/new' && req.method === 'POST') {
+      res.statusCode = 202;
+      res.end(JSON.stringify({ success: true, pending: true, spawnId: 'sp-fast-1' }));
+      return;
+    }
+    if (req.url === '/api/session-spawns/sp-fast-1') {
+      res.end(JSON.stringify({
+        status: 'ready',
+        sessionId: ALIAS_ROUTE,
+        fastMode: { available: true, enabled: true, active: true, mode: 'ultrafast', ultrafastAvailable: true },
+      }));
+      return;
+    }
+    if ((req.url ?? '').startsWith('/api/sessions/resolve?')) {
+      res.end(JSON.stringify({ ref: '01a070d2', session: { id: ALIAS_ROUTE, name: 'Worker', isActive: true, harnessId: 'omp' } }));
+      return;
+    }
+    if (req.url === `/api/sessions/${encodeURIComponent(ALIAS_ROUTE)}/fast` && req.method === 'POST') {
+      const mode = record(body).mode ?? (record(body).enabled ? 'fast' : 'off');
+      res.end(JSON.stringify({
+        success: true,
+        fastMode: { available: true, enabled: mode !== 'off', active: mode !== 'off', mode, ultrafastAvailable: true },
+      }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+  const base = await listenServer(server);
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+
+  const spawned = await run(['spawn', '--harness', 'omp', '--fast-mode', 'ultra', '--session', ALIAS_ROUTE, '--json'], base);
+  const spawnOut = JSON.parse(spawned.stdout) as Record<string, unknown>;
+  assert.equal(spawnOut.sessionId, ALIAS_ROUTE);
+  const newReq = seen.find(r => r.url === '/api/sessions/new');
+  assert.equal(record(newReq?.body).fastMode, 'ultrafast');
+
+  const ultraRes = await run(['fast', '01a070d2', 'ultrafast', '--json'], base);
+  assert.equal(record(JSON.parse(ultraRes.stdout).fastMode).mode, 'ultrafast');
+
+  const fastOnRes = await run(['fast', '01a070d2', 'on', '--json'], base);
+  assert.equal(record(JSON.parse(fastOnRes.stdout).fastMode).mode, 'fast');
+
+  const fastOffRes = await run(['fast', '01a070d2', 'off', '--json'], base);
+  assert.equal(record(JSON.parse(fastOffRes.stdout).fastMode).mode, 'off');
+
+  const fastReqs = seen.filter(r => r.url === `/api/sessions/${encodeURIComponent(ALIAS_ROUTE)}/fast`);
+  assert.deepEqual(fastReqs[0]?.body, { mode: 'ultrafast' });
+  assert.deepEqual(fastReqs[1]?.body, { mode: 'fast', enabled: true });
+  assert.deepEqual(fastReqs[2]?.body, { mode: 'off', enabled: false });
+
+  await assert.rejects(
+    () => run(['fast', '01a070d2', 'turbo'], base),
+    (error: unknown) => /fast mode must be one of: off, fast, ultrafast/.test(String(record(error).stderr ?? '')),
+  );
+});
+
 export {};

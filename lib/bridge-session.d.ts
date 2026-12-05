@@ -91,7 +91,7 @@ declare class BridgeSession extends EventEmitter<BridgeEvents> {
     getAvailableModels(): BridgeRequest;
     getShareSnapshot(): BridgeRequest;
     setThinkingLevel(level: string): BridgeRequest;
-    setFastMode(enabled: boolean): BridgeRequest;
+    setFastMode(target: boolean | 'off' | 'fast' | 'ultrafast'): BridgeRequest;
     sideChatAsk(question: string, chatId?: string): BridgeRequest;
     sideChatCancel(chatId: string): BridgeRequest;
     sideChatClose(chatId: string): BridgeRequest;

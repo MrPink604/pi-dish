@@ -4,7 +4,7 @@ import { PrimeDaemonSession } from './prime-daemon';
 import { removeExtensionUIDialog } from './extension-ui-state';
 import { ALL_THINKING_LEVEL_NAMES, parseModelId, thinkingLevelNamesFor } from './helper-models.js';
 import * as piSDK from './pi-sdk';
-import { thinkingResult } from './session-api';
+import { parseFastModeValue, thinkingResult } from './session-api';
 import { asRecord } from './wire-protocol';
 import { liveSessionSupports, routeIdentity } from './session-ownership';
 import tmux = require('./tmux');
@@ -53,9 +53,12 @@ export function createSessionMutationHandlers({ ownership, findSessionSource }: 
   };
 
   const fast: RouteHandler = async (req, res) => {
-    const { enabled } = requestBody(req);
-    if (typeof enabled !== 'boolean') {
-      return res.status(400).json({ error: 'enabled must be a boolean' });
+    const body = requestBody(req);
+    const mode = body.mode !== undefined
+      ? (body.mode === 'off' || body.mode === 'fast' || body.mode === 'ultrafast' ? body.mode : null)
+      : parseFastModeValue(body.enabled);
+    if (!mode) {
+      return res.status(400).json({ error: 'mode (off|fast|ultrafast) or boolean enabled required' });
     }
     try {
       const sess = await ownership.getLiveSession(req.params.id);
@@ -63,7 +66,7 @@ export function createSessionMutationHandlers({ ownership, findSessionSource }: 
       if (!(sess instanceof BridgeSession) || !liveSessionSupports(sess, 'fastMode')) {
         return res.status(409).json({ error: 'This session does not support fast mode.' });
       }
-      const data = await sess.setFastMode(enabled);
+      const data = await sess.setFastMode(mode);
       res.json({ success: true, fastMode: asRecord(data).fastMode ?? null });
     } catch (error) {
       res.status(500).json({ error: errorMessage(error) });

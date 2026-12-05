@@ -7,12 +7,16 @@ export interface CacheExpiryProjection {
     readonly retention: string;
     readonly basis: CacheExpiryBasis;
 }
-/** OMP fast mode (/fast): the priority service tier on the live model. */
+export type FastModeValue = 'off' | 'fast' | 'ultrafast';
+/** OMP fast mode (/fast priority or /ultrafast service tier) on the live model. */
 export interface FastModeState {
     readonly available: boolean;
     readonly enabled: boolean;
     readonly active: boolean;
+    readonly mode: FastModeValue;
+    readonly ultrafastAvailable: boolean;
 }
+export declare function parseFastModeValue(value: unknown): FastModeValue | null;
 /** Why and when pi-dish stopped an idle agent under memory pressure; a message resumes it. */
 export interface HibernationState {
     readonly hibernatedAt: string;

@@ -18,6 +18,7 @@ node "$CLI" steer <ref> "Check the nested case first"      # redirect current tu
 node "$CLI" follow-up <ref> "Then summarize here"          # queue for after the turn
 node "$CLI" spawn --cwd "$PWD" --name "investigation" \
   --prompt "Investigate the cache issue and report" --json # durable peer process
+node "$CLI" fast <ref> ultrafast                           # set OMP fast mode (off|fast|ultrafast)
 node "$CLI" wait <ref> --since 0 --timeout 1800            # block for its final answer
 node "$CLI" kb read                                        # topic index (shared + spawning bot's KB)
 node "$CLI" kb search "backups aeor"                       # search what bots have written down
@@ -81,7 +82,9 @@ a citation: `read` the session before reasoning about what it did, and
   <page>` includes the page's revision header, and every entry carries its
   source and date. The CLI only reads.
 - **Harness.** A spawned peer runs the same harness as you; pass
-  `--harness pi|omp|prime` to cross over.
+  `--harness pi|omp|prime` to cross over. For OMP sessions, `--fast-mode fast|ultrafast`
+  sets the priority or OpenAI ultrafast service tier at spawn, and `fast <ref> off|fast|ultrafast`
+  toggles it on an active session.
 - **Private spawn.** `spawn --private` keeps the transcript out of the fleet
   backup and hides the session from every command until the user enters the
   PIN, so it takes `--name` but not `--prompt` and is not yours to follow up

@@ -9,11 +9,21 @@ export interface CacheExpiryProjection {
   readonly basis: CacheExpiryBasis;
 }
 
-/** OMP fast mode (/fast): the priority service tier on the live model. */
+export type FastModeValue = 'off' | 'fast' | 'ultrafast';
+
+/** OMP fast mode (/fast priority or /ultrafast service tier) on the live model. */
 export interface FastModeState {
   readonly available: boolean;
   readonly enabled: boolean;
   readonly active: boolean;
+  readonly mode: FastModeValue;
+  readonly ultrafastAvailable: boolean;
+}
+
+export function parseFastModeValue(value: unknown): FastModeValue | null {
+  if (typeof value === 'boolean') return value ? 'fast' : 'off';
+  if (value === 'off' || value === 'fast' || value === 'ultrafast') return value;
+  return null;
 }
 
 /** Why and when pi-dish stopped an idle agent under memory pressure; a message resumes it. */
@@ -131,7 +141,19 @@ const optionalBoolean = (value: unknown) => typeof value === 'boolean' ? value :
 export function decodeFastModeState(value: unknown): FastModeState | undefined {
   if (!record(value) || typeof value.available !== 'boolean' ||
       typeof value.enabled !== 'boolean' || typeof value.active !== 'boolean') return undefined;
-  return { available: value.available, enabled: value.enabled, active: value.active };
+  const mode: FastModeValue = value.mode === 'off' || value.mode === 'fast' || value.mode === 'ultrafast'
+    ? value.mode
+    : (value.enabled ? 'fast' : 'off');
+  const ultrafastAvailable = typeof value.ultrafastAvailable === 'boolean'
+    ? value.ultrafastAvailable
+    : mode === 'ultrafast';
+  return {
+    available: value.available,
+    enabled: value.enabled,
+    active: value.active,
+    mode,
+    ultrafastAvailable,
+  };
 }
 const optionalCacheExpiry = (value: unknown): CacheExpiryProjection | null | undefined => {
   if (value === null) return null;

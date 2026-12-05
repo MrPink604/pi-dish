@@ -118,22 +118,30 @@ function updateSessionHeader() {
   }
 }
 
-/** The composer's fast-mode bolt: filled when the priority tier is engaged. */
+/** The composer's fast-mode bolt: filled when priority or ultrafast tier is engaged. */
 function updateFastMode() {
   const current = sessionState.currentSession;
   const fastEl = element('sessionFast');
   if (!current || !fastEl) return;
   const fast = current.fastMode;
   // Eligibility lives in the state, not the capability: a model with no
-  // priority tier keeps the bolt hidden instead of showing a dead toggle.
+  // fast tier keeps the bolt hidden instead of showing a dead toggle.
   const show = !!current.isActive && sessionSupports(current, 'fastMode') && !!fast?.available;
+  const mode = show && fast ? fast.mode : 'off';
+  const enabled = mode !== 'off';
+  const ultra = mode === 'ultrafast';
   fastEl.style.display = show ? '' : 'none';
-  fastEl.classList.toggle('on', !!(show && fast!.enabled));
-  fastEl.setAttribute('aria-pressed', show && fast!.enabled ? 'true' : 'false');
-  const state = !fast?.enabled ? 'Fast mode off'
-    : fast.active ? 'Fast mode on — priority service tier'
-      : 'Fast mode on — tier not currently applied';
-  fastEl.title = `${state} (click to ${fast?.enabled ? 'disable' : 'enable'})`;
+  fastEl.classList.toggle('on', enabled);
+  fastEl.classList.toggle('ultra', ultra);
+  fastEl.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+  const state = !enabled ? 'Fast mode off'
+    : ultra
+      ? (fast!.active ? 'Ultrafast mode on — ultrafast service tier' : 'Ultrafast mode on — tier not currently applied')
+      : (fast!.active ? 'Fast mode on — priority service tier' : 'Fast mode on — tier not currently applied');
+  const next = !enabled ? 'enable'
+    : !ultra && fast?.ultrafastAvailable ? 'switch to ultrafast'
+      : 'disable';
+  fastEl.title = `${state} (click to ${next})`;
   fastEl.setAttribute('aria-label', fastEl.title);
 }
 

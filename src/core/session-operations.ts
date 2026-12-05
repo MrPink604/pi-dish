@@ -11,6 +11,7 @@ import { errorMessage, errorStatus } from './http-boundary';
 import { getPrimeDaemon } from './prime-daemon';
 import { processIdentityAlive } from './process-identity';
 import { canonicalSessionId } from './session-key';
+import { decodeFastModeState, type FastModeState, type FastModeValue } from './session-api';
 import { sourceForIdentity } from './session-source';
 import type { SessionSource } from './session-source';
 import { LifecycleInterruption, OwnershipRefusal, liveSessionSupports, recoveryRouteId, registryIdentity, routeIdentity, routeSessionId, sameProcessIdentity, sameTranscriptFile, validateRecoveryRecord } from './session-ownership';
@@ -66,6 +67,7 @@ export interface CreateSessionOptions {
   name?: string | null;
   model?: unknown;
   thinking?: unknown;
+  fastMode?: FastModeValue | null;
   cwd?: unknown;
   target?: HarnessLaunchTarget | null;
   sourceSessionId?: string | null;
@@ -79,6 +81,7 @@ export interface CreateSessionOptions {
 export interface CreateSessionResult {
   id: string;
   worktree?: PreparedWorktree;
+  fastMode?: FastModeState | null;
 }
 
 export interface ResumeSessionOptions {
@@ -98,7 +101,7 @@ export interface ResumeSessionResult {
 
 export type SessionSpawnOperation =
   | { status: 'starting'; createdAt: number }
-  | { status: 'ready'; createdAt: number; sessionId: string; worktree?: PreparedWorktree }
+  | { status: 'ready'; createdAt: number; sessionId: string; worktree?: PreparedWorktree; fastMode?: FastModeState | null }
   | {
     status: 'error';
     createdAt: number;
@@ -268,12 +271,15 @@ export function createSessionOperations(observations: SessionOperationObservatio
     throw cause;
   }
 
-  async function createSessionWithDetails({ harness = 'pi', name, model, thinking, cwd, target, private: privateSession = false, worktree }: CreateSessionOptions): Promise<CreateSessionResult> {
+  async function createSessionWithDetails({ harness = 'pi', name, model, thinking, fastMode, cwd, target, private: privateSession = false, worktree }: CreateSessionOptions): Promise<CreateSessionResult> {
     const descriptor = getHarness(harness);
     if (!descriptor) throw new SessionOperationError(400, `Unknown harness: ${harness}`);
     if (descriptor.managed) throw new SessionOperationError(400, `${descriptor.label} sessions are started by pi-dish, not as new sessions.`);
     if (privateSession && !descriptor.privateRootPath) {
       throw new SessionOperationError(400, `${descriptor.label} does not support private sessions.`);
+    }
+    if (fastMode && fastMode !== 'off' && descriptor.id !== 'omp') {
+      throw new SessionOperationError(400, `${descriptor.label} does not support fast mode.`);
     }
     // Mirror launchNewSession's early agy-name rejection here so prepareSessionWorktree
     // never creates a worktree and branch for a launch that will immediately refuse.
@@ -303,7 +309,8 @@ export function createSessionOperations(observations: SessionOperationObservatio
       throw outcome.error;
     }
     const id = outcome.id;
-    // Naming happens after registration. A naming error must not imply launch never happened.
+    // Naming and fast-mode selection happen after registration. A post-launch
+    // error must not imply launch never happened.
     if (name) {
       const session = await ownership.getLiveSession(id);
       if (!session || !liveSessionSupports(session, 'rename')) {
@@ -311,7 +318,20 @@ export function createSessionOperations(observations: SessionOperationObservatio
       }
       await session.setName(name);
     }
-    return { id, ...(preparedWorktree ? { worktree: preparedWorktree } : {}) };
+    let appliedFastMode: FastModeState | null | undefined;
+    if (fastMode && fastMode !== 'off') {
+      const session = await ownership.getLiveSession(id);
+      if (!(session instanceof BridgeSession) || !liveSessionSupports(session, 'fastMode')) {
+        throw new SessionOperationError(409, `${descriptor.label} does not support fast mode.`);
+      }
+      const data = await session.setFastMode(fastMode);
+      appliedFastMode = record(data) ? (decodeFastModeState(data.fastMode) ?? null) : null;
+    }
+    return {
+      id,
+      ...(preparedWorktree ? { worktree: preparedWorktree } : {}),
+      ...(appliedFastMode !== undefined ? { fastMode: appliedFastMode } : {}),
+    };
   }
 
   async function createSession(options: CreateSessionOptions): Promise<string> {
@@ -348,9 +368,15 @@ export function createSessionOperations(observations: SessionOperationObservatio
         catch (error) { throw new SessionOperationError(errorStatus(error, 500), errorMessage(error)); }
         return createSessionWithDetails(options);
       })
-      .then(({ id: sessionId, worktree }) => {
+      .then(({ id: sessionId, worktree, fastMode }) => {
         if (options.sourceSessionId) recordSessionLaunch(sessionId, options.sourceSessionId, spawnId, options.sourceBasis);
-        operation = { status: 'ready', createdAt, sessionId, ...(worktree ? { worktree } : {}) };
+        operation = {
+          status: 'ready',
+          createdAt,
+          sessionId,
+          ...(worktree ? { worktree } : {}),
+          ...(fastMode !== undefined ? { fastMode } : {}),
+        };
         sessionSpawnOperations.set(spawnId, operation);
       })
       .catch(error => {

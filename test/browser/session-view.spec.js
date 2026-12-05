@@ -101,18 +101,25 @@ const fixtures_js_1 = require("./fixtures.js");
     await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id, {
         harnessId: 'omp', isActive: true,
         capabilities: { ...fixtureCurrentSession().capabilities, fastMode: true },
-        fastMode: { available: true, enabled: false, active: false },
+        fastMode: { available: true, enabled: false, active: false, mode: 'off', ultrafastAvailable: true },
     }));
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toBeVisible();
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).not.toHaveClass(/\bon\b/);
+    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).not.toHaveClass(/\bultra\b/);
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'false');
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('title', /Fast mode off \(click to enable\)/);
-    await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id, { fastMode: { available: true, enabled: true, active: true } }));
+    await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id, { fastMode: { available: true, enabled: true, active: true, mode: 'fast', ultrafastAvailable: true } }));
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveClass(/\bon\b/);
+    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).not.toHaveClass(/\bultra\b/);
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'true');
-    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('title', /priority service tier/);
+    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('title', /priority service tier.*click to switch to ultrafast/);
+    await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id, { fastMode: { available: true, enabled: true, active: true, mode: 'ultrafast', ultrafastAvailable: true } }));
+    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveClass(/\bon\b/);
+    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveClass(/\bultra\b/);
+    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'true');
+    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('title', /ultrafast service tier.*click to disable/);
     // A model change to an ineligible one withdraws the toggle entirely.
-    await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id, { fastMode: { available: false, enabled: false, active: false } }));
+    await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id, { fastMode: { available: false, enabled: false, active: false, mode: 'off', ultrafastAvailable: false } }));
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toBeHidden();
 });
 (0, fixtures_js_1.test)('restored same-host tool panels retain their node and duration after a new selection generation', async ({ page, fleet }) => {

@@ -614,7 +614,11 @@ class BridgeSession extends EventEmitter<BridgeEvents> {
   getAvailableModels() { return this.send('get_available_models'); }
   getShareSnapshot() { return this.send('share_snapshot'); }
   setThinkingLevel(level: string) { return this.send('set_thinking_level', { level }); }
-  setFastMode(enabled: boolean) { return this.send('set_fast_mode', { enabled }); }
+  setFastMode(target: boolean | 'off' | 'fast' | 'ultrafast') {
+    const mode = typeof target === 'boolean' ? (target ? 'fast' : 'off') : target;
+    // Omit `enabled` for ultrafast so older bridges reject rather than silently falling back to priority.
+    return this.send('set_fast_mode', mode === 'ultrafast' ? { mode } : { mode, enabled: mode === 'fast' });
+  }
   // The answer streams via `side_chat` / `side_chat_delta`, so the default timeout suffices.
   sideChatAsk(question: string, chatId?: string) {
     return this.send('side_chat_ask', chatId ? { question, chatId } : { question });

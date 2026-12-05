@@ -2,13 +2,21 @@ import { observeSendUserMessage } from "../pi-dish-bridge/send-observer.js";
 import type { ModelMentionCheck } from "../pi-dish-bridge/core.js";
 import { field, isHostMethod, isObject, type HostObject, type HostMethod } from "../pi-dish-bridge/host.js";
 
+export type OmpFastModeValue = "off" | "fast" | "ultrafast";
+
 export type OmpNativeProjection = {
   todos: unknown[];
   planMode: unknown | null;
   prewalk: unknown | null;
   goal: unknown | null;
   advisor: { enabled: boolean; active: boolean; overview: unknown | null } | null;
-  fastMode: { available: boolean; enabled: boolean; active: boolean } | null;
+  fastMode: {
+    available: boolean;
+    enabled: boolean;
+    active: boolean;
+    mode: OmpFastModeValue;
+    ultrafastAvailable: boolean;
+  } | null;
 };
 
 type HostSession = HostObject;
@@ -22,6 +30,7 @@ type Readers = {
   advisorOverview?: HostMethod;
   fastModeEnabled?: HostMethod;
   fastModeActive?: HostMethod;
+  ultrafastModeEnabled?: HostMethod;
 };
 type Subscriber = { owner: object; listener: (projection: OmpNativeProjection) => void; signature: string | null };
 type ObserverState = {
@@ -118,6 +127,26 @@ export function ompFastModeAvailable(model: unknown): boolean {
   return isOpenAiCompatible(model);
 }
 
+/**
+ * Whether OMP can send `service_tier="ultrafast"` for this model: direct
+ * OpenAI API (unless a non-empty `serviceTiers` list omits it), or Codex /
+ * OpenAI-compatible relays whose discovered `serviceTiers` lists `ultrafast`.
+ */
+export function ompUltrafastModeAvailable(model: unknown): boolean {
+  if (!isObject(model)) return false;
+  const provider = typeof model.provider === "string" ? model.provider : "";
+  if (provider === "openai") {
+    if (Array.isArray(model.serviceTiers) && model.serviceTiers.length > 0) {
+      return model.serviceTiers.includes("ultrafast");
+    }
+    return true;
+  }
+  if (provider === "openai-codex" || model.api === "openai-codex-responses" || isOpenAiCompatible(model)) {
+    return Array.isArray(model.serviceTiers) && model.serviceTiers.includes("ultrafast");
+  }
+  return false;
+}
+
 /** Fast-mode state read straight off a captured AgentSession; null when the host lacks the API. */
 export function ompFastModeStateOf(session: HostSession | null): OmpNativeProjection["fastMode"] {
   if (!isObject(session) || typeof session.isFastModeEnabled !== "function") return null;
@@ -128,7 +157,20 @@ export function ompFastModeStateOf(session: HostSession | null): OmpNativeProjec
   if (typeof session.isFastModeActive === "function") {
     try { active = Reflect.apply(session.isFastModeActive as (this: HostSession) => unknown, session, []) === true; } catch {}
   }
-  return { available: ompFastModeAvailable(session.model), enabled, active };
+  let ultrafastEnabled = false;
+  if (typeof session.isUltrafastModeEnabled === "function") {
+    try { ultrafastEnabled = Reflect.apply(session.isUltrafastModeEnabled as (this: HostSession) => unknown, session, []) === true; } catch {}
+  }
+  const priorityAvailable = ompFastModeAvailable(session.model);
+  const ultrafastAvailable = typeof session.setUltrafastMode === "function" && ompUltrafastModeAvailable(session.model);
+  const mode: OmpFastModeValue = ultrafastEnabled ? "ultrafast" : enabled ? "fast" : "off";
+  return {
+    available: priorityAvailable || ultrafastAvailable,
+    enabled: enabled || ultrafastEnabled,
+    active,
+    mode,
+    ultrafastAvailable,
+  };
 }
 
 export type OmpFastModeSetResult = { ok: boolean; state: OmpNativeProjection["fastMode"]; message?: string };
@@ -181,23 +223,45 @@ export function ompMentionCheck(sessionManager: unknown, selectors: readonly str
   return { scope, unresolved };
 }
 
-/** Toggle the priority tier on the captured AgentSession (its setFastMode). */
-export function setOmpFastMode(sessionManager: unknown, fast: boolean): OmpFastModeSetResult {
+/** Set fast/ultrafast mode on the captured AgentSession (its setFastMode/setUltrafastMode). */
+export function setOmpFastMode(sessionManager: unknown, target: boolean | OmpFastModeValue): OmpFastModeSetResult {
+  const mode: OmpFastModeValue = target === true ? "fast" : target === false ? "off" : target;
   const session = getOmpNativeSession(sessionManager);
   const state = ompFastModeStateOf(session);
   if (!session || !state) {
     return { ok: false, state: null, message: "Fast mode is unavailable on this OMP session." };
   }
+  if (mode === "ultrafast") {
+    if (typeof session.setUltrafastMode !== "function") {
+      return { ok: false, state, message: "Ultrafast mode needs an OMP with AgentSession.setUltrafastMode." };
+    }
+    if (!state.ultrafastAvailable) {
+      return { ok: false, state, message: "Ultrafast mode is unavailable for the current model." };
+    }
+    let ok = false;
+    try {
+      ok = Reflect.apply(session.setUltrafastMode as (this: HostSession, fast: boolean) => unknown, session, [true]) === true;
+    } catch {}
+    return { ok, state: ompFastModeStateOf(session), message: ok ? undefined : "Ultrafast mode is unavailable for the current model." };
+  }
   if (typeof session.setFastMode !== "function") {
     return { ok: false, state, message: "Fast mode needs an OMP with AgentSession.setFastMode." };
   }
-  if (fast && !state.available) {
+  if (mode === "fast" && !ompFastModeAvailable(session.model)) {
     return { ok: false, state, message: "Fast mode is unavailable for the current model." };
   }
   let ok = false;
   try {
-    ok = Reflect.apply(session.setFastMode as (this: HostSession, fast: boolean) => unknown, session, [fast]) === true;
+    ok = Reflect.apply(session.setFastMode as (this: HostSession, fast: boolean) => unknown, session, [mode === "fast"]) === true;
   } catch {}
+  if (mode === "off" && typeof session.setUltrafastMode === "function") {
+    const after = ompFastModeStateOf(session);
+    if (after?.mode === "ultrafast") {
+      try {
+        ok = Reflect.apply(session.setUltrafastMode as (this: HostSession, fast: boolean) => unknown, session, [false]) === true || ok;
+      } catch {}
+    }
+  }
   return { ok, state: ompFastModeStateOf(session), message: ok ? undefined : "Fast mode is unavailable for the current model." };
 }
 
@@ -212,6 +276,9 @@ function readProjection(session: HostSession): OmpNativeProjection {
   const todos = call(state.readers.todos, []);
   const advisorEnabled = call(state.readers.advisorEnabled, undefined);
   const fastEnabled = call(state.readers.fastModeEnabled, undefined);
+  const ultrafastEnabled = call(state.readers.ultrafastModeEnabled, false) === true;
+  const priorityAvailable = ompFastModeAvailable(session.model);
+  const ultrafastAvailable = typeof session.setUltrafastMode === "function" && ompUltrafastModeAvailable(session.model);
   return {
     todos: Array.isArray(todos) ? todos : [],
     planMode: call(state.readers.planMode, null),
@@ -226,9 +293,11 @@ function readProjection(session: HostSession): OmpNativeProjection {
     // isFastModeEnabled() predates isFastModeActive() by a wide margin; a
     // session whose host exposes neither (OMP < 17) projects no fast mode.
     fastMode: typeof fastEnabled === "boolean" ? {
-      available: ompFastModeAvailable(session.model),
-      enabled: fastEnabled,
+      available: priorityAvailable || ultrafastAvailable,
+      enabled: fastEnabled || ultrafastEnabled,
       active: call(state.readers.fastModeActive, false) === true,
+      mode: ultrafastEnabled ? "ultrafast" : fastEnabled ? "fast" : "off",
+      ultrafastAvailable,
     } : null,
   };
 }
@@ -295,12 +364,15 @@ function patchAgentSession(AgentSession: { prototype: HostSession }): void {
   capture("isAdvisorActive", "advisorActive");
   capture("getAdvisorStatusOverview", "advisorOverview");
   // Fast mode: OMP's status line reads the enabled/active accessors on every
-  // render, and /fast flips them through these writers — wrapping both keeps
-  // the projection (and the registry's fastMode) current without a poller.
+  // render, and /fast or /ultrafast flips them through these writers — wrapping
+  // both keeps the projection (and the registry's fastMode) current without a poller.
   capture("isFastModeEnabled", "fastModeEnabled");
   capture("isFastModeActive", "fastModeActive");
+  capture("isUltrafastModeEnabled", "ultrafastModeEnabled");
   capture("setFastMode");
   capture("toggleFastMode");
+  capture("setUltrafastMode");
+  capture("toggleUltrafastMode");
   capture("setTodoPhases");
   capture("setPlanModeState");
   capture("setGoalModeState");

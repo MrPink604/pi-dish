@@ -174,8 +174,10 @@ class FakeOmpAgentSession {
   // fields the bridge's eligibility mirror reads.
   model: unknown = { api: 'anthropic-messages', provider: 'anthropic', id: 'claude-fake' };
   fastModeEnabled = false;
+  ultrafastModeEnabled = false;
   fastModeActive = false;
   fastModeSettable = true;
+  ultrafastModeSettable = true;
   // OMP's AgentSession.scopedModels/resolveModelMention() pair: the picker
   // allow-list that ^model mentions resolve against. Empty simulates a host
   // without enabledModels, where OMP searches every credentialed model.
@@ -202,8 +204,17 @@ class FakeOmpAgentSession {
   setAdvisorEnabled(enabled: boolean) { this.advisor.enabled = enabled; return this.isAdvisorActive(); }
   isFastModeEnabled() { return this.fastModeEnabled; }
   isFastModeActive() { return this.fastModeActive; }
+  isUltrafastModeEnabled() { return this.ultrafastModeEnabled; }
   setFastMode(fast: boolean) {
     if (fast && !this.fastModeSettable) return false;
+    this.fastModeEnabled = fast;
+    this.ultrafastModeEnabled = false;
+    this.fastModeActive = fast;
+    return true;
+  }
+  setUltrafastMode(fast: boolean) {
+    if (fast && !this.ultrafastModeSettable) return false;
+    this.ultrafastModeEnabled = fast;
     this.fastModeEnabled = fast;
     this.fastModeActive = fast;
     return true;
@@ -304,8 +315,10 @@ if (stepFile) {
     if (step.subagentRead === true) subagentSession!.getTodoPhases();
     if (Array.isArray(step.todos)) session.setTodoPhases(step.todos);
     if (typeof step.fastMode === 'boolean') session.setFastMode(step.fastMode);
+    if (typeof step.ultrafastMode === 'boolean') session.setUltrafastMode(step.ultrafastMode);
     if (isObject(step.fastModeModel)) session.model = step.fastModeModel;
     if ('fastModeSettable' in step) session.fastModeSettable = step.fastModeSettable === true;
+    if ('ultrafastModeSettable' in step) session.ultrafastModeSettable = step.ultrafastModeSettable === true;
     if ('goal' in step) session.setGoalModeState(step.goal ?? undefined);
     if (isObject(step.advisor)) {
       session.advisor.active = step.advisor.active === true;

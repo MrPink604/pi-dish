@@ -723,6 +723,46 @@ test('spawn_worker exposes report mode in its schema and handoff, and normalizeW
   assert.match(spawnTool.description, /knows nothing of this conversation/);
   const props = spawnTool.parameters?.properties ?? {};
   assert.deepEqual(props.report?.enum, ['all', 'none']);
+  assert.deepEqual(props.fastMode?.enum, ['off', 'fast', 'ultrafast']);
+});
+
+test('spawn_worker forwards fastMode for omp, refuses non-omp, and sessions fast toggles existing sessions', async t => {
+  const seenCalls: string[][] = [];
+  const worker = scriptedWorker();
+  const port: SessionsPort = async (args, signal) => {
+    seenCalls.push([...args]);
+    if (args[0] === 'fast') {
+      const mode = args[2];
+      return JSON.stringify({
+        success: true,
+        fastMode: { available: true, enabled: mode !== 'off', active: mode !== 'off', mode, ultrafastAvailable: true },
+      });
+    }
+    return worker.port(args, signal);
+  };
+  const bot = await openTestBot(t, port);
+  bot.respond(
+    toolCall(bot, 'spawn_worker', { name: 'bad-fast', brief: 'Should refuse.', harness: 'pi', fastMode: 'ultrafast' }),
+    toolCall(bot, 'spawn_worker', { name: 'omp-ultra', brief: 'Use ultrafast.', harness: 'omp', fastMode: 'ultrafast' }),
+    toolCall(bot, 'sessions', { action: 'fast', ref: WORKER_ID, mode: 'off' }),
+    bot.faux.fauxAssistantMessage('Done fast test.'),
+  );
+  await bot.runtime.prompt('Test fast mode tools', 'followUp');
+  await until(() => said(bot, 'Done fast test.'), 'bot finishes fast test');
+
+  const toolResults = bot.mirrorLines()
+    .filter(line => line.type === 'message' && (line.message as Record<string, unknown>).role === 'toolResult')
+    .map(line => textOf(line.message));
+  assert.match(toolResults[0] ?? '', /Refused: fastMode "ultrafast" requires harness "omp"/);
+  assert.match(toolResults[1] ?? '', /Started worker "omp-ultra"/);
+  const spawnCall = seenCalls.find(argv => argv[0] === 'spawn');
+  assert.ok(spawnCall, 'spawn CLI was invoked for omp worker');
+  const fastFlagIdx = spawnCall.indexOf('--fast-mode');
+  assert.notEqual(fastFlagIdx, -1, 'spawn CLI received --fast-mode');
+  assert.equal(spawnCall[fastFlagIdx + 1], 'ultrafast');
+
+  const fastCall = seenCalls.find(argv => argv[0] === 'fast');
+  assert.deepEqual(fastCall, ['fast', WORKER_ID, 'off', '--json']);
 });
 
 test('spawn_worker report:"none" delivers no reports before or after restart while remaining owned for sessions wait/close', async t => {

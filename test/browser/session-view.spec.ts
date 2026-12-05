@@ -95,22 +95,31 @@ test('the composer fast-mode bolt follows live state: hidden when ineligible, fi
   await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id, {
     harnessId: 'omp', isActive: true,
     capabilities: { ...fixtureCurrentSession().capabilities, fastMode: true },
-    fastMode: { available: true, enabled: false, active: false },
+    fastMode: { available: true, enabled: false, active: false, mode: 'off', ultrafastAvailable: true },
   }));
   await expect(page.locator('#sessionFast')).toBeVisible();
   await expect(page.locator('#sessionFast')).not.toHaveClass(/\bon\b/);
+  await expect(page.locator('#sessionFast')).not.toHaveClass(/\bultra\b/);
   await expect(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('#sessionFast')).toHaveAttribute('title', /Fast mode off \(click to enable\)/);
 
   await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id,
-    { fastMode: { available: true, enabled: true, active: true } }));
+    { fastMode: { available: true, enabled: true, active: true, mode: 'fast', ultrafastAvailable: true } }));
   await expect(page.locator('#sessionFast')).toHaveClass(/\bon\b/);
+  await expect(page.locator('#sessionFast')).not.toHaveClass(/\bultra\b/);
   await expect(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.locator('#sessionFast')).toHaveAttribute('title', /priority service tier/);
+  await expect(page.locator('#sessionFast')).toHaveAttribute('title', /priority service tier.*click to switch to ultrafast/);
+
+  await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id,
+    { fastMode: { available: true, enabled: true, active: true, mode: 'ultrafast', ultrafastAvailable: true } }));
+  await expect(page.locator('#sessionFast')).toHaveClass(/\bon\b/);
+  await expect(page.locator('#sessionFast')).toHaveClass(/\bultra\b/);
+  await expect(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#sessionFast')).toHaveAttribute('title', /ultrafast service tier.*click to disable/);
 
   // A model change to an ineligible one withdraws the toggle entirely.
   await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id,
-    { fastMode: { available: false, enabled: false, active: false } }));
+    { fastMode: { available: false, enabled: false, active: false, mode: 'off', ultrafastAvailable: false } }));
   await expect(page.locator('#sessionFast')).toBeHidden();
 });
 test('restored same-host tool panels retain their node and duration after a new selection generation', async ({ page, fleet }) => {

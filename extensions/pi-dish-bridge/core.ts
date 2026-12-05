@@ -33,7 +33,14 @@ export type HostDialogRace = (
 ) => unknown;
 type HostModel = HostObject & { provider: string; id: string };
 type HostCommand = HostObject & { name: string; source: string };
-type FastModeBridgeState = { available: boolean; enabled: boolean; active: boolean };
+type FastModeBridgeValue = "off" | "fast" | "ultrafast";
+type FastModeBridgeState = {
+  available: boolean;
+  enabled: boolean;
+  active: boolean;
+  mode?: FastModeBridgeValue;
+  ultrafastAvailable?: boolean;
+};
 // The session's mention scope (OMP's Alt+P picker) plus the selectors the host
 // would leave as literal text. `scope` is empty when the host cannot report it.
 export type ModelMentionCheck = { scope: readonly string[]; unresolved: readonly string[] };
@@ -406,12 +413,12 @@ export type BridgeDescriptor = {
     get: (sessionManager: unknown) => unknown;
     subscribe: (sessionManager: unknown, listener: (projection: unknown) => void) => (() => void);
   };
-  // Fast mode (OMP's /fast priority service tier). `state` reads the live
-  // session (registry, hello, get_state); `set` flips it for the
+  // Fast mode (OMP's /fast priority and /ultrafast service tiers). `state` reads
+  // the live session (registry, hello, get_state); `set` updates it for the
   // set_fast_mode command and reports the host's own refusal message.
   fastMode?: {
     state: (sessionManager: unknown) => FastModeBridgeState | null;
-    set: (sessionManager: unknown, enabled: boolean) => { ok: boolean; state: FastModeBridgeState | null; message?: string };
+    set: (sessionManager: unknown, target: boolean | FastModeBridgeValue) => { ok: boolean; state: FastModeBridgeState | null; message?: string };
   };
   // OMP registers `^provider/model` mentions only inside the session's model
   // scope (its Alt+P picker: enabledModels, filtered by credentials) and
@@ -2672,13 +2679,22 @@ export function createBridge(descriptor: BridgeDescriptor) {
         }
 
         case "set_fast_mode": {
-          if (typeof cmd.enabled !== "boolean") {
-            return respond(false, undefined, "enabled must be a boolean");
+          const mode = cmd.mode;
+          let target: FastModeBridgeValue;
+          if (mode !== undefined) {
+            if (mode !== "off" && mode !== "fast" && mode !== "ultrafast") {
+              return respond(false, undefined, "mode must be one of: off, fast, ultrafast");
+            }
+            target = mode;
+          } else if (typeof cmd.enabled === "boolean") {
+            target = cmd.enabled ? "fast" : "off";
+          } else {
+            return respond(false, undefined, "mode (off|fast|ultrafast) or boolean enabled required");
           }
           if (!descriptor.fastMode) {
             return respond(false, undefined, `unsupported command set_fast_mode: ${descriptor.name} bridge does not implement fast mode`);
           }
-          const result = descriptor.fastMode.set(field(lastCtx, "sessionManager"), cmd.enabled);
+          const result = descriptor.fastMode.set(field(lastCtx, "sessionManager"), target);
           writeRegistry();
           if (!result.ok) return respond(false, undefined, result.message);
           respond(true, { fastMode: result.state });
