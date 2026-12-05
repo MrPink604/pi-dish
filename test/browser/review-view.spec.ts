@@ -83,7 +83,7 @@ async function openStandalone(opener: Page, url: string): Promise<Page> {
   return tab;
 }
 
-test('phone PWA: inbox → review → next → Back → Back stays in the app; drafts move between view and inline deck; Open ⤤, submit and auto-advance through a peer deck to "All caught up"', async ({ page, fleet }) => {
+test('phone PWA: inbox → review → next → Back → Back stays in the app; drafts move between view and inline deck; Open ⤤, submit and auto-advance through a peer deck back to chat', async ({ page, fleet }) => {
   const { self, peer } = fleet;
   const deckA = await createReview(self, ROOT, { title: 'Deck A', cards: [textCard, choiceCard('a2', 'Second card')] });
   const deckB = await createReview(self, ROOT, { title: 'Deck B', cards: [choiceCard('b1', 'Only card')] });
@@ -139,14 +139,14 @@ test('phone PWA: inbox → review → next → Back → Back stays in the app; d
   await expect(tab.locator('.ext-ui-toast').filter({ hasText: 'Sent to' }).first()).toBeVisible();
   await expect(viewDeck(deckB)).toBeVisible();
   await expect(position).toHaveText('1 of 2');
+  await view.getByRole('button', { name: 'Close review', exact: true }).click({ trial: true, timeout: 1500 });
   await viewDeck(deckB).locator('[data-review-action="submit"]').click();
   // The peer's deck answers through its own host, whichever session is selected.
   await expect(viewDeck(deckC)).toBeVisible();
   await viewDeck(deckC).locator('[data-review-action="submit"]').click();
-  await expect(view.locator('.review-view-note')).toHaveText(/All caught up/);
-  await expect(tab).toHaveURL(`${self.base}/`);
-  await tab.goBack();
   await expect(view).toBeHidden();
+  await expect(tab).toHaveURL(`${self.base}/`);
+  await expect(inline).toBeVisible();
   await expect(inline).toHaveClass(/is-submitted/);
   const answered: unknown = await (await fetch(`${peer.base}/api/sessions/${ROOT}/reviews/${deckC}`, { headers: { Authorization: `Bearer ${peer.token}` } })).json();
   expect(isRecord(answered) && isRecord(answered.review) ? answered.review.status : null).toBe('submitted');
@@ -393,9 +393,11 @@ test('without the takeover stylesheet a review opens inline, and a cold link ope
 test('a send-back the server finds already answered says so instead of claiming it was sent', async ({ page, fleet }) => {
   const { self } = fleet;
   const id = await createReview(self, ROOT, { title: 'Raced deck', cards: [choiceCard('r1', 'Raced card')] });
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(self.base);
-  await page.locator('#btnReviewInbox').click();
-  await page.locator('#reviewInboxView .review-inbox-row').filter({ hasText: 'Raced deck' }).click();
+  await page.locator('#emptyState .review-inbox-btn').click();
+  const inbox = page.locator('#reviewInboxView');
+  await inbox.locator('.review-inbox-row').filter({ hasText: 'Raced deck' }).click();
   const deck = page.locator(`.review-view .review-deck[data-review-id="${id}"]`);
   await deck.locator('[data-review-action="open-reject"]').click();
   // Another surface dismisses it just before this send-back reaches the host.
@@ -409,8 +411,16 @@ test('a send-back the server finds already answered says so instead of claiming 
     await route.continue();
   });
   await deck.locator('[data-review-action="confirm-reject"]').click();
-  await expect(page.locator('.ext-ui-toast').filter({ hasText: 'Already answered elsewhere' })).toBeVisible();
+  const toast = page.locator('.ext-ui-toast').filter({ hasText: 'Already answered elsewhere' });
+  await expect(toast).toBeVisible();
   await expect(page.locator('.ext-ui-toast').filter({ hasText: 'Sent back' })).toHaveCount(0);
+  await expect(page.locator('.review-view')).toBeHidden();
+  await expect(inbox.locator('.review-inbox-empty')).toHaveText('Nothing waiting.');
+  await expect(inbox).toBeVisible();
+  await expect(page).toHaveURL(`${self.base}/`);
+  await inbox.getByRole('button', { name: 'Close reviews' }).click({ timeout: 1500 });
+  await expect(toast).toBeVisible();
+  await expect(page.locator('#emptyState')).toBeVisible();
 });
 
 const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
@@ -513,7 +523,8 @@ test('a full review: a stub in the chat and a Full row in the inbox; the page ha
   await expect(peerDoc.locator('.review-doc-body h1')).toHaveText('Peer notes');
   expect(peerReads).toEqual([`${peer.base}/api/sessions/${ROOT}/reviews/${peerId}/media/0`]);
   await peerDeck.locator('[data-review-action="submit"]').click();
-  await expect(page.locator('.review-view .review-view-note')).toHaveText(/All caught up/);
+  await expect(page.locator('.review-view')).toBeHidden();
+  await expect(inline).toBeVisible();
   const answered: unknown = await (await fetch(`${self.base}/api/sessions/${ROOT}/reviews/${id}`, { headers: { Authorization: `Bearer ${self.token}` } })).json();
   const result = isRecord(answered) && isRecord(answered.result) ? answered.result : null;
   expect(result && isRecord(result.answers) ? result.answers.cue_q : null).toEqual(expect.objectContaining({ value: 'pulse' }));

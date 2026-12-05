@@ -5571,6 +5571,10 @@ body.sidebar-open .edge-handle:not(.edge-handle-preview) {
   pointer-events: none;
 }
 
+body:has(.main:is(.review-view-open, .reviews-open)) .ext-ui-toasts {
+  top: calc(env(safe-area-inset-top) + 64px);
+}
+
 .ext-ui-toasts > * {
   pointer-events: auto;
 }

@@ -1,6 +1,6 @@
 ---
 id: pd-9ajl
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-01T21:58:11Z

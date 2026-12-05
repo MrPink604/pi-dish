@@ -129,18 +129,17 @@ export function createReviewView(options: {
   }
 
   /** Shows `next` in place, redacted until listed public: the deck instance takes it as its new owner, whichever session is selected. */
-  function show(next: ReviewOwner | null): void {
+  function show(next: ReviewOwner): void {
     decks.flushDrafts();
-    let shown = next && canonical({ ...next, private: true });
+    let shown = canonical({ ...next, private: true });
     target = shown;
     authorized = false;
     const generation = ++loads;
     decks.clear();
     body.textContent = '';
-    setNote(shown ? '' : 'All caught up.');
+    setNote('');
     renderHeader();
     layer.replace(url());
-    if (!shown) return;
     void (async () => {
       // A cold open names a peer, or no host, before the fleet is known.
       await options.fleetReady();
@@ -196,7 +195,7 @@ export function createReviewView(options: {
     if (entry) show(fromEntry(entry));
   }
 
-  /** Submitted, rejected or dismissed here: say so, then move on to the next review still waiting. */
+  /** Submitted, rejected or dismissed here: say so, then move on or close if nothing is waiting. */
   function answered(review: ClientReview, elsewhere: boolean): void {
     const done = target;
     if (!done || review.id !== done.reviewId) return;
@@ -214,7 +213,8 @@ export function createReviewView(options: {
       // The first review after the answered one that is still waiting, else the first waiting at all.
       const following = before.slice(at + 1).map(fromEntry).map(entry => list.find(item => sameReview(item, entry))).find(Boolean)
         ?? list.find(item => !sameReview(item, done));
-      show(following ? fromEntry(following) : null);
+      if (following) show(fromEntry(following));
+      else close();
     });
   }
 
