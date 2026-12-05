@@ -105,7 +105,20 @@ function reserveRefusedPort() {
         });
     });
 }
-async function boot(home) {
+// freePort() releases its probe before the child binds, so a parallel test
+// server can take the port first: this child then dies with EADDRINUSE while
+// readiness polling reaches the other server. The label proves whose /api/host
+// answered; a mismatch retries on a fresh port.
+async function boot(home, label) {
+    for (let attempt = 1;; attempt++) {
+        const booted = await bootOnce(home, label);
+        if (booted)
+            return booted;
+        if (attempt >= 5)
+            throw new Error(`could not bind a free port for ${label}`);
+    }
+}
+async function bootOnce(home, label) {
     const port = await freePort();
     const env = { ...process.env, HOME: home, PORT: String(port) };
     // The runner's own environment must not decide what the child requires.
@@ -126,8 +139,10 @@ async function boot(home) {
         try {
             const res = await fetch(`${base}/api/host`);
             if (res.ok) {
-                await res.json();
-                break;
+                if ((0, test_types_js_1.record)(await res.json()).label === label)
+                    break;
+                child.kill('SIGKILL');
+                return null;
             }
         }
         catch { }
@@ -154,7 +169,7 @@ test.before(async () => {
     writeFixtureSession(peerHome);
     fs.writeFileSync(path.join(peerHome, '.pi', 'dish', 'token'), `${PEER_TOKEN}\n`);
     fs.writeFileSync(path.join(peerHome, '.pi', 'dish', 'settings.json'), JSON.stringify({ hostLabel: 'tycho' }));
-    peer = await boot(peerHome);
+    peer = await boot(peerHome, 'tycho');
     downPort = await reserveRefusedPort();
     const hubHome = makeHome();
     fs.writeFileSync(path.join(hubHome, '.pi', 'dish', 'token'), `${HUB_TOKEN}\n`);
@@ -165,7 +180,7 @@ test.before(async () => {
             { name: 'down', url: `http://127.0.0.1:${downPort}` },
         ],
     }));
-    hub = await boot(hubHome);
+    hub = await boot(hubHome, 'hub');
 });
 test('hosts lists self and every remote, with reachability and capabilities', async () => {
     const { stdout } = await runCli(['hosts']);

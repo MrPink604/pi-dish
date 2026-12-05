@@ -3,6 +3,18 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 const fixtures_js_1 = require("./fixtures.js");
 fixtures_js_1.test.use({ hasTouch: true, isMobile: true });
+async function settledScrollLeft(page) {
+    const read = () => page.evaluate(() => fixtureElement(document.getElementById('wideCodePre'), '#wideCodePre').scrollLeft);
+    let previous = await read();
+    for (let i = 0; i < 40; i++) {
+        await page.waitForTimeout(50);
+        const current = await read();
+        if (current === previous)
+            return current;
+        previous = current;
+    }
+    return previous;
+}
 async function dispatchTouchSwipe(page, points, options = {}) {
     const cdp = await page.context().newCDPSession(page);
     const { stepDelayMs = 12, pauseBeforeEndMs = 0, cancel = false, holdOpen = false } = options;
@@ -292,7 +304,8 @@ async function drawerState(page) {
         { x: 180, y: midY },
         { x: 60, y: midY },
     ]);
-    const scrolledRight = await page.evaluate(() => fixtureElement(document.getElementById('wideCodePre'), '#wideCodePre').scrollLeft);
+    // The swipe can leave a fling running; compare against the settled offset.
+    const scrolledRight = await settledScrollLeft(page);
     (0, fixtures_js_1.expect)(scrolledRight).toBeGreaterThan(40);
     (0, fixtures_js_1.expect)((await drawerState(page)).open).toBe(false);
     // Now drag left-to-right starting inside the 24px left edge over the scrolled code block.
@@ -302,7 +315,7 @@ async function drawerState(page) {
         { x: 90, y: midY },
         { x: 210, y: midY },
     ]);
-    const scrolledBack = await page.evaluate(() => fixtureElement(document.getElementById('wideCodePre'), '#wideCodePre').scrollLeft);
+    const scrolledBack = await settledScrollLeft(page);
     (0, fixtures_js_1.expect)((await drawerState(page)).open).toBe(false);
     (0, fixtures_js_1.expect)(scrolledBack).toBeLessThan(scrolledRight);
 });

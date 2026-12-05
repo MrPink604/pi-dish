@@ -97,7 +97,19 @@ function reserveRefusedPort(): Promise<number> {
   });
 }
 
-async function boot(home: string) {
+// freePort() releases its probe before the child binds, so a parallel test
+// server can take the port first: this child then dies with EADDRINUSE while
+// readiness polling reaches the other server. The label proves whose /api/host
+// answered; a mismatch retries on a fresh port.
+async function boot(home: string, label: string) {
+  for (let attempt = 1; ; attempt++) {
+    const booted = await bootOnce(home, label);
+    if (booted) return booted;
+    if (attempt >= 5) throw new Error(`could not bind a free port for ${label}`);
+  }
+}
+
+async function bootOnce(home: string, label: string) {
   const port = await freePort();
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, PORT: String(port) };
   // The runner's own environment must not decide what the child requires.
@@ -118,7 +130,11 @@ async function boot(home: string) {
     if (child.exitCode !== null) throw new Error(`server exited (${child.exitCode}): ${stderr}`);
     try {
       const res = await fetch(`${base}/api/host`);
-      if (res.ok) { await res.json(); break; }
+      if (res.ok) {
+        if (record(await res.json()).label === label) break;
+        child.kill('SIGKILL');
+        return null;
+      }
     } catch {}
     if (Date.now() > deadline) throw new Error(`server did not come up: ${stderr}`);
     await new Promise<void>(resolve => setTimeout(resolve, 100));
@@ -143,7 +159,7 @@ test.before(async () => {
   writeFixtureSession(peerHome);
   fs.writeFileSync(path.join(peerHome, '.pi', 'dish', 'token'), `${PEER_TOKEN}\n`);
   fs.writeFileSync(path.join(peerHome, '.pi', 'dish', 'settings.json'), JSON.stringify({ hostLabel: 'tycho' }));
-  peer = await boot(peerHome);
+  peer = await boot(peerHome, 'tycho');
 
   downPort = await reserveRefusedPort();
 
@@ -156,7 +172,7 @@ test.before(async () => {
       { name: 'down', url: `http://127.0.0.1:${downPort}` },
     ],
   }));
-  hub = await boot(hubHome);
+  hub = await boot(hubHome, 'hub');
 });
 
 test('hosts lists self and every remote, with reachability and capabilities', async () => {

@@ -8,6 +8,18 @@ interface TouchPoint {
   y: number;
 }
 
+async function settledScrollLeft(page: Page): Promise<number> {
+  const read = () => page.evaluate(() => fixtureElement(document.getElementById('wideCodePre'), '#wideCodePre').scrollLeft);
+  let previous = await read();
+  for (let i = 0; i < 40; i++) {
+    await page.waitForTimeout(50);
+    const current = await read();
+    if (current === previous) return current;
+    previous = current;
+  }
+  return previous;
+}
+
 async function dispatchTouchSwipe(
   page: Page,
   points: readonly TouchPoint[],
@@ -327,7 +339,8 @@ test('horizontal scroll in a code block is not hijacked in either direction', as
     { x: 180, y: midY },
     { x: 60, y: midY },
   ]);
-  const scrolledRight = await page.evaluate(() => fixtureElement(document.getElementById('wideCodePre'), '#wideCodePre').scrollLeft);
+  // The swipe can leave a fling running; compare against the settled offset.
+  const scrolledRight = await settledScrollLeft(page);
   expect(scrolledRight).toBeGreaterThan(40);
   expect((await drawerState(page)).open).toBe(false);
 
@@ -338,7 +351,7 @@ test('horizontal scroll in a code block is not hijacked in either direction', as
     { x: 90, y: midY },
     { x: 210, y: midY },
   ]);
-  const scrolledBack = await page.evaluate(() => fixtureElement(document.getElementById('wideCodePre'), '#wideCodePre').scrollLeft);
+  const scrolledBack = await settledScrollLeft(page);
   expect((await drawerState(page)).open).toBe(false);
   expect(scrolledBack).toBeLessThan(scrolledRight);
 });

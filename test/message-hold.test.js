@@ -134,7 +134,9 @@ test('an expired window starts a new batch for the next arrival', async () => {
     assert.deepEqual(readBatches().map(batch => entries(batch).map(entry => entry.message)), [['early'], ['late']]);
 });
 test('a restart delivers each durable batch exactly once and empties the inbox', async () => {
-    const before = fixture({ windowMs: 20, live: false });
+    // A long window keeps both arrivals in one batch on a slow runner; the
+    // persisted deadline is then moved into the past to simulate the downtime.
+    const before = fixture({ windowMs: 60_000, live: false });
     const hold1 = (0, message_hold_1.createMessageHold)(before.ports);
     hold1.start();
     hold1.enqueue('sess-1', 'prompt', 'one', S1);
@@ -142,6 +144,10 @@ test('a restart delivers each durable batch exactly once and empties the inbox',
     hold1.stop();
     assert.equal(before.getCalls, 0, 'a stopped hold never attempts delivery');
     assert.equal(readBatches().length, 1);
+    const store = JSON.parse(fs.readFileSync(inboxFile, 'utf8'));
+    for (const batch of store.batches)
+        batch.until = Date.now() - 1;
+    fs.writeFileSync(inboxFile, JSON.stringify(store));
     const persisted = entries(readBatches()[0]);
     const expected = persisted
         .map(entry => `[${entry.sender.ref} · ${entry.sender.name} · ${String(entry.sentAt)}]\n${String(entry.message)}`)
