@@ -11,6 +11,17 @@ const models = async ({ path, tmpHome, desktop, check, fs }) => {
     catch {
         return {};
     } };
+    // The save is debounced and then written by the server; poll for the persisted state.
+    const settingsSettle = async (predicate) => {
+        const deadline = Date.now() + 5000;
+        for (;;) {
+            if (predicate(readSettings()))
+                return true;
+            if (Date.now() > deadline)
+                return false;
+            await desktop.waitForTimeout(50);
+        }
+    };
     await desktop.click('#sessionModel');
     await desktop.waitForSelector('.model-option', { timeout: 5000 });
     check(await desktop.locator('.model-option').count() === 3, 'all models listed when nothing is scoped');
@@ -20,8 +31,7 @@ const models = async ({ path, tmpHome, desktop, check, fs }) => {
     check(await desktop.locator('.model-group-toggle').count() === 1, 'provider header becomes a section toggle');
     await desktop.click('.model-option[title="test/other-model"]');
     check(await desktop.locator('.model-option[title="test/other-model"].disabled').count() === 1, 'toggled model renders as disabled');
-    await desktop.waitForTimeout(700); // debounced save
-    check(JSON.stringify(readSettings().enabledModels) === JSON.stringify(['test/smoke-model', 'test/third-model']), 'enabledModels persisted to pi settings.json');
+    check(await settingsSettle(settings => JSON.stringify(settings.enabledModels) === JSON.stringify(['test/smoke-model', 'test/third-model'])), 'enabledModels persisted to pi settings.json');
     await desktop.click('.model-dropdown-footer >> text=Done');
     await desktop.waitForTimeout(100);
     check(await desktop.locator('.model-option').count() === 2, 'scoped view hides disabled models');
@@ -36,15 +46,14 @@ const models = async ({ path, tmpHome, desktop, check, fs }) => {
     // Enable all clears the filter from settings
     await desktop.click('.model-dropdown-footer >> text=Edit models');
     await desktop.click('.model-dropdown-footer >> text=All');
-    await desktop.waitForTimeout(700);
-    check(!('enabledModels' in readSettings()), 'enabling everything clears enabledModels');
+    check(await settingsSettle(settings => !('enabledModels' in settings)), 'enabling everything clears enabledModels');
     // Provider header toggles its whole section: all on → all off → all on.
     await desktop.click('.model-group-toggle');
     check(await desktop.locator('.model-option.disabled').count() === 3, 'provider toggle disables every model in the section');
     await desktop.click('.model-group-toggle');
     check(await desktop.locator('.model-option.disabled').count() === 0, 'provider toggle re-enables the section');
     await desktop.waitForTimeout(700); // debounced save settles (round-trip = no filter)
-    check(!('enabledModels' in readSettings()), 'provider round-trip leaves no filter persisted');
+    check(await settingsSettle(settings => !('enabledModels' in settings)), 'provider round-trip leaves no filter persisted');
     await desktop.click('.model-dropdown-footer >> text=Done');
     await desktop.click('.messages');
     await desktop.waitForTimeout(200);
