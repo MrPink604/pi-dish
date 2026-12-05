@@ -112,10 +112,13 @@ export function evaluateSessionQuery(parsed: SessionQuery, session: HelperSessio
     let hit;
     if (term.field === 'host') {
       // Servers' sessions carry neither field — why clients strip host: first.
-      hit = (session.hostLabel || session.host || '').toLowerCase().includes(term.value);
+      hit = term.value.startsWith('=')
+        ? !!session.host && session.host.toLowerCase() === term.value.slice(1)
+        : (session.hostLabel || session.host || '').toLowerCase().includes(term.value);
     } else if (term.field === 'is') {
       // Unknown is: values never match, so a typo can't mean "everything".
       hit = (term.value === 'active' && !!session.isActive)
+        || (term.value === 'working' && !!session.isActive && !!session.turnInProgress)
         || (term.value === 'automation' && isAutomationSession(session));
     } else {
       const field = term.field;

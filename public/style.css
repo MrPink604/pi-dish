@@ -7859,6 +7859,7 @@ body.standalone-file-page {
 .fleet-sessions { margin: 10px 0 8px; font-size: 12px; color: var(--text-muted); }
 .fleet-sessions strong { color: var(--text); font-size: 15px; font-weight: 600; }
 .fleet-working { color: var(--success-bright); }
+button.fleet-working { background: none; border: 0; padding: 0; font: inherit; text-decoration: underline; cursor: pointer; }
 .fleet-host-note { font-size: 12px; color: var(--text-muted); }
 .fleet-host-note.error { color: var(--warning); overflow-wrap: anywhere; }
 .fleet-meters { display: flex; flex-direction: column; gap: 6px; }

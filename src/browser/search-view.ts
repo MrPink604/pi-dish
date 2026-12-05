@@ -204,8 +204,14 @@ export function createSearchView(options: {
         `<option value="${escapeHtml(m)}"${m.toLowerCase() === st.model ? ' selected' : ''}>${escapeHtml(m)}</option>`)].join('');
     // Hosts are a client concept, so options come from the client's host list.
     const hostSelect = !isMultiHost() ? '' : `<select class="search-facet-select" id="searchFacetHost">${
-      ['<option value="">All hosts</option>', ...effectiveHosts().map(h => hostDisplayLabel(h)).filter(Boolean).map(label =>
-        `<option value="${escapeHtml(label)}"${label.toLowerCase() === st.host ? ' selected' : ''}>${escapeHtml(label)}</option>`)].join('')
+      ['<option value="">All hosts</option>', ...effectiveHosts().flatMap(host => {
+        const label = hostDisplayLabel(host);
+        if (!label) return [];
+        const selected = st.host.startsWith('=')
+          ? st.host.slice(1) === host.hostId?.toLowerCase()
+          : st.host === label.toLowerCase();
+        return `<option value="${escapeHtml(label)}"${selected ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+      })].join('')
     }</select>`;
     return `<div class="search-facets">
       <div class="usage-ranges">${presets}</div>

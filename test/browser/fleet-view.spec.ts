@@ -31,6 +31,32 @@ test('opening Fleet renders one card per host with its own capacity meters', asy
   await expect(page.locator('#fleetView #recoveryPreferences #recoveryMode')).toBeAttached();
 });
 
+test('working count opens search for working sessions on that host', async ({ page, fleet }) => {
+  const sample = health('peer-os', 2);
+  await page.route(`${fleet.peer.base}/api/host/health`, route => route.fulfill({
+    json: { ...sample, sessions: { ...sample.sessions, working: 1 } },
+  }));
+  const searches: { origin: string; query: string | null }[] = [];
+  await page.route('**/api/search?*', route => {
+    const url = new URL(route.request().url());
+    searches.push({ origin: url.origin, query: url.searchParams.get('q') });
+    return route.fulfill({ json: {
+      results: [{ id: 'working-session', name: 'Peer job', isActive: true, turnInProgress: true }], total: 1,
+    } });
+  });
+  await openFleet(page);
+  await peerCard(page).getByRole('button', { name: '1 working' }).press('Enter');
+  await expect(page.locator('.main')).not.toHaveClass(/fleet-open/);
+  await expect(page.locator('.main')).toHaveClass(/search-open/);
+  await expect(page.locator('#searchViewInput')).toHaveValue(`host:"=${fleet.peer.hostId}" is:working`);
+  await expect(page.locator('#searchFacetHost option:checked')).toHaveText('peer');
+  const results = page.locator('.search-result');
+  await expect(results).toHaveCount(1);
+  await expect(results).toHaveAttribute('data-host', fleet.peer.hostId);
+  await expect(results).toContainText('Peer job');
+  expect(searches).toEqual([{ origin: fleet.peer.base, query: 'is:working' }]);
+});
+
 test('a held health response retires with its view and cannot overwrite the reopened view', async ({ page, fleet }) => {
   const held: Route[] = [];
   await page.route(`${fleet.peer.base}/api/host/health`, route => { held.push(route); });

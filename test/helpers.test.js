@@ -688,6 +688,14 @@ test('is:automation tests routine provenance; queryAsksForAutomation is positive
     assert.equal(asks(''), false);
     assert.equal(H.queryAsksForAutomation(null), false);
 });
+test('is:working only matches live sessions with a turn in progress', () => {
+    const matches = (session) => H.evaluateSessionQuery(H.parseSessionQuery('is:working'), session);
+    assert.equal(matches({ id: 'working', isActive: true, turnInProgress: true }), true);
+    assert.equal(matches({ id: 'idle', isActive: true, turnInProgress: false }), false);
+    const compacting = { id: 'compacting', isActive: true, compacting: true };
+    assert.equal(matches(compacting), false);
+    assert.equal(matches({ id: 'past', isActive: false, turnInProgress: true }), false);
+});
 test('stripQueryField removes a field\'s tokens and leaves the rest tokenized as parsed', () => {
     const strip = (q) => H.stripQueryField(q, 'host');
     assert.equal(strip('host:beelink login'), 'login');
@@ -718,6 +726,14 @@ test('applyHostTerms filters on host terms alone, ignoring the rest of the query
     assert.deepEqual(H.applyHostTerms(list, 'host:beelink zzz name:nope').map((s) => property(s, 'id')), ['s1']);
     assert.equal(H.applyHostTerms(list, 'zzz'), list);
     assert.equal(H.applyHostTerms(list, ''), list);
+});
+test('host:= matches an exact host ID regardless of display labels', () => {
+    const list = [
+        { id: 's1', host: 'peer', hostLabel: 'Remote' },
+        { id: 's2', host: 'peer-backup', hostLabel: 'Remote' },
+        { id: 's3', host: 'another', hostLabel: 'peer' },
+    ];
+    assert.deepEqual(H.applyHostTerms(list, 'host:=PEER'), [list[0]]);
 });
 test('buildSnippets returns multiple windows and a total occurrence count', () => {
     const text = 'alpha starts here. ' + 'padding words go between the occurrences to separate windows. '.repeat(3)

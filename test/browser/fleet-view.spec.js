@@ -31,6 +31,31 @@ const peerCard = (page) => page.locator('.fleet-host').filter({ hasText: 'peer' 
     await (0, fixtures_js_1.expect)(page.locator('#fleetView #openBounceAgents')).toBeVisible();
     await (0, fixtures_js_1.expect)(page.locator('#fleetView #recoveryPreferences #recoveryMode')).toBeAttached();
 });
+(0, fixtures_js_1.test)('working count opens search for working sessions on that host', async ({ page, fleet }) => {
+    const sample = health('peer-os', 2);
+    await page.route(`${fleet.peer.base}/api/host/health`, route => route.fulfill({
+        json: { ...sample, sessions: { ...sample.sessions, working: 1 } },
+    }));
+    const searches = [];
+    await page.route('**/api/search?*', route => {
+        const url = new URL(route.request().url());
+        searches.push({ origin: url.origin, query: url.searchParams.get('q') });
+        return route.fulfill({ json: {
+                results: [{ id: 'working-session', name: 'Peer job', isActive: true, turnInProgress: true }], total: 1,
+            } });
+    });
+    await openFleet(page);
+    await peerCard(page).getByRole('button', { name: '1 working' }).press('Enter');
+    await (0, fixtures_js_1.expect)(page.locator('.main')).not.toHaveClass(/fleet-open/);
+    await (0, fixtures_js_1.expect)(page.locator('.main')).toHaveClass(/search-open/);
+    await (0, fixtures_js_1.expect)(page.locator('#searchViewInput')).toHaveValue(`host:"=${fleet.peer.hostId}" is:working`);
+    await (0, fixtures_js_1.expect)(page.locator('#searchFacetHost option:checked')).toHaveText('peer');
+    const results = page.locator('.search-result');
+    await (0, fixtures_js_1.expect)(results).toHaveCount(1);
+    await (0, fixtures_js_1.expect)(results).toHaveAttribute('data-host', fleet.peer.hostId);
+    await (0, fixtures_js_1.expect)(results).toContainText('Peer job');
+    (0, fixtures_js_1.expect)(searches).toEqual([{ origin: fleet.peer.base, query: 'is:working' }]);
+});
 (0, fixtures_js_1.test)('a held health response retires with its view and cannot overwrite the reopened view', async ({ page, fleet }) => {
     const held = [];
     await page.route(`${fleet.peer.base}/api/host/health`, route => { held.push(route); });

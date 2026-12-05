@@ -156,11 +156,13 @@ function diskMetersHtml(disks: readonly FleetDisk[], fallback: FleetBytes | null
   }).join('');
 }
 
-export function fleetSessionsHtml(sessions: FleetSessions | null, fallback: { live: number; working: number } | null): string {
+export function fleetSessionsHtml(sessions: FleetSessions | null, fallback: { live: number; working: number } | null, hostId?: string | null): string {
   const s = sessions || (fallback ? { ...fallback, waiting: 0, subagents: 0 } : null);
   if (!s) return '<div class="fleet-sessions muted">Sessions unknown</div>';
   const parts = [`<strong>${s.live}</strong> live`];
-  if (s.working) parts.push(`<span class="fleet-working">${s.working} working</span>`);
+  if (s.working) parts.push(hostId
+    ? `<button type="button" class="fleet-working" data-working-host-id="${escapeHtml(hostId)}" title="Search working sessions">${s.working} working</button>`
+    : `<span class="fleet-working">${s.working} working</span>`);
   if (s.waiting) parts.push(`${s.waiting} waiting on you`);
   if (s.subagents) parts.push(countLabel(s.subagents, 'subagent'));
   return `<div class="fleet-sessions">${parts.join(' · ')}</div>`;
@@ -182,6 +184,7 @@ export interface FleetViewOptions {
   connection: (host: FleetHost) => Connection; supports: (host: FleetHost) => boolean;
   supportsComputerUse?: (host: FleetHost) => boolean;
   openComputerUse?: (host: FleetHost) => void;
+  openWorkingSessions: (hostId: string) => void;
   selfIdentityFailure?: () => OriginFailure | null;
   clientSessions: (hostId: string | null) => { live: number; working: number } | null;
   dot: (hostId: string | null) => string;
@@ -210,8 +213,10 @@ export function createFleetView(options: FleetViewOptions) {
     if (!element) return;
     listBound = true;
     element.addEventListener('click', (event) => {
-      if (disposed) return;
-      const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('.fleet-cu-btn') : null;
+      if (!isOpen() || !(event.target instanceof Element)) return;
+      const workingHostId = event.target.closest<HTMLButtonElement>('[data-working-host-id]')?.dataset.workingHostId;
+      if (workingHostId) { options.openWorkingSessions(workingHostId); return; }
+      const button = event.target.closest<HTMLButtonElement>('.fleet-cu-btn');
       if (!button) return;
       const targetId = button.dataset.cuHostId ?? '';
       const targetBase = button.dataset.cuHostBase ?? '';
@@ -258,7 +263,7 @@ export function createFleetView(options: FleetViewOptions) {
       `<header class="fleet-host-head">${options.dot(host.hostId)}<strong class="fleet-host-name">${escapeHtml(hostDisplayLabel(host))}</strong>` +
       `${host.self ? '<span class="fleet-host-self">this server</span>' : ''}${flags}${desktopBtn}` +
       `${meta ? `<span class="fleet-host-meta">${escapeHtml(meta)}</span>` : ''}</header>` +
-      (offline && !health ? '' : fleetSessionsHtml(health?.sessions || null, options.clientSessions(host.hostId))) + body + '</section>';
+      (offline && !health ? '' : fleetSessionsHtml(health?.sessions || null, options.clientSessions(host.hostId), host.hostId)) + body + '</section>';
   }
 
   function render(): void {

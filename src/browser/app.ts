@@ -952,6 +952,7 @@ const fleetController: ReturnType<typeof createFleetView> = createFleetView({
   connection: host => hostConnections.stateOf(host), supports: host => hostSupportsCapability(host, 'hostHealth', appConfig),
   supportsComputerUse: host => hostSupportsCapability(host, 'computerUse', appConfig) && supportsComputerUseTransport(host),
   openComputerUse: host => cuViewerController.open(host),
+  openWorkingSessions: hostId => searchViewController.open(`host:"=${hostId}" is:working`),
   selfIdentityFailure: () => reachabilityFailures.identity,
   clientSessions: hostId => {
     const self = selfHostEntry();
