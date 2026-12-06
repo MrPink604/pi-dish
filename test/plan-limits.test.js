@@ -348,7 +348,7 @@ test('background poller checks working before pulling slices, never overlaps, ha
             process.env.HOME = prevHome;
     }
 });
-test('GET /api/plan-limits handles malformed slices, returns 500 on errors, never wakes sleeping remotes, and never writes rates on GET', async () => {
+test('GET /api/plan-limits handles malformed slices, returns 500 on errors, never wakes sleeping remotes, and never writes rates on GET', { timeout: 5_000 }, async () => {
     const home = (0, test_env_js_1.createTestTempDir)('pi-dish-hub-');
     const dish = path.join(home, '.pi', 'dish');
     fs.mkdirSync(dish, { recursive: true });
@@ -530,7 +530,7 @@ test('S2 & Nit 3: sleeping remotes stay online, offline/unsupported remotes mark
     const now = Date.now();
     fs.writeFileSync(fakeOmp, `
     const fs = require('fs');
-    fs.appendFileSync(${JSON.stringify(runsFile)}, '1\\n');
+    fs.appendFileSync(${JSON.stringify(runsFile)}, String(process.pid) + '\\n');
     setTimeout(() => {
       process.stdout.write(JSON.stringify({
         reports: [{
@@ -599,6 +599,24 @@ test('S2 & Nit 3: sleeping remotes stay online, offline/unsupported remotes mark
         }
     }
     finally {
+        try {
+            for (const line of fs.readFileSync(runsFile, 'utf8').trim().split('\n')) {
+                const pid = Number(line.trim());
+                if (Number.isInteger(pid) && pid > 0) {
+                    if (process.platform !== 'win32') {
+                        try {
+                            process.kill(-pid, 'SIGKILL');
+                        }
+                        catch { }
+                    }
+                    try {
+                        process.kill(pid, 'SIGKILL');
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
         (0, plan_limits_js_1.resetPlanLimitsForTests)();
         if (prevHome === undefined)
             delete process.env.HOME;
