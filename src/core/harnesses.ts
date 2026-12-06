@@ -285,13 +285,14 @@ function parseLaunchWords(input: unknown, baseEnv: Record<string, string> = {}) 
   const words = splitShellWords(input);
   const env: Record<string, string> = { ...baseEnv };
   while (words.length) {
-    if (path.basename(words[0]) === 'env') {
+    // An assignment first: `VIRTUAL_ENV=/srv/env` has the basename `env`.
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
+      const [key, ...value] = words.shift()!.split('=');
+      env[key] = value.join('=');
+    } else if (path.basename(words[0]) === 'env') {
       words.shift();
       if (words[0] === '--') words.shift();
       if (words[0]?.startsWith('-')) throw new Error(`launch command: unsupported env option ${JSON.stringify(words[0])}`);
-    } else if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
-      const [key, ...value] = words.shift()!.split('=');
-      env[key] = value.join('=');
     } else break;
   }
   if (words[0]?.startsWith('~/')) words[0] = path.join(env.HOME || os.homedir(), words[0].slice(2));

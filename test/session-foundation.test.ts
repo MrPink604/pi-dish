@@ -74,6 +74,8 @@ test('launch commands carry env assignments as environment, never argv', () => {
   assert.deepEqual(parseLaunchWords('/usr/bin/env -- A=1 B=2 omp --x'), { env: { A: '1', B: '2' }, words: ['omp', '--x'] });
   assert.deepEqual(parseLaunchWords('env A=1 /bin/env B=x=y omp'), { env: { A: '1', B: 'x=y' }, words: ['omp'] });
   assert.deepEqual(parseLaunchWords('omp env A=1'), { env: {}, words: ['omp', 'env', 'A=1'] });
+  // An assignment whose path value ends in `env` is still an assignment, not a wrapper.
+  assert.deepEqual(parseLaunchWords('env VIRTUAL_ENV=/srv/env omp'), { env: { VIRTUAL_ENV: '/srv/env' }, words: ['omp'] });
   // An option cannot be expressed as environment, so the command is refused rather than run differently.
   assert.throws(() => parseLaunchWords('env -i A=1 omp'), /unsupported env option "-i"/);
   assert.throws(() => parseLaunchWords('/usr/bin/env -u HOME omp'), /unsupported env option "-u"/);

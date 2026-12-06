@@ -199,9 +199,10 @@ async function tmuxServerRunning(socket: string): Promise<boolean> {
   return (await serverPid(socket)) !== null;
 }
 
+/** Absolute path of `name` on `searchPath`; relative entries are skipped, since they resolve against whichever cwd runs the result. */
 function executableOnPath(name: string, searchPath: string | undefined): string | null {
   for (const dir of (searchPath || '').split(path.delimiter)) {
-    if (!dir) continue;
+    if (!dir || !path.isAbsolute(dir)) continue;
     const candidate = path.join(dir, name);
     try { fs.accessSync(candidate, fs.constants.X_OK); return candidate; } catch {}
   }

@@ -1825,6 +1825,46 @@ test('a sourced or inherited value cannot redirect or skip the env file cleanup'
     }
     assert.deepEqual(paneEnvFiles(), filesBefore, 'refused environments write nothing');
 });
+test('the bootstrap runs an absolute sh and rm even when PATH has a relative entry', { skip: !tmuxOk }, async (t) => {
+    const socket = path.join(tmuxTmp, 'relative-path');
+    t.after(() => { try {
+        (0, node_child_process_1.execFileSync)('tmux', ['-S', socket, 'kill-server'], { stdio: 'ignore' });
+    }
+    catch { } });
+    const filesBefore = paneEnvFiles();
+    // `bin/rm` and `bin/sh` exist under both the controller's cwd and the pane's cwd; none may run.
+    const controllerCwd = fs.mkdtempSync(path.join(tmpHome, 'controller-cwd-'));
+    const paneCwd = fs.mkdtempSync(path.join(tmpHome, 'pane-cwd-'));
+    const marker = path.join(tmpHome, 'relative-bin-ran');
+    for (const dir of [controllerCwd, paneCwd]) {
+        fs.mkdirSync(path.join(dir, 'bin'));
+        for (const name of ['rm', 'sh']) {
+            fs.writeFileSync(path.join(dir, 'bin', name), `#!/bin/sh\necho ${JSON.stringify(`${dir} ${name}`)} >> ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+        }
+    }
+    const callerCwd = process.cwd();
+    const callerPath = process.env.PATH;
+    const out = path.join(tmpHome, 'relative-probe.json');
+    let paneId;
+    process.chdir(controllerCwd);
+    process.env.PATH = `bin${path.delimiter}${callerPath}`;
+    try {
+        ({ paneId } = await tmux.spawnInTmux({
+            socket, newTmuxSessionName: 'relative', cwd: paneCwd,
+            command: [process.execPath, '-e', ENV_PROBE, out, 'PI_DISH_QUOTED'],
+            env: { PI_DISH_QUOTED: QUOTED_VALUE },
+        }));
+    }
+    finally {
+        process.chdir(callerCwd);
+        process.env.PATH = callerPath;
+    }
+    assert.deepEqual(await readProbe(out), [QUOTED_VALUE]);
+    assert.ok(!fs.existsSync(marker), `no relative sh or rm ran: ${fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : ''}`);
+    assert.deepEqual(paneEnvFiles(), filesBefore, 'the env file was removed');
+    const startCommand = (0, node_child_process_1.execFileSync)('tmux', ['-S', socket, 'display-message', '-p', '-t', paneId, '#{pane_start_command}'], { encoding: 'utf8' });
+    assert.doesNotMatch(startCommand, /(^|[\s'"])bin\/(rm|sh)\b/, 'the bootstrap names sh and rm by absolute path');
+});
 test('a pane whose env file is gone fails visibly instead of running without its environment', { skip: !tmuxOk }, async (t) => {
     const socket = path.join(tmuxTmp, 'replayed-env');
     t.after(() => { try {
