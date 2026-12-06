@@ -11,8 +11,13 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const harness_versions_js_1 = require("../lib/harness-versions.js");
 const [command, harness, version] = process.argv.slice(2);
 if (command === 'verify' && harness && version) {
-    const added = (0, harness_versions_js_1.recordHarnessVersionOk)(harness, version, 'cli');
-    console.log(`${harness} ${version}: ${added ? 'marked verified' : 'already verified'}`);
+    void (0, harness_versions_js_1.recordHarnessVersionOk)(harness, version, 'cli').then(outcome => {
+        // `busy` was already logged: another writer held the store past the wait.
+        if (outcome === 'busy')
+            process.exitCode = 1;
+        else
+            console.log(`${harness} ${version}: ${outcome === 'added' ? 'marked verified' : 'already verified'}`);
+    });
 }
 else if (command === 'list' && harness) {
     for (const entry of (0, harness_versions_js_1.observedHarnessVersions)(harness))

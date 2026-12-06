@@ -22,6 +22,7 @@
  *   permission - an unexpected session/request_permission
  *   crash     - partial turn + completed tool, then the agent dies; a resumed process replies
  *   version   - agentInfo.version outside the verified set
+ * FAKE_AGY_VERSION overrides agentInfo.version for any script.
  */
 import { StringDecoder } from 'node:string_decoder';
 import crypto = require('node:crypto');
@@ -839,7 +840,7 @@ function handleRequest(id: unknown, method: string, params: Frame): void {
         protocolVersion: 1,
         agentInfo: {
           name: SCRIPT === 'fail-closed' ? 'Someone Else ACP' : 'Antigravity ACP Server',
-          version: SCRIPT === 'version' ? UNVERIFIED_VERSION : VERSION,
+          version: process.env.FAKE_AGY_VERSION || (SCRIPT === 'version' ? UNVERIFIED_VERSION : VERSION),
         },
         agentCapabilities: capabilities,
         authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],

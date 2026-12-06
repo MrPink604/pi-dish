@@ -935,10 +935,13 @@ The design and real frames are in `TASKS/antigravity-acp.md` and
 - **Never:** read `agy`'s tokens, send `_meta.antigravity.systemPrompt`, or
   report a `clientInfo` other than `pi-dish`.
 - **Version notice (`src/core/harness-versions.ts`):** a version is verified
-  when it is in `STATIC_VERIFIED_VERSIONS` or this host has seen it answer a
-  prompt with `end_turn` (recorded in the 0600
-  `~/.pi/dish/harness-versions/observed.json`, 0700 directory; a fleet smoke
-  test can add one with `node scripts/harness-version.js verify agy <version>`).
+  when it is in `STATIC_VERIFIED_VERSIONS` or this host has seen a logical turn
+  whose prompt was answered `end_turn` finish on its own (an abort or error
+  after an interim `end_turn` does not count). It is recorded in the 0600
+  `~/.pi/dish/harness-versions/observed.json` (0700 directory) under an O_EXCL
+  `.lock` (about 2 s wait, a lock older than 10 s is broken, a timeout skips
+  the record); a fleet smoke test can add one with
+  `node scripts/harness-version.js verify agy <version>`.
   Otherwise the session sends an extension UI `setStatus` under key
   `harness-version`, cleared by that first normal turn. Browsers show it as a
   ⚠ on the header's harness chip (tooltip; a tap toasts it), never in the

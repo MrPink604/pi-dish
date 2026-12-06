@@ -622,11 +622,28 @@ test('an unverified agent version shows a notice until its first normal turn ver
     const cleared = events.map(event => asRecord(event.data))
         .filter(data => data.method === 'setStatus' && data.statusKey === harnessVersions.HARNESS_VERSION_STATUS_KEY);
     assert.equal(cleared.at(-1)?.statusText, '');
+    await until(() => harnessVersions.observedHarnessVersions('agy').some(entry => entry.version === '1.5.11'));
     assert.deepEqual(harnessVersions.observedHarnessVersions('agy').map(entry => [entry.version, entry.via]), [['1.5.11', 'turn']]);
     // The next session on that version starts without the notice.
     const next = await launch('version');
     cleanup(t, next);
     assert.equal(next.extUIState.statuses.has(harnessVersions.HARNESS_VERSION_STATUS_KEY), false);
+});
+test('an interim end_turn followed by an abort does not verify the agent version', async (t) => {
+    const session = await launch('background-abort', {
+        env: { ...process.env, FAKE_AGY_SCRIPT: 'background-abort', FAKE_AGY_VERSION: '1.5.12' },
+    });
+    cleanup(t, session);
+    const events = capture(session);
+    assert.ok(session.extUIState.statuses.has(harnessVersions.HARNESS_VERSION_STATUS_KEY));
+    await session.prompt('run forever');
+    await until(() => assistantText(messages(events, 'assistant')).includes('Running long background task.'));
+    assert.equal(session.turnInProgress, true);
+    assert.equal(session.hasActiveToolWork, true);
+    await session.abort();
+    await until(() => events.some(event => event.event === 'turn_end'));
+    assert.ok(!harnessVersions.observedHarnessVersions('agy').some(entry => entry.version === '1.5.12'));
+    assert.ok(session.extUIState.statuses.has(harnessVersions.HARNESS_VERSION_STATUS_KEY), 'the notice stays');
 });
 test('records both directions in the raw sidecar', async (t) => {
     const session = await launch('default');

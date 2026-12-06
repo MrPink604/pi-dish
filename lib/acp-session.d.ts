@@ -59,6 +59,8 @@ export declare class AcpSession extends TransportSession {
     private versionNoticeShown;
     /** This session already recorded its agent version as working. */
     private versionRecorded;
+    /** The current turn's newest prompt was answered `end_turn`; background work may still follow. */
+    private turnAnsweredEndTurn;
     state: ProtocolRecord;
     private proc;
     private pending;
@@ -152,6 +154,11 @@ export declare class AcpSession extends TransportSession {
     private _toolCall;
     private _toolUpdate;
     private _emitTool;
+    /**
+     * `completed` marks the logical turn finishing on its own (not an abort,
+     * error or exit); only such a turn whose prompt was answered `end_turn`
+     * verifies the agent version.
+     */
     private _endTurn;
     /** Blank text chunks and non-text media leave the previous kind in place; plans are neutral. */
     private _noteOutputKind;
@@ -189,7 +196,7 @@ export declare class AcpSession extends TransportSession {
     private _adoptSession;
     private _versionStatus;
     private _warnUnverifiedVersion;
-    /** A prompt answered with `end_turn` proves this agent version speaks the protocol pi-dish expects. */
+    /** A turn completed normally after `end_turn`: this agent version speaks the protocol pi-dish expects. */
     private _recordVersionWorked;
     _initialize(): Promise<void>;
     private _setConfigOption;

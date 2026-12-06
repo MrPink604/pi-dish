@@ -14,9 +14,11 @@ export interface ObservedVersion {
 export declare function observedHarnessVersions(harness: string): ObservedVersion[];
 export declare function harnessVersionVerified(harness: string, version: string): boolean;
 /**
- * Records `version` of `harness` as seen working on this host. Returns false
- * when it was already known. `via` says who vouched: `turn` or `cli`.
+ * Records `version` of `harness` as seen working on this host: `added`,
+ * `known` when it already was, or `busy` when another writer held the lock
+ * past LOCK_WAIT_MS (logged; the next good turn records it). `via` says who
+ * vouched: `turn` or `cli`.
  */
-export declare function recordHarnessVersionOk(harness: string, version: string, via?: string): boolean;
+export declare function recordHarnessVersionOk(harness: string, version: string, via?: string): Promise<'added' | 'known' | 'busy'>;
 /** The notice for an unverified version, or null when there is nothing to say. */
 export declare function unverifiedVersionNotice(harness: string, label: string, version: string | null): string | null;

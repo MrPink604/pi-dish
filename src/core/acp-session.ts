@@ -338,6 +338,8 @@ export class AcpSession extends TransportSession {
   declare private versionNoticeShown: boolean;
   /** This session already recorded its agent version as working. */
   declare private versionRecorded: boolean;
+  /** The current turn's newest prompt was answered `end_turn`; background work may still follow. */
+  declare private turnAnsweredEndTurn: boolean;
   declare state: ProtocolRecord;
   declare private proc: ChildProcessWithoutNullStreams;
   declare private pending: InstanceType<typeof PendingRequests>;
@@ -412,6 +414,7 @@ export class AcpSession extends TransportSession {
     this.agentVersion = null;
     this.versionNoticeShown = false;
     this.versionRecorded = false;
+    this.turnAnsweredEndTurn = false;
     this.state = {};
     this.pending = new PendingRequests();
     this.nextRequestId = 1;
@@ -592,7 +595,7 @@ export class AcpSession extends TransportSession {
       this.newestPromptId = null;
       const stop = text(result.stopReason);
       const stopReason = acpStopReason(stop);
-      if (stop === 'end_turn') this._recordVersionWorked();
+      this.turnAnsweredEndTurn = stop === 'end_turn';
       let usage = this._takeHandoverUsage(acpUsage(result.usage));
       const continues = stop !== 'cancelled' && stop !== 'refusal' && this.hasActiveToolWork;
       // With nothing open to carry it, usage would close an empty assistant shell
@@ -613,7 +616,7 @@ export class AcpSession extends TransportSession {
         return;
       }
       if (stop === 'cancelled' || stop === 'refusal') this.toolCalls.clear();
-      this._endTurn();
+      this._endTurn(true);
       return;
     }
     const error = isRecord(frame.error) ? text(frame.error.message) || 'Antigravity request failed' : '';
@@ -1040,7 +1043,14 @@ export class AcpSession extends TransportSession {
     this.emitEvent(event, data);
   }
 
-  private _endTurn(): void {
+  /**
+   * `completed` marks the logical turn finishing on its own (not an abort,
+   * error or exit); only such a turn whose prompt was answered `end_turn`
+   * verifies the agent version.
+   */
+  private _endTurn(completed = false): void {
+    const verified = completed && this.turnAnsweredEndTurn;
+    this.turnAnsweredEndTurn = false;
     this._clearAutonomousTimer();
     this._syncTaskLogTimer();
     this.turnInProgress = false;
@@ -1050,6 +1060,7 @@ export class AcpSession extends TransportSession {
     this.emitEvent('turn_end', { type: 'turn_end' });
     this.emitEvent('agent_end', { type: 'agent_end' });
     this._refreshStats();
+    if (verified) this._recordVersionWorked();
   }
 
   /** Blank text chunks and non-text media leave the previous kind in place; plans are neutral. */
@@ -1181,7 +1192,7 @@ export class AcpSession extends TransportSession {
       usage = sumUsage(usage, readLatestAgyBrainStepUsage(this.nativeSessionId, since));
     }
     this._closeSegment('stop', usage, null, true);
-    this._endTurn();
+    this._endTurn(true);
   }
 
   private _clearAutonomousTimer(): void {
@@ -1352,16 +1363,17 @@ export class AcpSession extends TransportSession {
     this._versionStatus(notice);
   }
 
-  /** A prompt answered with `end_turn` proves this agent version speaks the protocol pi-dish expects. */
+  /** A turn completed normally after `end_turn`: this agent version speaks the protocol pi-dish expects. */
   private _recordVersionWorked(): void {
-    if (!this.agentVersion || this.versionRecorded) return;
+    const version = this.agentVersion;
+    if (!version || this.versionRecorded) return;
     this.versionRecorded = true;
-    try {
-      recordHarnessVersionOk('agy', this.agentVersion);
-    } catch (error) {
-      // The notice is cosmetic: a store that cannot be written must not end the turn.
-      console.error(`[pi-dish] could not record Antigravity ${this.agentVersion} as verified:`, error instanceof Error ? error.message : error);
-    }
+    // The notice is cosmetic: a store that cannot be written must not affect the turn.
+    recordHarnessVersionOk('agy', version).then(outcome => {
+      if (outcome === 'busy') this.versionRecorded = false;
+    }, (error: unknown) => {
+      console.error(`[pi-dish] could not record Antigravity ${version} as verified:`, error instanceof Error ? error.message : error);
+    });
     if (this.versionNoticeShown) {
       this.versionNoticeShown = false;
       this._versionStatus('');

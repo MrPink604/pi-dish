@@ -9,8 +9,11 @@ import { observedHarnessVersions, recordHarnessVersionOk } from '../lib/harness-
 
 const [command, harness, version] = process.argv.slice(2);
 if (command === 'verify' && harness && version) {
-  const added = recordHarnessVersionOk(harness, version, 'cli');
-  console.log(`${harness} ${version}: ${added ? 'marked verified' : 'already verified'}`);
+  void recordHarnessVersionOk(harness, version, 'cli').then(outcome => {
+    // `busy` was already logged: another writer held the store past the wait.
+    if (outcome === 'busy') process.exitCode = 1;
+    else console.log(`${harness} ${version}: ${outcome === 'added' ? 'marked verified' : 'already verified'}`);
+  });
 } else if (command === 'list' && harness) {
   for (const entry of observedHarnessVersions(harness)) console.log(`${entry.version}\t${entry.at}\t${entry.via}`);
 } else {
