@@ -169,7 +169,16 @@ async function liveFleet(booted, home) {
         if (!lock?.build || !alive(lock.pid))
             return false;
         const sessions = await get(booted.base, '/api/sessions?active=1').catch(() => ({ active: [] }));
-        return (0, test_types_js_1.records)((0, test_types_js_1.record)(sessions).active).some(row => row.id === fleet.sessionId);
+        if (!(0, test_types_js_1.records)((0, test_types_js_1.record)(sessions).active).some(row => row.id === fleet.sessionId))
+            return false;
+        // The relay's claim is listed before its launch records the pane placement a
+        // later stale restart proves ownership by; a server stopped in between loses it.
+        try {
+            return String(fleet.sessionId) in (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(path.join(home, '.pi', 'dish', 'tmux-spawns.json'), 'utf8')));
+        }
+        catch {
+            return false;
+        }
     }, 'Fleet\u2019s relay runs and is listed');
     const id = String(fleet.id);
     const lock = relayLock(home, id);
