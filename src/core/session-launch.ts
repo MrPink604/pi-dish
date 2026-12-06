@@ -18,7 +18,7 @@ import { formatModelRef, parseModelId } from './helper-models';
 import type { ModelRef } from './helper-types';
 import { dishDir } from './dish-store';
 import { record } from './helper-values';
-import { errorMessage, errorStatus } from './http-boundary';
+import { errorMessage, errorStatus, logSafeErrorMessage } from './http-boundary';
 import hostIdentity = require('./host-identity');
 import { CuBrokerUnavailableError, CuSeatBusyError, CuTransferUnavailableError, type CuAgentLeases, type CuAgentSpawnHandle } from './cu-agent-leases';
 import * as tmux from './tmux';
@@ -177,7 +177,8 @@ type PaneStartupExit = Exclude<tmux.PaneCommandState, { state: 'running' }>;
  * client) carries the pane's last output; logs see only the exit classification.
  */
 class HarnessStartupExitError extends LaunchError {
-  readonly summary: string;
+  /** What server logs get (see `logSafeErrorMessage`): never the captured output. */
+  readonly logSummary: string;
   constructor(label: string, exit: PaneStartupExit) {
     const output = exit.state === 'dead' ? exit.output : '';
     const status = exit.state === 'dead' && exit.status !== null ? ` with status ${exit.status}` : '';
@@ -190,11 +191,11 @@ class HarnessStartupExitError extends LaunchError {
     }
     super(message, 500);
     this.name = 'HarnessStartupExitError';
-    this.summary = `${summary}${sqliteBusy ? ' (SQLite database locked)' : output ? ' (output returned to client)' : ''}`;
+    this.logSummary = `${summary}${sqliteBusy ? ' (SQLite database locked)' : output ? ' (output returned to client)' : ''}`;
   }
 
   [inspect.custom](): string {
-    return `${this.name}: ${this.summary}`;
+    return `${this.name}: ${this.logSummary}`;
   }
 }
 
@@ -706,7 +707,8 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
       }
 
       // Keep a pane whose command dies before registering, so its error can be shown.
-      const heldOnExit = !prime && await tmux.holdPaneOnExit(socket, paneId, true);
+      const paneHold: tmux.PaneHold = prime ? 'none' : await tmux.holdPaneOnExit(socket, paneId);
+      const heldOnExit = paneHold !== 'none';
 
       const spawnedServerProcess = await tmux.serverIdentity(socket);
       const spawnedPaneProcess = await tmux.paneProcessIdentity(socket, paneId);
@@ -825,7 +827,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           cuLeaseAttached = true;
         }
         if (descriptor.id === 'pi') tmux.sendKeys(socket, paneId, '/dish-prime').catch(() => {});
-        if (heldOnExit) await tmux.holdPaneOnExit(socket, paneId, false);
+        if (heldOnExit) await tmux.releasePaneHold(socket, paneId);
         return { kind: 'ready', id: routeId };
       };
       if (prime) {
@@ -865,7 +867,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           }
           // Stop waiting once the pane's command died; the final scan below still lets a surviving child's registration win.
           if (Date.now() >= nextPaneCheck) {
-            const pane = await tmux.paneCommandState(socket, paneId);
+            const pane = await tmux.paneCommandState(socket, paneId, { capture: paneHold === 'held' });
             if (pane.state !== 'running') {
               startupExit = pane;
               break;
@@ -947,7 +949,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           : 'Ensure the pi-dish-bridge extension is installed in Pi’s global extensions.';
       const error = new LaunchError(`${timeoutReason} — ${shouldCleanup ? 'the tmux window was closed' : 'the tmux window was left open for inspection'}. ${wrapperHint}`, 500);
       if (!shouldCleanup) {
-        if (heldOnExit) await tmux.holdPaneOnExit(socket, paneId, false);
+        if (heldOnExit) await tmux.releasePaneHold(socket, paneId);
         const state = await tmux.paneProcessState(socket, paneId);
         if (state.paneExists || state.knownProcesses.length) {
           return { kind: 'explicit-uncertain', error, status: error.status,
@@ -1003,7 +1005,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
       const outcome = await spawnHarnessHeadlessTmux(options);
       if (outcome.kind !== 'fallback-permitted') return outcome;
       headlessTmuxBroken = true;
-      console.error(`Headless tmux ${action} failed — falling back to an RPC child:`, errorMessage(outcome.error));
+      console.error(`Headless tmux ${action} failed — falling back to an RPC child:`, logSafeErrorMessage(outcome.error));
     }
     if (!options.descriptor.rpcFallback) {
       return forbidden(new LaunchError(`${options.descriptor.label} requires tmux and does not support RPC fallback.`, 400));

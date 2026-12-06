@@ -1055,15 +1055,18 @@ deadline. On an ordinary Pi timeout an explicit window stays inspectable;
 hidden panes must be gone before RPC fallback. Alternate/conflicting claims and
 detached Prime replacement uncertainty retain their stricter cleanup/refusal paths.
 Until a bridge-lineage launch registers, its pane is held open on exit (pane
-options `remain-on-exit` and a fixed `remain-on-exit-format`, so a user notice
-that prints the command line never reaches the capture; both unset once it
-registers). A command that dies first stops the wait: after one final token
-scan (a surviving child that registered still wins) the launch fails at once
-with its exit status and the pane's last lines (stack frames dropped). The dead
-pane is closed only if still dead (`if-shell -F '#{pane_dead}'`), and there is
-never an RPC fallback: a wrapper's exit does not prove its child stopped writing
-the transcript. The output tail goes to the client; logs get only the exit
-classification. This is how an OMP that cannot lock `~/.omp/agent/agent.db`
+options: the fixed `remain-on-exit-format` first, so a user notice that prints
+the command line never reaches the capture, then `remain-on-exit`; both unset
+once it registers). A pane already dead before the hold lands is classified
+without capturing its output. A command that dies first stops the wait: after
+one final token scan (a surviving child that registered still wins) the launch
+fails at once with its exit status and the pane's last lines (stack frames
+dropped). The dead pane is closed only if still dead (`if-shell -F '#{pane_dead}'`),
+and there is never an RPC fallback: a wrapper's exit does not prove its child
+stopped writing the transcript. The output tail goes to the client and routine
+ledger; the error's `logSummary` (exit classification only) is what log sinks
+print, via `logSafeErrorMessage`, `util.inspect`, and wrappers built with
+`carryLogSummary`. This is how an OMP that cannot lock `~/.omp/agent/agent.db`
 (another omp process holding a write transaction) surfaces as `database is
 locked` rather than "did not register".
 

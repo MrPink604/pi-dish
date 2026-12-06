@@ -14,5 +14,15 @@ export interface HttpError extends Error {
     status?: number;
 }
 export declare function errorMessage(error: unknown): string;
+/**
+ * For server logs. An error whose message carries client-only detail (a
+ * harness's captured terminal output) supplies a `logSummary`; log that instead.
+ */
+export declare function logSafeErrorMessage(error: unknown): string;
+/**
+ * A wrapper error built from `cause`'s message keeps `cause`'s log-safe
+ * summary (plus `suffix`), for `logSafeErrorMessage` and `console.error`.
+ */
+export declare function carryLogSummary<E extends Error>(cause: unknown, wrapped: E, suffix?: string): E;
 export declare function errorStatus(error: unknown, fallback: number): number;
 export declare function httpError(message: string, statusCode: number): HttpError;

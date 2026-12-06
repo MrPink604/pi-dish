@@ -83,7 +83,7 @@ import { isPrivateSessionFile } from './private-sessions';
 import { createSessionDelete } from './session-delete';
 import { createUploadHandlers, uploadMaxBytes } from './upload-handlers';
 import { createOmpModelsHandlers } from './omp-models';
-import { errorMessage, errorStatus, requestBody, type ApplicationRequest, type ApplicationResponse } from './http-boundary';
+import { errorMessage, errorStatus, logSafeErrorMessage, requestBody, type ApplicationRequest, type ApplicationResponse } from './http-boundary';
 import type { NextFunction } from 'express';
 import type { Server } from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -1612,7 +1612,7 @@ export function startServer(rootDirectory: string): Server {
             console.error(`bot ${bot.name}: relay ${holder.pid} runs build ${holder.build ?? '(none recorded)'} and pi-dish runs ${build}; restarting it once it is idle`);
             let target;
             try { target = sessionBounces.enqueue('restart', [route]).targets[0]; } catch (error) {
-              console.error(`bot ${bot.name} was not restarted and stays on its old code: ${errorMessage(error)}`);
+              console.error(`bot ${bot.name} was not restarted and stays on its old code: ${logSafeErrorMessage(error)}`);
               return;
             }
             if (target.status === 'skipped') console.error(`bot ${bot.name} was not restarted and stays on its old code: ${target.reason}`);
@@ -1689,7 +1689,7 @@ export function startServer(rootDirectory: string): Server {
         .then(() => recoveryRunner.start())
         .then(() => { tmuxServerWatch?.checkNow(); return routineRunner?.recoverAfterRestart(); })
         .then(() => { if (!recoveryStopped) routineRunner?.start(); })
-        .catch((error) => console.error(`Session restart recovery failed: ${errorMessage(error)}`));
+        .catch((error) => console.error(`Session restart recovery failed: ${logSafeErrorMessage(error)}`));
       checks.startup = { status: 'ok' };
       const ptyFailure = terminal.terminalUnavailableReason();
       if (ptyFailure) {

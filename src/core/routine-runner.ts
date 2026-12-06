@@ -11,7 +11,7 @@ import type { SessionOperations } from './session-operations';
 import type { LiveSession, SessionOwnership } from './session-ownership';
 import type { RecoveryOutcome } from './recovery-runner';
 import type { BridgeCapability } from './contracts';
-import { errorMessage } from './http-boundary';
+import { errorMessage, logSafeErrorMessage } from './http-boundary';
 
 export interface RoutineInvokeOptions {
   trigger?: RoutineTrigger;
@@ -347,7 +347,7 @@ export function createRoutineRunner(deps: RoutineRunnerPorts): RoutineRunner {
       routine, trigger, source, input, delivery, status: 'starting', startedAt: at,
     });
     run(routine, invocation, busy).catch((error) => {
-      log.error?.(`Routine ${routine.name} invocation failed: ${errorMessage(error)}`);
+      log.error?.(`Routine ${routine.name} invocation failed: ${logSafeErrorMessage(error)}`);
       store.updateInvocation(invocation.id, { status: 'errored', endedAt: now(), error: errorMessage(error) });
     });
     return invocation;
@@ -380,7 +380,7 @@ export function createRoutineRunner(deps: RoutineRunnerPorts): RoutineRunner {
     }
     const invocation = store.createInvocation({ routine, trigger, source, input, status: 'starting', startedAt: at });
     deliverRun(routine, botId, bot, invocation, slot ?? null).catch((error) => {
-      log.error?.(`Routine ${routine.name} could not reach ${bot.name}: ${errorMessage(error)}`);
+      log.error?.(`Routine ${routine.name} could not reach ${bot.name}: ${logSafeErrorMessage(error)}`);
       store.updateInvocation(invocation.id, { status: 'errored', endedAt: now(), sessionId: bot.route, error: errorMessage(error) });
     });
     return invocation;
@@ -428,7 +428,7 @@ export function createRoutineRunner(deps: RoutineRunnerPorts): RoutineRunner {
     } catch (error) {
       // A session that can no longer be resumed is not this run's failure:
       // spawn a fresh one rather than annotating a recovered run with an error.
-      log.warn?.(`Routine ${routine.name} could not resume ${previous.sessionId}: ${errorMessage(error)}`);
+      log.warn?.(`Routine ${routine.name} could not resume ${previous.sessionId}: ${logSafeErrorMessage(error)}`);
       return null;
     }
   }
@@ -556,7 +556,7 @@ export function createRoutineRunner(deps: RoutineRunnerPorts): RoutineRunner {
       try {
         invoke(routine, { trigger: 'schedule', source, slot });
       } catch (error) {
-        log.error?.(`Scheduled routine ${routine.name} failed to start: ${errorMessage(error)}`);
+        log.error?.(`Scheduled routine ${routine.name} failed to start: ${logSafeErrorMessage(error)}`);
       }
     }
   }

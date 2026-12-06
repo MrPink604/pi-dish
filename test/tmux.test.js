@@ -26,6 +26,7 @@ const node_child_process_1 = require("node:child_process");
 const { encodeSessionKey, VERSION: SESSION_KEY_VERSION } = require('../lib/session-key');
 const { privateRootPath } = require('../lib/private-sessions');
 const { createLineSplitter } = require('../lib/line-splitter');
+const test_env_js_1 = require("./test-env.js");
 function processEvidence(value) {
     const evidence = (0, test_types_js_1.record)(value);
     if (typeof evidence.pid !== 'number' || typeof evidence.startTime !== 'string') {
@@ -33,6 +34,10 @@ function processEvidence(value) {
     }
     return { pid: evidence.pid, startTime: evidence.startTime };
 }
+// Run directly from a deployment shell, HOST (a tailnet address) would add a
+// loopback alias listener that closing `server` leaves open, and the Prime
+// socket and tmux tmpdir would point at the operator's own.
+(0, test_env_js_1.applyTestEnv)();
 // Short temp dirs — Unix socket paths have a ~108 char limit.
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-home-'));
 const tmuxTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-tmux-'));
@@ -646,6 +651,60 @@ test('alternate harness that dies at startup reports its output without waiting 
         process.env.PI_DISH_OMP_COMMAND = `env PI_FIXTURE_HARNESS=omp ${process.execPath} ${FIXTURE}`;
         delete process.env.PI_DISH_SPAWN_TIMEOUT_MS;
     }
+});
+test('a routine whose launch dies at startup keeps the output in its ledger, out of the server log', { skip: !tmuxOk }, async () => {
+    process.env.PI_DISH_OMP_COMMAND = `env PI_FIXTURE_HARNESS=omp PI_FIXTURE_STARTUP_CRASH=1 ${process.execPath} ${FIXTURE}`;
+    const logged = [];
+    const consoleError = console.error;
+    const consoleWarn = console.warn;
+    console.error = console.warn = (...args) => { logged.push(util.format(...args)); };
+    try {
+        const created = await post('/api/routines', { name: 'crash-routine', harness: 'omp', cwd: tmpHome, prompt: 'Ping.' });
+        assert.equal(created.status, 201, JSON.stringify(created.body));
+        const routineId = text((0, test_types_js_1.record)(created.body.routine).id);
+        const started = await post(`/api/routines/${routineId}/invoke`, {});
+        assert.equal(started.status, 202, JSON.stringify(started.body));
+        const invocationId = text((0, test_types_js_1.record)(started.body.invocation).id);
+        let invocation = {};
+        for (const deadline = Date.now() + 15000; Date.now() < deadline; await (0, promises_1.setTimeout)(100)) {
+            invocation = (0, test_types_js_1.record)((await get(`/api/routine-invocations/${invocationId}`)).body.invocation);
+            if (invocation.status !== 'starting')
+                break;
+        }
+        assert.equal(invocation.status, 'errored', JSON.stringify(invocation));
+        assert.match(text(invocation.error), /SQLiteError: Database ".*agent\.db": database is locked/, 'the routine ledger keeps the launch output');
+        const log = logged.join('\n');
+        assert.match(log, /Routine crash-routine invocation failed: Oh My Pi exited with status 1 during startup.*SQLite database locked/);
+        assert.doesNotMatch(log, /Last output|SQLiteError|agent\.db/, 'no log line carries the output tail');
+    }
+    finally {
+        console.error = consoleError;
+        console.warn = consoleWarn;
+        process.env.PI_DISH_OMP_COMMAND = `env PI_FIXTURE_HARNESS=omp ${process.execPath} ${FIXTURE}`;
+    }
+});
+test('killPaneIfDead removes a dead pane and spares one respawned under the same id', { skip: !tmuxOk }, async (t) => {
+    const socket = path.join(tmuxTmp, 'deadpane');
+    t.after(() => { try {
+        (0, node_child_process_1.execFileSync)('tmux', ['-S', socket, 'kill-server'], { stdio: 'ignore' });
+    }
+    catch { } });
+    const on = (args) => (0, node_child_process_1.execFileSync)('tmux', ['-S', socket, ...args], { encoding: 'utf8' }).trim();
+    on(['-f', '/dev/null', 'new-session', '-d', '-s', 'deadpane', 'sleep 60']);
+    on(['set-option', '-w', '-t', 'deadpane', 'remain-on-exit', 'on']);
+    const dead = on(['split-window', '-d', '-t', 'deadpane', '-P', '-F', '#{pane_id}', 'sh -c "exit 3"']);
+    const revived = on(['split-window', '-d', '-t', 'deadpane', '-P', '-F', '#{pane_id}', 'sh -c "exit 4"']);
+    const deadState = (pane) => on(['display-message', '-p', '-t', pane, '#{pane_dead}']);
+    for (const deadline = Date.now() + 5000; deadState(dead) !== '1' || deadState(revived) !== '1'; await (0, promises_1.setTimeout)(50)) {
+        assert.ok(Date.now() < deadline, 'both split panes die');
+    }
+    on(['respawn-pane', '-t', revived, 'sleep 60']);
+    assert.equal(deadState(revived), '0');
+    await tmux.killPaneIfDead(socket, dead);
+    await tmux.killPaneIfDead(socket, revived);
+    const panes = on(['list-panes', '-t', 'deadpane', '-F', '#{pane_id}']).split('\n');
+    assert.ok(!panes.includes(dead), 'the dead pane is removed');
+    assert.ok(panes.includes(revived), 'the respawned pane is left running');
 });
 test('a launch wrapper that exits early never starts an RPC writer beside its surviving child', { skip: !tmuxOk }, async () => {
     const id = '2026-12-06T12-00-00-wrapperexit';

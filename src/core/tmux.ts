@@ -684,36 +684,47 @@ export async function paneExists(socket: string, paneId: string): Promise<boolea
 export const HELD_PANE_NOTICE = 'pi-dish: launch command exited';
 
 /**
- * Keep (or stop keeping) a pane open after its command exits, so a launch can
- * read why the command died before registering. Only pane-scoped options are
- * set, never window-wide: tmux reads `remain-on-exit` from the pane from 3.0a
- * (3.0 reads it from the window, so the hold has no effect there and an early
- * exit reads as gone, without output). Releasing unsets both options so the
- * pane inherits again. False when no hold is in place.
+ * `held`: the pane stays open on exit and shows the fixed notice. `dead`: the
+ * command exited before the fixed notice was in place (a user `remain-on-exit`
+ * kept the pane), so its screen may carry the user's notice and must not be
+ * captured. `none`: no hold.
  */
-export async function holdPaneOnExit(socket: string, paneId: string, hold: boolean): Promise<boolean> {
-  if (!hold) {
-    for (const option of ['remain-on-exit', 'remain-on-exit-format']) {
-      await runTmuxOn(socket, ['set-option', '-p', '-u', '-t', paneId, option]).catch(() => {});
-    }
-    return false;
-  }
-  try {
-    await runTmuxOn(socket, ['set-option', '-p', '-t', paneId, 'remain-on-exit', 'on']);
-  } catch {
-    return false;
-  }
+export type PaneHold = 'held' | 'dead' | 'none';
+
+/**
+ * Keep a pane open after its command exits, so a launch can read why the
+ * command died before registering. Only pane-scoped options are set, never
+ * window-wide: tmux reads `remain-on-exit` from the pane from 3.0a (3.0 reads
+ * it from the window, so the hold has no effect there and an early exit reads
+ * as gone, without output).
+ */
+export async function holdPaneOnExit(socket: string, paneId: string): Promise<PaneHold> {
+  // The fixed notice goes in first: tmux never redraws a notice it already drew for an exited command.
   try {
     await runTmuxOn(socket, ['set-option', '-p', '-t', paneId, 'remain-on-exit-format', HELD_PANE_NOTICE]);
   } catch (error) {
     // Before tmux 3.3 the notice is the fixed "Pane is dead" line; otherwise a custom notice could leak.
     const stderr = record(error) && typeof error.stderr === 'string' ? error.stderr : '';
     if (!/invalid option|unknown option/i.test(stderr)) {
-      await holdPaneOnExit(socket, paneId, false);
-      return false;
+      await releasePaneHold(socket, paneId);
+      return 'none';
     }
   }
-  return true;
+  if (await paneField(socket, paneId, '#{pane_dead}') === '1') return 'dead';
+  try {
+    await runTmuxOn(socket, ['set-option', '-p', '-t', paneId, 'remain-on-exit', 'on']);
+  } catch {
+    await releasePaneHold(socket, paneId);
+    return 'none';
+  }
+  return 'held';
+}
+
+/** Unset both pane options so the pane inherits the window/server values again. */
+export async function releasePaneHold(socket: string, paneId: string): Promise<void> {
+  for (const option of ['remain-on-exit', 'remain-on-exit-format']) {
+    await runTmuxOn(socket, ['set-option', '-p', '-u', '-t', paneId, option]).catch(() => {});
+  }
 }
 
 export type PaneCommandState =
@@ -742,7 +753,7 @@ const MISSING_PANE_RE = /can't find (pane|window|session)|no such (pane|window|s
  * yields its last output. Only tmux saying the pane (or its server) is gone
  * counts as gone: a slow or failed query reads as still running.
  */
-export async function paneCommandState(socket: string, paneId: string): Promise<PaneCommandState> {
+export async function paneCommandState(socket: string, paneId: string, { capture = true } = {}): Promise<PaneCommandState> {
   let fields: string;
   try {
     fields = (await runTmuxOn(socket, ['display-message', '-p', '-t', paneId, '#{pane_id}\t#{pane_dead}\t#{pane_dead_status}'])).trim();
@@ -755,9 +766,11 @@ export async function paneCommandState(socket: string, paneId: string): Promise<
   if (!id) return { state: 'gone' };
   if (dead !== '1') return { state: 'running' };
   let screen = '';
-  try {
-    screen = await runTmuxOn(socket, ['capture-pane', '-p', '-J', '-S', '-60', '-t', paneId]);
-  } catch {}
+  if (capture) {
+    try {
+      screen = await runTmuxOn(socket, ['capture-pane', '-p', '-J', '-S', '-60', '-t', paneId]);
+    } catch {}
+  }
   const code = status === '' || status === undefined ? null : Number(status);
   return { state: 'dead', status: Number.isInteger(code) ? code : null, output: paneExitOutput(screen) };
 }

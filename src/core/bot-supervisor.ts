@@ -14,7 +14,7 @@ import { BotMirror } from './bot-mirror';
 import type { BotRegistry, BotRow } from './bot-registry';
 import { getHarness } from './harnesses';
 import { encodeSessionKey, validSessionId } from './session-key';
-import { errorMessage } from './http-boundary';
+import { errorMessage, logSafeErrorMessage } from './http-boundary';
 import { processIdentity, processIdentityAlive } from './process-identity';
 import { dishDir } from './dish-store';
 import { relaySocketPath } from './relay-socket';
@@ -196,7 +196,7 @@ export async function startBots(ports: BotStartPorts): Promise<void> {
       }
       await startBot(bot, ports);
     } catch (error) {
-      ports.log(`bot ${bot.name} did not start: ${errorMessage(error)}`);
+      ports.log(`bot ${bot.name} did not start: ${logSafeErrorMessage(error)}`);
     }
   }
 }

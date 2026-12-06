@@ -7,7 +7,7 @@ import { BridgeSession, invalidateRegistryCache, listRegisteredSessions, pruneRe
 import { getHarness } from './harnesses';
 import { formatModelRef } from './helper-models';
 import { record } from './helper-values';
-import { errorMessage, errorStatus } from './http-boundary';
+import { carryLogSummary, errorMessage, errorStatus } from './http-boundary';
 import { getPrimeDaemon } from './prime-daemon';
 import { processIdentityAlive } from './process-identity';
 import { canonicalSessionId } from './session-key';
@@ -263,10 +263,8 @@ export function createSessionOperations(observations: SessionOperationObservatio
   async function rollbackFailedWorktreeLaunch(prepared: PreparedWorktreeForLaunch, cause: unknown): Promise<never> {
     const rollbackError = await rollbackSessionWorktree(prepared);
     if (rollbackError) {
-      throw new SessionOperationError(
-        errorStatus(cause, 500),
-        `${errorMessage(cause)} (worktree rollback failed for branch "${prepared.worktree.branch}" at ${prepared.worktree.path}: ${rollbackError})`,
-      );
+      const suffix = ` (worktree rollback failed for branch "${prepared.worktree.branch}" at ${prepared.worktree.path}: ${rollbackError})`;
+      throw carryLogSummary(cause, new SessionOperationError(errorStatus(cause, 500), `${errorMessage(cause)}${suffix}`), suffix);
     }
     throw cause;
   }
@@ -301,10 +299,11 @@ export function createSessionOperations(observations: SessionOperationObservatio
         if (outcome.kind === 'fallback-forbidden' || outcome.kind === 'fallback-permitted') {
           await rollbackFailedWorktreeLaunch(prepared, outcome.error);
         }
-        throw new SessionOperationError(
+        const suffix = ` (worktree kept at ${prepared.worktree.path} (branch ${prepared.worktree.branch}); launch may still be running)`;
+        throw carryLogSummary(outcome.error, new SessionOperationError(
           errorStatus(outcome.error, outcome.status),
-          `${errorMessage(outcome.error)} (worktree kept at ${prepared.worktree.path} (branch ${prepared.worktree.branch}); launch may still be running)`,
-        );
+          `${errorMessage(outcome.error)}${suffix}`,
+        ), suffix);
       }
       throw outcome.error;
     }

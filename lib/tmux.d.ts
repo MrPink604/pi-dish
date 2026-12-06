@@ -140,14 +140,22 @@ export declare function paneExists(socket: string, paneId: string): Promise<bool
 /** Fixed exit notice for a held pane, so a user's `remain-on-exit-format` (which may print the command line) never reaches captured output. */
 export declare const HELD_PANE_NOTICE = "pi-dish: launch command exited";
 /**
- * Keep (or stop keeping) a pane open after its command exits, so a launch can
- * read why the command died before registering. Only pane-scoped options are
- * set, never window-wide: tmux reads `remain-on-exit` from the pane from 3.0a
- * (3.0 reads it from the window, so the hold has no effect there and an early
- * exit reads as gone, without output). Releasing unsets both options so the
- * pane inherits again. False when no hold is in place.
+ * `held`: the pane stays open on exit and shows the fixed notice. `dead`: the
+ * command exited before the fixed notice was in place (a user `remain-on-exit`
+ * kept the pane), so its screen may carry the user's notice and must not be
+ * captured. `none`: no hold.
  */
-export declare function holdPaneOnExit(socket: string, paneId: string, hold: boolean): Promise<boolean>;
+export type PaneHold = 'held' | 'dead' | 'none';
+/**
+ * Keep a pane open after its command exits, so a launch can read why the
+ * command died before registering. Only pane-scoped options are set, never
+ * window-wide: tmux reads `remain-on-exit` from the pane from 3.0a (3.0 reads
+ * it from the window, so the hold has no effect there and an early exit reads
+ * as gone, without output).
+ */
+export declare function holdPaneOnExit(socket: string, paneId: string): Promise<PaneHold>;
+/** Unset both pane options so the pane inherits the window/server values again. */
+export declare function releasePaneHold(socket: string, paneId: string): Promise<void>;
 export type PaneCommandState = {
     state: 'running';
 } | {
@@ -166,7 +174,9 @@ export declare function killPaneIfDead(socket: string, paneId: string): Promise<
  * yields its last output. Only tmux saying the pane (or its server) is gone
  * counts as gone: a slow or failed query reads as still running.
  */
-export declare function paneCommandState(socket: string, paneId: string): Promise<PaneCommandState>;
+export declare function paneCommandState(socket: string, paneId: string, { capture }?: {
+    capture?: boolean | undefined;
+}): Promise<PaneCommandState>;
 export interface LiveTmuxPane {
     paneId: string;
     panePid: number | null;
