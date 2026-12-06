@@ -1244,8 +1244,11 @@ const harnessSettingsController: ReturnType<typeof createHarnessSettings> = crea
   ompModelsAvailable: localOmpModelsAvailable,
 });
 
-function openSessionHarnessSettings(anchor?: HTMLElement) {
+function openSessionHarnessSettings(anchor?: HTMLElement, event?: Event) {
   const session = sessionState.currentSession;
+  // The version ⚠ explains itself; a tooltip never shows on touch.
+  const warn = event?.target instanceof Element ? event.target.closest<HTMLElement>('.harness-version-warn') : null;
+  if (warn) { extensionUI.toast(warn.title, 'warning'); return; }
   // A bot chat's chip opens the bot's menu (Edit bot, Context notes) instead.
   if (session?.harnessId === 'bot') { if (anchor) bots.openChatMenu(anchor); return; }
   if (!session || !harnessSupportsSettings(session)) return;
@@ -1307,7 +1310,7 @@ const moodController: ReturnType<typeof createMood> = createMood(document);
 
 const extensionUI: ReturnType<typeof createExtensionUI> = createExtensionUI({
   document, sessionState, storage: localStorage, request, host: hostEntryFor,
-  status: setStatus,
+  status: setStatus, harnessNotice: text => sessionHeader.notice(text),
 });
 
 // Open reviews across the fleet: counts, sidebar child rows and the inbox takeover.
@@ -1604,7 +1607,7 @@ createAppBindings({ document, actions: {
     if (location.hash) location.reload(); else location.assign(location.href);
   },
   openNewSessionView: () => newSessionController.open(),
-  openSessionHarnessSettings: (_event, node) => openSessionHarnessSettings(node),
+  openSessionHarnessSettings: (event, node) => openSessionHarnessSettings(node, event),
   openStatsModal: () => sessionInfo.openStats(),
   toggleSearchBar: () => sessionSearch.toggle(),
   toggleControlPanel: () => appChrome.togglePanel(),

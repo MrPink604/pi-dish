@@ -61,8 +61,7 @@ import {
   readRunningTaskLogTail,
 } from './agy-brain';
 
-/** Versions the fake agent and the captures were verified against. */
-export const AGY_VERIFIED_VERSIONS: readonly string[] = Object.freeze(['1.5.10', '1.5.13']);
+import { HARNESS_VERSION_STATUS_KEY, recordHarnessVersionOk, unverifiedVersionNotice } from './harness-versions';
 
 /** The child inherits the user's normal `agy` profile; ambient API keys would pick another auth method. */
 const STRIPPED_ENV = [
@@ -335,6 +334,10 @@ export class AcpSession extends TransportSession {
   declare cwd: string;
   declare alive: boolean;
   declare agentVersion: string | null;
+  /** The unverified-version notice is on screen; a normal turn clears it. */
+  declare private versionNoticeShown: boolean;
+  /** This session already recorded its agent version as working. */
+  declare private versionRecorded: boolean;
   declare state: ProtocolRecord;
   declare private proc: ChildProcessWithoutNullStreams;
   declare private pending: InstanceType<typeof PendingRequests>;
@@ -407,6 +410,8 @@ export class AcpSession extends TransportSession {
     this.sessionFile = '';
     this.alive = true;
     this.agentVersion = null;
+    this.versionNoticeShown = false;
+    this.versionRecorded = false;
     this.state = {};
     this.pending = new PendingRequests();
     this.nextRequestId = 1;
@@ -587,6 +592,7 @@ export class AcpSession extends TransportSession {
       this.newestPromptId = null;
       const stop = text(result.stopReason);
       const stopReason = acpStopReason(stop);
+      if (stop === 'end_turn') this._recordVersionWorked();
       let usage = this._takeHandoverUsage(acpUsage(result.usage));
       const continues = stop !== 'cancelled' && stop !== 'refusal' && this.hasActiveToolWork;
       // With nothing open to carry it, usage would close an empty assistant shell
@@ -1329,15 +1335,37 @@ export class AcpSession extends TransportSession {
 
   // ---- startup -------------------------------------------------------------
 
-  private _warnUnverifiedVersion(): void {
-    if (!this.agentVersion || AGY_VERIFIED_VERSIONS.includes(this.agentVersion)) return;
+  private _versionStatus(statusText: string): void {
     this._emitUI({
       type: 'extension_ui_request',
-      id: `agy-version-${this.id}`,
+      id: `harness-version-${this.id}`,
       method: 'setStatus',
-      statusKey: 'agy-version',
-      statusText: `Antigravity ${this.agentVersion} is unverified (tested with ${AGY_VERIFIED_VERSIONS.join(', ')})`,
+      statusKey: HARNESS_VERSION_STATUS_KEY,
+      statusText,
     });
+  }
+
+  private _warnUnverifiedVersion(): void {
+    const notice = unverifiedVersionNotice('agy', 'Antigravity', this.agentVersion);
+    if (!notice) return;
+    this.versionNoticeShown = true;
+    this._versionStatus(notice);
+  }
+
+  /** A prompt answered with `end_turn` proves this agent version speaks the protocol pi-dish expects. */
+  private _recordVersionWorked(): void {
+    if (!this.agentVersion || this.versionRecorded) return;
+    this.versionRecorded = true;
+    try {
+      recordHarnessVersionOk('agy', this.agentVersion);
+    } catch (error) {
+      // The notice is cosmetic: a store that cannot be written must not end the turn.
+      console.error(`[pi-dish] could not record Antigravity ${this.agentVersion} as verified:`, error instanceof Error ? error.message : error);
+    }
+    if (this.versionNoticeShown) {
+      this.versionNoticeShown = false;
+      this._versionStatus('');
+    }
   }
 
   async _initialize(): Promise<void> {

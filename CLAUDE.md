@@ -934,6 +934,17 @@ The design and real frames are in `TASKS/antigravity-acp.md` and
   `session/resume` when `agy` is more than 5 s newer than the mirror.
 - **Never:** read `agy`'s tokens, send `_meta.antigravity.systemPrompt`, or
   report a `clientInfo` other than `pi-dish`.
+- **Version notice (`src/core/harness-versions.ts`):** a version is verified
+  when it is in `STATIC_VERIFIED_VERSIONS` or this host has seen it answer a
+  prompt with `end_turn` (recorded in the 0600
+  `~/.pi/dish/harness-versions/observed.json`, 0700 directory; a fleet smoke
+  test can add one with `node scripts/harness-version.js verify agy <version>`).
+  Otherwise the session sends an extension UI `setStatus` under key
+  `harness-version`, cleared by that first normal turn. Browsers show it as a
+  ⚠ on the header's harness chip (tooltip; a tap toasts it), never in the
+  status strip, and treat relays' older `agy-version` key the same; older
+  browsers show it as an ordinary status line. It is cosmetic: handshake
+  checks still fail a launch whose protocol does not match.
 - **Relay ownership:** the claim's `pid`/`startTime` are the relay's (the pane
   process), never the agy child, so close/restart ancestry proofs match the
   pane. The relay refreshes the claim at turn/message boundaries and unlinks

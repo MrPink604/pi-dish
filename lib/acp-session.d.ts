@@ -15,8 +15,6 @@ import { type ProtocolRecord } from './wire-protocol';
 import { TransportSession } from './transport-session';
 import type { NativeSessionId, PromptOptions } from './contracts';
 import { type NormalizedPlanEntry } from './acp-transcript';
-/** Versions the fake agent and the captures were verified against. */
-export declare const AGY_VERIFIED_VERSIONS: readonly string[];
 /**
  * agy persists a conversation slightly after pi-dish closes the mirror entry;
  * a comparison this loose still catches TUI turns, which are minutes apart.
@@ -57,6 +55,10 @@ export declare class AcpSession extends TransportSession {
     cwd: string;
     alive: boolean;
     agentVersion: string | null;
+    /** The unverified-version notice is on screen; a normal turn clears it. */
+    private versionNoticeShown;
+    /** This session already recorded its agent version as working. */
+    private versionRecorded;
     state: ProtocolRecord;
     private proc;
     private pending;
@@ -185,7 +187,10 @@ export declare class AcpSession extends TransportSession {
     private _modeId;
     private _refreshStateFromConfig;
     private _adoptSession;
+    private _versionStatus;
     private _warnUnverifiedVersion;
+    /** A prompt answered with `end_turn` proves this agent version speaks the protocol pi-dish expects. */
+    private _recordVersionWorked;
     _initialize(): Promise<void>;
     private _setConfigOption;
     /** New session: spawn → initialize → `session/new` → mirror header → initial options. */

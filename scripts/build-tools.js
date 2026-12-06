@@ -21,6 +21,7 @@ const executables = {
     'scripts/build-edges.ts': true,
     'scripts/check-source-policy.mts': true,
     'scripts/run-tests.ts': true,
+    'scripts/harness-version.ts': true,
     'test/native-extensions.smoke.ts': true,
 };
 const outputs = (0, build_output_js_1.siblingOutputs)(sources, {

@@ -9847,6 +9847,15 @@ button.fleet-working { background: none; border: 0; padding: 0; font: inherit; t
   display: none;
 }
 
+/* A harness version this host has not seen work yet: a glyph on the chip, the
+   sentence in its tooltip (and a toast on tap, for touch). */
+#sessionHarness .harness-version-warn {
+  color: var(--warning);
+  font-size: 11px;
+  line-height: 1;
+  cursor: help;
+}
+
 .session-item .harness-badge {
   display: inline-flex;
   align-items: center;

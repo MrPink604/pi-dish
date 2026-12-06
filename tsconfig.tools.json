@@ -17,6 +17,7 @@
     "scripts/report-ci-failure.ts",
     "scripts/run-tests.ts",
     "scripts/run-ui-scenarios.ts",
+    "scripts/harness-version.ts",
     "test/test-env.ts",
     "test/native-extensions.smoke.ts",
     "test/cron.test.ts",

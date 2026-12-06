@@ -9,6 +9,8 @@ export function createSessionHeader(options: {
   settings: (session: SessionEntry) => boolean; ensureHarness: (host: string | null) => void; controls: () => void;
 }) {
 const { document, sessionState } = options; let disposed = false;
+/** The selected session's harness version notice (an extension UI status), shown as ⚠ on the chip. */
+let versionNotice = '';
 const element = (id: string) => document.getElementById(id)!;
 function setModelChipLabel(btn: HTMLElement, model: string | null | undefined, suffix: string) {
   const full = model || '';
@@ -48,7 +50,7 @@ function updateSessionHeader() {
     hostEl.textContent = showHost ? options.label(current.host) : '';
   }
   const harnessEl = element('sessionHarness');
-  const showHarness = current.harnessId && current.harnessId !== 'pi';
+  const showHarness = (current.harnessId && current.harnessId !== 'pi') || versionNotice;
   harnessEl.style.display = showHarness ? '' : 'none';
   if (showHarness) {
     const info = harnessBadgeInfo(current.harnessId, current.harnessLabel);
@@ -58,7 +60,7 @@ function updateSessionHeader() {
     const configurable = options.settings(current);
     harnessEl.className = `badge harness-badge harness-badge-${current.harnessId}`
       + (configurable ? ' clickable' : '');
-    harnessEl.title = configurable ? `${title} settings: agents and models` : `${title} harness`;
+    harnessEl.title = (configurable ? `${title} settings: agents and models` : `${title} harness`) + (versionNotice ? `\n⚠ ${versionNotice}` : '');
     harnessEl.setAttribute('aria-label', configurable ? `${title} settings` : `${title} harness`);
     if (configurable) harnessEl.setAttribute('role', 'button');
     else harnessEl.removeAttribute('role');
@@ -68,6 +70,15 @@ function updateSessionHeader() {
     // Icon only in the header — the label span is CSS-hidden here, the name
     // lives in the tooltip. Sidebar rows show the full badge.
     harnessEl.innerHTML = harnessBadgeInnerHtml(info);
+    if (versionNotice) {
+      const warn = document.createElement('span');
+      warn.className = 'harness-version-warn';
+      warn.textContent = '⚠';
+      warn.title = versionNotice;
+      warn.setAttribute('role', 'img');
+      warn.setAttribute('aria-label', versionNotice);
+      harnessEl.append(warn);
+    }
   } else {
     harnessEl.textContent = '';
   }
@@ -149,5 +160,7 @@ function updateFastMode() {
 }
 
 const cacheExpiryTimer = setInterval(updateCacheExpiry, 15_000);
-return { update: updateSessionHeader, label: setModelChipLabel, dispose() { disposed = true; clearInterval(cacheExpiryTimer); } };
+return { update: updateSessionHeader, label: setModelChipLabel,
+  notice(text: string) { if (text === versionNotice) return; versionNotice = text; updateSessionHeader(); },
+  dispose() { disposed = true; clearInterval(cacheExpiryTimer); } };
 }

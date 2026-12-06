@@ -19,6 +19,7 @@ const executables: Record<string, true> = {
   'scripts/build-edges.ts': true,
   'scripts/check-source-policy.mts': true,
   'scripts/run-tests.ts': true,
+  'scripts/harness-version.ts': true,
   'test/native-extensions.smoke.ts': true,
 };
 const outputs = siblingOutputs(sources, {

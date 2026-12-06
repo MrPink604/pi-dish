@@ -7,6 +7,8 @@ import { decodeExtensionRequest } from './extension-ui-data';
 export function createExtensionUI(options: {
   document: Document; sessionState: SessionState; storage: Pick<Storage, 'getItem' | 'setItem'>;
   request: ApiRequest; host: (id: string | null) => HostEndpoint | null; status: (message: string, type?: string) => void;
+  /** A harness version notice belongs on the harness chip, not in the status strip. */
+  harnessNotice: (text: string) => void;
 }) {
   const { document, sessionState } = options;
   const display = createExtensionDisplay(options), dialogs = createExtensionDialogs({ ...options, toast: display.toast });
@@ -18,7 +20,11 @@ export function createExtensionUI(options: {
     switch (request.method) {
       case 'notify': display.toast(request.message, request.notifyType); break;
       case 'setWidget': display.widget(request.widgetKey, request.widgetLines, request.widgetPlacement); break;
-      case 'setStatus': display.status(request.statusKey, request.statusText); break;
+      // `agy-version` is what relays from before `harness-version` still send.
+      case 'setStatus':
+        if (request.statusKey === 'harness-version' || request.statusKey === 'agy-version') options.harnessNotice(request.statusText);
+        else display.status(request.statusKey, request.statusText);
+        break;
       case 'setTitle': document.title = request.title || 'pi-dish'; break;
       case 'set_editor_text': {
         const input = document.getElementById('promptInput') as HTMLTextAreaElement | null;
@@ -28,7 +34,7 @@ export function createExtensionUI(options: {
       default: display.toast(`[${request.method}] ${JSON.stringify(request).slice(0, 200)}`, 'info');
     }
   }
-  return { handle, toast: display.toast, clear() { if (!disposed) { display.clear(); dialogs.detach(); } },
+  return { handle, toast: display.toast, clear() { if (!disposed) { display.clear(); dialogs.detach(); options.harnessNotice(''); } },
     resolve: dialogs.resolved, reconcile: dialogs.reconcile, end: dialogs.removeSession,
     dispose() { disposed = true; display.dispose(); dialogs.dispose(); },
   };

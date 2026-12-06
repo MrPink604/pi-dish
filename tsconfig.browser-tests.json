@@ -81,6 +81,7 @@
     "test/browser/transcript-tree.spec.ts",
     "test/browser/rich-text.spec.ts",
     "test/browser/extension-ui.spec.ts",
+    "test/browser/harness-version-notice.spec.ts",
     "test/browser/file-views.spec.ts",
     "test/browser/model-view.spec.ts",
     "test/browser/anchored-comments.spec.ts",

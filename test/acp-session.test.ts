@@ -24,6 +24,7 @@ const FIXTURE = path.join(__dirname, 'fixtures', 'fake-agy-acp.js');
 const acp: typeof import('../lib/acp-session.js') = require('../lib/acp-session.js');
 const acpTranscript: typeof import('../lib/acp-transcript.js') = require('../lib/acp-transcript.js');
 const { asRecord } = require('../lib/wire-protocol.js') as typeof import('../lib/wire-protocol.js');
+const harnessVersions: typeof import('../lib/harness-versions.js') = require('../lib/harness-versions.js');
 
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -678,13 +679,27 @@ test('cancel ends the turn with an aborted assistant message', async (t) => {
   assert.equal(persisted[0].stopReason, 'aborted');
 });
 
-test('warns when the agent version is outside the verified set', async (t) => {
+test('an unverified agent version shows a notice until its first normal turn verifies it on this host', async (t) => {
   const session = await launch('version');
   cleanup(t, session);
+  const events = capture(session);
   assert.equal(session.agentVersion, '1.5.11');
-  assert.ok(acp.AGY_VERIFIED_VERSIONS.includes('1.5.10'));
-  const status = asRecord(session.extUIState.statuses.get('agy-version'));
-  assert.match(String(status.statusText), /unverified/);
+  assert.ok(!harnessVersions.STATIC_VERIFIED_VERSIONS.agy?.includes('1.5.11'));
+  const status = asRecord(session.extUIState.statuses.get(harnessVersions.HARNESS_VERSION_STATUS_KEY));
+  assert.match(String(status.statusText), /^Antigravity 1\.5\.11 is unverified on this host \(tested with 1\.5\.10, 1\.5\.13\)/);
+
+  await session.prompt('prove it');
+  await until(() => events.some(event => event.event === 'turn_end'));
+  assert.equal(session.extUIState.statuses.has(harnessVersions.HARNESS_VERSION_STATUS_KEY), false);
+  const cleared = events.map(event => asRecord(event.data))
+    .filter(data => data.method === 'setStatus' && data.statusKey === harnessVersions.HARNESS_VERSION_STATUS_KEY);
+  assert.equal(cleared.at(-1)?.statusText, '');
+  assert.deepEqual(harnessVersions.observedHarnessVersions('agy').map(entry => [entry.version, entry.via]), [['1.5.11', 'turn']]);
+
+  // The next session on that version starts without the notice.
+  const next = await launch('version');
+  cleanup(t, next);
+  assert.equal(next.extUIState.statuses.has(harnessVersions.HARNESS_VERSION_STATUS_KEY), false);
 });
 
 test('records both directions in the raw sidecar', async (t) => {
