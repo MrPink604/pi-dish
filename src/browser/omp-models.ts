@@ -4,7 +4,6 @@ import { record } from '../core/helper-values';
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const PREVIEW_DEBOUNCE_MS = 400;
-const PREVIEW_LIMIT = 50;
 const DRY_RUN_FETCH_TIMEOUT_MS = 430_000;
 const APPLY_SUBMIT_FETCH_TIMEOUT_MS = 30_000;
 const APPLY_POLL_MS = 1_000;
@@ -317,7 +316,9 @@ export function createOmpModels(options: {
   let draft: string[] = [];
   let disabledProviders: string[] = [];
   let preview: PreviewState = { loading: false, result: null, error: null };
-  let matchesOpen = false;
+  let catalog: Map<string, OmpPreviewModel> | null = null;
+  let scopeSnapshot: string[] | null = null;
+  let modelQuery = '';
   const rowPreviews = new Map<number, RowPreviewState>();
   let review: { readonly baseSha: string; readonly snapshot: readonly string[]; readonly result: OmpModelsDryRun } | null = null;
   let applyResult: OmpModelsApplyResult | null = null;
@@ -416,11 +417,7 @@ export function createOmpModels(options: {
     body.addEventListener('click', event => { handleBodyClick(event); }, { signal: lifetime.signal });
     body.addEventListener('input', event => { handleBodyInput(event); }, { signal: lifetime.signal });
     body.addEventListener('keydown', event => { handleBodyKeydown(event); }, { signal: lifetime.signal });
-    body.addEventListener('toggle', event => {
-      if (event.target instanceof HTMLDetailsElement && event.target.classList.contains('omp-models-matches')) {
-        matchesOpen = event.target.open;
-      }
-    }, { signal: lifetime.signal, capture: true });
+    body.addEventListener('change', event => { handleModelChange(event); }, { signal: lifetime.signal });
     modal = overlay;
     return overlay;
   }
@@ -461,38 +458,38 @@ export function createOmpModels(options: {
     </div>`;
   }
 
-  function renderPreviewSectionHtml(): string {
-    const countText = preview.loading
-      ? 'Checking matches…'
-      : preview.error
-        ? `Preview unavailable: ${preview.error}`
-        : preview.result
-          ? countModelsLabel(preview.result.total)
-          : 'Matches not checked yet';
-    const startup = preview.result?.startupModel
-      ? `<span class="omp-preview-startup">Startup: <code>${escapeHtml(preview.result.startupModel.selector)}</code>${preview.result.startupModel.name !== preview.result.startupModel.id ? ` (${escapeHtml(preview.result.startupModel.name)})` : ''}</span>`
-      : '';
-    let matchesHtml = '';
-    if (preview.result && preview.result.models.length > 0) {
-      const capNote = preview.result.truncated
-        ? `Showing first ${preview.result.models.length} of ${preview.result.total}`
-        : `Showing all ${preview.result.models.length}`;
-      const rows = preview.result.models.map(model => `<li class="omp-match-row${model.current ? ' current' : ''}">
-        <code>${escapeHtml(model.selector)}</code>
-        ${model.name && model.name !== model.id ? `<span class="omp-match-name">${escapeHtml(model.name)}</span>` : ''}
-      </li>`).join('');
-      matchesHtml = `<details class="omp-models-matches"${matchesOpen ? ' open' : ''}>
-        <summary>${escapeHtml(capNote)}</summary>
-        <ul class="omp-match-list">${rows}</ul>
-      </details>`;
+  function renderPickerResultsHtml(): string {
+    const locked = busyAction !== null || reconcileLocked;
+    const unavailable = preview.error !== null;
+    const explicit = new Set(draft);
+    const covered = new Set(preview.result?.models.map(model => model.selector));
+    const disabled = new Set(disabledProviders.map(provider => provider.toLowerCase()));
+    const query = modelQuery.trim().toLowerCase();
+    let selected = 0;
+    let hasPatternMatches = false;
+    const rows: string[] = [];
+    for (const model of catalog?.values() ?? []) {
+      if (disabled.has(model.provider.toLowerCase())) continue;
+      const pin = model.selector === draft[0];
+      const pattern = covered.has(model.selector);
+      const checked = pin || pattern || explicit.has(model.selector);
+      if (checked) selected++;
+      if (pattern && !pin) hasPatternMatches = true;
+      if (query && !model.selector.toLowerCase().includes(query) && !model.name.toLowerCase().includes(query)) continue;
+      rows.push(`<label class="model-option${pin ? ' active' : ''}">
+        <input type="checkbox" class="omp-model-checkbox" value="${escapeHtml(model.selector)}"${checked ? ' checked' : ''}${locked || pin || pattern || preview.loading || unavailable ? ' disabled' : ''}>
+        <span class="model-option-name">${escapeHtml(model.selector)}</span>
+        ${pin || pattern ? `<span class="model-option-context">${pin ? 'Pinned' : 'By pattern'}</span>` : ''}
+      </label>`);
     }
-    return `<div class="omp-models-preview" id="ompModelsPreview">
-      <div class="omp-preview-summary">
-        <strong class="omp-preview-count" id="ompModelsMatchCount">${escapeHtml(countText)}</strong>
-        ${startup}
+    const status = unavailable ? `Model picker unavailable: ${preview.error}`
+      : preview.loading || !catalog ? 'Checking models…' : countModelsLabel(selected);
+    return `<div class="omp-models-note" id="ompModelsMatchCount" role="status">${escapeHtml(status)}</div>
+      ${unavailable && !locked ? '<button type="button" class="btn-small" data-omp-action="retry-picker">Retry model picker</button>' : ''}
+      <div class="model-results omp-model-picker-results" role="group" aria-label="Available models">
+        ${rows.join('') || (catalog ? '<div class="omp-models-note">No models found.</div>' : '')}
       </div>
-      ${matchesHtml}
-    </div>`;
+      ${hasPatternMatches ? '<div class="omp-models-note">To uncheck models included by a pattern, edit that pattern below.</div>' : ''}`;
   }
 
   function renderReviewSectionHtml(): string {
@@ -563,6 +560,23 @@ export function createOmpModels(options: {
     return '';
   }
 
+  function renderPatternRowsHtml(locked: boolean): string {
+    return draft.slice(1).map((pattern, offset) => {
+      const index = offset + 1;
+      return `<li class="omp-model-row" data-index="${index}">
+        <span class="omp-model-index">${index + 1}</span>
+        <input type="text" class="omp-model-input" data-index="${index}" value="${escapeHtml(pattern)}" aria-label="Pattern ${index + 1}" spellcheck="false" autocomplete="off"${locked ? ' disabled' : ''}>
+        ${renderPatternRowPreviewHtml(index)}
+        <div class="omp-model-row-actions">
+          <button type="button" class="btn-small omp-row-btn" data-omp-action="test-row" data-index="${index}" title="Count models matching this pattern"${locked ? ' disabled' : ''}>Test</button>
+          <button type="button" class="btn-icon omp-row-btn" data-omp-action="move-up" data-index="${index}" title="Move up" aria-label="Move pattern ${index + 1} up"${locked || index <= 1 ? ' disabled' : ''}>↑</button>
+          <button type="button" class="btn-icon omp-row-btn" data-omp-action="move-down" data-index="${index}" title="Move down" aria-label="Move pattern ${index + 1} down"${locked || index >= draft.length - 1 ? ' disabled' : ''}>↓</button>
+          <button type="button" class="btn-icon omp-row-btn omp-row-remove" data-omp-action="remove" data-index="${index}" title="Remove pattern" aria-label="Remove pattern ${index + 1}"${locked ? ' disabled' : ''}>✕</button>
+        </div>
+      </li>`;
+    }).join('');
+  }
+
   function renderBody(): void {
     const root = modal;
     if (!root) return;
@@ -593,57 +607,51 @@ export function createOmpModels(options: {
       : '<span class="omp-disabled-none">none</span>';
 
     const locked = busyAction !== null || reconcileLocked;
-    const rowsHtml = draft.map((pattern, index) => {
-      if (index === 0) {
-        return `<li class="omp-model-row pinned" data-index="0">
-          <span class="omp-model-index">1</span>
-          <div class="omp-model-pinned-main">
-            <code class="omp-model-pinned-value" id="ompModelsStartupPattern">${escapeHtml(pattern)}</code>
-            <span class="omp-model-pinned-badge">Startup model · pinned</span>
-          </div>
-          ${renderPatternRowPreviewHtml(0)}
-          <div class="omp-model-row-actions">
-            <button type="button" class="btn-small omp-row-btn" data-omp-action="test-row" data-index="0" title="Count models matching this pattern"${locked ? ' disabled' : ''}>Test</button>
-          </div>
-        </li>`;
-      }
-      return `<li class="omp-model-row" data-index="${index}">
-        <span class="omp-model-index">${index + 1}</span>
-        <input type="text" class="omp-model-input" data-index="${index}" value="${escapeHtml(pattern)}" aria-label="Pattern ${index + 1}" spellcheck="false" autocomplete="off"${locked ? ' disabled' : ''}>
-        ${renderPatternRowPreviewHtml(index)}
-        <div class="omp-model-row-actions">
-          <button type="button" class="btn-small omp-row-btn" data-omp-action="test-row" data-index="${index}" title="Count models matching this pattern"${locked ? ' disabled' : ''}>Test</button>
-          <button type="button" class="btn-icon omp-row-btn" data-omp-action="move-up" data-index="${index}" title="Move up" aria-label="Move pattern ${index + 1} up"${locked || index <= 1 ? ' disabled' : ''}>↑</button>
-          <button type="button" class="btn-icon omp-row-btn" data-omp-action="move-down" data-index="${index}" title="Move down" aria-label="Move pattern ${index + 1} down"${locked || index >= draft.length - 1 ? ' disabled' : ''}>↓</button>
-          <button type="button" class="btn-icon omp-row-btn omp-row-remove" data-omp-action="remove" data-index="${index}" title="Remove pattern" aria-label="Remove pattern ${index + 1}"${locked ? ' disabled' : ''}>✕</button>
-        </div>
-      </li>`;
-    }).join('');
-
-    body.innerHTML = `<div class="omp-models-note">Managed in <code>fleet.yml</code> (overrides <code>~/.omp/agent/config.yml</code> across the fleet). Patterns are Bun globs tested against <code>provider/id</code> or bare <code>id</code>.</div>
-      <div class="omp-models-disabled" id="ompModelsDisabledProviders">
+    const patternsOpen = body.querySelector<HTMLDetailsElement>('#ompModelsPatterns')?.open;
+    const previousScroll = body.querySelector('.omp-model-picker-results')?.scrollTop;
+    body.innerHTML = `<div class="omp-models-disabled" id="ompModelsDisabledProviders">
         <span class="omp-disabled-label">Disabled providers (read-only):</span>
         <div class="omp-disabled-chips">${disabledHtml}</div>
       </div>
-      ${renderPreviewSectionHtml()}
+      ${draft.length ? `<div class="omp-model-row pinned">
+        <div class="omp-model-pinned-main">
+          <span class="omp-model-pinned-badge">Startup model · pinned</span>
+          <code class="omp-model-pinned-value" id="ompModelsStartupPattern">${escapeHtml(draft[0])}</code>
+        </div>
+      </div>` : ''}
       ${renderBannerHtml()}
       ${renderReviewSectionHtml()}
       ${renderApplySectionHtml()}
-      <ol class="omp-models-list" id="ompModelsList">${rowsHtml}</ol>
-      <div class="omp-models-add">
-        <input type="text" id="ompModelsAddInput" class="omp-model-input" placeholder="Add pattern (e.g. deepseek/* or anthropic/claude-*)" aria-label="Add model pattern" spellcheck="false" autocomplete="off"${locked ? ' disabled' : ''}>
-        <button type="button" class="btn-small" id="ompModelsAddBtn" data-omp-action="add"${locked ? ' disabled' : ''}>Add</button>
-      </div>`;
+      <div class="omp-model-picker">
+        <input type="search" class="model-search" id="ompModelsFilter" placeholder="Filter models…" aria-label="Filter models" value="${escapeHtml(modelQuery)}" autocomplete="off" spellcheck="false">
+        <div id="ompModelsPickerResults">${renderPickerResultsHtml()}</div>
+      </div>
+      <details id="ompModelsPatterns" class="omp-models-patterns"${patternsOpen ? ' open' : ''}>
+        <summary>Custom patterns &amp; manual editing</summary>
+        <div class="omp-models-note">Patterns can match <code>provider/id</code> or bare <code>id</code>. Existing patterns are kept unless you edit or remove them here.</div>
+        <ol class="omp-models-list" id="ompModelsList">${renderPatternRowsHtml(locked)}</ol>
+        <div class="omp-models-add">
+          <input type="text" id="ompModelsAddInput" class="omp-model-input" placeholder="Add pattern (e.g. deepseek/*)" aria-label="Add model pattern" spellcheck="false" autocomplete="off"${locked ? ' disabled' : ''}>
+          <button type="button" class="btn-small" id="ompModelsAddBtn" data-omp-action="add"${locked ? ' disabled' : ''}>Add</button>
+        </div>
+      </details>`;
+    if (previousScroll) body.querySelector('.omp-model-picker-results')!.scrollTop = previousScroll;
     syncFooter();
   }
 
-  function updatePreviewDomOnly(): void {
-    const existing = modal?.querySelector<HTMLElement>('#ompModelsPreview');
-    if (!existing) return;
-    const wrapper = document.createElement('div');
-    wrapper.innerHTML = renderPreviewSectionHtml();
-    const next = wrapper.firstElementChild;
-    if (next) existing.replaceWith(next);
+  function updatePickerDomOnly(resetScroll = false): void {
+    const container = modal?.querySelector<HTMLElement>('#ompModelsPickerResults');
+    if (!container) return;
+    const oldRows = container.querySelector('.omp-model-picker-results');
+    const scroll = resetScroll ? 0 : oldRows?.scrollTop;
+    const active = document.activeElement;
+    const focus = active instanceof HTMLInputElement && oldRows?.contains(active) ? active.value : null;
+    container.innerHTML = renderPickerResultsHtml();
+    if (scroll) container.querySelector('.omp-model-picker-results')!.scrollTop = scroll;
+    if (focus !== null) {
+      Array.from(container.querySelectorAll<HTMLInputElement>('.omp-model-checkbox'))
+        .find(input => input.value === focus)?.focus({ preventScroll: true });
+    }
   }
 
   function updateRowPreviewDomOnly(index: number): void {
@@ -706,13 +714,21 @@ export function createOmpModels(options: {
 
   /** Bumps the preview generation and cancels any in-flight preview so older responses cannot land on a newer draft. */
   function schedulePreview(immediate = false): void {
+    if (loadState !== 'ready' || !isOpen()) return;
+    const patterns = catalog ? customPatterns(catalog) : null;
+    if (!immediate && scopeSnapshot && patterns && sameList(scopeSnapshot, patterns)) {
+      updatePickerDomOnly();
+      return;
+    }
     clearPreviewTimer();
     previewSequence++;
     if (previewAbort) {
       previewAbort.abort();
       previewAbort = null;
     }
-    if (loadState !== 'ready' || !isOpen()) return;
+    scopeSnapshot = patterns;
+    preview = { loading: true, result: null, error: null };
+    updatePickerDomOnly();
     const run = () => { void runWholePreview(); };
     if (immediate) {
       run();
@@ -724,40 +740,51 @@ export function createOmpModels(options: {
     }, previewDebounceMs);
   }
 
+  function customPatterns(models: ReadonlyMap<string, OmpPreviewModel>): string[] {
+    return draft.filter(pattern => !models.has(pattern));
+  }
+
+  async function fetchModelView(view: 'catalog' | 'scope', enabledModels: string[], signal: AbortSignal): Promise<OmpModelsPreview> {
+    const response = await options.request(null, '/api/omp-models/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabledModels, view }),
+      signal,
+    });
+    const data = await readJson(response);
+    if (!response.ok) {
+      throw new Error(record(data) && typeof data.message === 'string' ? data.message : `HTTP ${response.status}`);
+    }
+    const result = decodeOmpModelsPreview(data);
+    if (result.truncated) throw new Error('OMP returned an incomplete model list.');
+    return result;
+  }
+
   async function runWholePreview(): Promise<void> {
     const seq = ++previewSequence;
     const openSeq = openSequence;
     if (previewAbort) previewAbort.abort();
     const controller = new AbortController();
     previewAbort = controller;
-    const snapshot = [...draft];
-    preview = { loading: true, result: preview.result, error: null };
-    updatePreviewDomOnly();
     const requestSignal = composeSignalWithTimeout(controller.signal, PREVIEW_FETCH_TIMEOUT_MS);
     try {
-      const response = await options.request(null, '/api/omp-models/preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabledModels: snapshot, query: '', limit: PREVIEW_LIMIT }),
-        signal: requestSignal.signal,
-      });
-      const data = await readJson(response);
-      if (seq !== previewSequence || openSeq !== openSequence || !isOpen()) return;
-      if (!response.ok) {
-        const msg = record(data) && typeof data.message === 'string' && data.message
-          ? data.message
-          : record(data) && typeof data.error === 'string' && data.error
-            ? data.error
-            : `HTTP ${response.status}`;
-        preview = { loading: false, result: null, error: msg };
-      } else {
-        preview = { loading: false, result: decodeOmpModelsPreview(data), error: null };
+      if (!catalog) {
+        const result = await fetchModelView('catalog', [], requestSignal.signal);
+        if (seq !== previewSequence || openSeq !== openSequence || !isOpen()) return;
+        catalog = new Map([...result.models]
+          .sort((left, right) => left.selector.localeCompare(right.selector))
+          .map(model => [model.selector, model]));
       }
-      updatePreviewDomOnly();
+      const patterns = customPatterns(catalog);
+      scopeSnapshot = patterns;
+      const result = patterns.length ? await fetchModelView('scope', patterns, requestSignal.signal) : null;
+      if (seq !== previewSequence || openSeq !== openSequence || !isOpen()) return;
+      preview = { loading: false, result, error: null };
+      updatePickerDomOnly();
     } catch (error) {
       if (controller.signal.aborted || seq !== previewSequence || openSeq !== openSequence || !isOpen()) return;
       preview = { loading: false, result: null, error: requestSignal.timedOut() ? 'Preview timed out' : errorMessage(error) };
-      updatePreviewDomOnly();
+      updatePickerDomOnly();
     } finally {
       requestSignal.cleanup();
       if (previewAbort === controller) previewAbort = null;
@@ -1098,6 +1125,9 @@ export function createOmpModels(options: {
     const openSeq = openSequence;
     busyAction = 'reload';
     if (!keepDraft) {
+      abortPreviews();
+      catalog = null;
+      scopeSnapshot = null;
       loadState = 'loading';
       banner = null;
       review = null;
@@ -1163,6 +1193,7 @@ export function createOmpModels(options: {
           message: 'Another apply is running on this host. Waiting for deployment results…',
         };
         renderBody();
+        schedulePreview(true);
         scheduleApplyStatusPoll(openSeq);
         return true;
       }
@@ -1415,6 +1446,10 @@ export function createOmpModels(options: {
       return;
     }
     if (reconcileLocked) return;
+    if (action === 'retry-picker') {
+      schedulePreview(true);
+      return;
+    }
     if (action === 'add') {
       addPattern();
       return;
@@ -1456,7 +1491,13 @@ export function createOmpModels(options: {
 
   function handleBodyInput(event: Event): void {
     const target = event.target;
-    if (!(target instanceof HTMLInputElement) || !target.classList.contains('omp-model-input') || target.id === 'ompModelsAddInput') return;
+    if (!(target instanceof HTMLInputElement)) return;
+    if (target.id === 'ompModelsFilter') {
+      modelQuery = target.value;
+      updatePickerDomOnly(true);
+      return;
+    }
+    if (!target.classList.contains('omp-model-input') || target.id === 'ompModelsAddInput') return;
     if (busyAction !== null || reconcileLocked) return;
     const index = Number(target.dataset.index);
     if (!Number.isInteger(index) || index <= 0 || index >= draft.length) return;
@@ -1469,6 +1510,25 @@ export function createOmpModels(options: {
       modal?.querySelector('#ompModelsReviewPanel')?.remove();
       modal?.querySelector('#ompModelsApplyResult')?.remove();
     }
+    syncFooter();
+    schedulePreview(false);
+  }
+
+  function handleModelChange(event: Event): void {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement) || !target.classList.contains('omp-model-checkbox') || target.disabled) return;
+    if (loadState !== 'ready' || busyAction !== null || reconcileLocked || !catalog?.has(target.value)) return;
+    if (target.checked) draft.push(target.value);
+    else draft = draft.filter((entry, index) => index === 0 || entry !== target.value);
+    rowPreviews.clear();
+    banner = null;
+    invalidateReview();
+    const list = modal?.querySelector('#ompModelsList');
+    if (list) list.innerHTML = renderPatternRowsHtml(false);
+    modal?.querySelector('.omp-models-banner')?.remove();
+    modal?.querySelector('#ompModelsReviewPanel')?.remove();
+    modal?.querySelector('#ompModelsApplyResult')?.remove();
+    if (!modal?.querySelector('#ompModelsStartupPattern')) renderBody();
     syncFooter();
     schedulePreview(false);
   }
@@ -1493,7 +1553,7 @@ export function createOmpModels(options: {
     reconcileLocked = false;
     pendingApplyOpId = null;
     pendingApplySnapshot = null;
-    matchesOpen = false;
+    modelQuery = '';
     overlay.style.display = 'flex';
     await reloadFresh(false, true);
   }

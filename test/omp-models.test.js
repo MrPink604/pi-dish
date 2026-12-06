@@ -265,7 +265,7 @@ if (patterns.some(p => p.startsWith('gate:'))) {
   });
   return;
 }
-if (patterns.every(p => p === 'nomatch/*' || p === 'openrouter/*')) {
+if (patterns.length && patterns.every(p => p === 'nomatch/*' || p === 'openrouter/*')) {
   process.stderr.write('No model available matching enabledModels (' + patterns.join(', ') + ') with usable credentials.\\n');
   process.exit(1);
 }
@@ -286,7 +286,7 @@ function matchPattern(pattern, model) {
   return full === p || bare === p;
 }
 
-const matched = catalog.filter(m => patterns.some(p => matchPattern(p, m)));
+const matched = patterns.length ? catalog.filter(m => patterns.some(p => matchPattern(p, m))) : catalog;
 process.stdout.write(JSON.stringify({ type: 'ready', protocolVersion: 1 }) + '\\n');
 process.stdout.write(JSON.stringify({ type: 'available_commands_update', commands: [] }) + '\\n');
 
@@ -305,6 +305,10 @@ process.stdin.on('data', chunk => {
       process.stdout.write(JSON.stringify({
         id: msg.id, type: 'response', command: 'get_state', success: true,
         data: { model: startup },
+      }) + '\\n');
+    } else if (msg.type === 'get_available_models') {
+      process.stdout.write(JSON.stringify({
+        id: msg.id, type: 'response', command: msg.type, success: true, data: { models: matched },
       }) + '\\n');
     } else if (msg.type === 'get_model_picker') {
       const q = String(msg.query || '').toLowerCase();
@@ -739,6 +743,15 @@ test('preview passes --no-tools, survives child stdin EPIPE without crashing, ha
         assert.equal(rpcLog.cfgMode, 0o600);
         assert.equal(fs.existsSync(String(rpcLog.cfgPath)), false);
         assert.equal(await waitPidDead(Number(rpcLog.pid)), true);
+        const catalog = await service.preview({ view: 'catalog', enabledModels: [], limit: 1 });
+        assert.equal(catalog.status, 200);
+        assert.equal(catalog.body.total, 5);
+        assert.equal(catalog.body.truncated, false);
+        assert.ok((0, test_types_js_1.records)(catalog.body.models).some(model => model.selector === 'anthropic/claude-sonnet-5-5'));
+        const scope = await service.preview({ view: 'scope', enabledModels: ['openai-codex/*'], limit: 1 });
+        assert.equal(scope.status, 200);
+        assert.equal(scope.body.truncated, false);
+        assert.deepEqual((0, test_types_js_1.records)(scope.body.models).map(model => model.selector), ['openai-codex/gpt-6-luna', 'openai-codex/gpt-5.6-sol']);
         // EPIPE: child exits right after emitting ready; settles only this preview (502) and service keeps working
         const epipe = await service.preview({ enabledModels: ['epipe/*'] });
         assert.equal(epipe.status, 502);

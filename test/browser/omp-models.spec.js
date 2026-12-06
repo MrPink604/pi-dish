@@ -41,34 +41,26 @@ async function mockIdleApplyStatus(page, selfBase) {
         json: { state: 'idle' },
     }));
 }
+const modelCatalog = [
+    { provider: 'anthropic', id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+    { provider: 'openai-codex', id: 'gpt-6-luna', name: 'GPT-6 Luna' },
+    { provider: 'openai-codex', id: 'gpt-5.6-sol', name: 'GPT-5.6 Sol' },
+    { provider: 'deepseek', id: 'deepseek-chat', name: 'DeepSeek Chat' },
+    { provider: 'openrouter', id: 'model', name: 'OpenRouter Model' },
+].map(model => ({ ...model, selector: `${model.provider}/${model.id}` }));
+function previewReply(body) {
+    const patterns = (0, helper_values_js_1.record)(body) && Array.isArray(body.enabledModels) ? body.enabledModels.map(String) : [];
+    const models = (0, helper_values_js_1.record)(body) && body.view === 'catalog' ? modelCatalog : modelCatalog.filter(model => patterns.some(pattern => pattern.endsWith('/*') ? pattern === `${model.provider}/*` : pattern === model.selector));
+    return { total: models.length, truncated: false, startupModel: models[0] || null, models };
+}
 async function mockPreview(page, selfBase) {
-    await page.route(`${selfBase}/api/omp-models/preview`, (route) => {
-        const body = route.request().postDataJSON();
-        const patterns = (0, helper_values_js_1.record)(body) && Array.isArray(body.enabledModels) ? body.enabledModels.map(String) : [];
-        const models = patterns.flatMap(pattern => {
-            if (pattern === 'anthropic/claude-opus-5-5') {
-                return [{ provider: 'anthropic', id: 'claude-opus-5-5', name: 'Claude Opus 5.5', selector: 'anthropic/claude-opus-5-5', current: true }];
-            }
-            if (pattern === 'openai-codex/*') {
-                return [
-                    { provider: 'openai-codex', id: 'gpt-6-luna', name: 'GPT-6 Luna', selector: 'openai-codex/gpt-6-luna' },
-                    { provider: 'openai-codex', id: 'gpt-5.6-sol', name: 'GPT-5.6 Sol', selector: 'openai-codex/gpt-5.6-sol' },
-                ];
-            }
-            if (pattern === 'deepseek/*') {
-                return [{ provider: 'deepseek', id: 'deepseek-chat', name: 'DeepSeek Chat', selector: 'deepseek/deepseek-chat' }];
-            }
-            return [];
-        });
-        return route.fulfill({
-            json: {
-                total: models.length,
-                truncated: false,
-                startupModel: models[0] || null,
-                models,
-            },
-        });
-    });
+    await page.route(`${selfBase}/api/omp-models/preview`, route => route.fulfill({ json: previewReply(route.request().postDataJSON()) }));
+}
+async function openCustomPatterns(page) {
+    const patterns = page.locator('#ompModelsPatterns');
+    await (0, fixtures_js_1.expect)(patterns).toBeAttached();
+    if (await patterns.evaluate((element) => !element.open))
+        await patterns.locator('summary').click();
 }
 for (const viewport of [
     { name: 'desktop', width: 1280, height: 800 },
@@ -93,7 +85,7 @@ for (const viewport of [
                     dryRun: true,
                     sha: currentSha,
                     changed: true,
-                    diff: '--- a/home/dot_config/omp/fleet.yml\n+++ b/home/dot_config/omp/fleet.yml\n@@ -1,2 +1,3 @@\n   - anthropic/claude-opus-5-5\n   - openai-codex/*\n+  - deepseek/*\n',
+                    diff: '--- a/home/dot_config/omp/fleet.yml\n+++ b/home/dot_config/omp/fleet.yml\n@@ -1,2 +1,3 @@\n   - anthropic/claude-opus-5-5\n   - openai-codex/*\n+  - deepseek/deepseek-chat\n',
                 },
             });
         });
@@ -127,9 +119,28 @@ for (const viewport of [
         await (0, fixtures_js_1.expect)(page.locator('.omp-model-row.pinned .omp-row-remove')).toHaveCount(0);
         await (0, fixtures_js_1.expect)(page.locator('#ompModelsDisabledProviders')).toContainText('openrouter');
         await (0, fixtures_js_1.expect)(page.locator('#ompModelsMatchCount')).toHaveText('Matches 3 models');
+        await (0, fixtures_js_1.expect)(page.locator('#ompModelsAddInput')).toBeHidden();
+        await (0, fixtures_js_1.expect)(page.getByRole('checkbox', { name: 'anthropic/claude-opus-5-5 Pinned' })).toBeDisabled();
+        const covered = page.getByRole('checkbox', { name: 'openai-codex/gpt-6-luna By pattern' });
+        await (0, fixtures_js_1.expect)(covered).toBeChecked();
+        await (0, fixtures_js_1.expect)(covered).toBeDisabled();
+        await (0, fixtures_js_1.expect)(page.getByRole('checkbox', { name: /openrouter/ })).toHaveCount(0);
+        const filter = page.getByRole('searchbox', { name: 'Filter models' });
+        await filter.fill('DEEPSEEK/deepseek');
+        await (0, fixtures_js_1.expect)(page.locator('#ompModelsPickerResults').getByRole('checkbox')).toHaveCount(1);
+        const deepseek = page.getByRole('checkbox', { name: 'deepseek/deepseek-chat' });
+        await (0, fixtures_js_1.expect)(deepseek).not.toBeChecked();
+        await deepseek.check();
+        await (0, fixtures_js_1.expect)(deepseek).toBeChecked();
+        await deepseek.uncheck();
+        await (0, fixtures_js_1.expect)(page.locator('#ompModelsReset')).toBeDisabled();
+        await deepseek.check();
+        await page.locator('#ompModelsReset').click();
+        await (0, fixtures_js_1.expect)(deepseek).not.toBeChecked();
+        await openCustomPatterns(page);
         await page.locator('#ompModelsAddInput').fill('deepseek/*');
         await page.locator('#ompModelsAddBtn').click();
-        await (0, fixtures_js_1.expect)(page.locator('#ompModelsList .omp-model-row')).toHaveCount(3);
+        await (0, fixtures_js_1.expect)(page.locator('#ompModelsList .omp-model-row')).toHaveCount(2);
         await (0, fixtures_js_1.expect)(page.locator('#ompModelsMatchCount')).toHaveText('Matches 4 models');
         await page.locator('.omp-model-row[data-index="2"] [data-omp-action="test-row"]').click();
         await (0, fixtures_js_1.expect)(page.locator('.omp-model-row[data-index="2"] .omp-row-match')).toHaveText('1 match');
@@ -138,9 +149,12 @@ for (const viewport of [
         await (0, fixtures_js_1.expect)(page.locator('.omp-model-row[data-index="1"] .omp-model-input')).toHaveValue('deepseek/*');
         await page.locator('.omp-model-row[data-index="1"] [data-omp-action="move-down"]').click();
         await (0, fixtures_js_1.expect)(page.locator('.omp-model-row[data-index="2"] .omp-model-input')).toHaveValue('deepseek/*');
+        await page.locator('#ompModelsReset').click();
+        await deepseek.check();
+        await page.locator('#ompModelsPatterns summary').click();
         await (0, fixtures_js_1.expect)(page.locator('#ompModelsApply')).toBeDisabled();
         await page.locator('#ompModelsReview').click();
-        await (0, fixtures_js_1.expect)(page.locator('#ompModelsDiff')).toContainText('+  - deepseek/*');
+        await (0, fixtures_js_1.expect)(page.locator('#ompModelsDiff')).toContainText('+  - deepseek/deepseek-chat');
         await (0, fixtures_js_1.expect)(page.locator('#ompModelsApply')).toBeEnabled();
         if (viewport.name === 'phone') {
             const layout = await page.evaluate(() => {
@@ -160,8 +174,8 @@ for (const viewport of [
         await (0, fixtures_js_1.expect)(page.locator('.omp-host-row[data-host="beelink"]')).toHaveAttribute('data-status-kind', 'ok');
         await (0, fixtures_js_1.expect)(page.locator('.omp-host-row[data-host="desktop"]')).toHaveAttribute('data-status-kind', 'ok');
         await (0, fixtures_js_1.expect)(page.locator('.omp-host-row[data-host="jacobs-macbook-air"]')).toHaveAttribute('data-status-kind', 'warn');
-        (0, fixtures_js_1.expect)(dryRunBodies).toEqual([{ base: SHA_1, enabledModels: ['anthropic/claude-opus-5-5', 'openai-codex/*', 'deepseek/*'] }]);
-        (0, fixtures_js_1.expect)(applyBodies).toEqual([{ base: SHA_1, enabledModels: ['anthropic/claude-opus-5-5', 'openai-codex/*', 'deepseek/*'] }]);
+        (0, fixtures_js_1.expect)(dryRunBodies).toEqual([{ base: SHA_1, enabledModels: ['anthropic/claude-opus-5-5', 'openai-codex/*', 'deepseek/deepseek-chat'] }]);
+        (0, fixtures_js_1.expect)(applyBodies).toEqual([{ base: SHA_1, enabledModels: ['anthropic/claude-opus-5-5', 'openai-codex/*', 'deepseek/deepseek-chat'] }]);
     });
 }
 (0, fixtures_js_1.test)('policy (exit 2), conflict (exit 3 + failed reload Retry keeps draft), locked (exit 1), Mac non-connectivity failure, unknown outcome, and 501', async ({ page, fleet }) => {
@@ -256,6 +270,7 @@ for (const viewport of [
     await page.locator('#hsOpenOmpModels').click();
     await (0, fixtures_js_1.expect)(page.locator('#ompModelsModal')).toBeVisible();
     // Exit 2 policy: shows verbatim reasons[]
+    await openCustomPatterns(page);
     await page.locator('#ompModelsAddInput').fill('openai/*');
     await page.locator('#ompModelsAddBtn').click();
     await page.locator('#ompModelsReview').click();
@@ -314,16 +329,20 @@ for (const viewport of [
 (0, fixtures_js_1.test)('closing modal during an in-flight 202 Apply preserves the result on reopen via apply-status, and stale previews never publish after edits', async ({ page, fleet }) => {
     await enableLocalCapability(page, fleet.self.base, true);
     let heldPreview = null;
-    let previewCount = 0;
+    let nextPreview = null;
     await page.route(`${fleet.self.base}/api/omp-models/preview`, (route) => {
-        previewCount++;
-        if (previewCount === 1) {
-            heldPreview = route;
-            return;
+        const body = route.request().postDataJSON();
+        if ((0, helper_values_js_1.record)(body) && body.view === 'scope') {
+            if (!heldPreview) {
+                heldPreview = route;
+                return;
+            }
+            if (!nextPreview) {
+                nextPreview = route;
+                return;
+            }
         }
-        return route.fulfill({
-            json: { total: 4, truncated: false, startupModel: null, models: [] },
-        });
+        return route.fulfill({ json: previewReply(body) });
     });
     let applyStatusPayload = { state: 'idle' };
     let currentSha = SHA_1;
@@ -344,13 +363,17 @@ for (const viewport of [
     await page.evaluate(() => fixtureApp.features.ompModelsController.open());
     await fixtures_js_1.expect.poll(() => !!heldPreview).toBe(true);
     // Edit the draft BEFORE the first preview finishes (within the debounce window)
+    await openCustomPatterns(page);
     await page.locator('#ompModelsAddInput').fill('deepseek/*');
     await page.locator('#ompModelsAddBtn').click();
-    // First preview finishes late with a stale count (999) -> MUST be ignored, never published!
+    // First preview finishes late -> MUST not publish before the newer preview.
+    await fixtures_js_1.expect.poll(() => !!nextPreview).toBe(true);
     await (0, fixtures_js_1.requiredRoute)(heldPreview).fulfill({
-        json: { total: 999, truncated: false, startupModel: null, models: [] },
+        json: { total: modelCatalog.length, truncated: false, startupModel: null, models: modelCatalog },
     });
-    await (0, fixtures_js_1.expect)(page.locator('#ompModelsMatchCount')).not.toContainText('999');
+    await (0, fixtures_js_1.expect)(page.locator('#ompModelsMatchCount')).toHaveText('Checking models…');
+    const currentPreview = (0, fixtures_js_1.requiredRoute)(nextPreview);
+    await currentPreview.fulfill({ json: previewReply(currentPreview.request().postDataJSON()) });
     await (0, fixtures_js_1.expect)(page.locator('#ompModelsMatchCount')).toHaveText('Matches 4 models');
     // Review -> Apply returns 202 running -> close modal with Escape
     await page.locator('#ompModelsReview').click();
@@ -430,7 +453,8 @@ for (const viewport of [
     await (0, fixtures_js_1.expect)(page.locator('#settingsOpenOmpModels')).toBeVisible();
     await page.locator('#settingsOpenOmpModels').click();
     await (0, fixtures_js_1.expect)(page.locator('#ompModelsModal')).toBeVisible();
-    await (0, fixtures_js_1.expect)(page.locator('#ompModelsList .omp-model-row')).toHaveCount(46);
+    await (0, fixtures_js_1.expect)(page.locator('#ompModelsList .omp-model-row')).toHaveCount(45);
+    await (0, fixtures_js_1.expect)(page.locator('#ompModelsList')).toBeHidden();
     // Review button MUST be inside the 390x844 viewport and clickable even without any new CSS rules!
     const reviewBox = await page.locator('#ompModelsReview').boundingBox();
     (0, fixtures_js_1.expect)(reviewBox).not.toBeNull();
@@ -500,6 +524,7 @@ for (const viewport of [
         });
     });
     await page.evaluate(() => fixtureApp.features.ompModelsController.open());
+    await openCustomPatterns(page);
     await page.locator('#ompModelsAddInput').fill('deepseek/*');
     await page.locator('#ompModelsAddBtn').click();
     await page.locator('#ompModelsReview').click();
@@ -575,6 +600,7 @@ for (const viewport of [
         });
     });
     await page.evaluate(() => fixtureApp.features.ompModelsController.open());
+    await openCustomPatterns(page);
     await page.locator('#ompModelsAddInput').fill('deepseek/*');
     await page.locator('#ompModelsAddBtn').click();
     await page.locator('#ompModelsReview').click();
@@ -597,6 +623,7 @@ for (const viewport of [
     await (0, fixtures_js_1.expect)(page.locator('#ompModelsApply')).toBeDisabled();
     // 2. invalid_output (malformed 200) also invalidates review and blocks Review/Apply until reload + fresh Review
     applyMode = 'invalid-200';
+    await openCustomPatterns(page);
     await page.locator('#ompModelsAddInput').fill('deepseek/*');
     await page.locator('#ompModelsAddBtn').click();
     await page.locator('#ompModelsReview').click();
@@ -610,6 +637,7 @@ for (const viewport of [
     applyMode = 'ok';
     await page.locator('#ompModelsReload').click();
     await (0, fixtures_js_1.expect)(page.locator('#ompModelsApply')).toBeDisabled();
+    await openCustomPatterns(page);
     await page.locator('#ompModelsAddInput').fill('deepseek/*');
     await page.locator('#ompModelsAddBtn').click();
     await page.locator('#ompModelsReview').click();

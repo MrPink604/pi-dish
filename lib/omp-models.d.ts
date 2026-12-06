@@ -61,6 +61,7 @@ export interface OmpModelsService {
         enabledModels: string[];
         query?: string;
         limit?: number;
+        view?: 'catalog' | 'scope';
     }, signal?: AbortSignal): Promise<OmpModelsHttpReply>;
     dryRun(input: {
         base: string;

@@ -88,7 +88,7 @@ export interface OmpModelsServiceOptions {
 export interface OmpModelsService {
   available(): boolean;
   get(signal?: AbortSignal): Promise<OmpModelsHttpReply>;
-  preview(input: { enabledModels: string[]; query?: string; limit?: number }, signal?: AbortSignal): Promise<OmpModelsHttpReply>;
+  preview(input: { enabledModels: string[]; query?: string; limit?: number; view?: 'catalog' | 'scope' }, signal?: AbortSignal): Promise<OmpModelsHttpReply>;
   dryRun(input: { base: string; enabledModels: string[] }, signal?: AbortSignal): Promise<OmpModelsHttpReply>;
   apply(input: { base: string; enabledModels: string[] }): Promise<OmpModelsHttpReply>;
   applyStatus(): OmpModelsHttpReply;
@@ -668,10 +668,11 @@ export function createOmpModelsService(options: OmpModelsServiceOptions = {}): O
     enabledModels: string[],
     query: string,
     limit: number,
+    view?: 'catalog' | 'scope',
     signal?: AbortSignal,
   ): Promise<OmpModelsHttpReply> {
     if (!available()) return unavailableReply();
-    if (enabledModels.length === 0) {
+    if (enabledModels.length === 0 && view !== 'catalog') {
       return {
         status: 200,
         body: { total: 0, truncated: false, startupModel: null, models: [] },
@@ -705,7 +706,7 @@ export function createOmpModelsService(options: OmpModelsServiceOptions = {}): O
       const spec = harnessLaunchSpec(descriptor);
       const env: NodeJS.ProcessEnv = { ...process.env, ...spec.env, OMP_SKIP_SETUP: '1' };
       const timeoutMs = options.previewTimeoutMs ?? envTimeout('PI_DISH_OMP_MODELS_PREVIEW_TIMEOUT_MS', DEFAULT_PREVIEW_TIMEOUT_MS);
-      const overlayYaml = yaml.stringify({ enabledModels });
+      const overlayYaml = yaml.stringify({ enabledModels: view === 'catalog' ? [] : enabledModels });
       return await withTempFile('omp-models-preview', '.yml', overlayYaml, overlayPath => new Promise<OmpModelsHttpReply>(resolve => {
         let settled = false;
         let timedOut = false;
@@ -762,14 +763,19 @@ export function createOmpModelsService(options: OmpModelsServiceOptions = {}): O
           if (pickerReply.success === false) {
             finish({
               status: 502,
-              body: { error: 'preview_failed', message: text(pickerReply.error) || 'OMP get_model_picker failed.' },
+              body: { error: 'preview_failed', message: text(pickerReply.error) || 'OMP model lookup failed.' },
             });
             return;
           }
           const stateData = isRecord(stateReply.data) ? stateReply.data : {};
           const startupModel = stateReply.success !== false ? parsePreviewModel(stateData.model) : null;
           const pickerData = isRecord(pickerReply.data) ? pickerReply.data : {};
-          const rawRows = Array.isArray(pickerData.rows) ? pickerData.rows : [];
+          const rows = view ? pickerData.models : pickerData.rows;
+          if (view && !Array.isArray(rows)) {
+            finish({ status: 502, body: { error: 'preview_failed', message: 'OMP returned an invalid model list.' } });
+            return;
+          }
+          const rawRows = Array.isArray(rows) ? rows : [];
           const models = rawRows.map(parsePreviewModel).filter((row): row is OmpPreviewModel => row !== null);
           const total = typeof pickerData.total === 'number' && Number.isFinite(pickerData.total) && pickerData.total >= 0
             ? Math.round(pickerData.total)
@@ -802,7 +808,10 @@ export function createOmpModelsService(options: OmpModelsServiceOptions = {}): O
               sent = true;
               try {
                 child.stdin.write(JSON.stringify({ id: 'state', type: 'get_state' }) + '\n');
-                child.stdin.write(JSON.stringify({ id: 'picker', type: 'get_model_picker', query, limit }) + '\n');
+                const pickerCommand = view
+                  ? { id: 'picker', type: 'get_available_models' }
+                  : { id: 'picker', type: 'get_model_picker', query, limit };
+                child.stdin.write(JSON.stringify(pickerCommand) + '\n');
               } catch (writeError) {
                 finish({ status: 502, body: { error: 'preview_failed', message: errorMessage(writeError) } });
                 return;
@@ -891,9 +900,9 @@ export function createOmpModelsService(options: OmpModelsServiceOptions = {}): O
         throw error;
       }
     },
-    preview({ enabledModels, query = '', limit = DEFAULT_PREVIEW_LIMIT }, signal) {
+    preview({ enabledModels, query = '', limit = DEFAULT_PREVIEW_LIMIT, view }, signal) {
       const clampedLimit = Math.min(MAX_PREVIEW_LIMIT, Math.max(1, Math.round(limit)));
-      return runOmpPreview(enabledModels, query, clampedLimit, signal);
+      return runOmpPreview(enabledModels, query, clampedLimit, view, signal);
     },
     async dryRun({ base, enabledModels }, signal) {
       if (!available()) return unavailableReply();
@@ -1051,9 +1060,13 @@ export function createOmpModelsHandlers(service: OmpModelsService = createOmpMod
     if (typeof rawLimit !== 'number' || !Number.isFinite(rawLimit) || rawLimit < 1) {
       return sendReply(res, { status: 400, body: { error: 'limit must be a positive number' } });
     }
+    const view = body.view;
+    if (view !== undefined && view !== 'catalog' && view !== 'scope') {
+      return sendReply(res, { status: 400, body: { error: 'view must be catalog or scope' } });
+    }
     const abort = attachAbort(res);
     try {
-      sendReply(res, await service.preview({ enabledModels: validated.entries, query, limit: rawLimit }, abort.signal));
+      sendReply(res, await service.preview({ enabledModels: validated.entries, query, limit: rawLimit, view }, abort.signal));
     } catch (error) {
       sendReply(res, { status: 500, body: { error: 'internal', message: errorMessage(error) } });
     }
