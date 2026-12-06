@@ -184,17 +184,55 @@ test('localhost peer without bots renders and manages Bots from a fleet hub, inc
     await page.locator('#tabAll').click();
     await fleetNode.locator(`.session-item[data-id="${fleet!.sessionId}"]`).click();
     const chat = page.locator('.session-header');
-    await chat.getByRole('button', { name: 'Edit bot' }).click();
+    const chip = chat.locator('#sessionHarness');
+    const menu = page.getByRole('menu', { name: 'Fleet bot' });
+    const notesTitle = page.locator('#botNotesTitle');
+    // The bot's actions live in the ◆ chip's menu and the cog panel, not in header buttons.
+    await expect(chat.getByRole('button', { name: /^(Edit bot|Context notes)$/ })).toHaveCount(0);
+    await expect(chip).toHaveAttribute('aria-haspopup', 'menu');
+    await chip.click();
+    await menu.getByRole('menuitem', { name: 'Edit bot' }).click();
+    await expect(menu).toBeHidden();
     await expect(page.locator('#botNewForm').getByRole('heading')).toHaveText('Edit Fleet');
     await expect(page.locator('#botName')).toHaveValue('Fleet');
     await page.locator('#botCancelBtn').click();
-    await chat.getByRole('button', { name: 'Context notes' }).click();
-    await expect(page.locator('#botNotesTitle')).toHaveText('Fleet · Context notes');
+
+    // Keyboard: the chip is focusable, Enter/Space open the menu, arrows move, Escape returns to the chip.
+    await chip.focus();
+    await page.keyboard.press('Enter');
+    await expect(menu.getByRole('menuitem', { name: 'Edit bot' })).toBeFocused();
+    await expect(chip).toHaveAttribute('aria-expanded', 'true');
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await expect(chip).toBeFocused();
+    await expect(chip).toHaveAttribute('aria-expanded', 'false');
+    await page.keyboard.press(' ');
+    await page.keyboard.press('ArrowDown');
+    await expect(menu.getByRole('menuitem', { name: 'Context notes' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(notesTitle).toHaveText('Fleet · Context notes');
     await expect(page.locator('#botNotesBody')).toHaveText('No context notes saved yet.');
     expect(botResponses).toContainEqual({ url: `${desktop.localhostBase}/hosts/beelink/api/bots/${fleet!.id}/context-notes`, status: 200 });
     await page.keyboard.press('Escape');
     await expect(page.locator('#botNotesBody')).toBeHidden();
-    await expect(chat.getByRole('button', { name: 'Edit bot' })).toBeVisible();
+
+    // The cog panel's Context notes row (the panel itself shows for live chats; this one is not live).
+    const notesRow = page.locator('#cpBotNotesRow');
+    expect(await notesRow.evaluate(el => (el as HTMLElement).style.display)).toBe('');
+    await notesRow.dispatchEvent('click');
+    await expect(notesTitle).toHaveText('Fleet · Context notes');
+    await page.keyboard.press('Escape');
+    await expect(notesTitle).toBeHidden();
+
+    // Phone width: the chip menu stays on screen.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await chip.click();
+    const box = await menu.boundingBox();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await page.setViewportSize({ width: 1280, height: 900 });
     await page.locator('#tabActive').click();
 
     // Create, edit, and retire a bot from the peer client: every mutation targets the fleet hub.
@@ -247,8 +285,9 @@ test('localhost peer without bots renders and manages Bots from a fleet hub, inc
       details: { botId: fleet!.id, botName: 'Armada', revision, fields: ['name'], lines: ['name: "Fleet" → "Armada"'] },
     }) + '\n');
     await page.locator(`.bots-segment .session-item[data-id="${HUB_WORKER}"]`).click();
-    await expect(chat.getByRole('button', { name: 'Edit bot' })).toBeHidden();
-    await expect(chat.getByRole('button', { name: 'Context notes' })).toBeHidden();
+    // A non-bot session gets neither the chip menu nor the cog row.
+    await expect(chip).not.toHaveAttribute('data-bot-menu', /.*/);
+    await expect.poll(() => notesRow.evaluate(el => (el as HTMLElement).style.display)).toBe('none');
     const undoBtn = page.locator('.message.bot-change .bot-change-undo');
     await expect(undoBtn).toBeVisible();
     await undoBtn.click();

@@ -1200,8 +1200,10 @@ const harnessSettingsController: ReturnType<typeof createHarnessSettings> = crea
   ompModelsAvailable: localOmpModelsAvailable,
 });
 
-function openSessionHarnessSettings() {
+function openSessionHarnessSettings(anchor?: HTMLElement) {
   const session = sessionState.currentSession;
+  // A bot chat's chip opens the bot's menu (Edit bot, Context notes) instead.
+  if (session?.harnessId === 'bot') { if (anchor) bots.openChatMenu(anchor); return; }
   if (!session || !harnessSupportsSettings(session)) return;
   return openHarnessSettings({ harnessId: session.harnessId || 'pi', hostId: sessionReferences.hostId(session), cwd: session.cwd ?? '',
     label: session.harnessLabel || harnessBadgeInfo(session.harnessId ?? null).label });
@@ -1535,8 +1537,7 @@ new MutationObserver(markOpenDockView).observe(dockMain, { attributes: true, att
 markOpenDockView();
 
 createAppBindings({ document, actions: {
-  editChatBot: () => bots.editChatBot(),
-  openBotNotes: () => { void bots.openNotes(); },
+  openBotNotes: () => { appChrome.closePanel(); void bots.openNotes(); },
   closeBotNotes: () => bots.closeNotes(),
   openUsageView: () => usageController.open(),
   openSkillsView: () => skillsController.open(),
@@ -1557,7 +1558,7 @@ createAppBindings({ document, actions: {
     if (location.hash) location.reload(); else location.assign(location.href);
   },
   openNewSessionView: () => newSessionController.open(),
-  openSessionHarnessSettings: () => openSessionHarnessSettings(),
+  openSessionHarnessSettings: (_event, node) => openSessionHarnessSettings(node),
   openStatsModal: () => sessionInfo.openStats(),
   toggleSearchBar: () => sessionSearch.toggle(),
   toggleControlPanel: () => appChrome.togglePanel(),

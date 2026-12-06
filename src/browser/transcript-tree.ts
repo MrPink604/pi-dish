@@ -6,6 +6,7 @@ import { TRANSCRIPT_TREE_FILTERS, decodeTranscriptTree, nodePreview, projectTran
 import { countLabel, formatRelativeTime } from './helper-format';
 import { escapeHtml } from '../core/helper-format';
 import { record } from '../core/helper-values';
+import { createAnchoredMenu } from './anchored-menu';
 
 const FILTER_KEY = 'pi-dish-tree-filter', SUMMARIZE_KEY = 'pi-dish-branch-summarize';
 // Branches off the active path cycle through the categorical chart hues; the
@@ -284,37 +285,11 @@ function renderTreeNodeContent(node: TranscriptTreeNode) {
   }
 
   // Main-chat message actions: the ⑂ confirm popover and the touch ⋯ menu.
-  let menu: HTMLElement | null = null, menuToken: symbol | null = null, menuEvents = new AbortController();
-  function closeMessageMenu() { menuToken = null; menuEvents.abort(); if (menu) { menu.style.display = 'none'; menu.replaceChildren(); } }
-  function placeMenu(el: HTMLElement, anchor: HTMLElement) {
-    const view = document.defaultView; if (!view) return;
-    const rect = anchor.getBoundingClientRect();
-    el.style.left = '0px'; el.style.top = '0px';
-    const width = el.offsetWidth, height = el.offsetHeight;
-    el.style.left = `${Math.max(8, Math.min(rect.right - width, view.innerWidth - width - 8))}px`;
-    el.style.top = `${rect.bottom + 4 + height > view.innerHeight - 8 ? Math.max(8, rect.top - height - 4) : rect.bottom + 4}px`;
-  }
+  const actionMenu = createAnchoredMenu(document, 'messageActionMenu', 'context-menu message-action-menu');
+  function closeMessageMenu() { actionMenu.close(); }
   function showMessageMenu(anchor: HTMLElement, html: string) {
-    closeMessageMenu();
-    if (!menu) { menu = document.createElement('div'); menu.id = 'messageActionMenu'; menu.className = 'context-menu message-action-menu'; document.body.append(menu); }
-    const el = menu, token = Symbol('message-menu'); menuToken = token; menuEvents = new AbortController();
-    const { signal } = menuEvents, current = () => !disposed && menuToken === token && !signal.aborted;
-    el.innerHTML = html; el.style.display = 'block'; placeMenu(el, anchor);
-    // Registered after the opening click finishes propagating.
-    setTimeout(() => {
-      if (current()) document.addEventListener('click', event => { if (current() && event.target instanceof Node && !el.contains(event.target)) closeMessageMenu(); }, { signal });
-    }, 0);
-    // Scrolling (including the on-screen keyboard's, when the instructions
-    // field takes focus) carries the menu with its anchor; it closes only
-    // once the anchor leaves the viewport or the DOM.
-    const follow = () => {
-      if (!current()) return;
-      const rect = anchor.getBoundingClientRect(), view = document.defaultView;
-      if (!anchor.isConnected || !view || rect.bottom < 0 || rect.top > view.innerHeight) closeMessageMenu(); else placeMenu(el, anchor);
-    };
-    document.addEventListener('scroll', event => { if (!(event.target instanceof Node && el.contains(event.target))) follow(); }, { capture: true, signal });
-    document.defaultView?.addEventListener('resize', follow, { signal });
-    return { el, signal, current };
+    const shown = actionMenu.show(anchor, html);
+    return { ...shown, current: () => !disposed && shown.current() };
   }
   function openMessageBranch(anchor: HTMLElement, entryId: string, role: string) {
     if (disposed) return;
@@ -332,7 +307,7 @@ function renderTreeNodeContent(node: TranscriptTreeNode) {
     const checkbox = el.querySelector<HTMLInputElement>('[data-branch-summarize]'), instructions = el.querySelector<HTMLInputElement>('[data-branch-instructions]');
     const go = el.querySelector<HTMLButtonElement>('[data-branch-go]'), cancel = el.querySelector<HTMLElement>('[data-branch-cancel]');
     if (!checkbox || !go || !cancel) return;
-    checkbox.addEventListener('change', () => { if (current() && instructions) { instructions.hidden = !checkbox.checked; placeMenu(el, anchor); } }, { signal });
+    checkbox.addEventListener('change', () => { if (current() && instructions) { instructions.hidden = !checkbox.checked; actionMenu.place(el, anchor); } }, { signal });
     cancel.addEventListener('click', () => { if (current()) closeMessageMenu(); }, { signal });
     go.addEventListener('click', () => {
       if (!current() || go.disabled || !ownsSelection(owner, host)) return;
@@ -371,6 +346,6 @@ function renderTreeNodeContent(node: TranscriptTreeNode) {
     messageBranch, messageMenu, closeMessageMenu,
     get data() { return treeData; },
     get projection() { return projection; },
-    dispose() { closeTreeModal(); operationGeneration++; disposed = true; menu?.remove(); menu = null; },
+    dispose() { closeTreeModal(); operationGeneration++; disposed = true; actionMenu.dispose(); },
   };
 }

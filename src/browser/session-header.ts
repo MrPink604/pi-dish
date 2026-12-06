@@ -62,6 +62,9 @@ function updateSessionHeader() {
     harnessEl.setAttribute('aria-label', configurable ? `${title} settings` : `${title} harness`);
     if (configurable) harnessEl.setAttribute('role', 'button');
     else harnessEl.removeAttribute('role');
+    // bots.syncHeader re-applies a bot chat's menu after this update.
+    delete harnessEl.dataset.botMenu;
+    for (const name of ['tabindex', 'aria-haspopup', 'aria-expanded']) harnessEl.removeAttribute(name);
     // Icon only in the header — the label span is CSS-hidden here, the name
     // lives in the tooltip. Sidebar rows show the full badge.
     harnessEl.innerHTML = harnessBadgeInnerHtml(info);

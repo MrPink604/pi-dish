@@ -5,6 +5,7 @@ import { sessionRefKey } from './helper-identity';
 import { buildSessionFamilies, flattenSessionFamilies, resolveParentKey, sessionFamilyParentId } from './helper-sessions';
 import type { SessionEntry } from './session-state';
 import type { SessionFamily } from './shared-helper-types';
+import { createAnchoredMenu } from './anchored-menu';
 
 type BotPlace = { label: string; host: string | null; cwd: string };
 
@@ -566,9 +567,56 @@ export function createBots(options: {
     return bots.find(bot => bot.sessionId === session.id && bot.status !== 'retired');
   }
 
+  /** The ◆ chip of a bot chat: an Edit bot / Context notes menu (`.clickable` like a configurable harness chip). */
+  const chatMenu = createAnchoredMenu(document, 'botChatMenu', 'context-menu bot-chat-menu', 'start');
+  let menuBotId: string | null = null;
   function syncHeader() {
-    const actions = document.getElementById('botChatActions');
-    if (actions) actions.hidden = !chatBot();
+    const bot = chatBot();
+    if (chatMenu.open && bot?.id !== menuBotId) chatMenu.close();
+    const notesRow = document.getElementById('cpBotNotesRow');
+    if (notesRow) notesRow.style.display = bot ? '' : 'none';
+    // The session header rewrites the chip and drops `data-bot-menu`; this
+    // only re-applies or retires the bot menu between header updates.
+    const chip = document.getElementById('sessionHarness');
+    if (!chip || (!bot && !chip.dataset.botMenu)) return;
+    chip.classList.toggle('clickable', !!bot);
+    if (bot) {
+      chip.dataset.botMenu = '1'; chip.setAttribute('role', 'button'); chip.tabIndex = 0;
+      chip.setAttribute('aria-haspopup', 'menu'); chip.setAttribute('aria-expanded', String(chatMenu.open));
+      chip.title = `${bot.name}: edit bot, context notes`; chip.setAttribute('aria-label', `${bot.name} bot menu`);
+    } else {
+      delete chip.dataset.botMenu;
+      for (const name of ['role', 'tabindex', 'aria-haspopup', 'aria-expanded']) chip.removeAttribute(name);
+    }
+  }
+
+  function openChatMenu(anchor: HTMLElement) {
+    const bot = chatBot();
+    if (disposed || !bot) return;
+    if (chatMenu.open) { chatMenu.close(); return; }
+    const { el, signal, current } = chatMenu.show(anchor, [['edit', 'Edit bot'], ['notes', 'Context notes']].map(([act, label]) =>
+      `<button type="button" class="context-menu-item" role="menuitem" data-act="${act}" aria-label="${label}"><span class="context-menu-label">${label}</span></button>`).join(''));
+    menuBotId = bot.id;
+    el.setAttribute('role', 'menu'); el.setAttribute('aria-label', `${bot.name} bot`);
+    anchor.setAttribute('aria-expanded', 'true');
+    signal.addEventListener('abort', () => anchor.setAttribute('aria-expanded', 'false'));
+    el.addEventListener('click', event => {
+      const act = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-act]')?.dataset.act : undefined;
+      if (!act || !current()) return;
+      chatMenu.close();
+      if (act === 'edit') editChatBot(); else void openNotes();
+    }, { signal });
+    el.addEventListener('keydown', event => {
+      if (!current()) return;
+      const list = Array.from(el.querySelectorAll<HTMLElement>('[data-act]')), at = list.indexOf(document.activeElement as HTMLElement);
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); chatMenu.close(); anchor.focus(); }
+      else if (event.key === 'Tab') chatMenu.close();
+      else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        list[(at + (event.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length]?.focus();
+      }
+    }, { signal });
+    el.querySelector<HTMLElement>('[data-act]')?.focus();
   }
 
   function editChatBot() {
@@ -580,24 +628,23 @@ export function createBots(options: {
     if (!notesRequest) return;
     notesRequest.abort();
     notesRequest = null;
-    document.querySelector('.main')!.classList.remove('bot-notes-open');
-    document.getElementById('botNotesTitle')!.textContent = '';
-    document.getElementById('botNotesBody')!.textContent = '';
+    document.querySelector('.main')?.classList.remove('bot-notes-open');
+    for (const id of ['botNotesTitle', 'botNotesBody']) { const el = document.getElementById(id); if (el) el.textContent = ''; }
   }
 
   async function openNotes() {
     const bot = chatBot(), host = activeHost;
-    if (!bot || !host || !sameCapturedHost(resolveHost(), host)) return;
+    const main = document.querySelector('.main'), title = document.getElementById('botNotesTitle'), body = document.getElementById('botNotesBody');
+    if (!bot || !host || !main || !title || !body || !sameCapturedHost(resolveHost(), host)) return;
     options.beforeNotes();
     closeNotes();
     const controller = new AbortController();
     notesRequest = controller;
-    const body = document.getElementById('botNotesBody')!;
-    document.getElementById('botNotesTitle')!.textContent = `${bot.name} · Context notes`;
+    title.textContent = `${bot.name} · Context notes`;
     body.textContent = 'Loading context notes…';
     body.scrollTop = 0;
-    document.querySelector('.main')!.classList.add('bot-notes-open');
-    document.getElementById('botNotesClose')!.focus();
+    main.classList.add('bot-notes-open');
+    document.getElementById('botNotesClose')?.focus();
     try {
       const response = await options.request(host, `/api/bots/${encodeURIComponent(bot.id)}/context-notes`, {
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
@@ -697,11 +744,17 @@ export function createBots(options: {
       } else if (button.classList.contains('bot-retire-btn')) void retire(button.dataset.botId || '');
       else void undo(button);
     }, { capture: true, signal: lifetime.signal });
+    // The ◆ chip is a span with role=button: Enter and Space press it like a button.
+    document.addEventListener('keydown', event => {
+      const chip = event.target instanceof HTMLElement && event.target.id === 'sessionHarness' ? event.target : null;
+      if (!chip?.dataset.botMenu || disposed || (event.key !== 'Enter' && event.key !== ' ')) return;
+      event.preventDefault(); chip.click();
+    }, { signal: lifetime.signal });
     void sync();
   }
 
-  function dispose() { disposed = true; loadSeq++; inFlight = null; disarm(); lifetime.abort(); closeForm(); closeNotes(); }
+  function dispose() { disposed = true; loadSeq++; inFlight = null; disarm(); lifetime.abort(); closeForm(); closeNotes(); chatMenu.dispose(); }
 
   return { get list(): readonly SidebarBot[] { return bots; }, get hostId(): string | null { return botsHostId; }, get armed() { return armed; },
-    load, sync, mount, dispose, syncHeader, editChatBot, openNotes, closeNotes, notesOpen: () => notesRequest !== null };
+    load, sync, mount, dispose, syncHeader, openChatMenu, openNotes, closeNotes, notesOpen: () => notesRequest !== null };
 }

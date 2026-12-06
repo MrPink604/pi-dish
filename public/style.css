@@ -806,7 +806,7 @@ body.sidebar-open {
 }
 .bot-form-error { color: var(--error); font-size: 12px; min-height: 1em; }
 .bot-form-note { margin: 0; font-size: 12px; color: var(--text-muted); }
-.bot-chat-actions:not([hidden]) { display: flex; gap: 6px; margin-top: 4px; }
+.bot-chat-menu .context-menu-item { min-height: 40px; align-items: center; }
 .bot-notes-view { display: none; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
 .main.bot-notes-open .bot-notes-view { display: flex; }
 .main.bot-notes-open > .empty-state,
