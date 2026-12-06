@@ -216,13 +216,8 @@ test('localhost peer without bots renders and manages Bots from a fleet hub, inc
     await page.keyboard.press('Escape');
     await expect(page.locator('#botNotesBody')).toBeHidden();
 
-    // The cog panel's Context notes row (the panel itself shows for live chats; this one is not live).
+    // The cog panel's row is the live-chat path (bot-chat-menu.spec); this chat is not live.
     const notesRow = page.locator('#cpBotNotesRow');
-    expect(await notesRow.evaluate(el => (el as HTMLElement).style.display)).toBe('');
-    await notesRow.dispatchEvent('click');
-    await expect(notesTitle).toHaveText('Fleet · Context notes');
-    await page.keyboard.press('Escape');
-    await expect(notesTitle).toBeHidden();
 
     // Phone width: the chip menu stays on screen.
     await page.setViewportSize({ width: 390, height: 844 });

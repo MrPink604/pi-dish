@@ -183,13 +183,8 @@ async function fetchBots(base, token) {
         (0, test_1.expect)(botResponses).toContainEqual({ url: `${desktop.localhostBase}/hosts/beelink/api/bots/${fleet.id}/context-notes`, status: 200 });
         await page.keyboard.press('Escape');
         await (0, test_1.expect)(page.locator('#botNotesBody')).toBeHidden();
-        // The cog panel's Context notes row (the panel itself shows for live chats; this one is not live).
+        // The cog panel's row is the live-chat path (bot-chat-menu.spec); this chat is not live.
         const notesRow = page.locator('#cpBotNotesRow');
-        (0, test_1.expect)(await notesRow.evaluate(el => el.style.display)).toBe('');
-        await notesRow.dispatchEvent('click');
-        await (0, test_1.expect)(notesTitle).toHaveText('Fleet · Context notes');
-        await page.keyboard.press('Escape');
-        await (0, test_1.expect)(notesTitle).toBeHidden();
         // Phone width: the chip menu stays on screen.
         await page.setViewportSize({ width: 390, height: 844 });
         await chip.click();

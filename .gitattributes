@@ -428,6 +428,7 @@ test/browser/anchored-comments.spec.js linguist-generated=true
 test/browser/api-boundary.spec.js linguist-generated=true
 test/browser/app-shell.spec.js linguist-generated=true
 test/browser/artifact-comments.spec.js linguist-generated=true
+test/browser/bot-chat-menu.spec.js linguist-generated=true
 test/browser/bot-display.spec.js linguist-generated=true
 test/browser/bots.spec.js linguist-generated=true
 test/browser/bounce.spec.js linguist-generated=true

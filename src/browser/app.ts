@@ -1385,6 +1385,8 @@ document.addEventListener('keydown', function(e) {
     e.preventDefault(); lightbox.remove();
   } else if (privateSessions.isOpen()) {
     e.preventDefault(); privateSessions.close();
+  } else if (bots.chatMenuOpen) {
+    e.preventDefault(); bots.closeChatMenu();
   } else if (sidebarControls.menuOpen) {
     e.preventDefault(); sidebarControls.closeMenu();
   } else if (promptHistory.isOpen()) {

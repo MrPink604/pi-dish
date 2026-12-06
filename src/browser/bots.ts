@@ -569,10 +569,26 @@ export function createBots(options: {
 
   /** The ◆ chip of a bot chat: an Edit bot / Context notes menu (`.clickable` like a configurable harness chip). */
   const chatMenu = createAnchoredMenu(document, 'botChatMenu', 'context-menu bot-chat-menu', 'start');
-  let menuBotId: string | null = null;
+  let menuBotId: string | null = null, menuState = '';
+  /** The chip's title and label as the session header wrote them, restored when the bot menu leaves it. */
+  let chipDefaults: { title: string; label: string | null } | null = null;
+  /** The chat's run status as the header shows it; a change (turn start or end, an ask, compaction) leaves an open menu stale. */
+  function headerState(): string {
+    const s = options.currentSession();
+    return s ? JSON.stringify([s.host, s.id, s.isActive, s.turnInProgress, s.askPending, s.compacting]) : '';
+  }
+  /** Closes the bot menu; focus held inside it returns to the chip. Reports whether it held focus. */
+  function closeChatMenu(): boolean {
+    if (!chatMenu.open) return false;
+    const held = !!document.getElementById('botChatMenu')?.contains(document.activeElement);
+    chatMenu.close();
+    if (held) document.getElementById('sessionHarness')?.focus();
+    return held;
+  }
   function syncHeader() {
     const bot = chatBot();
-    if (chatMenu.open && bot?.id !== menuBotId) chatMenu.close();
+    // A header redraw with the same data (every list poll) keeps the menu; a changed chat closes it.
+    const refocus = chatMenu.open && (bot?.id !== menuBotId || headerState() !== menuState) && closeChatMenu();
     const notesRow = document.getElementById('cpBotNotesRow');
     if (notesRow) notesRow.style.display = bot ? '' : 'none';
     // The session header rewrites the chip and drops `data-bot-menu`; this
@@ -581,12 +597,19 @@ export function createBots(options: {
     if (!chip || (!bot && !chip.dataset.botMenu)) return;
     chip.classList.toggle('clickable', !!bot);
     if (bot) {
+      if (!chip.dataset.botMenu) chipDefaults = { title: chip.title, label: chip.getAttribute('aria-label') };
       chip.dataset.botMenu = '1'; chip.setAttribute('role', 'button'); chip.tabIndex = 0;
       chip.setAttribute('aria-haspopup', 'menu'); chip.setAttribute('aria-expanded', String(chatMenu.open));
       chip.title = `${bot.name}: edit bot, context notes`; chip.setAttribute('aria-label', `${bot.name} bot menu`);
+      // The header redraw removed tabindex, so the chip could not take focus back until now.
+      if (refocus) chip.focus();
     } else {
       delete chip.dataset.botMenu;
       for (const name of ['role', 'tabindex', 'aria-haspopup', 'aria-expanded']) chip.removeAttribute(name);
+      if (chipDefaults) {
+        chip.title = chipDefaults.title;
+        if (chipDefaults.label === null) chip.removeAttribute('aria-label'); else chip.setAttribute('aria-label', chipDefaults.label);
+      }
     }
   }
 
@@ -596,7 +619,7 @@ export function createBots(options: {
     if (chatMenu.open) { chatMenu.close(); return; }
     const { el, signal, current } = chatMenu.show(anchor, [['edit', 'Edit bot'], ['notes', 'Context notes']].map(([act, label]) =>
       `<button type="button" class="context-menu-item" role="menuitem" data-act="${act}" aria-label="${label}"><span class="context-menu-label">${label}</span></button>`).join(''));
-    menuBotId = bot.id;
+    menuBotId = bot.id; menuState = headerState();
     el.setAttribute('role', 'menu'); el.setAttribute('aria-label', `${bot.name} bot`);
     anchor.setAttribute('aria-expanded', 'true');
     signal.addEventListener('abort', () => anchor.setAttribute('aria-expanded', 'false'));
@@ -609,8 +632,8 @@ export function createBots(options: {
     el.addEventListener('keydown', event => {
       if (!current()) return;
       const list = Array.from(el.querySelectorAll<HTMLElement>('[data-act]')), at = list.indexOf(document.activeElement as HTMLElement);
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); chatMenu.close(); anchor.focus(); }
-      else if (event.key === 'Tab') chatMenu.close();
+      // Escape goes through the app's shared handler, after microphone cancellation.
+      if (event.key === 'Tab') closeChatMenu(); // focus is on the chip: native traversal continues from it
       else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         list[(at + (event.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length]?.focus();
@@ -756,5 +779,6 @@ export function createBots(options: {
   function dispose() { disposed = true; loadSeq++; inFlight = null; disarm(); lifetime.abort(); closeForm(); closeNotes(); chatMenu.dispose(); }
 
   return { get list(): readonly SidebarBot[] { return bots; }, get hostId(): string | null { return botsHostId; }, get armed() { return armed; },
-    load, sync, mount, dispose, syncHeader, openChatMenu, openNotes, closeNotes, notesOpen: () => notesRequest !== null };
+    load, sync, mount, dispose, syncHeader, openChatMenu, closeChatMenu, get chatMenuOpen() { return chatMenu.open; },
+    openNotes, closeNotes, notesOpen: () => notesRequest !== null };
 }
