@@ -11,6 +11,7 @@ import net = require('node:net');
 import os = require('node:os');
 import path = require('node:path');
 import type { AddressInfo } from 'node:net';
+import type { TestContext } from 'node:test';
 import { sanitizeTestEnv } from './test-env.js';
 import { record } from './test-types.js';
 
@@ -61,6 +62,13 @@ function runGit(cwd: string, args: string[]): string {
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env }).trim();
+}
+
+function mockProcessList(t: TestContext, pids: number[] = []) {
+  const readdir = fs.readdirSync;
+  // Editors can start Git helpers inside temporary worktrees. Only enumerate fixture processes.
+  t.mock.method(fs, 'readdirSync', (dir: fs.PathLike, ...args: unknown[]): unknown =>
+    dir === '/proc' ? pids.map(String) : Reflect.apply(readdir, fs, [dir, ...args]));
 }
 
 interface FixtureRepo {
@@ -316,7 +324,8 @@ test('creation rejects nested registered checkouts, symlink aliases and a separa
   assert.equal(runGit(linked, ['branch', '--list', 'nested']), '');
 });
 
-test('worker cleanup retains dirty, untracked, ignored, unmerged, locked or mismatched checkouts; removes only clean merged checkout', async () => {
+test('worker cleanup retains dirty, untracked, ignored, unmerged, locked or mismatched checkouts; removes only clean merged checkout', async t => {
+  mockProcessList(t);
   const { root, repoDir } = createFixtureRepo({ '.gitignore': 'ignored\n' });
   const tree = await prepareSessionWorktree(repoDir, { branch: 'worker' });
   const cleanup = worktreeMod.removeWorkerWorktree;
@@ -356,7 +365,9 @@ test('worker cleanup retains dirty, untracked, ignored, unmerged, locked or mism
   assert.equal(runGit(repoDir, ['rev-parse', tree.branch]), head, 'cleanup does not delete branch history');
 });
 
-test('stale checkout identity refuses a replacement at the same path and branch; nested process cwd blocks removal', async () => {
+test('stale checkout identity refuses a replacement at the same path and branch; nested process cwd blocks removal', async t => {
+  const pids: number[] = [];
+  mockProcessList(t, pids);
   const { repoDir } = createFixtureRepo();
   const first = await worktreeMod.prepareSessionWorktreeForLaunch(repoDir, { branch: 'worker' });
   assert.equal(await worktreeMod.rollbackSessionWorktree(first), null);
@@ -368,13 +379,16 @@ test('stale checkout identity refuses a replacement at the same path and branch;
   const exit = once(holder, 'exit');
   try {
     await once(holder, 'spawn');
+    assert.ok(holder.pid !== undefined);
+    pids.push(holder.pid);
     assert.match(String(await worktreeMod.removeWorkerWorktree(next)), new RegExp(`in use by process ${holder.pid}`));
     assert.equal(runGit(next.path, ['symbolic-ref', '--short', 'HEAD']), next.branch);
   } finally { holder.stdin.end(); await exit; }
   assert.equal(await worktreeMod.removeWorkerWorktree(next), null);
 });
 
-test('failed-launch rollback permits retry with ignored npm output and main behind origin; worker cleanup accepts only the install and merged remote base', async () => {
+test('failed-launch rollback permits retry with ignored npm output and main behind origin; worker cleanup accepts only the install and merged remote base', async t => {
+  mockProcessList(t);
   const { root, repoDir, initialCommit } = createFixtureRepo({ '.gitignore': 'node_modules/\n', 'package-lock.json': '{}' });
   runGit(repoDir, ['switch', '-qc', 'ahead']);
   runGit(repoDir, ['commit', '--allow-empty', '-qm', 'upstream-only']);
@@ -528,7 +542,8 @@ test('non-fatal warnings: git fetch origin failure and npm ci --allow-remote=roo
   }
 });
 
-test('launch failure rolls back freshly created worktree and branch so retry succeeds without 409, keeps worktree on uncertain outcomes, and reports path/branch if rollback fails', async () => {
+test('launch failure rolls back freshly created worktree and branch so retry succeeds without 409, keeps worktree on uncertain outcomes, and reports path/branch if rollback fails', async t => {
+  mockProcessList(t);
   const fixture = createFixtureRepo();
   let mode: 'fail-once' | 'ready' | 'uncertain' | 'corrupt-rollback' = 'fail-once';
   const movedGit = path.join(fixture.root, 'moved-dot-git');
