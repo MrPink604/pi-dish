@@ -586,6 +586,8 @@ test('OMP resume selects its corpus and uses the descriptor resume path without 
     assert.deepEqual(registry.launchArgs.slice(registry.launchArgs.indexOf('--model')), [
         '--model', 'zai/glm-4.7-flash',
     ], 'resume model override reaches omp argv');
+    const spawn = (0, test_types_js_1.present)(tmux.getSpawn(routeId));
+    assert.equal(tmuxCmd(['show-options', '-p', '-v', '-t', String(spawn.paneId), 'remain-on-exit']).trim(), '', 'a registered pane no longer stays open after its command exits');
 });
 test('alternate harness registration timeout cleans its pane and never falls back to RPC', { skip: !tmuxOk }, async () => {
     const before = tmuxCmd(['list-panes', '-s', '-t', 'work', '-F', '#{pane_id}']).trim().split('\n').filter(Boolean);
@@ -601,6 +603,32 @@ test('alternate harness registration timeout cleans its pane and never falls bac
         assert.doesNotMatch(text(body.error), /RPC fallback/i);
         const after = tmuxCmd(['list-panes', '-s', '-t', 'work', '-F', '#{pane_id}']).trim().split('\n').filter(Boolean);
         assert.deepEqual(after.sort(), before.sort(), 'failed alternate launch leaves no extra pane');
+    }
+    finally {
+        process.env.PI_DISH_OMP_COMMAND = `env PI_FIXTURE_HARNESS=omp ${process.execPath} ${FIXTURE}`;
+        delete process.env.PI_DISH_SPAWN_TIMEOUT_MS;
+    }
+});
+test('alternate harness that dies at startup reports its output without waiting out the timeout', { skip: !tmuxOk }, async () => {
+    const before = tmuxCmd(['list-panes', '-s', '-t', 'work', '-F', '#{pane_id}']).trim().split('\n').filter(Boolean);
+    process.env.PI_DISH_OMP_COMMAND = `env PI_FIXTURE_HARNESS=omp PI_FIXTURE_STARTUP_CRASH=1 ${process.execPath} ${FIXTURE}`;
+    process.env.PI_DISH_SPAWN_TIMEOUT_MS = '20000';
+    const started = Date.now();
+    try {
+        const { status, body } = await post('/api/sessions/new', {
+            harness: 'omp',
+            target: { type: 'tmux', socket: TMUX_SOCKET, tmuxSession: 'work' },
+        });
+        assert.equal(status, 500, JSON.stringify(body));
+        const error = text(body.error);
+        assert.match(error, /Oh My Pi exited with status 1 during startup/);
+        assert.match(error, /SQLiteError: Database ".*agent\.db": database is locked/);
+        assert.match(error, /another process holds a write lock/);
+        assert.doesNotMatch(error, /bun:sqlite:318/, 'stack frames are left out');
+        assert.doesNotMatch(error, /did not register/i);
+        assert.ok(Date.now() - started < 10000, 'the failure does not wait for the 20 s registration timeout');
+        const after = tmuxCmd(['list-panes', '-s', '-t', 'work', '-F', '#{pane_id}']).trim().split('\n').filter(Boolean);
+        assert.deepEqual(after.sort(), before.sort(), 'the dead pane is closed');
     }
     finally {
         process.env.PI_DISH_OMP_COMMAND = `env PI_FIXTURE_HARNESS=omp ${process.execPath} ${FIXTURE}`;

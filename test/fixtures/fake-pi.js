@@ -259,6 +259,21 @@ function main() {
         runPrimeTui(args, sessionFile, sessionId);
         return;
     }
+    // Die during startup the way OMP does when another process holds its agent.db write lock.
+    if (process.env.PI_FIXTURE_STARTUP_CRASH) {
+        setTimeout(() => {
+            process.stderr.write([
+                `SQLiteError: Database "${path.join(home, '.omp', 'agent', 'agent.db')}": database is locked`,
+                '      at run (bun:sqlite:318:19)',
+                '      at K (/$bunfs/root/chunks/packages/coding-agent/src/cli.js:351:8)',
+                '  errno: 5,',
+                '  code: "SQLITE_BUSY"',
+                '',
+            ].join('\n'));
+            process.exit(1);
+        }, 400);
+        return;
+    }
     // Never register — exercises the server's 30s spawn timeout path.
     if (process.env.PI_FIXTURE_NOREGISTER) {
         if (process.env.PI_FIXTURE_SURVIVOR_FILE) {

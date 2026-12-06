@@ -167,6 +167,23 @@ class BridgeSocketConfigError extends LaunchError {
 /** Spawn-registration poll bounds; see the interval rule in performTmuxLaunch. */
 const REGISTRY_POLL_MIN_MS = 20;
 const REGISTRY_POLL_MAX_MS = 300;
+const PANE_EXIT_POLL_MS = 250;
+
+type PaneStartupExit = Exclude<tmux.PaneCommandState, { state: 'running' }>;
+
+/** Why a launch died before registering, with the pane's last output when tmux kept it. */
+function startupExitMessage(label: string, exit: PaneStartupExit): string {
+  const output = exit.state === 'dead' ? exit.output : '';
+  const status = exit.state === 'dead' && exit.status !== null ? ` with status ${exit.status}` : '';
+  let message = `${label} exited${status} during startup, before registering with pi-dish.`;
+  message += output ? ` Last output:\n${output}` : ' Its terminal output was not captured.';
+  if (/SQLITE_BUSY|database is locked/i.test(output)) {
+    message += `\n${label} could not lock one of its SQLite databases: another process holds a write lock on it, `
+      + 'so relaunching fails the same way until that process commits or exits.';
+  }
+  return message;
+}
+
 const MAX_BRIDGE_SOCKET_PATH_BYTES = 103;
 const BRIDGE_SOCKET_BASENAME = `${'0'.repeat(24)}.sock`;
 
@@ -674,6 +691,9 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
         throw new LaunchError(`Failed to ${action}: ${errorMessage(error)}`, 500);
       }
 
+      // Keep a pane whose command dies before registering, so its error can be shown.
+      const heldOnExit = !prime && await tmux.holdPaneOnExit(socket, paneId, true);
+
       const spawnedServerProcess = await tmux.serverIdentity(socket);
       const spawnedPaneProcess = await tmux.paneProcessIdentity(socket, paneId);
 
@@ -725,6 +745,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
       const resumeFile = prime ? launchResumeFile(args) : null;
       let registrationError: LaunchError | null = null;
       let serverLostError: tmux.TmuxServerLostError | null = null;
+      let startupError: LaunchError | null = null;
       const verifyExpectedServer = async (): Promise<void> => {
         if (!expectedTmuxServer) return;
         if (!processIdentityAlive(expectedTmuxServer) || !sameProcessIdentity(await tmux.serverIdentity(socket), expectedTmuxServer)) {
@@ -790,6 +811,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           cuLeaseAttached = true;
         }
         if (descriptor.id === 'pi') tmux.sendKeys(socket, paneId, '/dish-prime').catch(() => {});
+        if (heldOnExit) await tmux.holdPaneOnExit(socket, paneId, false);
         return { kind: 'ready', id: routeId };
       };
       if (prime) {
@@ -808,6 +830,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           }
         }
       } else {
+        let nextPaneCheck = Date.now() + PANE_EXIT_POLL_MS;
         while (Date.now() < deadline) {
           if (expectedTmuxServer && !processIdentityAlive(expectedTmuxServer)) {
             serverLostError = new tmux.TmuxServerLostError(`expected tmux server pid ${expectedTmuxServer.pid} died while waiting for registration`, false);
@@ -826,12 +849,25 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
               break;
             }
           }
+          // A command that died cannot register; report why instead of waiting out the timeout.
+          if (Date.now() >= nextPaneCheck) {
+            const pane = await tmux.paneCommandState(socket, paneId);
+            if (pane.state !== 'running') {
+              startupError = new LaunchError(startupExitMessage(descriptor.label, pane), 500);
+              // A dead pane reports no process for cleanup to verify; its command is gone, so close it here.
+              if (pane.state === 'dead' && sameProcessIdentity(await tmux.serverIdentity(socket), spawnedServerProcess)) {
+                await tmux.killPane(socket, paneId).catch(() => {});
+              }
+              break;
+            }
+            nextPaneCheck = Date.now() + PANE_EXIT_POLL_MS;
+          }
           // Poll cheap registrations promptly; pace expensive scans toward 300 ms.
           const interval = Math.min(REGISTRY_POLL_MAX_MS, Math.max(REGISTRY_POLL_MIN_MS, (Date.now() - scanStartedAt) * 20));
           await delay(Math.min(interval, Math.max(1, deadline - Date.now())));
         }
         // A registration arriving in the final sleep must win over timeout cleanup.
-        const deadlineEntry = registrationError || serverLostError ? null : findSessionBySpawnToken(spawnToken, descriptor.id);
+        const deadlineEntry = registrationError || serverLostError || startupError ? null : findSessionBySpawnToken(spawnToken, descriptor.id);
         if (deadlineEntry?.kind === 'conflict') {
           registrationError = new LaunchError(`${descriptor.label} produced multiple bridge registrations for one launch token; refusing to select one.`, 409);
         }
@@ -853,7 +889,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           placement: { socket, paneId, detachedWorker: true, knownProcesses: [] } };
       }
       // Hidden writers must be fully gone before an RPC fallback can be allowed.
-      const shouldCleanup = hidden || !descriptor.rpcFallback || !!registrationError;
+      const shouldCleanup = hidden || !descriptor.rpcFallback || !!registrationError || !!startupError;
       if (shouldCleanup) {
         const cleanupTimeoutMs = Math.min(5000, Math.max(1000, timeoutMs));
         const initialKnown = spawnedPaneProcess ? [spawnedPaneProcess] : [];
@@ -864,8 +900,9 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
             expectedServer: spawnedServerProcess,
           });
         } catch (cleanupError) {
-          const message = registrationError
-            ? `${registrationError.message}, and tmux cleanup failed: ${errorMessage(cleanupError)}`
+          const failure = registrationError ?? startupError;
+          const message = failure
+            ? `${failure.message}, and tmux cleanup failed: ${errorMessage(cleanupError)}`
             : descriptor.rpcFallback
               ? `${timeoutReason}, and hidden tmux cleanup failed; refusing to start an RPC fallback that could write the same session file: ${errorMessage(cleanupError)}`
               : `${timeoutReason}, and tmux cleanup failed: ${errorMessage(cleanupError)}`;
@@ -886,6 +923,8 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
         }
       }
       if (registrationError) return forbidden(registrationError);
+      // Same fallback policy as a registration timeout, minus the wait.
+      if (startupError) return unclassifiedTmuxFailure(descriptor, startupError, expectedTmuxServer);
       const wrapperHint = prime
         ? `Ensure the Prime daemon socket ${prime.daemon.socketPath} is reachable.`
         : descriptor.wrapperEntrypoint
@@ -893,6 +932,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           : 'Ensure the pi-dish-bridge extension is installed in Pi’s global extensions.';
       const error = new LaunchError(`${timeoutReason} — ${shouldCleanup ? 'the tmux window was closed' : 'the tmux window was left open for inspection'}. ${wrapperHint}`, 500);
       if (!shouldCleanup) {
+        if (heldOnExit) await tmux.holdPaneOnExit(socket, paneId, false);
         const state = await tmux.paneProcessState(socket, paneId);
         if (state.paneExists || state.knownProcesses.length) {
           return { kind: 'explicit-uncertain', error, status: error.status,

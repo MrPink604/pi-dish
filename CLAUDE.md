@@ -1054,6 +1054,13 @@ registry directly for an exact single registration and checks once at the
 deadline. On an ordinary Pi timeout an explicit window stays inspectable;
 hidden panes must be gone before RPC fallback. Alternate/conflicting claims and
 detached Prime replacement uncertainty retain their stricter cleanup/refusal paths.
+Until a bridge-lineage launch registers, its pane is held open on exit (pane
+option `remain-on-exit`, unset once it registers so a later exit still closes
+the window). A command that dies first fails the launch at once with its exit
+status and the pane's last lines (stack frames dropped) instead of waiting out
+the timeout; cleanup and RPC-fallback policy match a timeout. This is how an
+OMP that cannot lock `~/.omp/agent/agent.db` (another omp process holding a
+write transaction) surfaces as `database is locked` rather than "did not register".
 
 Wrapper-token harnesses (OMP) normally get a generated
 `~/.pi/dish/launch-wrappers/<harness>-<token>.ts` injected in place of the

@@ -137,6 +137,29 @@ export declare function paneLocation(socket: string, paneId: string): Promise<Pa
  */
 export declare function findPaneByPid(pid: number | string | null | undefined): Promise<(PaneTarget & PaneLocation) | null>;
 export declare function paneExists(socket: string, paneId: string): Promise<boolean>;
+/**
+ * Keep (or stop keeping) a pane open after its command exits, so a launch can
+ * read why the command died before registering. Unsetting restores whatever
+ * the window/server inherits. False when tmux refused (pane gone, tmux < 3.0).
+ */
+export declare function holdPaneOnExit(socket: string, paneId: string, hold: boolean): Promise<boolean>;
+export type PaneCommandState = {
+    state: 'running';
+} | {
+    state: 'gone';
+} | {
+    state: 'dead';
+    status: number | null;
+    output: string;
+};
+/** Lines of the dead pane's screen worth showing: no blank lines, stack frames or tmux's own notice. */
+export declare function paneExitOutput(screen: string, maxLines?: number, maxChars?: number): string;
+/**
+ * Whether the pane's command still runs; a dead pane (remain-on-exit) also
+ * yields its last output. Only tmux saying the pane (or its server) is gone
+ * counts as gone: a slow or failed query reads as still running.
+ */
+export declare function paneCommandState(socket: string, paneId: string): Promise<PaneCommandState>;
 export interface LiveTmuxPane {
     paneId: string;
     panePid: number | null;
