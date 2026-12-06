@@ -1046,9 +1046,17 @@ goes into tmux argv (no `-e`): a tmux server keeps the argv of the client that
 started it for its whole life, every argv is world-readable in
 `/proc/<pid>/cmdline`, and `-e` would also leave the values in the session
 environment for later sibling panes. `spawnInTmux`/`respawnPane` write the
-variables to a one-shot 0600 file under `~/.pi/dish/pane-env/` (0700) and run
-`sh -c '. "$1"; rm -f "$1"; exec …'` in the pane, which keeps the pane root's
-pid and birth time; files left by panes that never started are swept after an hour.
+variables to a one-shot 0600 file under `~/.pi/dish/pane-env/` (0700, never a
+link) and the pane's `sh -c` bootstrap turns tracing off, opens the file on fd 3,
+removes it with an absolute `rm` passed as an argument, then sources
+`/dev/fd/3` and execs the command (same pid and birth time). Nothing sourced can
+steer the cleanup. Shell-special names (`_`, `IFS`, `UID`, `BASH_ENV`, …) and
+NUL bytes are refused before the write, and any abort before dispatch deletes
+the file; stale `<32 hex>.sh` regular files are swept after an hour. Configured
+commands fold `env` wrappers (bare or by path) and `KEY=VALUE` words into that
+environment (`parseLaunchWords`); an `env` option is refused. Spawn
+placements (`tmux-spawns.json`) and registry claims carry the token, so they are
+written 0600 and tightened to 0600 when an older copy is loaded.
 
 Correlation: the launch owner generates a token, passes `PI_DISH_SPAWN_TOKEN`
 into the spawned Pi's env (through that pane env file), and the bridge stamps it as `spawnToken`

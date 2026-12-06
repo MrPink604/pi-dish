@@ -369,8 +369,9 @@ async function main(): Promise<void> {
       // Close authorization can read while a lifecycle event refreshes the
       // claim. Replace atomically so it never mistakes a truncated JSON file
       // for a vanished live bridge and refuses the owned pane with 409.
+      // Owner-only: the claim carries the launch's spawn token.
       replaceFile(path.join(REGISTRY_DIR, `${session.id}.json`),
-        JSON.stringify({ ...claim(), updatedAt: new Date().toISOString() }, null, 2));
+        JSON.stringify({ ...claim(), updatedAt: new Date().toISOString() }, null, 2), 0o600);
       // The claim mirrors the lifecycle fields; name/model/thinking changes are
       // metadata and are recorded with the same observation.
       recovery.event('metadata');

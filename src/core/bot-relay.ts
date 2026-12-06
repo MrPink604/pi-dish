@@ -209,8 +209,9 @@ async function main(): Promise<void> {
       fs.mkdirSync(REGISTRY_DIR, { recursive: true });
       // Replace atomically so concurrent scanRegistry() reads never observe a
       // truncated claim file and cache the live bot as absent for 500ms.
+      // Owner-only: the claim carries the launch's spawn token.
       replaceFile(file,
-        JSON.stringify({ ...next, updatedAt: new Date().toISOString() }, null, 2));
+        JSON.stringify({ ...next, updatedAt: new Date().toISOString() }, null, 2), 0o600);
       lastClaimBody = body;
     } catch (error) {
       log(`claim write failed: ${errorMessage(error)}`);

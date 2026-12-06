@@ -4,7 +4,7 @@ import fs = require('node:fs');
 import os = require('node:os');
 import path = require('node:path');
 import { encodeSessionKey, decodeSessionKey, resolveSessionRoute, validSessionId, VERSION } from '../lib/session-key';
-import { registry, getHarness, resolveLaunchSpec } from '../lib/harnesses';
+import { registry, getHarness, resolveLaunchSpec, parseLaunchWords } from '../lib/harnesses';
 import { discoverSessionCandidates, discoverHarnessSessions } from '../lib/session-discovery';
 import { getSessionInfo } from '../lib/session-files';
 
@@ -67,6 +67,21 @@ test('OMP launches skip the first-run setup wizard unless the configured command
   assert.deepEqual(overridden.argv, ['omp']);
   // Other harnesses gain no stray env defaults.
   assert.deepEqual(resolveLaunchSpec(registry.pi, {}).env, {});
+});
+
+test('launch commands carry env assignments as environment, never argv', () => {
+  // Argv is world-readable: an `env` wrapper, bare or by path, is folded into the environment.
+  assert.deepEqual(parseLaunchWords('/usr/bin/env -- A=1 B=2 omp --x'), { env: { A: '1', B: '2' }, words: ['omp', '--x'] });
+  assert.deepEqual(parseLaunchWords('env A=1 /bin/env B=x=y omp'), { env: { A: '1', B: 'x=y' }, words: ['omp'] });
+  assert.deepEqual(parseLaunchWords('omp env A=1'), { env: {}, words: ['omp', 'env', 'A=1'] });
+  // An option cannot be expressed as environment, so the command is refused rather than run differently.
+  assert.throws(() => parseLaunchWords('env -i A=1 omp'), /unsupported env option "-i"/);
+  assert.throws(() => parseLaunchWords('/usr/bin/env -u HOME omp'), /unsupported env option "-u"/);
+});
+
+test('a launch executable written as ~/path resolves against the launch HOME', () => {
+  assert.deepEqual(parseLaunchWords('~/bin/pi-wrapper').words, [path.join(os.homedir(), 'bin', 'pi-wrapper')]);
+  assert.deepEqual(parseLaunchWords('HOME=/srv/agent ~/bin/w --flag ~/x').words, ['/srv/agent/bin/w', '--flag', '~/x']);
 });
 
 test('canonical identities round-trip strictly and legacy routes belong to Pi', () => {

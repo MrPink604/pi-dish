@@ -161,10 +161,11 @@ const ROOT = path.join(os.homedir(), ".pi", "dish");
 const REGISTRY_DIR = path.join(ROOT, "sessions");
 const DEFAULT_SOCKET_DIR = path.join(ROOT, "sockets");
 
+// Owner-only: registry claims carry the launch's spawn token.
 function replaceFile(file: string, data: string): void {
   const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(tmp, data);
+    fs.writeFileSync(tmp, data, { mode: 0o600 });
     fs.renameSync(tmp, file);
   } finally {
     try { fs.unlinkSync(tmp); } catch {}

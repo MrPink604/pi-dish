@@ -3,8 +3,11 @@ import type { HarnessDescriptor, HarnessId } from './contracts';
 declare function getHarness(id: unknown): HarnessDescriptor | null;
 declare function listHarnesses(): HarnessDescriptor[];
 /**
- * One configured command line: bare `env`, then KEY=VALUE assignments (which
- * override `baseEnv`), then the argv.
+ * One configured command line: `env` wrappers (bare or by path) and KEY=VALUE
+ * assignments (which override `baseEnv`), then the argv. The assignments become
+ * environment, never argv: argv is world-readable. An `env` option cannot be
+ * carried that way and is refused. A leading `~/` in the executable is expanded,
+ * as the shell that once ran a one-word command did.
  */
 declare function parseLaunchWords(input: unknown, baseEnv?: Record<string, string>): {
     env: Record<string, string>;

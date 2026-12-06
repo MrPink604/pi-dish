@@ -50,8 +50,8 @@ function readStore(name: string): Record<string, unknown> {
   }
 }
 
-function writeStore(name: string, data: unknown): void {
-  replaceFile(path.join(dishDir(), name), JSON.stringify(data, null, 2) + '\n');
+function writeStore(name: string, data: unknown, mode?: number): void {
+  replaceFile(path.join(dishDir(), name), JSON.stringify(data, null, 2) + '\n', mode);
 }
 
 function readDishSettings(): Record<string, unknown> {

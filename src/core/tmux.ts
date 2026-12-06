@@ -357,27 +357,38 @@ function sameServerIdentity(left: ProcessIdentity | null, right: ProcessIdentity
 }
 
 const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// Shell-special or read-only names: assigning one changes how the sourcing shell runs or aborts it.
+const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set(['_', 'OPTIND', 'UID', 'EUID', 'PPID', 'SHELLOPTS', 'BASHOPTS', 'IFS', 'PS4', 'ENV', 'BASH_ENV']);
+const PANE_ENV_FILE_RE = /^[0-9a-f]{32}\.sh$/;
 
 /**
- * Sources the one-shot env file named by $1, removes it, then execs the rest of
- * argv in place: the pane root keeps its pid and birth time.
+ * `sh -c` bootstrap, argv `<env file> <absolute rm> <command…>`. Tracing goes
+ * off first so no value is echoed. The file is opened on fd 3 and unlinked
+ * before anything in it is sourced, so a sourced value (`f`, PATH, …) cannot
+ * redirect or skip the cleanup; then the command is exec'd in place, keeping
+ * the pane root's pid and birth time.
  */
-const PANE_ENV_SCRIPT = 'f=$1; shift; . "$f" || exit 127; rm -f -- "$f"; exec "$@"';
-// A launch sources its file within milliseconds; older files belong to panes that never started.
+const PANE_ENV_SCRIPT = 'set +xv; exec 3<"$1" || exit 126; "$2" -f -- "$1" || exit 126; shift 2; . /dev/fd/3; exec 3<&-; exec "$@"';
+// A launch reads its file within milliseconds; older files belong to panes that never started.
 const STALE_PANE_ENV_MS = 60 * 60 * 1000;
 
 function paneEnvDir(): string {
   const dir = path.join(dishDir(), 'pane-env');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const stat = fs.statSync(dir);
-  if (!stat.isDirectory() || (typeof process.getuid === 'function' && stat.uid !== process.getuid())) {
-    throw new Error(`pane environment directory is not owned by this user: ${dir}`);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || (uid !== null && stat.uid !== uid)) {
+    throw new Error(`pane environment directory is not a directory owned by this user: ${dir}`);
   }
   if ((stat.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
   const now = Date.now();
   for (const name of fs.readdirSync(dir)) {
+    if (!PANE_ENV_FILE_RE.test(name)) continue;
     const file = path.join(dir, name);
-    try { if (now - fs.statSync(file).mtimeMs > STALE_PANE_ENV_MS) fs.unlinkSync(file); } catch {}
+    try {
+      const entry = fs.lstatSync(file);
+      if (entry.isFile() && (uid === null || entry.uid === uid) && now - entry.mtimeMs > STALE_PANE_ENV_MS) fs.unlinkSync(file);
+    } catch {}
   }
   return dir;
 }
@@ -392,24 +403,37 @@ interface PaneLaunch {
  * /proc/<pid>/cmdline, and a tmux server keeps the argv of the client that
  * started it for its whole life; `-e` would also leave the values in the tmux
  * session environment for later sibling panes. The values go to a 0600 file
- * that the pane's shell sources and deletes before exec'ing `command`.
+ * that the pane reads and deletes before exec'ing `command`.
  */
 function paneLaunch(command: readonly unknown[], env: SpawnEnvironment | null | undefined): PaneLaunch {
   const entries = Object.entries(env || {});
   if (!entries.length) return { argv: command, envFile: null };
   const lines = entries.map(([key, value]) => {
-    if (!ENV_VAR_NAME_RE.test(key)) throw new Error(`invalid environment variable name: ${JSON.stringify(key)}`);
-    return `export ${key}='${String(value).replace(/'/g, `'\\''`)}'\n`;
+    if (!ENV_VAR_NAME_RE.test(key) || RESERVED_ENV_NAMES.has(key)) {
+      throw new Error(`pane environment: refusing variable name ${JSON.stringify(key)}`);
+    }
+    const text = String(value);
+    if (text.includes('\0')) throw new Error(`pane environment: ${key} contains a NUL byte`);
+    return `export ${key}='${text.replace(/'/g, `'\\''`)}'\n`;
   });
   const envFile = path.join(paneEnvDir(), `${crypto.randomBytes(16).toString('hex')}.sh`);
   const fd = fs.openSync(envFile, 'wx', 0o600);
-  try { fs.writeFileSync(fd, lines.join('')); } finally { fs.closeSync(fd); }
+  try {
+    fs.writeFileSync(fd, lines.join(''));
+  } catch (error) {
+    fs.closeSync(fd);
+    fs.rmSync(envFile, { force: true });
+    throw error;
+  }
+  fs.closeSync(fd);
   const shell = executableOnPath('sh', process.env.PATH) ?? '/bin/sh';
-  return { argv: [shell, '-c', PANE_ENV_SCRIPT, 'pi-dish-pane-env', envFile, ...command], envFile };
+  const rm = executableOnPath('rm', process.env.PATH) ?? '/bin/rm';
+  return { argv: [shell, '-c', PANE_ENV_SCRIPT, 'pi-dish-pane-env', envFile, rm, ...command], envFile };
 }
 
-function discardPaneEnv(launch: PaneLaunch): void {
-  if (launch.envFile) fs.rmSync(launch.envFile, { force: true });
+function discardPaneEnv(launch: PaneLaunch | null): void {
+  if (!launch?.envFile) return;
+  try { fs.rmSync(launch.envFile, { force: true }); } catch {}
 }
 
 /** Open a detached window or session running child argv with `env` added to its environment. */
@@ -429,21 +453,21 @@ export async function spawnInTmux({ socket, tmuxSession, newTmuxSessionName, win
   }
   if (newTmuxSessionName) args.push('-c', path.resolve(String(cwd || '.')));
   else if (cwd) args.push('-c', cwd);
-  const launch = paneLaunch(command, env);
-  args.push('-P', '-F', '#{pane_id}', '--', ...launch.argv);
 
-  if (expectedServer) {
-    const current = await serverIdentity(socket);
-    if (!sameServerIdentity(current, expectedServer)) {
-      if (!current) notifyHeadlessNoServer(socket);
-      throw new TmuxServerLostError(`expected tmux server pid ${expectedServer.pid} is no longer running`, true);
+  const dispatch = async (): Promise<string> => {
+    if (!expectedServer) {
+      if (newTmuxSessionName) return runTmuxStartingServer(socket, args, 5000);
+      try {
+        return await runTmux(['-S', socket, ...args], { timeout: 5000 });
+      } catch (error) {
+        if (isNoServerError(error)) notifyHeadlessNoServer(socket);
+        throw error;
+      }
     }
-    let out: string;
     try {
       // -N: a launch bound to one replacement server must never start a third server.
-      out = await runFile('tmux', ['-N', '-S', socket, ...args], 5000, '/');
+      return await runFile('tmux', ['-N', '-S', socket, ...args], 5000, '/');
     } catch (error) {
-      discardPaneEnv(launch);
       if (isNoServerError(error)) {
         notifyHeadlessNoServer(socket);
         throw new TmuxServerLostError(`expected tmux server pid ${expectedServer.pid} died before launch`, true);
@@ -453,25 +477,35 @@ export async function spawnInTmux({ socket, tmuxSession, newTmuxSessionName, win
       }
       throw error;
     }
-    const paneId = out.trim();
+  };
+
+  // One cleanup scope from writing the env file through dispatch: any abort removes it.
+  let launch: PaneLaunch | null = null;
+  let out: string;
+  try {
+    if (expectedServer) {
+      const current = await serverIdentity(socket);
+      if (!sameServerIdentity(current, expectedServer)) {
+        if (!current) notifyHeadlessNoServer(socket);
+        throw new TmuxServerLostError(`expected tmux server pid ${expectedServer.pid} is no longer running`, true);
+      }
+    }
+    launch = paneLaunch(command, env);
+    args.push('-P', '-F', '#{pane_id}', '--', ...launch.argv);
+    out = await dispatch();
+  } catch (error) {
+    discardPaneEnv(launch);
+    throw error;
+  }
+  const paneId = out.trim();
+  if (expectedServer) {
     const after = await serverIdentity(socket);
     if (!sameServerIdentity(after, expectedServer)) {
       if (!after) notifyHeadlessNoServer(socket);
       throw new TmuxServerLostError(`expected tmux server pid ${expectedServer.pid} was lost during launch`, false);
     }
-    return { paneId };
   }
-
-  const out = await (newTmuxSessionName
-    ? runTmuxStartingServer(socket, args, 5000)
-    : runTmux(['-S', socket, ...args], { timeout: 5000 }).catch(error => {
-      if (isNoServerError(error)) notifyHeadlessNoServer(socket);
-      throw error;
-    })).catch(error => {
-    discardPaneEnv(launch);
-    throw error;
-  });
-  return { paneId: out.trim() };
+  return { paneId };
 }
 
 /** Replace only the exact pane-root birth authorized by the caller. */
@@ -485,13 +519,13 @@ export async function respawnPane({ socket, paneId, cwd, command, env, expectedP
   }
   const args: unknown[] = ['-S', socket, 'respawn-pane', '-k', '-t', paneId];
   if (cwd) args.push('-c', cwd);
-  if (beforeAction) {
-    const finalCheck = await beforeAction();
-    finalCheck();
-  }
-  const launch = paneLaunch(command, env);
-  args.push('--', ...launch.argv);
+  const finalCheck = beforeAction ? await beforeAction() : null;
+  let launch: PaneLaunch | null = null;
   try {
+    launch = paneLaunch(command, env);
+    args.push('--', ...launch.argv);
+    // The final ownership check stays adjacent to respawn-pane -k.
+    finalCheck?.();
     await runTmux(args, { timeout: 5000 });
   } catch (error) {
     discardPaneEnv(launch);
@@ -1012,6 +1046,13 @@ export async function environmentNamesWithPrefix(
 
 const SPAWNS_STORE = 'tmux-spawns.json';
 
+// Placements carry spawn tokens: owner-only, tightening a copy an older pi-dish wrote 0644.
+function readSpawnStore(): Record<string, unknown> {
+  const file = path.join(dishDir(), SPAWNS_STORE);
+  try { if (fs.statSync(file).mode & 0o077) fs.chmodSync(file, 0o600); } catch {}
+  return readStore(SPAWNS_STORE);
+}
+
 function isPlacement(value: unknown): value is SpawnPlacement {
   return record(value) && typeof value.socket === 'string' && typeof value.paneId === 'string';
 }
@@ -1019,7 +1060,7 @@ function isPlacement(value: unknown): value is SpawnPlacement {
 /** Persisted placements by route id. Evidence only: callers re-read live state before acting. */
 export function listSpawns(): Record<string, SpawnPlacement> {
   const out: Record<string, SpawnPlacement> = {};
-  for (const [sessionId, value] of Object.entries(readStore(SPAWNS_STORE))) {
+  for (const [sessionId, value] of Object.entries(readSpawnStore())) {
     if (isPlacement(value)) out[sessionId] = value;
   }
   return out;
@@ -1042,7 +1083,7 @@ export function recordSpawn(sessionId: string, { socket, paneId, spawnToken, bri
   wrapperPath?: unknown;
   primeAgent?: unknown;
 }): void {
-  const spawns = readStore(SPAWNS_STORE);
+  const spawns = readSpawnStore();
   spawns[sessionId] = {
     socket,
     paneId,
@@ -1053,12 +1094,12 @@ export function recordSpawn(sessionId: string, { socket, paneId, spawnToken, bri
     ...(wrapperPath ? { wrapperPath } : {}),
     ...(primeAgent ? { primeAgent } : {}),
   };
-  writeStore(SPAWNS_STORE, spawns);
+  writeStore(SPAWNS_STORE, spawns, 0o600);
   notifyHeadlessSpawn(sessionId, socket);
 }
 
 export function getSpawn(sessionId: string): SpawnPlacement | null {
-  const value = readStore(SPAWNS_STORE)[sessionId];
+  const value = readSpawnStore()[sessionId];
   return isPlacement(value) ? value : null;
 }
 
@@ -1077,11 +1118,11 @@ function sameSpawnRecord(left: unknown, right: unknown): boolean {
 }
 
 export function removeSpawn(sessionId: string, expected: SpawnPlacement | null = null): boolean {
-  const spawns = readStore(SPAWNS_STORE);
+  const spawns = readSpawnStore();
   if (!Object.prototype.hasOwnProperty.call(spawns, sessionId)) return false;
   if (expected && !sameSpawnRecord(spawns[sessionId], expected)) return false;
   delete spawns[sessionId];
-  writeStore(SPAWNS_STORE, spawns);
+  writeStore(SPAWNS_STORE, spawns, 0o600);
   return true;
 }
 
@@ -1089,19 +1130,19 @@ export function removeSpawn(sessionId: string, expected: SpawnPlacement | null =
 export function rekeySpawn(previousSessionId: string, sessionId: string, expected: SpawnPlacement | null = null): boolean {
   if (!previousSessionId || !sessionId) return false;
   if (previousSessionId === sessionId) return !!getSpawn(sessionId);
-  const spawns = readStore(SPAWNS_STORE);
+  const spawns = readSpawnStore();
   const current = spawns[previousSessionId];
   if (!current || (expected && !sameSpawnRecord(current, expected))) return false;
   spawns[sessionId] = current;
   delete spawns[previousSessionId];
-  writeStore(SPAWNS_STORE, spawns);
+  writeStore(SPAWNS_STORE, spawns, 0o600);
   return true;
 }
 
 /** Drop unregistered placements whose panes are gone, preserving concurrent writes. */
 export async function pruneSpawns(registeredIds: ReadonlySet<string> = new Set()): Promise<Record<string, unknown>> {
   const dead: [string, Record<string, unknown>][] = [];
-  for (const [id, entry] of Object.entries(readStore(SPAWNS_STORE))) {
+  for (const [id, entry] of Object.entries(readSpawnStore())) {
     if (registeredIds.has(id) || !record(entry)) continue;
     // Malformed placement fields cannot name a live pane; the record still
     // participates in the same compare-before-prune check after other probes.
@@ -1109,12 +1150,12 @@ export async function pruneSpawns(registeredIds: ReadonlySet<string> = new Set()
     dead.push([id, entry]);
   }
   // Probes yield: re-read, then remove only the same inspected record.
-  const spawns = readStore(SPAWNS_STORE);
+  const spawns = readSpawnStore();
   if (dead.length) {
     for (const [id, inspected] of dead) {
       if (sameSpawnRecord(spawns[id], inspected)) delete spawns[id];
     }
-    writeStore(SPAWNS_STORE, spawns);
+    writeStore(SPAWNS_STORE, spawns, 0o600);
   }
   return spawns;
 }

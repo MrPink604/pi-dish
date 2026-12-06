@@ -1721,7 +1721,7 @@ test('POST /api/sessions/new with no target spawns into an independent hidden tm
   assert.notEqual(ppid, process.pid, 'spawned pi is not a child of the pi-dish server');
 });
 
-/** Every process's argv is world-readable; returns the argv of `rootPid` and all its descendants. */
+/** Every process's argv is world-readable on Linux; returns the argv of `rootPid` and all its descendants. */
 function processTreeArgv(rootPid: number): string[] {
   const children = new Map<number, number[]>();
   for (const name of fs.readdirSync('/proc')) {
@@ -1744,72 +1744,236 @@ function processTreeArgv(rootPid: number): string[] {
 
 function assertNoSecretInArgv(socket: string, paneId: string, secret: string): void {
   const tmuxOut = (...args: string[]) => execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8' }).trim();
+  assert.ok(!tmuxOut('display-message', '-p', '-t', paneId, '#{pane_start_command}').includes(secret), 'pane start command');
+  const session = tmuxOut('display-message', '-p', '-t', paneId, '#{session_name}');
+  assert.ok(!tmuxOut('show-environment', '-t', `=${session}`).includes(secret), 'the tmux session environment never holds it');
+  if (process.platform !== 'linux') return;
   const server = fs.readFileSync(`/proc/${tmuxOut('display-message', '-p', '#{pid}')}/cmdline`, 'utf8').replace(/\0/g, ' ');
   assert.ok(!server.includes(secret) && !server.includes('PI_DISH_SPAWN_TOKEN='), `tmux server argv: ${server}`);
   const panes = processTreeArgv(Number(tmuxOut('display-message', '-p', '-t', paneId, '#{pane_pid}')));
   assert.ok(panes.length, 'the pane process is running');
   for (const argv of panes) assert.ok(!argv.includes(secret), `pane process argv: ${argv}`);
-  assert.ok(!tmuxOut('display-message', '-p', '-t', paneId, '#{pane_start_command}').includes(secret), 'pane start command');
-  const session = tmuxOut('display-message', '-p', '-t', paneId, '#{session_name}');
-  assert.ok(!tmuxOut('show-environment', '-t', `=${session}`).includes(secret), 'the tmux session environment never holds it');
+}
+
+const paneEnvDir = path.join(tmpHome, '.pi', 'dish', 'pane-env');
+const paneEnvFiles = () => fs.existsSync(paneEnvDir) ? fs.readdirSync(paneEnvDir).sort() : [];
+// Writes the named variables' values (null when unset) to the output file, then stays up.
+const ENV_PROBE = 'const [out, ...names] = process.argv.slice(1); require("fs").writeFileSync(out, JSON.stringify(names.map(name => process.env[name] ?? null))); setInterval(() => {}, 1000)';
+const QUOTED_VALUE = 'it\'s "$HOME" `id` \\ ;\nnext';
+
+// The pane is a separate process: poll for the file it writes.
+async function readProbe(file: string): Promise<unknown> {
+  for (let i = 0; i < 100 && !fs.existsSync(file); i++) await delay(50);
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
 test('pane environment reaches the pane but never tmux argv, the session environment or a sibling pane', { skip: !tmuxOk }, async t => {
   const socket = path.join(tmuxTmp, 'secret-env');
   t.after(() => { try { execFileSync('tmux', ['-S', socket, 'kill-server'], { stdio: 'ignore' }); } catch {} });
-  const envDir = path.join(tmpHome, '.pi', 'dish', 'pane-env');
-  const envFiles = () => fs.existsSync(envDir) ? fs.readdirSync(envDir) : [];
-  const filesBefore = envFiles();
-  const probe = 'require("fs").writeFileSync(process.argv[1], JSON.stringify([process.env.PI_DISH_SPAWN_TOKEN ?? null, process.env.PI_DISH_QUOTED ?? null])); setInterval(() => {}, 1000)';
-  const quoted = 'it\'s "$HOME" `id` \\ ;\nnext';
-  const readProbe = async (file: string) => {
-    for (let i = 0; i < 100 && !fs.existsSync(file); i++) await delay(50);
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  };
+  const filesBefore = paneEnvFiles();
 
   // A new session on a socket with no server: this tmux client starts the server, which keeps its argv.
   const token = crypto.randomBytes(16).toString('hex');
   const first = path.join(tmpHome, 'secret-env-first.json');
   const { paneId } = await tmux.spawnInTmux({
     socket, newTmuxSessionName: 'secret', cwd: tmpHome,
-    command: [process.execPath, '-e', probe, first],
-    env: { PI_DISH_SPAWN_TOKEN: token, PI_DISH_QUOTED: quoted },
+    command: [process.execPath, '-e', ENV_PROBE, first, 'PI_DISH_SPAWN_TOKEN', 'PI_DISH_QUOTED'],
+    env: { PI_DISH_SPAWN_TOKEN: token, PI_DISH_QUOTED: QUOTED_VALUE },
   });
-  assert.deepEqual(await readProbe(first), [token, quoted], 'the pane gets the values exactly');
+  assert.deepEqual(await readProbe(first), [token, QUOTED_VALUE], 'the pane gets the values exactly');
   assertNoSecretInArgv(socket, paneId, token);
 
   const sibling = path.join(tmpHome, 'secret-env-sibling.json');
   const { paneId: siblingPane } = await tmux.spawnInTmux({
-    socket, tmuxSession: 'secret', cwd: tmpHome, command: [process.execPath, '-e', probe, sibling],
+    socket, tmuxSession: 'secret', cwd: tmpHome, command: [process.execPath, '-e', ENV_PROBE, sibling, 'PI_DISH_SPAWN_TOKEN'],
   });
-  assert.deepEqual(await readProbe(sibling), [null, null], 'a later pane in the same session does not inherit it');
+  assert.deepEqual(await readProbe(sibling), [null], 'a later pane in the same session does not inherit it');
   await tmux.killPane(socket, siblingPane);
+
+  // Aborts before dispatch leave no env file behind.
+  await assert.rejects(tmux.spawnInTmux({
+    socket, tmuxSession: 'secret', cwd: tmpHome, command: ['true'], env: { PI_DISH_SPAWN_TOKEN: token },
+    expectedServer: { pid: 1, startTime: '0' },
+  }), tmux.TmuxServerLostError);
+  const original = await tmux.paneProcessIdentity(socket, paneId);
+  await assert.rejects(tmux.respawnPane({
+    socket, paneId, cwd: tmpHome, command: ['true'], env: { PI_DISH_SPAWN_TOKEN: token },
+    expectedProcess: original,
+    beforeAction: () => () => { throw new Error('ownership moved'); },
+  }), /ownership moved/);
+  assert.deepEqual(await tmux.paneProcessIdentity(socket, paneId), original, 'a failed final check respawns nothing');
+  assert.deepEqual(paneEnvFiles(), filesBefore, 'aborted launches remove their env file');
 
   const restartToken = crypto.randomBytes(16).toString('hex');
   const restarted = path.join(tmpHome, 'secret-env-restarted.json');
   await tmux.respawnPane({
     socket, paneId, cwd: tmpHome,
-    command: [process.execPath, '-e', probe, restarted],
-    env: { PI_DISH_SPAWN_TOKEN: restartToken, PI_DISH_QUOTED: quoted },
-    expectedProcess: await tmux.paneProcessIdentity(socket, paneId),
+    command: [process.execPath, '-e', ENV_PROBE, restarted, 'PI_DISH_SPAWN_TOKEN', 'PI_DISH_QUOTED'],
+    env: { PI_DISH_SPAWN_TOKEN: restartToken, PI_DISH_QUOTED: QUOTED_VALUE },
+    expectedProcess: original,
   });
-  assert.deepEqual(await readProbe(restarted), [restartToken, quoted]);
+  assert.deepEqual(await readProbe(restarted), [restartToken, QUOTED_VALUE]);
   assertNoSecretInArgv(socket, paneId, restartToken);
-  assert.deepEqual(envFiles(), filesBefore, 'each pane removes its one-shot env file');
+  assert.deepEqual(paneEnvFiles(), filesBefore, 'each pane removes its one-shot env file');
 });
 
-test('a launched session gets its spawn token, which no tmux or harness argv carries', { skip: !tmuxOk }, async () => {
+test('a sourced or inherited value cannot redirect or skip the env file cleanup', { skip: !tmuxOk }, async t => {
+  const socket = path.join(tmuxTmp, 'hostile-env');
+  t.after(() => { try { execFileSync('tmux', ['-S', socket, 'kill-server'], { stdio: 'ignore' }); } catch {} });
+  const filesBefore = paneEnvFiles();
+  const victim = path.join(tmpHome, 'hostile-victim');
+  fs.writeFileSync(victim, 'keep');
+  const marker = path.join(tmpHome, 'hostile-rm-ran');
+  const fakeBin = fs.mkdtempSync(path.join(tmpHome, 'hostile-bin-'));
+  fs.writeFileSync(path.join(fakeBin, 'rm'), `#!/bin/sh\necho ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+  const hostilePath = `${fakeBin}:${process.env.PATH}`;
+
+  const out = path.join(tmpHome, 'hostile-probe.json');
+  const { paneId } = await tmux.spawnInTmux({
+    socket, newTmuxSessionName: 'hostile', cwd: tmpHome,
+    command: [process.execPath, '-e', ENV_PROBE, out, 'f', 'PATH'],
+    env: { f: victim, PATH: hostilePath },
+  });
+  assert.deepEqual(await readProbe(out), [victim, hostilePath], 'the values still reach the command');
+
+  // The pane's inherited PATH is hostile too: the cleanup does not look rm up.
+  execFileSync('tmux', ['-S', socket, 'set-environment', '-t', '=hostile', 'PATH', hostilePath]);
+  const again = path.join(tmpHome, 'hostile-probe-again.json');
+  await tmux.respawnPane({
+    socket, paneId, cwd: tmpHome,
+    command: [process.execPath, '-e', ENV_PROBE, again, 'f'],
+    env: { f: victim },
+    expectedProcess: await tmux.paneProcessIdentity(socket, paneId),
+  });
+  assert.deepEqual(await readProbe(again), [victim]);
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'keep', 'a sourced f never names the file removed');
+  assert.ok(!fs.existsSync(marker), 'a sourced or inherited PATH never chooses the rm');
+  assert.deepEqual(paneEnvFiles(), filesBefore, 'the env file itself was removed');
+
+  // Names the shell treats specially (positional, read-only, startup) and NUL bytes are refused before any write.
+  for (const env of [{ 1: 'x' }, { UID: '0' }, { IFS: ':' }, { _: 'x' }, { SHELLOPTS: 'xtrace' }, { BASH_ENV: victim }, { SECRET: 'top\0secret' }]) {
+    await assert.rejects(tmux.spawnInTmux({ socket, tmuxSession: 'hostile', cwd: tmpHome, command: ['true'], env }), (error: unknown) => {
+      const message = errorMessage(error);
+      assert.match(message, /^pane environment: /);
+      assert.ok(!message.includes('secret'), 'the refusal never echoes a value');
+      return true;
+    });
+  }
+  assert.deepEqual(paneEnvFiles(), filesBefore, 'refused environments write nothing');
+});
+
+test('a pane whose env file is gone fails visibly instead of running without its environment', { skip: !tmuxOk }, async t => {
+  const socket = path.join(tmuxTmp, 'replayed-env');
+  t.after(() => { try { execFileSync('tmux', ['-S', socket, 'kill-server'], { stdio: 'ignore' }); } catch {} });
+  const out = path.join(tmpHome, 'replayed-probe.json');
+  const { paneId } = await tmux.spawnInTmux({
+    socket, newTmuxSessionName: 'replayed', cwd: tmpHome,
+    command: [process.execPath, '-e', ENV_PROBE, out, 'PI_DISH_QUOTED'],
+    env: { PI_DISH_QUOTED: QUOTED_VALUE },
+  });
+  assert.deepEqual(await readProbe(out), [QUOTED_VALUE]);
+  fs.rmSync(out);
+  // A bare respawn replays the pane's start command, whose env file was consumed.
+  execFileSync('tmux', ['-S', socket, 'set-option', '-p', '-t', paneId, 'remain-on-exit', 'on']);
+  execFileSync('tmux', ['-S', socket, 'respawn-pane', '-k', '-t', paneId]);
+  let state = await tmux.paneCommandState(socket, paneId);
+  for (let i = 0; i < 100 && state.state === 'running'; i++) {
+    await delay(50);
+    state = await tmux.paneCommandState(socket, paneId);
+  }
+  assert.equal(state.state, 'dead');
+  if (state.state !== 'dead') return;
+  assert.notEqual(state.status, 0, 'the bootstrap exits unsuccessfully');
+  // The launch error shows this output: which env file the pane could not open.
+  assert.match(state.output, /pi-dish-pane-env: .*pane-env\/[0-9a-f]{32}\.sh.*No such file/);
+  assert.ok(!fs.existsSync(out), 'the command never ran');
+});
+
+test('the env file sweep removes only stale regular files of its own name, and refuses a linked directory', { skip: !tmuxOk }, async t => {
+  const socket = path.join(tmuxTmp, 'sweep-env');
+  t.after(() => { try { execFileSync('tmux', ['-S', socket, 'kill-server'], { stdio: 'ignore' }); } catch {} });
+  const launch = (name: string) => tmux.spawnInTmux({
+    socket, newTmuxSessionName: name, cwd: tmpHome, command: [process.execPath, '-e', 'setInterval(() => {}, 1000)'], env: { A: '1' },
+  });
+  fs.mkdirSync(paneEnvDir, { recursive: true, mode: 0o700 });
+  const old = Date.now() / 1000 - 2 * 60 * 60;
+  const hexName = () => `${crypto.randomBytes(16).toString('hex')}.sh`;
+  const stale = path.join(paneEnvDir, hexName());
+  const fresh = path.join(paneEnvDir, hexName());
+  const foreign = path.join(paneEnvDir, 'notes.sh');
+  const outside = path.join(tmpHome, 'sweep-outside');
+  const link = path.join(paneEnvDir, hexName());
+  for (const file of [stale, fresh, foreign, outside]) fs.writeFileSync(file, 'x');
+  fs.symlinkSync(outside, link);
+  for (const file of [stale, foreign, outside]) fs.utimesSync(file, old, old);
+  fs.lutimesSync(link, old, old);
+  t.after(() => { for (const file of [fresh, foreign, outside, link]) fs.rmSync(file, { force: true }); });
+
+  await launch('sweep');
+  assert.ok(!fs.existsSync(stale), 'a stale env file is swept');
+  assert.ok(fs.existsSync(fresh) && fs.existsSync(foreign), 'fresh and differently named files stay');
+  assert.ok(fs.lstatSync(link).isSymbolicLink() && fs.existsSync(outside), 'a link and its target stay');
+
+  // A pane-env that is a link elsewhere is refused before anything is swept or written there.
+  const aside = `${paneEnvDir}.real`;
+  const elsewhere = fs.mkdtempSync(path.join(tmpHome, 'sweep-elsewhere-'));
+  const elsewhereFile = path.join(elsewhere, hexName());
+  fs.writeFileSync(elsewhereFile, 'x');
+  fs.utimesSync(elsewhereFile, old, old);
+  fs.renameSync(paneEnvDir, aside);
+  fs.symlinkSync(elsewhere, paneEnvDir);
+  try {
+    await assert.rejects(launch('linked'), /pane environment directory is not a directory owned by this user/);
+    assert.deepEqual(fs.readdirSync(elsewhere), [path.basename(elsewhereFile)], 'nothing swept or written through the link');
+  } finally {
+    fs.unlinkSync(paneEnvDir);
+    fs.renameSync(aside, paneEnvDir);
+  }
+});
+
+test('spawn placements and registry claims that hold a token are tightened to owner-only', { skip: !tmuxOk }, async () => {
+  const { status, body } = await post('/api/sessions/new', {});
+  assert.equal(status, 200, JSON.stringify(body));
+  const spawnsFile = path.join(tmpHome, '.pi', 'dish', 'tmux-spawns.json');
+  assert.equal(fs.statSync(spawnsFile).mode & 0o777, 0o600, 'placements are written owner-only');
+  fs.chmodSync(spawnsFile, 0o644);
+  tmux.listSpawns();
+  assert.equal(fs.statSync(spawnsFile).mode & 0o777, 0o600, 'an older world-readable copy is tightened on load');
+
+  const claimFile = path.join(tmpHome, '.pi', 'dish', 'sessions', `${text(body.id)}.json`);
+  fs.chmodSync(claimFile, 0o644);
+  bridgeRegistry.invalidateRegistryCache();
+  assert.ok(bridgeRegistry.listRegisteredSessions().some(entry => entry.sessionId === body.id));
+  assert.equal(fs.statSync(claimFile).mode & 0o777, 0o600, 'a world-readable claim is tightened on load');
+});
+
+test('a launched session gets its spawn token and command env, which no tmux or harness argv carries', { skip: !tmuxOk }, async () => {
   const registryDir = path.join(tmpHome, '.pi', 'dish', 'sessions');
-  for (const harness of ['pi', 'omp']) {
-    const { status, body } = await post('/api/sessions/new', { harness });
-    assert.equal(status, 200, JSON.stringify(body));
-    const spawn = present(tmux.getSpawn(text(body.id)));
-    const token = text(spawn.spawnToken);
-    assert.ok(token, `${harness} spawn token recorded`);
-    const registered = fs.readdirSync(registryDir).some(name =>
-      record(JSON.parse(fs.readFileSync(path.join(registryDir, name), 'utf8'))).spawnToken === token);
-    assert.ok(registered, `${harness} bridge registered with the token from its environment`);
-    assertNoSecretInArgv(spawn.socket, spawn.paneId, token);
+  const commands = { pi: process.env.PI_DISH_PI_COMMAND, omp: process.env.PI_DISH_OMP_COMMAND };
+  const apiKey = crypto.randomBytes(16).toString('hex');
+  // An absolute `env` wrapper with a credential, the form a configured command often takes.
+  process.env.PI_DISH_PI_COMMAND = `/usr/bin/env PI_DISH_FAKE_API_KEY=${apiKey} ${process.execPath} ${FIXTURE}`;
+  process.env.PI_DISH_OMP_COMMAND = `/usr/bin/env PI_FIXTURE_HARNESS=omp PI_DISH_FAKE_API_KEY=${apiKey} ${process.execPath} ${FIXTURE}`;
+  try {
+    for (const harness of ['pi', 'omp']) {
+      const { status, body } = await post('/api/sessions/new', { harness });
+      assert.equal(status, 200, JSON.stringify(body));
+      const spawn = present(tmux.getSpawn(text(body.id)));
+      const token = text(spawn.spawnToken);
+      assert.ok(token, `${harness} spawn token recorded`);
+      const claim = fs.readdirSync(registryDir).map(name => record(JSON.parse(fs.readFileSync(path.join(registryDir, name), 'utf8'))))
+        .find(entry => entry.spawnToken === token);
+      assert.ok(claim, `${harness} bridge registered with the token from its environment`);
+      assertNoSecretInArgv(spawn.socket, spawn.paneId, token);
+      assertNoSecretInArgv(spawn.socket, spawn.paneId, apiKey);
+      if (process.platform === 'linux') {
+        assert.ok(fs.readFileSync(`/proc/${claim.pid}/environ`, 'utf8').split('\0').includes(`PI_DISH_FAKE_API_KEY=${apiKey}`),
+          `${harness} still receives the command's env`);
+      }
+    }
+  } finally {
+    process.env.PI_DISH_PI_COMMAND = commands.pi;
+    process.env.PI_DISH_OMP_COMMAND = commands.omp;
   }
 });
 

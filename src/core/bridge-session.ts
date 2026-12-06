@@ -252,6 +252,8 @@ function scanRegistry() {
       continue;
     }
     Object.defineProperty(entry, '_registryPath', { value: file });
+    // Claims carry spawn tokens; tighten a copy an older bridge or relay wrote 0644.
+    try { if (fs.statSync(file).mode & 0o077) fs.chmodSync(file, 0o600); } catch {}
     if (!fs.existsSync(entry.socketPath)) {
       pruneRegisteredSession(entry);
       continue;

@@ -384,6 +384,9 @@ test('a bot relay claims with its launch token, and a process it starts does not
     };
     await until(() => placement() !== null, 'the launch records the bot\u2019s placement');
     assert.equal(placement().spawnToken, token, 'the claim correlates with the launch');
+    for (const file of [`sessions/bot-${fleet.id}.json`, 'tmux-spawns.json']) {
+        assert.equal(fs.statSync(path.join(home, '.pi', 'dish', file)).mode & 0o777, 0o600, `${file} is owner-only: it holds the token`);
+    }
     await prompt(server.base, fleet.route, 'Probe a child.');
     await until(() => chat(home, fleet.id).some(entry => entry.kind === 'assistant' && entry.text.startsWith('child token: ')), 'the bot answers');
     assert.equal(said(home, fleet.id, 'child token: absent'), 1, 'a shell under the relay has no launch token');

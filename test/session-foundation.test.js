@@ -69,6 +69,19 @@ test('OMP launches skip the first-run setup wizard unless the configured command
     // Other harnesses gain no stray env defaults.
     assert.deepEqual((0, harnesses_1.resolveLaunchSpec)(harnesses_1.registry.pi, {}).env, {});
 });
+test('launch commands carry env assignments as environment, never argv', () => {
+    // Argv is world-readable: an `env` wrapper, bare or by path, is folded into the environment.
+    assert.deepEqual((0, harnesses_1.parseLaunchWords)('/usr/bin/env -- A=1 B=2 omp --x'), { env: { A: '1', B: '2' }, words: ['omp', '--x'] });
+    assert.deepEqual((0, harnesses_1.parseLaunchWords)('env A=1 /bin/env B=x=y omp'), { env: { A: '1', B: 'x=y' }, words: ['omp'] });
+    assert.deepEqual((0, harnesses_1.parseLaunchWords)('omp env A=1'), { env: {}, words: ['omp', 'env', 'A=1'] });
+    // An option cannot be expressed as environment, so the command is refused rather than run differently.
+    assert.throws(() => (0, harnesses_1.parseLaunchWords)('env -i A=1 omp'), /unsupported env option "-i"/);
+    assert.throws(() => (0, harnesses_1.parseLaunchWords)('/usr/bin/env -u HOME omp'), /unsupported env option "-u"/);
+});
+test('a launch executable written as ~/path resolves against the launch HOME', () => {
+    assert.deepEqual((0, harnesses_1.parseLaunchWords)('~/bin/pi-wrapper').words, [path.join(os.homedir(), 'bin', 'pi-wrapper')]);
+    assert.deepEqual((0, harnesses_1.parseLaunchWords)('HOME=/srv/agent ~/bin/w --flag ~/x').words, ['/srv/agent/bin/w', '--flag', '~/x']);
+});
 test('canonical identities round-trip strictly and legacy routes belong to Pi', () => {
     const nativeId = 'native:one';
     const shortId = 'x';

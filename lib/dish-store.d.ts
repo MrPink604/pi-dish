@@ -5,7 +5,7 @@ declare function syncDirectory(dir: string): void;
 /** replaceFile that survives a crash once it returns; the directory must exist. */
 declare function replaceFileDurably(file: string, data: string): void;
 declare function readStore(name: string): Record<string, unknown>;
-declare function writeStore(name: string, data: unknown): void;
+declare function writeStore(name: string, data: unknown, mode?: number): void;
 declare function readDishSettings(): Record<string, unknown>;
 declare function writeDishSettings(settings: Record<string, unknown>): void;
 declare const _default: {
