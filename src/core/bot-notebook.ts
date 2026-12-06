@@ -7,6 +7,8 @@
  * notebook. Headings match strictly on the text after `## `, trimmed.
  */
 
+export const BOT_MEMORY_KIND = 'bot.memory';
+
 export interface NotebookSection {
   /** Trimmed text after `## `. */
   heading: string;

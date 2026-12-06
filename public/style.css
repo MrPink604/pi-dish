@@ -806,6 +806,13 @@ body.sidebar-open {
 }
 .bot-form-error { color: var(--error); font-size: 12px; min-height: 1em; }
 .bot-form-note { margin: 0; font-size: 12px; color: var(--text-muted); }
+.bot-chat-actions:not([hidden]) { display: flex; gap: 6px; margin-top: 4px; }
+.bot-notes-view { display: none; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.main.bot-notes-open .bot-notes-view { display: flex; }
+.main.bot-notes-open > .empty-state,
+.main.bot-notes-open > .session-view { display: none !important; }
+.bot-notes-view #botNotesTitle { white-space: normal; overflow-wrap: anywhere; }
+.bot-notes-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .session-close-btn.confirm,
 .session-item:hover .session-close-btn.confirm {
@@ -8161,7 +8168,7 @@ button.fleet-working { background: none; border: 0; padding: 0; font: inherit; t
 }
 
 @media (min-width: 1100px) {
-  .main:not(.usage-open):not(.recovery-open):not(.fleet-open):not(.cu-viewer-open):not(.search-open):not(.subagents-open):not(.new-session-open):not(.skills-open):not(.routines-open):not(.reviews-open) > .session-view.cu-panel-open:not(.file-open):not(.diff-open) {
+  .main:not(.usage-open):not(.recovery-open):not(.fleet-open):not(.cu-viewer-open):not(.search-open):not(.subagents-open):not(.new-session-open):not(.skills-open):not(.routines-open):not(.reviews-open):not(.bot-notes-open) > .session-view.cu-panel-open:not(.file-open):not(.diff-open) {
     display: grid !important;
     grid-template-columns: minmax(320px, 1fr) minmax(380px, 46%);
     grid-template-rows: auto auto minmax(0, 1fr) auto auto auto;

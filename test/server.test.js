@@ -489,6 +489,7 @@ test('a host whose settings do not turn bots on opens no registry and starts no 
     const bots = await get('/api/bots');
     assert.equal(bots.status, 501);
     assert.match(String(bots.body.error), /"bots": true/);
+    assert.equal((await get('/api/bots/unknown/context-notes')).status, 501);
     assert.equal((0, test_types_js_1.record)((await get('/api/host')).body.capabilities).bots, undefined);
     assert.equal(fs.existsSync(path.join(tmpHome, '.pi', 'dish', 'bots.sqlite')), false);
 });

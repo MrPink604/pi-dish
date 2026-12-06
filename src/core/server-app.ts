@@ -1203,6 +1203,7 @@ export function startServer(rootDirectory: string): Server {
   };
   const botHandlers = createBotHandlers(bots, botControl);
   app.get('/api/bots', botHandlers.list);
+  app.get('/api/bots/:id/context-notes', botHandlers.contextNotes);
   app.post('/api/bots', botHandlers.create);
   app.patch('/api/bots/:id', botHandlers.update);
   app.post('/api/bots/:id/edit', botHandlers.edit);

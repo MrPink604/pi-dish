@@ -8,6 +8,7 @@ import type { RouteHandler } from './http-boundary';
 import { errorMessage, requestBody } from './http-boundary';
 import { validateBotPatch, type BotPatch, type BotRegistry, type BotRow, type RoomMessage } from './bot-registry';
 import { record as isRecord } from './helper-values';
+import { readBotNotebook } from './bot-notebook-store';
 
 /** A message handed to a running bot: a room post, a question from another family, or the answer to one. */
 export interface BotDelivery {
@@ -42,6 +43,7 @@ export interface RosterBot extends Omit<BotRow, 'identity' | 'createdAt' | 'upda
 
 export interface BotHandlers {
   list: RouteHandler;
+  contextNotes: RouteHandler;
   create: RouteHandler;
   update: RouteHandler;
   edit: RouteHandler;
@@ -142,6 +144,15 @@ export function createBotHandlers(registry: () => BotRegistry | null, control: B
       const bots = registry();
       if (!bots) return res.status(501).json({ error: UNAVAILABLE });
       res.json({ bots: bots.list().map(bot => ({ ...bot, sessionId: control.route(bot.id) })) });
+    },
+    contextNotes(req, res) {
+      res.set('Cache-Control', 'no-store');
+      const bots = registry();
+      if (!bots) return res.status(501).json({ error: UNAVAILABLE });
+      const bot = bots.get(req.params.id);
+      if (!bot) return res.status(404).json({ error: 'Bot not found' });
+      try { res.json({ notebook: readBotNotebook(bot.id) }); }
+      catch (error) { res.status(500).json({ error: errorMessage(error) }); }
     },
     async create(req, res) {
       const bots = registry();

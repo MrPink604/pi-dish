@@ -13,6 +13,7 @@ const url = require("node:url");
 const esbuild = require("esbuild");
 const node_child_process_1 = require("node:child_process");
 const session_worktree_1 = require("../lib/session-worktree");
+const bot_notebook_store_1 = require("../lib/bot-notebook-store");
 const { BotMirror, readBotMirrorHeader, lastBotTurn } = require('../lib/bot-mirror');
 const runtimeModule = require('../lib/bot-runtime');
 const { openBotRuntime, settledWorker, newContextRefusal, composeHandoff, composeInstructions, formatKnowledgeIndex, formatKnowledgeIndexes, KB_INDEX_MAX_BYTES, NOTEBOOK_MAX_BYTES, workerRefMatches, findOwnedWorker, authorizeDescendantClose, normalizeWorkerReportMode, } = runtimeModule;
@@ -3093,6 +3094,20 @@ test('reopening a mirror and runtime restores lastModel without duplicate model_
     await laggingBot.runtime.prompt('Next prompt after lagging restart', 'followUp');
     await until(() => said(laggingBot, 'Answered in window 2 without extra rollover.'), 'prompt answered in window 2');
     assert.equal(laggingBot.mirrorLines().filter(line => line.customType === 'bot-context-window').length, 1, 'no needless window 3 rollover');
+});
+test('the notebook reader returns the latest saved context notes without starting a bot', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-bot-notebook-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const botsDir = path.join(dir, 'bots');
+    assert.equal((0, bot_notebook_store_1.readBotNotebook)(BOT.id, dir), '');
+    assert.equal(fs.existsSync(botsDir), false);
+    const bot = await openTestBot(t, noSessions, { botsDir });
+    assert.equal((0, bot_notebook_store_1.readBotNotebook)(BOT.id, dir), '');
+    bot.respond(toolCall(bot, 'context_notes', { action: 'write', text: '## Tasks\n- first' }), toolCall(bot, 'context_notes', { action: 'patch', ops: [{ op: 'append_section', heading: 'Tasks', text: '- second' }] }), bot.faux.fauxAssistantMessage('Saved.'));
+    await bot.runtime.prompt('Save notes.', 'followUp');
+    await until(() => said(bot, 'Saved.'), 'notebook saved');
+    assert.equal((0, bot_notebook_store_1.readBotNotebook)(BOT.id, dir), '## Tasks\n- first\n- second');
+    await bot.reopen(() => assert.equal((0, bot_notebook_store_1.readBotNotebook)(BOT.id, dir), '## Tasks\n- first\n- second'));
 });
 test('context_notes supports atomic patch, section read, and over-cap byte-deficit breakdowns while preserving read/write', async (t) => {
     const bot = await openTestBot(t, noSessions);

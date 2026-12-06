@@ -5,6 +5,7 @@ import os = require('node:os');
 import path = require('node:path');
 import { sanitizeTestEnv } from '../test-env.js';
 import { record as isRecord } from '../../lib/helper-values.js';
+import { BotMirror } from '../../lib/bot-mirror.js';
 
 interface BotApiRow {
   id: string;
@@ -127,6 +128,9 @@ test('localhost peer without bots renders and manages Bots from a fleet hub, inc
     const seeded = await fetchBots(hub.base);
     const fleet = seeded.find(bot => bot.name === 'Fleet');
     expect(fleet).toBeDefined();
+    new BotMirror(path.join(hub.home, '.pi/dish/bots/sessions', `${fleet!.id}.jsonl`), {
+      id: fleet!.id, name: fleet!.name, cwd: hub.home,
+    });
     fs.writeFileSync(path.join(hub.home, '.pi/dish/session-provenance.json'), JSON.stringify({
       version: 1,
       launches: { [HUB_WORKER]: { sourceSessionId: fleet!.sessionId, operationId: null, createdAt: Date.now() } },
@@ -176,6 +180,22 @@ test('localhost peer without bots renders and manages Bots from a fleet hub, inc
     await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
     await expect(fleetNode).toBeVisible();
     await expect(page.locator(`.bot-children[data-bot-children="${fleet!.id}"] .session-item[data-id="${DESKTOP_WORKER}"]`)).toBeVisible();
+
+    await page.locator('#tabAll').click();
+    await fleetNode.locator(`.session-item[data-id="${fleet!.sessionId}"]`).click();
+    const chat = page.locator('.session-header');
+    await chat.getByRole('button', { name: 'Edit bot' }).click();
+    await expect(page.locator('#botNewForm').getByRole('heading')).toHaveText('Edit Fleet');
+    await expect(page.locator('#botName')).toHaveValue('Fleet');
+    await page.locator('#botCancelBtn').click();
+    await chat.getByRole('button', { name: 'Context notes' }).click();
+    await expect(page.locator('#botNotesTitle')).toHaveText('Fleet · Context notes');
+    await expect(page.locator('#botNotesBody')).toHaveText('No context notes saved yet.');
+    expect(botResponses).toContainEqual({ url: `${desktop.localhostBase}/hosts/beelink/api/bots/${fleet!.id}/context-notes`, status: 200 });
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#botNotesBody')).toBeHidden();
+    await expect(chat.getByRole('button', { name: 'Edit bot' })).toBeVisible();
+    await page.locator('#tabActive').click();
 
     // Create, edit, and retire a bot from the peer client: every mutation targets the fleet hub.
     await page.locator('.bots-segment .bot-new-btn').click();
@@ -227,6 +247,8 @@ test('localhost peer without bots renders and manages Bots from a fleet hub, inc
       details: { botId: fleet!.id, botName: 'Armada', revision, fields: ['name'], lines: ['name: "Fleet" → "Armada"'] },
     }) + '\n');
     await page.locator(`.bots-segment .session-item[data-id="${HUB_WORKER}"]`).click();
+    await expect(chat.getByRole('button', { name: 'Edit bot' })).toBeHidden();
+    await expect(chat.getByRole('button', { name: 'Context notes' })).toBeHidden();
     const undoBtn = page.locator('.message.bot-change .bot-change-undo');
     await expect(undoBtn).toBeVisible();
     await undoBtn.click();

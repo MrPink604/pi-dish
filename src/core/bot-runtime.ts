@@ -56,6 +56,7 @@ import {
   type IdleRolloverPlan,
 } from './bot-idle-rollover';
 import {
+  BOT_MEMORY_KIND,
   executeNotebookPatch,
   formatOverCapRefusal,
   readNotebookSection,
@@ -1244,7 +1245,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   const windowLimit = Math.min(modelInfo?.contextWindow || WINDOW_TOKEN_CAP, WINDOW_TOKEN_CAP);
 
   const MemoryDoc = durable.defineDoc<BotMemory & Durable.JsonObject>({
-    kind: 'bot.memory',
+    kind: BOT_MEMORY_KIND,
     version: 3,
     scope: 'conversation',
     history: 'latest',

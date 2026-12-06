@@ -8,6 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test_env_js_1 = require("../test-env.js");
 const helper_values_js_1 = require("../../lib/helper-values.js");
+const bot_mirror_js_1 = require("../../lib/bot-mirror.js");
 async function startHost(options, started, logs) {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), `pi-dish-bots-${options.label}-`));
     const recordEntry = { home };
@@ -102,6 +103,9 @@ async function fetchBots(base, token) {
         const seeded = await fetchBots(hub.base);
         const fleet = seeded.find(bot => bot.name === 'Fleet');
         (0, test_1.expect)(fleet).toBeDefined();
+        new bot_mirror_js_1.BotMirror(path.join(hub.home, '.pi/dish/bots/sessions', `${fleet.id}.jsonl`), {
+            id: fleet.id, name: fleet.name, cwd: hub.home,
+        });
         fs.writeFileSync(path.join(hub.home, '.pi/dish/session-provenance.json'), JSON.stringify({
             version: 1,
             launches: { [HUB_WORKER]: { sourceSessionId: fleet.sessionId, operationId: null, createdAt: Date.now() } },
@@ -146,6 +150,21 @@ async function fetchBots(base, token) {
         await test_1.expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
         await (0, test_1.expect)(fleetNode).toBeVisible();
         await (0, test_1.expect)(page.locator(`.bot-children[data-bot-children="${fleet.id}"] .session-item[data-id="${DESKTOP_WORKER}"]`)).toBeVisible();
+        await page.locator('#tabAll').click();
+        await fleetNode.locator(`.session-item[data-id="${fleet.sessionId}"]`).click();
+        const chat = page.locator('.session-header');
+        await chat.getByRole('button', { name: 'Edit bot' }).click();
+        await (0, test_1.expect)(page.locator('#botNewForm').getByRole('heading')).toHaveText('Edit Fleet');
+        await (0, test_1.expect)(page.locator('#botName')).toHaveValue('Fleet');
+        await page.locator('#botCancelBtn').click();
+        await chat.getByRole('button', { name: 'Context notes' }).click();
+        await (0, test_1.expect)(page.locator('#botNotesTitle')).toHaveText('Fleet · Context notes');
+        await (0, test_1.expect)(page.locator('#botNotesBody')).toHaveText('No context notes saved yet.');
+        (0, test_1.expect)(botResponses).toContainEqual({ url: `${desktop.localhostBase}/hosts/beelink/api/bots/${fleet.id}/context-notes`, status: 200 });
+        await page.keyboard.press('Escape');
+        await (0, test_1.expect)(page.locator('#botNotesBody')).toBeHidden();
+        await (0, test_1.expect)(chat.getByRole('button', { name: 'Edit bot' })).toBeVisible();
+        await page.locator('#tabActive').click();
         // Create, edit, and retire a bot from the peer client: every mutation targets the fleet hub.
         await page.locator('.bots-segment .bot-new-btn').click();
         await (0, test_1.expect)(page.locator('#botNewForm')).toBeVisible();
@@ -192,6 +211,8 @@ async function fetchBots(base, token) {
             details: { botId: fleet.id, botName: 'Armada', revision, fields: ['name'], lines: ['name: "Fleet" → "Armada"'] },
         }) + '\n');
         await page.locator(`.bots-segment .session-item[data-id="${HUB_WORKER}"]`).click();
+        await (0, test_1.expect)(chat.getByRole('button', { name: 'Edit bot' })).toBeHidden();
+        await (0, test_1.expect)(chat.getByRole('button', { name: 'Context notes' })).toBeHidden();
         const undoBtn = page.locator('.message.bot-change .bot-change-undo');
         await (0, test_1.expect)(undoBtn).toBeVisible();
         await undoBtn.click();

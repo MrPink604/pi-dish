@@ -7,6 +7,7 @@
  * blocks); each section runs to the next `## ` heading or the end of the
  * notebook. Headings match strictly on the text after `## `, trimmed.
  */
+export declare const BOT_MEMORY_KIND = "bot.memory";
 export interface NotebookSection {
     /** Trimmed text after `## `. */
     heading: string;

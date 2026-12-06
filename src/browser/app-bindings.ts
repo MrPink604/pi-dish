@@ -1,5 +1,8 @@
 /** Static markup names actions; typed callbacks own all executable bindings. */
 export const APP_ACTION_NAMES = [
+  'editChatBot',
+  'openBotNotes',
+  'closeBotNotes',
   'openUsageView',
   'openSkillsView',
   'openRoutinesView',

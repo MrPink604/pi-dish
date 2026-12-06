@@ -744,7 +744,9 @@ const sidebarControls: ReturnType<typeof createSidebarControls> = createSidebarC
 
 const bots = createBots({
   document, request: (host, path, init) => (!init?.method ? readHostApi : request)(host, path, init),
-  hosts: effectiveHosts, render: () => renderSessions(), refresh: () => sidebarLists.refresh(),
+  hosts: effectiveHosts, render: () => { renderSessions(); bots.syncHeader(); }, refresh: () => sidebarLists.refresh(),
+  currentSession: () => sessionState.currentSession, selfHostId: () => hostDirectory.self.hostId,
+  beforeNotes: () => mainPane.beforeTakeover('botNotes'),
   onLoaded: () => {
     const current = sessionState.currentSession;
     if (current) sidebarControls.reveal(current.id, current.host || null);
@@ -789,6 +791,7 @@ function renderSessions() {
 
 
 function refreshSessionControls() {
+  bots.syncHeader();
   sessionControls.updateThinking();
   sessionActivity.syncComposerButtons();
   terminalController.updateButtons();
@@ -1422,6 +1425,8 @@ document.addEventListener('keydown', function(e) {
     e.preventDefault(); reviewView.close();
   } else if (reviewInbox.isOpen()) {
     e.preventDefault(); reviewInbox.close();
+  } else if (bots.notesOpen()) {
+    e.preventDefault(); bots.closeNotes();
   } else if (searchViewController.isOpen()) {
     e.preventDefault(); searchViewController.close();
   } else if (usageController.isOpen()) {
@@ -1494,6 +1499,7 @@ const mainPane = createMainPane({
     fleet: { close: () => fleetController.close(), hostsBounce: true },
     cuViewer: { close: () => cuViewerController.close() },
     reviews: { close: () => { reviewView.close(); reviewInbox.close(); } },
+    botNotes: { close: () => bots.closeNotes() },
   },
   sessionSurfaces: {
     search: { close: () => sessionSearch.close() },
@@ -1529,6 +1535,9 @@ new MutationObserver(markOpenDockView).observe(dockMain, { attributes: true, att
 markOpenDockView();
 
 createAppBindings({ document, actions: {
+  editChatBot: () => bots.editChatBot(),
+  openBotNotes: () => { void bots.openNotes(); },
+  closeBotNotes: () => bots.closeNotes(),
   openUsageView: () => usageController.open(),
   openSkillsView: () => skillsController.open(),
   openRoutinesView: () => routinesController.open(),

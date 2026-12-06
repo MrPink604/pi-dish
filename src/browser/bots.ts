@@ -1,4 +1,4 @@
-import { errorMessage, readJson, sameCapturedHost, sendJson, type ApiRequest, type HostEndpoint } from './api-client';
+import { errorMessage, jsonResponse, readJson, sameCapturedHost, sendJson, type ApiRequest, type HostEndpoint } from './api-client';
 import { escapeHtml } from '../core/helper-format';
 import { finite, record } from '../core/helper-values';
 import { sessionRefKey } from './helper-identity';
@@ -417,6 +417,7 @@ export function createBots(options: {
   render: () => void; refresh: () => Promise<unknown>;
   onLoaded?: () => void;
   select: (sessionId: string, hostId: string | null) => void; status: (message: string, type?: string) => void;
+  currentSession: () => SessionEntry | null; selfHostId: () => string | null; beforeNotes: () => void;
 }) {
   const { document } = options;
   const lifetime = new AbortController();
@@ -424,6 +425,7 @@ export function createBots(options: {
   let armed: string | null = null, armedTimer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: { seq: number; endpoint: CapturedBotHost; promise: Promise<void> } | null = null;
   let loadSeq = 0, disposed = false;
+  let notesRequest: AbortController | null = null;
 
   function capture(host: BotHost): CapturedBotHost {
     return Object.freeze({ hostId: host.hostId || null, base: host.base, token: host.token ?? null });
@@ -451,6 +453,7 @@ export function createBots(options: {
     activeHost = null;
     disarm();
     closeForm();
+    closeNotes();
     if (!disposed && changed) options.render();
   }
 
@@ -555,6 +558,59 @@ export function createBots(options: {
 
   function closeForm() { document.getElementById('botNewModal')?.remove(); }
 
+  function chatBot(): SidebarBot | undefined {
+    const session = options.currentSession();
+    if (!session || !activeHost || session.harnessId !== 'bot') return;
+    const self = options.selfHostId();
+    if ((session.host || self) !== (activeHost.hostId || self)) return;
+    return bots.find(bot => bot.sessionId === session.id && bot.status !== 'retired');
+  }
+
+  function syncHeader() {
+    const actions = document.getElementById('botChatActions');
+    if (actions) actions.hidden = !chatBot();
+  }
+
+  function editChatBot() {
+    const bot = chatBot(), host = activeHost;
+    if (bot && host && sameCapturedHost(resolveHost(), host)) openForm(bot);
+  }
+
+  function closeNotes() {
+    if (!notesRequest) return;
+    notesRequest.abort();
+    notesRequest = null;
+    document.querySelector('.main')!.classList.remove('bot-notes-open');
+    document.getElementById('botNotesTitle')!.textContent = '';
+    document.getElementById('botNotesBody')!.textContent = '';
+  }
+
+  async function openNotes() {
+    const bot = chatBot(), host = activeHost;
+    if (!bot || !host || !sameCapturedHost(resolveHost(), host)) return;
+    options.beforeNotes();
+    closeNotes();
+    const controller = new AbortController();
+    notesRequest = controller;
+    const body = document.getElementById('botNotesBody')!;
+    document.getElementById('botNotesTitle')!.textContent = `${bot.name} · Context notes`;
+    body.textContent = 'Loading context notes…';
+    body.scrollTop = 0;
+    document.querySelector('.main')!.classList.add('bot-notes-open');
+    document.getElementById('botNotesClose')!.focus();
+    try {
+      const response = await options.request(host, `/api/bots/${encodeURIComponent(bot.id)}/context-notes`, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
+      });
+      const data = await jsonResponse(response);
+      if (notesRequest !== controller) return;
+      if (!record(data) || typeof data.notebook !== 'string') throw new Error('Unexpected response');
+      body.textContent = data.notebook || 'No context notes saved yet.';
+    } catch (error) {
+      if (notesRequest === controller) body.textContent = `Could not load context notes: ${errorMessage(error)}`;
+    }
+  }
+
   /** The New bot form, or with `bot` the same form filled in to edit it: the user's own change, any field. */
   function openForm(bot?: SidebarBot) {
     const captured = resolveHost();
@@ -644,7 +700,8 @@ export function createBots(options: {
     void sync();
   }
 
-  function dispose() { disposed = true; loadSeq++; inFlight = null; disarm(); lifetime.abort(); closeForm(); }
+  function dispose() { disposed = true; loadSeq++; inFlight = null; disarm(); lifetime.abort(); closeForm(); closeNotes(); }
 
-  return { get list(): readonly SidebarBot[] { return bots; }, get hostId(): string | null { return botsHostId; }, get armed() { return armed; }, load, sync, mount, dispose };
+  return { get list(): readonly SidebarBot[] { return bots; }, get hostId(): string | null { return botsHostId; }, get armed() { return armed; },
+    load, sync, mount, dispose, syncHeader, editChatBot, openNotes, closeNotes, notesOpen: () => notesRequest !== null };
 }

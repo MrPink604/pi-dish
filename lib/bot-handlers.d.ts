@@ -45,6 +45,7 @@ export interface RosterBot extends Omit<BotRow, 'identity' | 'createdAt' | 'upda
 }
 export interface BotHandlers {
     list: RouteHandler;
+    contextNotes: RouteHandler;
     create: RouteHandler;
     update: RouteHandler;
     edit: RouteHandler;
