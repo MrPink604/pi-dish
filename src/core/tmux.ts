@@ -730,7 +730,7 @@ export async function releasePaneHold(socket: string, paneId: string): Promise<v
 export type PaneCommandState =
   | { state: 'running' }
   | { state: 'gone' }
-  | { state: 'dead'; status: number | null; output: string };
+  | { state: 'dead'; status: number | null; signal: string | null; output: string };
 
 /** Lines of the dead pane's screen worth showing: no blank lines, stack frames or tmux's exit notice. */
 export function paneExitOutput(screen: string, maxLines = 12, maxChars = 1500): string {
@@ -781,7 +781,7 @@ export async function paneCommandState(socket: string, paneId: string, { capture
     } catch {}
   }
   const code = fields[2] ? Number(fields[2]) : null;
-  return { state: 'dead', status: Number.isInteger(code) ? code : null, output: paneExitOutput(screen) };
+  return { state: 'dead', status: Number.isInteger(code) ? code : null, signal: fields[3] || null, output: paneExitOutput(screen) };
 }
 
 export interface LiveTmuxPane {

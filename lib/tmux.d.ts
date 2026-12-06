@@ -163,6 +163,7 @@ export type PaneCommandState = {
 } | {
     state: 'dead';
     status: number | null;
+    signal: string | null;
     output: string;
 };
 /** Lines of the dead pane's screen worth showing: no blank lines, stack frames or tmux's exit notice. */
