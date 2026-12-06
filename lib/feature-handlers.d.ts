@@ -28,6 +28,13 @@ export interface FeatureHandlers {
     settings: FeatureHandler;
     updateSettings: FeatureHandler;
     usageLimits: FeatureHandler;
+    planLimits: FeatureHandler;
+    planLimitsHostSlice: FeatureHandler;
+    planLimitsPoller: {
+        start(): void;
+        stop(): void;
+        tick(): Promise<boolean>;
+    };
     cacheLifetimes: FeatureHandler;
     usageSummary: FeatureHandler;
     skills: FeatureHandler;

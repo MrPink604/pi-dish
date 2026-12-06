@@ -1,6 +1,17 @@
 import type { Costs, Tokens, RuntimeInfo, CostKey } from './shared-helper-types';
 import { record, finite, text, count } from '../core/helper-values';
 import { USAGE_MERGE_COST_KEYS, USAGE_MERGE_TOKEN_KEYS } from './helper-usage';
+export interface SessionPlanLimit {
+  readonly provider: string;
+  readonly limitId: string;
+  readonly label: string;
+  readonly calibrated: boolean;
+  readonly estimatedFraction: number | null;
+  readonly currentWeekFraction: number | null;
+  readonly handoverFraction: number | null;
+  readonly avgTurnFraction: number | null;
+  readonly usdPerPercent: number | null;
+}
 export interface SessionStats {
   readonly model: string; readonly thinkingLevel: string; readonly cwd: string; readonly sessionFile: string;
   readonly userMessages: number; readonly assistantMessages: number; readonly toolCalls: number; readonly compactions: number; readonly hardCacheMisses: number;
@@ -10,6 +21,7 @@ export interface SessionStats {
   readonly responseTiming: { readonly measured: number; readonly medianMs: number; readonly slowestMs: number };
   readonly ttftTiming: { readonly measured: number; readonly medianMs: number; readonly slowestMs: number };
   readonly costs: Costs; readonly costUnavailable: Readonly<Record<CostKey, number>>; readonly tokens: Tokens; readonly runtime: RuntimeInfo | null;
+  readonly planLimit?: readonly SessionPlanLimit[];
 }
 export interface PublishedPage { readonly token: string; readonly path: string; readonly url: string; readonly title: string; readonly root: string; readonly missing: boolean; readonly createdAt: number }
 export interface SessionShare { readonly path: string; readonly url: string }
@@ -25,6 +37,16 @@ export function decodeSessionStats(value: unknown): SessionStats {
   if (!record(value)) throw new Error('Invalid session stats');
   if (typeof value.error === 'string' && value.error) throw new Error(value.error);
   const context = object(value.contextUsage), timing = object(value.responseTiming), ttft = object(value.ttftTiming), costs = object(value.costs), unavailable = object(value.costUnavailable), tokens = object(value.tokens), runtime = object(value.runtime);
+  const planLimit: SessionPlanLimit[] | undefined = Array.isArray(value.planLimit)
+    ? value.planLimit.flatMap((raw: unknown): SessionPlanLimit[] => {
+      if (!record(raw) || typeof raw.provider !== 'string' || typeof raw.limitId !== 'string') return [];
+      return [{
+        provider: raw.provider, limitId: raw.limitId, label: text(raw.label) || raw.limitId,
+        calibrated: raw.calibrated === true, estimatedFraction: nullable(raw.estimatedFraction),
+        currentWeekFraction: nullable(raw.currentWeekFraction), handoverFraction: nullable(raw.handoverFraction),
+        avgTurnFraction: nullable(raw.avgTurnFraction), usdPerPercent: nullable(raw.usdPerPercent),
+      }];
+    }) : undefined;
   return { model: text(value.model), thinkingLevel: text(value.thinkingLevel), cwd: text(value.cwd), sessionFile: text(value.sessionFile),
     userMessages: count(value.userMessages), assistantMessages: count(value.assistantMessages), toolCalls: count(value.toolCalls), compactions: count(value.compactions), hardCacheMisses: count(value.hardCacheMisses),
     genOutput: count(value.genOutput), genMs: count(value.genMs), streamOutput: count(value.streamOutput), streamMs: count(value.streamMs),
@@ -34,7 +56,8 @@ export function decodeSessionStats(value: unknown): SessionStats {
     responseTiming: { measured: count(timing.measured), medianMs: count(timing.medianMs), slowestMs: count(timing.slowestMs) },
     ttftTiming: { measured: count(ttft.measured), medianMs: count(ttft.medianMs), slowestMs: count(ttft.slowestMs) },
     costs: Object.fromEntries(USAGE_MERGE_COST_KEYS.map(key => [key, nullable(costs[key])])), costUnavailable: Object.fromEntries(USAGE_MERGE_COST_KEYS.map(key => [key, count(unavailable[key])])) as Record<CostKey, number>, tokens: Object.fromEntries(USAGE_MERGE_TOKEN_KEYS.map(key => [key, count(tokens[key])])),
-    runtime: typeof runtime.kind === 'string' ? { kind: runtime.kind, pid: nullable(runtime.pid), server: text(runtime.server), tmuxSession: text(runtime.tmuxSession), windowIndex: nullable(runtime.windowIndex), windowName: text(runtime.windowName) } : null };
+    runtime: typeof runtime.kind === 'string' ? { kind: runtime.kind, pid: nullable(runtime.pid), server: text(runtime.server), tmuxSession: text(runtime.tmuxSession), windowIndex: nullable(runtime.windowIndex), windowName: text(runtime.windowName) } : null,
+    ...(planLimit?.length ? { planLimit } : {}) };
 }
 export function decodeSessionShare(value: unknown): SessionShare | null {
   if (!record(value) || value.error) return null;

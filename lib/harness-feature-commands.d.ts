@@ -4,9 +4,11 @@ import { type CatalogModel } from './session-api';
 export declare const MODELS_CACHE_TTL = 60000;
 export declare function harnessCommandAvailable(descriptor: HarnessDescriptor): boolean;
 /** Run the configured harness, preserving its cwd, environment and extensions. */
-export declare function runHarnessJsonCommand(descriptor: HarnessDescriptor, commandArgs: string[], { cwd, acceptCompleteJson }?: {
+export declare function runHarnessJsonCommand(descriptor: HarnessDescriptor, commandArgs: string[], { cwd, acceptCompleteJson, timeoutMs, killGraceMs }?: {
     cwd?: unknown;
     acceptCompleteJson?: boolean;
+    timeoutMs?: number;
+    killGraceMs?: number;
 }): Promise<unknown>;
 /** Plain-text variant for CLI listings that have no JSON form; colour stays off. */
 export declare function runHarnessTextCommand(descriptor: HarnessDescriptor, commandArgs: string[], { cwd }?: {

@@ -29,6 +29,7 @@ import type { UsageCostEstimator } from './harness-pricing.js';
 import {
   extendCacheLifetimeFromEntries, flushCacheLifetime, forgetCacheLifetimeFile, observeCacheLifetimeFromEntries,
 } from './cache-lifetime.js';
+import { extractRateLimitSamples, flushPlanLimits, recordPlanLimitSamples } from './plan-limits.js';
 import { errorMessage } from './http-boundary';
 
 export interface IndexedSessionInfo extends SessionInfo {
@@ -85,7 +86,7 @@ const SYNC_BUDGET_DEFAULT = 20;
 const FLUSH_MS = 500;
 const COMPACT_MIN_DEAD_BYTES = 1_000_000;
 // Bumping a schema version re-indexes stale entries through the bounded backlog.
-const META_SCHEMA_VERSION = 16;
+const META_SCHEMA_VERSION = 17;
 const TEXT_SCHEMA_VERSION = 3;
 const SKILLS_SCHEMA_VERSION = 1;
 
@@ -329,6 +330,8 @@ function indexFile(st: IndexState, candidate: SessionSource, stats: fs.Stats,
     : null;
   if (agyBrainProbes) observeCacheLifetimeFromEntries(agyBrainProbes.entries, agyBrainProbes.file, AGY_BRAIN_PROFILE_ID);
   else observeCacheLifetimeFromEntries(entries, file, candidate.profileId);
+  const rateSamples = extractRateLimitSamples(entries);
+  if (rateSamples.length) recordPlanLimitSamples(rateSamples);
   const { nativeSessionId, sessionKey } = candidate;
   const info: IndexedSessionInfo = {
     ...sessionInfoFromEntries(entries, stats.mtime, candidate, ctx.cacheConfig),
@@ -419,6 +422,8 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
       : null;
     if (agyBrainProbes) observeCacheLifetimeFromEntries(agyBrainProbes.entries, agyBrainProbes.file, AGY_BRAIN_PROFILE_ID);
     else extendCacheLifetimeFromEntries(entries, file, candidate.profileId);
+    const rateSamples = extractRateLimitSamples(entries);
+    if (rateSamples.length) recordPlanLimitSamples(rateSamples);
     extendIndexedUsageFromEntries(meta.info.usage, entries, candidate, ctx.estimateCost(candidate.harnessId));
     const mined = mineSkillsFromEntries(entries, {
       sessionId: candidate.harnessId === 'pi' ? meta.info.nativeSessionId : meta.info.sessionKey,
@@ -480,7 +485,7 @@ function kickBuilder(st: IndexState) {
   st.building = true;
   const step = () => {
     const next = st.backlog.entries().next();
-    if (next.done) { st.building = false; flushCacheLifetime(); return; }
+    if (next.done) { st.building = false; flushCacheLifetime(); flushPlanLimits(); return; }
     const [file, candidate] = next.value;
     st.backlog.delete(file);
     try {
@@ -539,6 +544,7 @@ export function scanSessions(files: readonly SessionSource[], { prune = true } =
 
   kickBuilder(st);
   flushCacheLifetime();
+  flushPlanLimits();
   return { infos, indexing: st.backlog.size > 0 };
 }
 

@@ -2,6 +2,7 @@ import type { CostKey, TokenKey, Costs, UsageBucket, MergedUsage, MergedUsageMod
 import { finite } from '../core/helper-values';
 import { escapeHtml } from '../core/helper-format';
 import { USAGE_COST_KEYS, addUsage, addUsageTokens, addUsageCosts, addUsageUnavailable, addUsageCount, addKnownUsageCost, compareUsageBuckets, compareUsageModels } from '../core/helper-usage-math';
+import { canonicalPlanProviderView, formatHandoverPct, formatPlanLimitPct, isWeeklyLimitView, type PlanLimitsView, type PlanLimitWindowView, type UnattributedHostView } from './usage-data';
 export { addUsage as addMergedUsage, usageDisplayTokens, compareUsageBuckets, USAGE_COST_KEYS as USAGE_MERGE_COST_KEYS, USAGE_TOKEN_KEYS as USAGE_MERGE_TOKEN_KEYS } from '../core/helper-usage-math';
 
 // costUnavailable counts calls omitted from the cost subtotal; the renderer
@@ -435,18 +436,94 @@ export function mergeUsageLimits(entries: readonly UsageLimitEntry[] | null | un
   return { reports, errors };
 }
 
+function formatUsdShort(value: number): string {
+  if (!finite(value) || value <= 0) return '~$0';
+  return value < 0.01 ? `~$${value.toFixed(4)}` : `~$${value.toFixed(2)}`;
+}
+
+function matchWeeklyWindow(
+  provider: string,
+  limit: { id?: string; label: string; windowLabel?: string },
+  windows: readonly PlanLimitWindowView[],
+): PlanLimitWindowView | null {
+  const canon = canonicalPlanProviderView(provider);
+  if (!canon || !isWeeklyLimitView(limit)) return null;
+  const prov = windows.filter(w => w.provider === canon);
+  if (!prov.length) return null;
+  if (limit.id) {
+    const exact = prov.find(w => w.limitId === limit.id);
+    if (exact) return exact;
+  }
+  const text = `${limit.id || ''} ${limit.label}`.toLowerCase();
+  for (const tag of ['fable', 'opus', 'sonnet', 'haiku', 'spark', 'argon']) {
+    if (text.includes(tag)) return prov.find(w => w.limitId.toLowerCase().includes(tag)) || null;
+  }
+  return prov.find(w => w.limitId === `${canon}:7d` || w.limitId === 'openai-codex:primary' || w.limitId === 'gemini-weekly') || prov[0] || null;
+}
+
+function planLimitBreakdownHtml(
+  win: PlanLimitWindowView,
+  unattributedHosts: readonly UnattributedHostView[],
+  options: { open: boolean; multiHost: boolean },
+): string {
+  const cal = win.calibration;
+  const calibrated = cal.status === 'calibrated';
+  const meta = calibrated && cal.usdPerPercent != null
+    ? `${formatUsdShort(cal.usdPerPercent)}/1% · ${cal.intervals} intervals${cal.scaled ? ' · capped' : ''}`
+    : `Learning… (${cal.intervals}/${cal.needIntervals} intervals)`;
+  const rowsHtml = win.rows.map(row => {
+    const subParts: string[] = [];
+    if (options.multiHost && row.hostLabel && !row.isPrivateAggregate) subParts.push(row.hostLabel);
+    if (row.isBot) subParts.push('bot');
+    if (row.handoverSpendUsd > 0) {
+      subParts.push(row.handoverFraction != null
+        ? `incl. ${formatHandoverPct(row.handoverFraction)} handover`
+        : `incl. ${formatUsdShort(row.handoverSpendUsd)} handover`);
+    }
+    const sub = subParts.length ? `<span class="plan-limit-row-sub">${escapeHtml(subParts.join(' · '))}</span>` : '';
+    const primary = row.estFraction != null
+      ? formatPlanLimitPct(row.estFraction)
+      : `${Math.round(row.shareOfObserved * 100)}% share`;
+    const val = `<span class="plan-limit-row-val"><strong>${escapeHtml(primary)}</strong><small>${escapeHtml(formatUsdShort(row.spendUsd))}</small></span>`;
+    const inner = `<span class="plan-limit-row-main"><span class="plan-limit-row-name">${escapeHtml(row.name)}</span>${sub}</span>${val}`;
+    if (row.isPrivateAggregate) return `<div class="plan-limit-row plan-limit-row-muted">${inner}</div>`;
+    return `<button type="button" class="plan-limit-row plan-limit-row-btn" data-pl-session-id="${escapeHtml(row.id)}" data-pl-session-host="${escapeHtml(row.hostId)}">${inner}</button>`;
+  }).join('');
+  const otherHtml = win.otherRow ? `<div class="plan-limit-row plan-limit-row-muted"><span class="plan-limit-row-main"><span class="plan-limit-row-name">Other sessions (${win.otherRow.count})</span></span><span class="plan-limit-row-val"><strong>${escapeHtml(win.otherRow.estFraction != null ? formatPlanLimitPct(win.otherRow.estFraction) : `${Math.round(win.otherRow.shareOfObserved * 100)}% share`)}</strong><small>${escapeHtml(formatUsdShort(win.otherRow.spendUsd))}</small></span></div>` : '';
+  const hostHints = unattributedHosts.map(h => `${h.label} ${h.reason}`).join(', ');
+  const extSub = hostHints ? `other clients or ${hostHints}` : 'other clients or unindexed hosts';
+  const extVal = calibrated && win.externalFraction != null
+    ? `<strong>${escapeHtml(formatPlanLimitPct(win.externalFraction))}</strong>`
+    : '<small>pending calibration</small>';
+  const externalHtml = `<div class="plan-limit-row plan-limit-row-external"><span class="plan-limit-row-main"><span class="plan-limit-row-name">External / unattributed</span><span class="plan-limit-row-sub">${escapeHtml(extSub)}</span></span><span class="plan-limit-row-val">${extVal}</span></div>`;
+  const emptyNote = !win.rows.length ? '<div class="plan-limit-note">No indexed spend in this weekly window yet.</div>' : '';
+  const key = `${win.account}:${win.provider}:${win.limitId}`;
+  return `<details class="plan-limit-breakdown" data-pl-key="${escapeHtml(key)}"${options.open ? ' open' : ''}><summary class="plan-limit-summary"><span class="plan-limit-toggle">Estimated breakdown</span><span class="plan-limit-meta">${escapeHtml(meta)}</span></summary><div class="plan-limit-body">${rowsHtml}${otherHtml}${emptyNote}${externalHtml}</div></details>`;
+}
+
 /** Returns '' when there is nothing to show, so the section vanishes on hosts without a supporting harness. */
-export function usageLimitsHtml(entries: readonly UsageLimitEntry[] | null | undefined, { now = Date.now() } = {}) {
+export function usageLimitsHtml(
+  entries: readonly UsageLimitEntry[] | null | undefined,
+  { now = Date.now(), planLimits = null, openBreakdowns = null, multiHost = false }: {
+    now?: number; planLimits?: PlanLimitsView | null; openBreakdowns?: ReadonlySet<string> | null; multiHost?: boolean;
+  } = {},
+) {
   const { reports, errors } = mergeUsageLimits(entries);
-  if (!reports.length && !errors.length) return '';
+  const windows = planLimits?.windows || [], unattributedHosts = planLimits?.unattributedHosts || [];
+  const matchedKeys = new Set<string>();
+  const barHtml = (label: string, usedFraction: number, resetsAt: number | null | undefined, hosts: readonly string[] | null, win: PlanLimitWindowView | null) => {
+    const pct = Math.min(100, Math.max(0, usedFraction * 100));
+    const cls = pct >= 100 ? ' over' : pct >= 80 ? ' warn' : '';
+    const reset = resetsAt ? ` · resets ${formatLimitReset(resetsAt, now)}` : '';
+    const host = hosts ? ` · ${escapeHtml(hosts.join(', '))}` : '';
+    const key = win ? `${win.account}:${win.provider}:${win.limitId}` : '';
+    if (key) matchedKeys.add(key);
+    const breakdown = win ? planLimitBreakdownHtml(win, unattributedHosts, { open: openBreakdowns?.has(key) === true, multiHost }) : '';
+    return `<div class="usage-limit-row"><div class="usage-limit-head"><span>${escapeHtml(label)}</span><small>${Math.round(usedFraction * 100)}% used${escapeHtml(reset)}${host}</small></div><div class="usage-limit-track"><div class="usage-limit-fill${cls}" style="width:${pct.toFixed(1)}%"></div></div>${breakdown}</div>`;
+  };
   const body = reports.map(report => {
-    const rows = report.limits.map(limit => {
-      const pct = Math.min(100, Math.max(0, limit.usedFraction * 100));
-      const cls = pct >= 100 ? ' over' : pct >= 80 ? ' warn' : '';
-      const reset = limit.resetsAt ? ` · resets ${formatLimitReset(limit.resetsAt, now)}` : '';
-      const host = limit.hosts ? ` · ${escapeHtml(limit.hosts.join(', '))}` : '';
-      return `<div class="usage-limit-row"><div class="usage-limit-head"><span>${escapeHtml(limit.label)}</span><small>${Math.round(limit.usedFraction * 100)}% used${escapeHtml(reset)}${host}</small></div><div class="usage-limit-track"><div class="usage-limit-fill${cls}" style="width:${pct.toFixed(1)}%"></div></div></div>`;
-    }).join('');
+    const rows = report.limits.map(limit =>
+      barHtml(limit.label, limit.usedFraction, limit.resetsAt, limit.hosts, matchWeeklyWindow(report.provider, limit, windows))).join('');
     const plan = report.planType ? ` <small>${escapeHtml(report.planType)}</small>` : '';
     // Listed credits are authoritative (and age out client-side); the bare
     // upstream count only stands in when no grants were itemized.
@@ -464,7 +541,15 @@ export function usageLimitsHtml(entries: readonly UsageLimitEntry[] | null | und
     }).join('')}</div>` : '';
     return `<div class="usage-limits-provider"><div class="usage-limits-provider-name">${escapeHtml(report.provider)}${plan}</div>${rows}${resets}</div>`;
   }).join('');
+  // Passive weekly windows (e.g. claude-code diagnostics on a host without omp CLI).
+  const passive = new Map<string, PlanLimitWindowView[]>();
+  for (const w of windows) if (!matchedKeys.has(`${w.account}:${w.provider}:${w.limitId}`)) (passive.get(w.provider) || (passive.set(w.provider, []), passive.get(w.provider)!)).push(w);
+  const passiveBody = [...passive.entries()].map(([provider, list]) => {
+    const plan = list[0]?.planType ? ` <small>${escapeHtml(list[0].planType)}</small>` : '';
+    return `<div class="usage-limits-provider"><div class="usage-limits-provider-name">${escapeHtml(provider)}${plan}</div>${list.map(w => barHtml(w.label, w.usedFraction, w.resetsAt, null, w)).join('')}</div>`;
+  }).join('');
+  if (!reports.length && !passive.size && !errors.length) return '';
   const errHtml = errors.map(e =>
     `<div class="usage-limits-error">${escapeHtml(e.harnessLabel)} on ${escapeHtml(e.hostLabel)}: ${escapeHtml(e.error)}</div>`).join('');
-  return `<section class="usage-section usage-limits"><h4>Subscription limits <span class="usage-hint">reported by the harness CLI — quota, not spend</span></h4>${body}${errHtml}</section>`;
+  return `<section class="usage-section usage-limits"><h4>Subscription limits <span class="usage-hint">reported by the harness CLI — quota, not spend</span></h4>${body}${passiveBody}${errHtml}</section>`;
 }

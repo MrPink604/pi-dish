@@ -646,6 +646,8 @@ export function startServer(rootDirectory: string): Server {
 
   app.get('/api/usage-summary', featureHandlers.usageSummary);
   app.get('/api/usage-limits', featureHandlers.usageLimits);
+  app.get('/api/plan-limits', featureHandlers.planLimits);
+  app.get('/api/plan-limits/host-slice', featureHandlers.planLimitsHostSlice);
   app.get('/api/cache-lifetimes', featureHandlers.cacheLifetimes);
   app.get('/api/skills', featureHandlers.skills);
   app.get('/api/skills/activations', featureHandlers.skillActivations);
@@ -1553,6 +1555,7 @@ export function startServer(rootDirectory: string): Server {
     hibernation.stop();
     pushNotifier.stop();
     agyImport.stop();
+    featureHandlers.planLimitsPoller.stop();
     ompModelsHandlers.dispose();
     botRegistry?.close();
     botRegistry = null;
@@ -1582,6 +1585,9 @@ export function startServer(rootDirectory: string): Server {
       hibernation.start();
       pushNotifier.start();
       agyImport.start();
+      if (process.env.PI_DISH_PLAN_LIMITS_POLL !== 'off' && automationSettings.planLimitsPoll !== false) {
+        featureHandlers.planLimitsPoller.start();
+      }
       // Watch pi-dish's own tmux server (periodic poll + on-demand no-server / spawn hooks).
       if (tmux.isTmuxAvailable()) {
         tmuxServerWatch = watchTmuxServer({

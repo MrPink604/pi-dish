@@ -5,10 +5,15 @@ import type { ResponseMode } from './display-preferences';
 import { sessionRefKey } from './helper-identity';
 import { escapeHtml } from '../core/helper-format';
 import { cacheExpiryPresentation, formatResponseMetadata, formatDuration, formatLatency, formatTokSpeed, formatTokens, formatEstimatedCost } from './helper-format';
+import { canonicalPlanProviderView, formatCostPlanLimits, type PlanLimitRateView } from './usage-data';
 interface Detail { key: string | null; selectedModel: string; usage?: MessageUsage; cacheExpiry?: CacheExpiryProjection; durationMs?: number; outputTokens?: number; ttftMs?: number; streamMs?: number; provider?: string; model?: string; responseModel?: string; stopReason?: string; pricingKnown: boolean }
-export function createResponseDetails(options: { document: Document; sessionState: SessionState; mode: () => ResponseMode }) {
+export function createResponseDetails(options: {
+  document: Document; sessionState: SessionState; mode: () => ResponseMode;
+  cachedPlanLimitRates?: () => readonly PlanLimitRateView[];
+  planLimitRates?: () => Promise<readonly PlanLimitRateView[]>;
+}) {
   const { document, sessionState } = options;
-  const responseDetails = new Map<string, Detail>(); let responseDetailSeq = 0, disposed = false;
+  const responseDetails = new Map<string, Detail>(); let responseDetailSeq = 0, openSeq = 0, disposed = false;
   const lifetime = new AbortController();
   const key = () => sessionState.currentSession ? sessionRefKey(sessionState.currentSession) : null;
   const model = () => sessionState.currentSession?.model ?? '';
@@ -54,8 +59,7 @@ function refreshResponsePricingState() {
   updateRenderedResponseMetadata();
 }
 
-function openResponseDetails(id: string) {
-  const m = responseDetails.get(id); if (!m || !current(m)) return;
+function renderDetailsTable(m: Detail, rates: readonly PlanLimitRateView[]) {
   const u = m.usage || {}, c = u.cost || {};
   const selected = m.model || m.selectedModel || '—';
   const model = m.responseModel || selected;
@@ -72,6 +76,7 @@ function openResponseDetails(id: string) {
     : [['Model', model]];
   const out = m.outputTokens || u.output;
   const streamSpeed = formatTokSpeed(out, m.streamMs);
+  const planLimit = formatCostPlanLimits(rates, m.provider, model, c.total);
   const rows = [
     ...modelRows, ['Provider', m.provider || '—'],
     ['TTFT', m.ttftMs != null ? formatLatency(m.ttftMs) : '—'],
@@ -85,12 +90,28 @@ function openResponseDetails(id: string) {
     ['Estimated input', formatEstimatedCost(c.input)],
     ['Estimated output', formatEstimatedCost(c.output)],
     ['Estimated cache read / write', `${formatEstimatedCost(c.cacheRead)} / ${formatEstimatedCost(c.cacheWrite)}`],
-    ['Estimated total', formatEstimatedCost(c.total)], ['Stop reason', m.stopReason || '—'],
+    ['Estimated total', formatEstimatedCost(c.total)],
+    ...(planLimit ? [['Estimated weekly limit', planLimit]] : []),
+    ['Stop reason', m.stopReason || '—'],
   ];
   document.getElementById('responseDetailsBody')!.innerHTML = '<div class="telemetry-note">Pi catalog estimates, not provider-billed amounts. Response time is request start → JSONL append; effective speed includes TTFT.</div><table class="stats-table">' + rows.map(([k,v]) => `<tr><td class="stats-key">${escapeHtml(k)}</td><td class="stats-val">${escapeHtml(v)}</td></tr>`).join('') + '</table>';
-  document.getElementById('responseDetailsModal')!.style.display = 'flex';
 }
-function closeResponseDetails() { document.getElementById('responseDetailsModal')!.style.display = 'none'; }
+
+function openResponseDetails(id: string) {
+  const m = responseDetails.get(id); if (!m || !current(m)) return;
+  const seq = ++openSeq;
+  const cached = options.cachedPlanLimitRates?.() ?? [];
+  renderDetailsTable(m, cached);
+  document.getElementById('responseDetailsModal')!.style.display = 'flex';
+  if (!cached.length && options.planLimitRates && canonicalPlanProviderView(m.provider)) {
+    void options.planLimitRates().then(rates => {
+      if (disposed || seq !== openSeq || !current(m) || !rates.length) return;
+      if (document.getElementById('responseDetailsModal')?.style.display === 'none') return;
+      renderDetailsTable(m, rates);
+    }).catch(() => {});
+  }
+}
+function closeResponseDetails() { openSeq++; document.getElementById('responseDetailsModal')!.style.display = 'none'; }
 
   document.addEventListener('click', event => {
     if (!(event.target instanceof Element)) return; const button = event.target.closest<HTMLElement>('.message-metadata-btn');

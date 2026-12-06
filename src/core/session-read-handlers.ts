@@ -23,6 +23,7 @@ import {
   getSessionStats, readSessionMessageById, readSessionMessages, readSessionMessagesAtLeaf, readSessionSearchText,
 } from './session-files';
 import type { SessionMessage } from './session-files';
+import { estimateSessionPlanLimits, sumSlotsInRange, WEEK_MS } from './plan-limits';
 import { liveSessionSupports, routeIdentity, sessionIdentityFields } from './session-ownership';
 import type { LiveSession, SessionOwnership } from './session-ownership';
 import type { SessionSource } from './session-source';
@@ -547,8 +548,15 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       const {
         tokens, reasoningTokens, hardCacheMisses, cost, costs, costUnavailable, responseTiming, ttftTiming,
         userMessages, assistantMessages, toolCalls, toolResults, compactions,
-        genMs, genOutput, streamMs, streamOutput, providers, apis, fastCalls,
+        genMs, genOutput, streamMs, streamOutput, providers, apis, fastCalls, planModelSpends,
       } = getSessionStats(source);
+      const now = Date.now();
+      const planLimit = planModelSpends?.length
+        ? estimateSessionPlanLimits(planModelSpends.map(m => ({
+          provider: m.provider, model: m.model, totalCostUsd: m.totalCostUsd,
+          currentWeekCostUsd: sumSlotsInRange(m.slots, now - WEEK_MS, now).cost, handoverCostUsd: m.handoverCostUsd,
+        })), Math.max(1, userMessages || assistantMessages))
+        : null;
       const reg = getRegisteredSession(sessionId);
       const contextUsage = getLiveContextUsage(sessionId);
       const info = catalog.parseSessionFile(source);
@@ -565,6 +573,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
         tokens: { ...tokens, total: tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite },
         cost, costs, costUnavailable, reasoningTokens, hardCacheMisses,
         responseTiming, ttftTiming, genMs, genOutput, streamMs, streamOutput, providers, apis, fastCalls,
+        ...(planLimit ? { planLimit } : {}),
         contextUsage: contextUsage || {
           tokens: info.contextTokens || null,
           contextWindow: info.contextWindow,

@@ -3370,12 +3370,37 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
    * The draft did not become a window, once. Log lines are written before their bookkeeping commit, so a crash between
    * them may repeat one after a restart; result and return lines carry a `key` to drop such repeats by.
    */
-  function settleAttempt(reason: string, recovered = false): void {
+  /** Record every assistant call the rollover fork made into the bot mirror (hidden) and return token totals. */
+  async function recordDraftUsage(fork: Durable.Conversation, afterEntryId: number, head: number, outcome: 'rolled-over' | 'not-rolled-over') {
+    let items: readonly Durable.EntryRecord[];
+    try { items = (await fork.entries({ minEntryId: (afterEntryId + 1) as Durable.EntryId }, 32, undefined, ctx)).items; } catch { return null; }
+    let totals: { provider: string; model: string; input: number; output: number; cacheRead: number; cacheWrite: number } | null = null;
+    for (const item of items) {
+      if (item.kind !== 'pi.assistant') continue;
+      const msg = entryMessage(item);
+      if (!isRecord(msg) || !isRecord(msg.usage)) continue;
+      const u = msg.usage;
+      const provider = typeof msg.provider === 'string' && msg.provider ? msg.provider : modelRef.provider;
+      const model = (typeof msg.responseModel === 'string' && msg.responseModel) || (typeof msg.model === 'string' && msg.model) || modelRef.modelId;
+      const rl = (Array.isArray(msg.diagnostics) ? msg.diagnostics : []).find(d => isRecord(d) && d.type === 'claude-code.rate-limit' && isRecord(d.details));
+      const rateLimit = isRecord(rl) && isRecord(rl.details) ? rl.details : undefined;
+      const at = typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp) ? msg.timestamp : clock.now();
+      mirror.appendRolloverDraft(head, { outcome, provider, model, usage: u, ...(rateLimit ? { rateLimit } : {}) }, at);
+      const n = (k: string) => typeof u[k] === 'number' && Number.isFinite(u[k]) ? u[k] : 0;
+      totals ||= { provider, model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      totals.provider = provider; totals.model = model;
+      totals.input += n('input'); totals.output += n('output'); totals.cacheRead += n('cacheRead'); totals.cacheWrite += n('cacheWrite');
+    }
+    return totals;
+  }
+
+  function settleAttempt(reason: string, recovered = false, totals: Awaited<ReturnType<typeof recordDraftUsage>> = null): void {
     if (!attempt || attempt.result) return;
     attempt.result = 'not-rolled-over';
     attempt.reason = reason;
     attempt.resultAt = clock.now();
     recordIdle({ event: 'result', key: `${attempt.head}:result`, window: attempt.window, head: attempt.head, outcome: 'not-rolled-over', reason,
+      ...(totals ? { provider: totals.provider, model: totals.model, draftCacheRead: totals.cacheRead, draftCacheWrite: totals.cacheWrite, draftInput: totals.input, draftOutput: totals.output } : {}),
       ...(recovered ? { recovered: true } : {}) });
     storeAttempt();
   }
@@ -3398,11 +3423,11 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   }
 
   /** Ends the draft in flight without a window: its fork's run is aborted, and the attempt settles with `reason`. */
-  function endDraft(reason: string): void {
+  function endDraft(reason: string, draftTotals: Awaited<ReturnType<typeof recordDraftUsage>> = null): void {
     const ending = draft;
     draft = null;
     ending?.fork.abort(ctx).catch((error: unknown) => log(`idle rollover: aborting the draft failed: ${describe(error)}`));
-    settleAttempt(reason);
+    settleAttempt(reason, false, draftTotals);
   }
 
   function disarmIdle(): void {
@@ -3550,6 +3575,11 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   /** A draft runs at most this long: like a script, it holds the relay from a restart while it runs. */
   const DRAFT_TIMEOUT_MS = 10 * 60_000;
 
+  async function failDraft(fork: Durable.Conversation, afterEntryId: number, head: number, reason: string): Promise<void> {
+    const totals = await recordDraftUsage(fork, afterEntryId, head, 'not-rolled-over');
+    if (draft?.fork === fork) endDraft(reason, totals);
+  }
+
   async function awaitDraft(fork: Durable.Conversation, submission: Durable.Submission): Promise<void> {
     // The lib target predates Promise.withResolvers.
     let timer: NodeJS.Timeout | undefined;
@@ -3557,14 +3587,15 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     const settled = await Promise.race([submission.wait(ctx), timedOut]);
     clearTimeout(timer);
     if (draft?.fork !== fork) return;
-    if (settled === 'timeout') return endDraft('the draft took longer than 10 min');
-    if (settled.status !== 'done') return endDraft(`the draft ended ${settled.status}${settled.reason ? `: ${settled.reason}` : ''}`);
+    const afterEntryId = attempt?.latest ?? 0, head = attempt?.head ?? 0;
+    if (settled === 'timeout') return failDraft(fork, afterEntryId, head, 'the draft took longer than 10 min');
+    if (settled.status !== 'done') return failDraft(fork, afterEntryId, head, `the draft ended ${settled.status}${settled.reason ? `: ${settled.reason}` : ''}`);
     const answer = (await fork.entries({ minEntryId: settled.answer, maxEntryId: settled.answer }, 1, undefined, ctx)).items[0];
     const message = answer ? entryMessage(answer) : null;
     // Only a whole answer: one cut off at its output limit is a fragment of a notebook.
     const stopReason = isRecord(message) ? String(message.stopReason) : 'missing';
-    if (stopReason !== 'stop') return endDraft(`the draft stopped with ${stopReason}, not a whole answer`);
-    await applyDraft(fork, messageText(message), isRecord(message) && isRecord(message.usage) ? message.usage : {});
+    if (stopReason !== 'stop') return failDraft(fork, afterEntryId, head, `the draft stopped with ${stopReason}, not a whole answer`);
+    await applyDraft(fork, messageText(message), afterEntryId, head);
   }
 
   /**
@@ -3572,9 +3603,9 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
    * and newest entry are those the draft started from, nothing runs, is queued or arrived, and the bot may roll over. The
    * reset (marked as the idle rollover's), the notebook, the closed window and the instructions land together.
    */
-  async function applyDraft(fork: Durable.Conversation, text: string, usage: Record<string, unknown>): Promise<void> {
+  async function applyDraft(fork: Durable.Conversation, text: string, afterEntryId: number, head: number): Promise<void> {
     const parsed = parseNotebookDraft(text, NOTEBOOK_MAX_BYTES);
-    if ('error' in parsed) return endDraft(parsed.error);
+    if ('error' in parsed) return failDraft(fork, afterEntryId, head, parsed.error);
     const current = draft;
     const knowledgeIndex = await readKnowledgeIndex();
     const window = await currentWindow(Number.MAX_SAFE_INTEGER);
@@ -3615,12 +3646,14 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       attempt = settledAttempt;
       return null;
     }, ctx);
-    if (refused !== null) return endDraft(refused);
+    if (refused !== null) return failDraft(fork, afterEntryId, head, refused);
     draft = null;
-    const count = (key: string) => typeof usage[key] === 'number' ? usage[key] : 0;
+    const totals = await recordDraftUsage(fork, afterEntryId, head, 'rolled-over');
     recordIdle({ event: 'result', key: `${attempt?.head}:result`, window: attempt?.window ?? null, head: attempt?.head ?? null,
-      outcome: 'rolled-over', draftCacheRead: count('cacheRead'), draftCacheWrite: count('cacheWrite'), draftInput: count('input'),
-      draftOutput: count('output'), notebookBytes: Buffer.byteLength(parsed.notebook, 'utf8') });
+      outcome: 'rolled-over',
+      ...(totals ? { provider: totals.provider, model: totals.model } : {}),
+      draftCacheRead: totals?.cacheRead ?? 0, draftCacheWrite: totals?.cacheWrite ?? 0, draftInput: totals?.input ?? 0,
+      draftOutput: totals?.output ?? 0, notebookBytes: Buffer.byteLength(parsed.notebook, 'utf8') });
   }
 
   /**

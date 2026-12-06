@@ -1,8 +1,10 @@
 // Generated from src/core/session-index-data.ts; edit that source and run npm run build:core.
+import type { UsageSlotBucket } from './plan-limits';
 export interface UsageState {
     provider: string | null;
     model: string;
     serviceTier?: Record<string, string>;
+    forkAfterMs?: number;
 }
 export interface UsageTokens {
     input: number;
@@ -50,6 +52,8 @@ export interface UsageModel extends UsageBucket {
     model: string;
     apis?: string[];
     days: Record<string, UsageBucket>;
+    /** Bounded last-9-day 15-minute UTC slots for weekly plan-limit attribution (target providers only). */
+    slots?: Record<string, UsageSlotBucket>;
 }
 export interface IndexedUsage {
     total: UsageTotal;

@@ -808,6 +808,15 @@ export function reachability(target: Remote | string): ReachabilityResult | null
   return { ...st.probe, until: st.probeUntil };
 }
 
+/** True when contacting `target` will not wake a sleeping `deploy: true` SSH satellite. */
+export function isAwake(target: Remote | string): boolean {
+  const remote = target && typeof target === 'object' ? target : getRemote(target);
+  if (!remote) return false;
+  if (remote.kind !== 'ssh' || !remote.deploy) return true;
+  const forward = stateFor(remote.name).forward;
+  return !!(forward && !forward.dead && !forward.closed && forward.ready !== null);
+}
+
 /**
  * Real traffic failures (the /hosts proxy's dials) overwrite a cached reachable
  * result and advance the same ladder a failed probe would.

@@ -10102,6 +10102,39 @@ button.fleet-working { background: none; border: 0; padding: 0; font: inherit; t
 .usage-reset-credit span { color: var(--text-muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-limits-error { margin-top: 8px; font-size: 11px; color: var(--text-muted); }
 
+/* Weekly plan-limit estimated breakdown under each weekly quota bar. */
+.plan-limit-breakdown { margin-top: 6px; border-radius: 4px; }
+.plan-limit-breakdown[open] { border: 1px solid var(--line); background: color-mix(in srgb, var(--bg-card) 55%, transparent); }
+.plan-limit-summary {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 10px;
+  cursor: pointer; list-style: none; padding: 3px 0; font-size: 11px; color: var(--text-muted);
+}
+.plan-limit-summary::-webkit-details-marker { display: none; }
+.plan-limit-breakdown[open] > .plan-limit-summary { padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.plan-limit-toggle::before { content: '▸'; display: inline-block; margin-right: 5px; color: var(--text-muted); }
+.plan-limit-breakdown[open] > .plan-limit-summary .plan-limit-toggle::before { content: '▾'; }
+.plan-limit-toggle { color: var(--text); font-weight: 500; }
+.plan-limit-meta { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.plan-limit-body { display: flex; flex-direction: column; }
+.plan-limit-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  width: 100%; min-width: 0; padding: 6px 8px; border: 0; border-bottom: 1px solid var(--line);
+  background: transparent; color: var(--text); font: inherit; font-size: 12px; text-align: left;
+}
+.plan-limit-row:last-child { border-bottom: 0; }
+.plan-limit-row-btn { cursor: pointer; }
+.plan-limit-row-btn:hover, .plan-limit-row-btn:focus-visible { background: var(--bg-hover); outline: none; }
+.plan-limit-row-main { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 1px; }
+.plan-limit-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-bright); }
+.plan-limit-row-sub { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-limit-row-val { flex: 0 0 auto; display: flex; flex-direction: column; align-items: flex-end; gap: 1px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.plan-limit-row-val strong { font-size: 12px; color: var(--text-bright); font-weight: 600; }
+.plan-limit-row-val small { font-size: 10px; color: var(--text-muted); }
+.plan-limit-row-muted .plan-limit-row-name, .plan-limit-row-muted .plan-limit-row-val strong { color: var(--text-muted); font-weight: 500; }
+.plan-limit-row-external { background: color-mix(in srgb, var(--bg-darker) 45%, transparent); }
+.plan-limit-row-external .plan-limit-row-name { color: var(--text-muted); font-style: italic; }
+.plan-limit-note { padding: 6px 8px; font-size: 11px; color: var(--text-muted); border-bottom: 1px solid var(--line); }
+
 .usage-ranges { display: flex; flex-wrap: wrap; gap: 4px; margin: 18px 0 4px; align-items: center; }
 .usage-range-btn { border: 0; background: transparent; color: var(--text-muted); padding: 6px 10px; border-radius: 4px; cursor: pointer; font: inherit; font-size: 12px; }
 .usage-range-btn.active, .usage-range-btn:hover { color: var(--text); background: var(--bg-hover); }

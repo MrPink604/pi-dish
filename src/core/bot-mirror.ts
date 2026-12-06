@@ -136,4 +136,15 @@ export class BotMirror {
     this.append('session_info', `bot-${entryId}-name-${Date.now().toString(36)}`, { name });
     this.name = name;
   }
+
+  /**
+   * Hidden usage record for a 60k idle-rollover draft (never shown in transcript).
+   * The id deliberately avoids `bot-<n>` so `lastEntryId` stays anchored on durable entries.
+   */
+  appendRolloverDraft(head: number, data: ProtocolRecord, at = Date.now()): void {
+    this.append('custom', `draft-${head}-${at.toString(36)}-${Math.random().toString(36).slice(2, 6)}`, {
+      customType: 'pi-dish-rollover-draft',
+      data,
+    }, at);
+  }
 }

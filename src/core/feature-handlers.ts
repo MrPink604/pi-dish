@@ -19,6 +19,19 @@ import { createUsageSummaryHandler } from './usage-feature-handler';
 import { cacheLifetimeReport } from './cache-lifetime';
 import { createSkillFeatureHandlers } from './skill-feature-handlers';
 import { createModelFeatureHandlers } from './model-feature-handlers';
+import * as hostIdentity from './host-identity';
+import * as remoteHosts from './remote-hosts';
+import { discoverHarnessSessions } from './session-discovery';
+import * as sessionIndex from './session-index';
+import {
+  canonicalPlanProvider, computePlanLimits, createPlanLimitsPoller, DEFAULT_POLL_INTERVAL_MS,
+  extractUsageLimitsSamples, flushPlanLimits, getStoredPlanLimitSamples, parseUtcSlotMs,
+  recordPlanLimitSamples, SLOT_RETENTION_MS,
+} from './plan-limits';
+import type {
+  HostModelSlotSpend, HostPlanLimitSlice, HostSessionSlotSpend, PlanProvider, UnattributedHost, UsageSlotBucket,
+} from './plan-limits';
+import { finite, record as isRecord } from './helper-values';
 
 export type FeatureHandler = RequestHandler<Record<string, string>, unknown, unknown, Record<string, unknown>, Record<string, unknown>>;
 
@@ -44,6 +57,9 @@ export interface FeatureHandlers {
   settings: FeatureHandler;
   updateSettings: FeatureHandler;
   usageLimits: FeatureHandler;
+  planLimits: FeatureHandler;
+  planLimitsHostSlice: FeatureHandler;
+  planLimitsPoller: { start(): void; stop(): void; tick(): Promise<boolean> };
   cacheLifetimes: FeatureHandler;
   usageSummary: FeatureHandler;
   skills: FeatureHandler;
@@ -90,11 +106,13 @@ function normalizeUsageLimit(value: unknown) {
   const usedFraction = Number(amount.usedFraction);
   if (typeof limit.label !== 'string' || !Number.isFinite(usedFraction)) return null;
   const resetsAt = Number(window.resetsAt);
+  const durationMs = Number(window.durationMs);
   return {
     id: typeof limit.id === 'string' ? limit.id : null,
     label: limit.label.slice(0, 120),
     windowLabel: typeof window.label === 'string' ? window.label.slice(0, 60) : null,
     resetsAt: Number.isFinite(resetsAt) ? resetsAt : null,
+    ...(Number.isFinite(durationMs) ? { durationMs } : {}),
     usedFraction,
     unit: typeof amount.unit === 'string' ? amount.unit.slice(0, 30) : null,
     status: typeof limit.status === 'string' ? limit.status.slice(0, 30) : null,
@@ -122,12 +140,83 @@ function normalizeResetCredits(value: unknown) {
   return { availableCount: Number.isInteger(availableCount) && availableCount >= 0 ? availableCount : null, credits };
 }
 
+const REMOTE_SLICE_TIMEOUT_MS = 5_000;
+const MAX_REMOTE_SLICE_BYTES = 4 * 1024 * 1024;
+
+function fetchRemoteHostSlice(remote: remoteHosts.Remote): Promise<{ slice: HostPlanLimitSlice | null; reason?: UnattributedHost['reason'] }> {
+  return new Promise(resolve => {
+    let settled = false;
+    let req: import('node:http').ClientRequest | null = null;
+    const finish = (result: { slice: HostPlanLimitSlice | null; reason?: UnattributedHost['reason'] }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (req) { try { req.destroy(); } catch {} }
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ slice: null, reason: 'offline' }), REMOTE_SLICE_TIMEOUT_MS);
+    timer.unref?.();
+    void (async () => {
+      try {
+        req = await remoteHosts.request(remote, {
+          method: 'GET', path: '/api/plan-limits/host-slice', headers: { accept: 'application/json' },
+        });
+      } catch {
+        return finish({ slice: null, reason: 'offline' });
+      }
+      if (settled) { req.on('error', () => {}); req.destroy(); return; }
+      req.on('error', () => finish({ slice: null, reason: 'offline' }));
+      req.on('response', res => {
+        if (res.statusCode === 404 || res.statusCode === 405 || res.statusCode === 501) {
+          res.resume();
+          return finish({ slice: null, reason: 'unsupported' });
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          return finish({ slice: null, reason: 'offline' });
+        }
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          body += chunk;
+          if (body.length > MAX_REMOTE_SLICE_BYTES) { res.destroy(); finish({ slice: null, reason: 'offline' }); }
+        });
+        res.on('error', () => finish({ slice: null, reason: 'offline' }));
+        res.on('end', () => {
+          try {
+            const parsed: unknown = JSON.parse(body);
+            if (!isRecord(parsed) || !Array.isArray(parsed.sessions) || !Array.isArray(parsed.samples)) {
+              return finish({ slice: null, reason: 'unsupported' });
+            }
+            finish({
+              slice: {
+                hostId: typeof parsed.hostId === 'string' && parsed.hostId ? parsed.hostId : remote.name,
+                hostLabel: typeof parsed.hostLabel === 'string' && parsed.hostLabel ? parsed.hostLabel : remote.name,
+                generatedAt: finite(parsed.generatedAt) ? parsed.generatedAt : Date.now(),
+                working: parsed.working === true,
+                indexing: parsed.indexing === true,
+                sessions: parsed.sessions as HostSessionSlotSpend[],
+                samples: parsed.samples as HostPlanLimitSlice['samples'],
+              },
+            });
+          } catch {
+            finish({ slice: null, reason: 'offline' });
+          }
+        });
+      });
+      req.end();
+    })();
+  });
+}
+
 export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
-  const usageLimits: FeatureHandler = async (_req, res) => {
-    const harnesses = listHarnesses().filter(d => d.argv.usage && harnessCommandAvailable(d));
+  let usageLimitsInFlight: Promise<unknown[]> | null = null;
+
+  async function runUsageLimitsHarnesses(filter?: (harnessId: string) => boolean): Promise<unknown[]> {
+    const harnesses = listHarnesses().filter(d => d.argv.usage && harnessCommandAvailable(d) && (!filter || filter(d.id)));
     const results = await Promise.all(harnesses.map(async d => {
       try {
-        const parsed = await runHarnessJsonCommand(d, d.argv.usage!);
+        const parsed = await runHarnessJsonCommand(d, d.argv.usage!, { timeoutMs: 20_000, killGraceMs: 2_000 });
         if (d.id === 'agy') {
           return {
             harness: d.id,
@@ -154,8 +243,150 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
         return { harness: d.id, label: d.label, error: asRecord(e).message };
       }
     }));
+    const weeklySamples = extractUsageLimitsSamples(results);
+    if (weeklySamples.length) {
+      recordPlanLimitSamples(weeklySamples);
+      flushPlanLimits();
+    }
+    return results;
+  }
+
+  const usageLimits: FeatureHandler = async (_req, res) => {
+    if (!usageLimitsInFlight) {
+      usageLimitsInFlight = runUsageLimitsHarnesses().finally(() => { usageLimitsInFlight = null; });
+    }
+    const results = await usageLimitsInFlight;
     res.json({ generatedAt: Date.now(), harnesses: results });
   };
+
+  function buildLocalPlanLimitSlice(showPrivate: boolean): HostPlanLimitSlice {
+    const now = Date.now();
+    const cutoff = now - SLOT_RETENTION_MS;
+    const discovery = discoverHarnessSessions();
+    const scan = sessionIndex.scanSessions(discovery.candidates);
+    const sessions: HostSessionSlotSpend[] = [];
+    const privateModels = new Map<string, { provider: PlanProvider; model: string; slots: Record<string, UsageSlotBucket> }>();
+    for (const c of discovery.candidates) {
+      const info = scan.infos.get(c.file);
+      if (!info?.usage?.models) continue;
+      const models: HostModelSlotSpend[] = [];
+      for (const bucket of Object.values(info.usage.models)) {
+        const provider = canonicalPlanProvider(bucket.provider);
+        if (!provider || !bucket.slots) continue;
+        const recent: Record<string, UsageSlotBucket> = {};
+        let hasAny = false;
+        for (const [slotKey, slot] of Object.entries(bucket.slots)) {
+          const ms = parseUtcSlotMs(slotKey);
+          if (!Number.isFinite(ms) || ms < cutoff) continue;
+          recent[slotKey] = slot;
+          hasAny = true;
+        }
+        if (!hasAny) continue;
+        if (c.private && !showPrivate) {
+          const mKey = `${provider}/${bucket.model}`;
+          let agg = privateModels.get(mKey);
+          if (!agg) { agg = { provider, model: bucket.model, slots: {} }; privateModels.set(mKey, agg); }
+          for (const [slotKey, slot] of Object.entries(recent)) {
+            const cur = agg.slots[slotKey] ||= { cost: 0, calls: 0 };
+            cur.cost += slot.cost;
+            cur.calls += slot.calls;
+            if (slot.rolloverCost) cur.rolloverCost = (cur.rolloverCost || 0) + slot.rolloverCost;
+            if (slot.rolloverCalls) cur.rolloverCalls = (cur.rolloverCalls || 0) + slot.rolloverCalls;
+          }
+        } else {
+          models.push({ provider, model: bucket.model, slots: recent });
+        }
+      }
+      if (models.length) {
+        sessions.push({
+          id: c.routeId,
+          name: info.name || c.nativeSessionId,
+          harnessId: c.harnessId,
+          isBot: c.harnessId === 'bot',
+          models,
+        });
+      }
+    }
+    if (privateModels.size) {
+      sessions.push({
+        id: '__private__',
+        name: 'Private sessions',
+        harnessId: 'private',
+        isBot: false,
+        isPrivateAggregate: true,
+        models: [...privateModels.values()],
+      });
+    }
+    const working = ports.catalog.getActiveSessions().some(s => s.turnInProgress === true || s.compacting === true);
+    return {
+      hostId: hostIdentity.getHostId(),
+      hostLabel: hostIdentity.getHostLabel(readDishSettings()),
+      generatedAt: now,
+      working,
+      indexing: scan.indexing,
+      sessions,
+      samples: getStoredPlanLimitSamples(now),
+    };
+  }
+
+  async function collectAwakeRemoteSlices(): Promise<{
+    slices: HostPlanLimitSlice[];
+    unattributedHosts: UnattributedHost[];
+    allOnline: boolean;
+  }> {
+    const remotes = remoteHosts.listRemotes();
+    const slices: HostPlanLimitSlice[] = [];
+    const unattributedHosts: UnattributedHost[] = [];
+    await Promise.all(remotes.map(async remote => {
+      // Never dial a sleeping deploy:true SSH satellite (phone/laptop) from plan-limits.
+      if (!remoteHosts.isAwake(remote)) {
+        unattributedHosts.push({ hostId: remote.name, label: remote.name, reason: 'sleeping' });
+        return;
+      }
+      const result = await fetchRemoteHostSlice(remote);
+      if (result.slice) slices.push(result.slice);
+      else unattributedHosts.push({ hostId: remote.name, label: remote.name, reason: result.reason ?? 'offline' });
+    }));
+    unattributedHosts.sort((a, b) => a.label.localeCompare(b.label));
+    return { slices, unattributedHosts, allOnline: unattributedHosts.length === 0 };
+  }
+
+  const planLimitsHostSlice: FeatureHandler = (req, res) => {
+    res.json(buildLocalPlanLimitSlice(ports.privateUnlocked(req)));
+  };
+
+  const planLimits: FeatureHandler = async (req, res) => {
+    const ownSlice = buildLocalPlanLimitSlice(ports.privateUnlocked(req));
+    const remote = await collectAwakeRemoteSlices();
+    const report = computePlanLimits({
+      slices: [ownSlice, ...remote.slices],
+      samples: getStoredPlanLimitSamples(),
+      unattributedHosts: remote.unattributedHosts,
+      persistRates: true,
+    });
+    res.json(report);
+  };
+
+  const pollEnvMs = Number(process.env.PI_DISH_PLAN_LIMITS_POLL_MS);
+  const planLimitsPoller = createPlanLimitsPoller({
+    intervalMs: Number.isFinite(pollEnvMs) && pollEnvMs >= 1000 ? pollEnvMs : DEFAULT_POLL_INTERVAL_MS,
+    hasLocalWorking: () => ports.catalog.getActiveSessions().some(s => s.turnInProgress === true || s.compacting === true),
+    collectRemoteSlices: async () => {
+      const remote = await collectAwakeRemoteSlices();
+      return { slices: remote.slices, allOnline: remote.allOnline };
+    },
+    buildLocalSlice: () => buildLocalPlanLimitSlice(false),
+    pollUsageHarnesses: async staleProviders => {
+      const filter = (harnessId: string) => {
+        if (harnessId === 'agy') return staleProviders.has('google-antigravity');
+        if (harnessId === 'omp') return staleProviders.has('anthropic') || staleProviders.has('openai-codex');
+        return false;
+      };
+      const results = await runUsageLimitsHarnesses(filter);
+      return extractUsageLimitsSamples(results);
+    },
+    log: message => console.error(`[plan-limits] ${message}`),
+  });
   // Learned provider cache TTLs: this host's own probe window and fits. The
   // store is populated by the session indexer; reading it never reindexes.
   const cacheLifetimes: FeatureHandler = (_req, res) => {
@@ -223,6 +454,9 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
     ...createSkillFeatureHandlers(ports),
     ...createModelFeatureHandlers(ports),
     usageLimits,
+    planLimits,
+    planLimitsHostSlice,
+    planLimitsPoller,
     cacheLifetimes,
     settings,
     updateSettings,

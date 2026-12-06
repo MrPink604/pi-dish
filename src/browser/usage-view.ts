@@ -9,7 +9,7 @@ import { hostDisplayLabel } from './helper-identity';
 import { mergeUsageSummaries, mergeUsageLimits, addMergedUsage, emptyMergedUsage, createFanoutRenderQueue, aggregateUsageWeekly, niceTicks, formatUsageDay, usageUnattributedCost, usageLimitsHtml, shortModelName } from './helper-usage';
 import { finite } from '../core/helper-values';
 import { usageDisplayTokens } from '../core/helper-usage-math';
-import { decodeUsageSummary, decodeUsageLimits } from './usage-data';
+import { decodeUsageSummary, decodeUsageLimits, decodePlanLimits, type PlanLimitsView, type PlanLimitRateView } from './usage-data';
 import { decodeCacheLifetimes, cacheLifetimesHtml } from './cache-lifetimes';
 import type { CacheLifetimeHost } from './cache-lifetimes';
 export type UsageHost = Readonly<HostEndpoint & HelperHost & { hostId: string | null }>;
@@ -25,6 +25,7 @@ export function createUsageView(options: {
   /** Whether the session list holds this host-qualified session; `loadHostPrevious` adds that host's stopped and retired ones. */
   findSession: (id: string, host: string | null) => boolean;
   loadHostPrevious: (host: string | null) => Promise<unknown>;
+  onPlanLimitRates?: (rates: readonly PlanLimitRateView[]) => void;
 }) {
   const document = options.root.ownerDocument, window = document.defaultView!;
   const localStorage = options.storage, isMultiHost = options.multiHost;
@@ -38,7 +39,9 @@ export function createUsageView(options: {
   let usageTab: 'usage' | 'cache' | 'limits' = 'usage';
   let usageData: UsageSummary | null = null, usageChart: UsageChart | null = null, usageSelectedDay: string | null = null;
   let usageHostErrors: string[] = [], usageHostPending: string[] = [], usageError: string | null = null;
-  let usageLimitsEntries: UsageLimitEntry[] = [], usageLimitsLoading = false, usageFetchSeq = 0, limitsFetchSeq = 0, usageNavigation = 0;
+  let usageLimitsEntries: UsageLimitEntry[] = [], usageLimitsLoading = false, usageFetchSeq = 0, limitsFetchSeq = 0, planLimitsSeq = 0, usageNavigation = 0;
+  let planLimitsData: PlanLimitsView | null = null;
+  const planLimitsOpen = new Set<string>();
   // Cache-lifetime selection outlives refetches; it is view memory only.
   let cacheLifetimeHosts: CacheLifetimeHost[] = [], cacheLifetimeHostKey: string | null = null;
   const cacheLifetimeOpen = new Set<string>();
@@ -111,13 +114,14 @@ export function createUsageView(options: {
   }
   function refreshUsageView() {
     if (!isUsageViewOpen()) return;
+    void loadPlanLimits();
     void loadUsageLimits();
     void loadUsageView();
   }
 
   function closeUsageView() {
     if (disposed) return;
-    usageFetchSeq++; limitsFetchSeq++; usageNavigation++; retireRender(); renderQueue?.dispose(); renderQueue = null;
+    usageFetchSeq++; limitsFetchSeq++; planLimitsSeq++; usageNavigation++; retireRender(); renderQueue?.dispose(); renderQueue = null;
     clearTimeout(usageResizeTimer);
     options.root.classList.remove('usage-open');
     clearTimeout(usageTimer); usageTimer = undefined;
@@ -207,6 +211,28 @@ export function createUsageView(options: {
     for (const hostLabel of entries.keys()) if (!answered.has(hostLabel)) entries.delete(hostLabel);
     usageLimitsLoading = false;
     publish();
+    if (hosts.length) void loadPlanLimits();
+  }
+  async function loadPlanLimits(): Promise<void> {
+    const fetchSeq = ++planLimitsSeq;
+    const stale = () => fetchSeq !== planLimitsSeq || !isUsageViewOpen();
+    await options.fleetReady();
+    if (stale()) return;
+    const capable = options.hosts().filter(host => host.capabilities?.planLimits);
+    const target = capable.find(host => host.self) || capable[0];
+    if (!target) { planLimitsData = null; return; }
+    const captured = Object.freeze({ ...target });
+    try {
+      const response = await options.request(captured, '/api/plan-limits', { timeoutMs: 20000 });
+      if (response.status === 401) { if (sameHost(captured)) options.connection(captured, 'blocked'); return; }
+      const data: unknown = await response.json();
+      if (!response.ok || stale() || !sameHost(captured)) return;
+      const decoded = decodePlanLimits(data);
+      if (!decoded) return;
+      planLimitsData = decoded;
+      options.onPlanLimitRates?.(decoded.rates);
+      if (usageTab === 'limits') renderLimitsTab();
+    } catch { /* Supplementary: plan limits degrade cleanly on older or offline hosts. */ }
   }
   // Learned cache lifetimes are per host and range-independent, so they ride
   // their own capability-gated fan-out and never redraw the chart.
@@ -406,11 +432,34 @@ export function createUsageView(options: {
 
   function renderLimitsTab() {
     if (!isUsageViewOpen() || usageTab !== 'limits') return;
-    retireRender();
+    retireRender(); bodyEvents = new AbortController();
+    const generation = renderGeneration;
+    const owns = () => generation === renderGeneration && isUsageViewOpen();
+    const listener = { signal: bodyEvents.signal };
     const body = element('usageViewBody');
     body.classList.remove('usage-refreshing');
-    body.innerHTML = usageLimitsHtml(usageLimitsEntries) ||
-      `<div class="usage-state">${usageLimitsLoading ? 'Loading subscription limits…' : 'No subscription limits reported by connected hosts.'}</div>`;
+    body.innerHTML = usageLimitsHtml(usageLimitsEntries, {
+      planLimits: planLimitsData, openBreakdowns: planLimitsOpen, multiHost: isMultiHost(),
+    }) || `<div class="usage-state">${usageLimitsLoading ? 'Loading subscription limits…' : 'No subscription limits reported by connected hosts.'}</div>`;
+    body.querySelectorAll<HTMLDetailsElement>('.plan-limit-breakdown[data-pl-key]').forEach(details => {
+      const key = details.dataset.plKey;
+      if (!key) return;
+      details.addEventListener('toggle', () => {
+        if (!owns()) return;
+        if (details.open) planLimitsOpen.add(key); else planLimitsOpen.delete(key);
+      }, listener);
+    });
+    body.querySelectorAll<HTMLElement>('[data-pl-session-id]').forEach(row => {
+      const id = row.dataset.plSessionId;
+      const rawHost = row.dataset.plSessionHost || null;
+      const endpoint = options.host(rawHost) || options.hosts().find(h => h.hostId === rawHost || h.name === rawHost) || null;
+      const captured = endpoint ? Object.freeze({ ...endpoint }) : null;
+      row.addEventListener('click', () => {
+        if (owns() && id && captured && sameHost(captured)) {
+          void openUsageSession(id, captured.hostId, captured);
+        }
+      }, listener);
+    });
   }
 
   function renderCacheTab(d: UsageSummary) {

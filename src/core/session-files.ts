@@ -18,6 +18,18 @@ import type { UsageCostEstimator } from './harness-pricing.js';
 import { TURN_ERROR_ENTRY_TYPE, turnErrorData } from './turn-error-entry.js';
 import { AGY_BRAIN_PROFILE_ID, isAgyBrainTranscriptPath, parseAgyBrainEntries } from './agy-brain.js';
 import { forEachLine } from './file-lines.js';
+import { canonicalPlanProvider, parseUtcSlotMs, SLOT_RETENTION_MS, utcSlotKey } from './plan-limits.js';
+import type { PlanProvider, UsageSlotBucket } from './plan-limits.js';
+
+export const ROLLOVER_DRAFT_ENTRY_TYPE = 'pi-dish-rollover-draft';
+
+export interface SessionPlanModelSpend {
+  readonly provider: PlanProvider;
+  readonly model: string;
+  readonly totalCostUsd: number;
+  readonly handoverCostUsd: number;
+  readonly slots: Readonly<Record<string, UsageSlotBucket>>;
+}
 
 export interface SessionFileProfile {
   readonly profileId?: string;
@@ -78,6 +90,7 @@ export interface SessionStats {
   readonly apis: readonly string[];
   readonly fastCalls: number;
   readonly hardCacheMisses: number;
+  readonly planModelSpends?: readonly SessionPlanModelSpend[];
 }
 /** Direct parser output retains malformed JSON tree ids; the index validates its leaf. */
 export interface SessionSearchProjection { text: string; tree: boolean; leafId: unknown }
@@ -830,6 +843,44 @@ function addReportedCosts(bucket: UsageBucket, cost: Partial<UsageCosts> | undef
   }
 }
 
+function recordPlanSlot(
+  slots: Record<string, UsageSlotBucket>,
+  tsMs: number,
+  costTotal: number,
+  isRollover: boolean,
+): void {
+  if (!Number.isFinite(tsMs)) return;
+  const key = utcSlotKey(tsMs);
+  const slot = slots[key] ||= { cost: 0, calls: 0 };
+  slot.calls += 1;
+  if (Number.isFinite(costTotal) && costTotal > 0) slot.cost += costTotal;
+  if (isRollover) {
+    slot.rolloverCalls = (slot.rolloverCalls || 0) + 1;
+    if (Number.isFinite(costTotal) && costTotal > 0) slot.rolloverCost = (slot.rolloverCost || 0) + costTotal;
+  }
+}
+
+function prunePlanSlots(slots: Record<string, UsageSlotBucket>): void {
+  let newest = -Infinity;
+  for (const key of Object.keys(slots)) {
+    const ms = parseUtcSlotMs(key);
+    if (Number.isFinite(ms) && ms > newest) newest = ms;
+  }
+  if (!Number.isFinite(newest)) return;
+  const cutoff = newest - SLOT_RETENTION_MS;
+  for (const key of Object.keys(slots)) {
+    const ms = parseUtcSlotMs(key);
+    if (!Number.isFinite(ms) || ms < cutoff) delete slots[key];
+  }
+}
+
+function rolloverDraftFromEntry(e: Record<string, unknown>): { provider: string | null; model: string | null; usage: Record<string, unknown> } | null {
+  if (e.type !== 'custom' || e.customType !== ROLLOVER_DRAFT_ENTRY_TYPE || !isRecord(e.data) || !isRecord(e.data.usage)) return null;
+  const provider = typeof e.data.provider === 'string' && e.data.provider ? e.data.provider : null;
+  const model = typeof e.data.model === 'string' && e.data.model ? e.data.model : null;
+  return { provider, model, usage: e.data.usage };
+}
+
 function computeSessionStats(filePath: string, stats: fs.Stats, candidate: SessionFileProfile = {}): SessionStats {
   const estimateCost = createUsageCostEstimator(candidate.harnessId);
   const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -844,16 +895,55 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
   const apis = new Set<string>();
   const model: ModelContinuity = { provider: null, model: null };
   const tiers: { value: ServiceTierContinuity } = { value: null };
+  const planSpends = new Map<string, { provider: PlanProvider; model: string; totalCostUsd: number; handoverCostUsd: number; slots: Record<string, UsageSlotBucket> }>();
+  let seenHeader = false;
+  let forkAfterMs: number | undefined;
+  const addPlanSpend = (provider: unknown, modelId: unknown, costTotal: number | undefined, tsMs: number, isRollover: boolean) => {
+    const canon = canonicalPlanProvider(provider);
+    if (!canon) return;
+    const mid = typeof modelId === 'string' && modelId ? modelId : 'unknown';
+    const key = `${canon}/${mid}`;
+    let row = planSpends.get(key);
+    if (!row) { row = { provider: canon, model: mid, totalCostUsd: 0, handoverCostUsd: 0, slots: {} }; planSpends.set(key, row); }
+    const amount = typeof costTotal === 'number' && Number.isFinite(costTotal) && costTotal > 0 ? costTotal : 0;
+    row.totalCostUsd += amount;
+    if (isRollover) row.handoverCostUsd += amount;
+    recordPlanSlot(row.slots, tsMs, amount, isRollover);
+  };
   for (const raw of readSessionFileEntries(filePath, stats, candidate.profileId).entries) {
     const entry = fields(raw);
+    if (!seenHeader && entry.type === 'session') {
+      seenHeader = true;
+      if (typeof entry.parentSession === 'string' && entry.parentSession) {
+        const headerMs = entryDate(entry.timestamp).getTime();
+        if (Number.isFinite(headerMs)) forkAfterMs = headerMs;
+      }
+    }
     if (entry.type === 'model_change') advanceModelChange(entry, model, candidate.profileId, 'display');
     advanceServiceTierChange(entry, tiers);
+    const draft = rolloverDraftFromEntry(entry);
+    if (draft) {
+      const p = draft.provider || (typeof model.provider === 'string' ? model.provider : null);
+      const mid = draft.model || (typeof model.model === 'string' ? model.model : 'unknown');
+      const u = draft.usage;
+      tokens.input += tokenAmount(u.input);
+      tokens.output += tokenAmount(u.output);
+      tokens.cacheRead += tokenAmount(u.cacheRead);
+      tokens.cacheWrite += tokenAmount(u.cacheWrite);
+      reasoningTokens += tokenAmount(u.reasoning);
+      const c = usageCost(candidate, p, mid, u, estimateCost, false);
+      addReportedCosts(costBucket, c);
+      addPlanSpend(p, mid, c?.total, entryDate(entry.timestamp).getTime(), true);
+      continue;
+    }
     if (entry.type === 'compaction') { compactions++; continue; }
     if (entry.type !== 'message' || !entry.message) continue;
     const m = fields(entry.message);
     if (m.role === 'user') userMessages++;
     else if (m.role === 'toolResult') toolResults++;
     else if (m.role === 'assistant') {
+      const tsMs = entryDate(entry.timestamp || m.timestamp).getTime();
+      if (forkAfterMs !== undefined && Number.isFinite(tsMs) && tsMs < forkAfterMs) continue;
       assistantMessages++;
       if (Array.isArray(m.content)) toolCalls += m.content.filter(c => fields(c).type === 'toolCall').length;
       const provider = typeof m.provider === 'string' && m.provider
@@ -872,7 +962,9 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
         reasoningTokens += tokenAmount(u.reasoning);
         if (isHardCacheMiss(u)) hardCacheMisses++;
       }
-      addReportedCosts(costBucket, messageUsageCost(candidate, m, model, estimateCost, tiers.value));
+      const c = messageUsageCost(candidate, m, model, estimateCost, tiers.value);
+      addReportedCosts(costBucket, c);
+      addPlanSpend(provider, m.responseModel || m.model || model.model, c?.total, tsMs, false);
       const gen = assistantGenStats(entry);
       const out = tokenAmount(gen.outputTokens);
       if (gen.durationMs && gen.outputTokens) {
@@ -889,6 +981,7 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
       if (stepTtft !== undefined) ttftDurations.push(stepTtft);
     }
   }
+  for (const row of planSpends.values()) prunePlanSlots(row.slots);
   const responseTiming = summarizeDurations(responseDurations);
   const ttftTiming = summarizeDurations(ttftDurations);
   const { costs, costUnavailable } = costBucket;
@@ -896,6 +989,7 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
     tokens, reasoningTokens, hardCacheMisses, cost: costs.total, costs, costUnavailable,
     responseTiming, ttftTiming, userMessages, assistantMessages, toolCalls, toolResults, compactions,
     genMs, genOutput, streamMs, streamOutput, providers: [...providers], apis: [...apis], fastCalls,
+    ...(planSpends.size ? { planModelSpends: [...planSpends.values()] } : {}),
   };
 }
 
@@ -935,15 +1029,18 @@ export function buildIndexedUsageFromEntries(entries: SessionEntries, candidate:
 /** O(delta) for append-only files; requires `state` and mutates `usage`. */
 export function extendIndexedUsageFromEntries(usage: IndexedUsage, entries: SessionEntries, candidate: SessionFileProfile = {},
   estimateCost: UsageCostEstimator = createUsageCostEstimator(candidate.harnessId)): IndexedUsage {
-  return accumulateIndexedUsage(usage, entries, candidate, estimateCost);
+  return accumulateIndexedUsage(usage, entries, candidate, estimateCost, true);
 }
 
-function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, candidate: SessionFileProfile, estimateCost: UsageCostEstimator): IndexedUsage {
+function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, candidate: SessionFileProfile, estimateCost: UsageCostEstimator, extending = false): IndexedUsage {
   const profileId = candidate.profileId || 'pi-v3';
   const { total, days, models } = usage;
   const model = { provider: usage.state?.provider ?? null, model: usage.state?.model ?? 'unknown' };
   const tiers: { value: ServiceTierContinuity } = { value: usage.state?.serviceTier ?? null };
   let cwd = usage.cwd ?? null;
+  let seenHeader = extending;
+  let forkAfterMs = usage.state?.forkAfterMs;
+  const touchedSlotModels = new Set<string>();
   const add = (
     bucket: UsageBucket,
     u: Record<string, unknown> & { cost?: Partial<UsageCosts> },
@@ -969,21 +1066,54 @@ function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, ca
   };
   for (const raw of entries) {
     const e = fields(raw);
-    if (e.type === 'session' && typeof e.cwd === 'string' && e.cwd) cwd = e.cwd;
+    if (e.type === 'session') {
+      if (!seenHeader) {
+        seenHeader = true;
+        if (typeof e.parentSession === 'string' && e.parentSession) {
+          const headerMs = entryDate(e.timestamp).getTime();
+          if (Number.isFinite(headerMs)) forkAfterMs = headerMs;
+        }
+      }
+      if (typeof e.cwd === 'string' && e.cwd) cwd = e.cwd;
+    }
     if (e.type === 'model_change') advanceModelChange(e, model, profileId, 'usage');
     advanceServiceTierChange(e, tiers);
+    const draft = rolloverDraftFromEntry(e);
+    if (draft) {
+      const p = draft.provider || model.provider || 'unknown';
+      const mid = draft.model || model.model || 'unknown';
+      const ref = `${p}/${mid}`;
+      const ts = entryDate(e.timestamp);
+      const tsMs = ts.getTime();
+      const day = Number.isFinite(tsMs) ? `${ts.getFullYear()}-${String(ts.getMonth() + 1).padStart(2, '0')}-${String(ts.getDate()).padStart(2, '0')}` : 'unknown';
+      const cost = usageCost(candidate, p, mid, draft.usage, estimateCost, false);
+      const u = { ...draft.usage, cost };
+      add(total, u, 0, 0, 0, undefined, 0, 0, false);
+      add(days[day] ||= {}, u, 0, 0, 0, undefined, 0, 0, false);
+      const modelBucket = models[ref] ||= { provider: p, model: mid, days: {} };
+      add(modelBucket, u, 0, 0, 0, undefined, 0, 0, false);
+      add(modelBucket.days[day] ||= {}, u, 0, 0, 0, undefined, 0, 0, false);
+      if (canonicalPlanProvider(p) && Number.isFinite(tsMs)) {
+        recordPlanSlot(modelBucket.slots ||= {}, tsMs, cost?.total ?? 0, true);
+        touchedSlotModels.add(ref);
+      }
+      continue;
+    }
     const message = e.type === 'message' && fields(e.message ?? EMPTY_FIELDS);
     const m = message && message.role === 'assistant' ? message : null;
     if (!m) continue;
     // A retry's rejected attempt with no tokens and no cost is not usage.
     if (isEmptyFailedUsage(m)) continue;
+    const ts = entryDate(e.timestamp || m.timestamp);
+    const tsMs = ts.getTime();
+    // Skip ancestor messages copied verbatim into a `/fork` child session before the fork header.
+    if (forkAfterMs !== undefined && Number.isFinite(tsMs) && tsMs < forkAfterMs) continue;
     const p = (typeof m.provider === 'string' && m.provider) || model.provider || 'unknown';
     // Routed models (OpenRouter `auto`) bill under the concrete response model.
     const mid = (typeof m.responseModel === 'string' && m.responseModel)
       || (typeof m.model === 'string' && m.model) || model.model || 'unknown';
     const ref = `${p}/${mid}`;
-    const ts = entryDate(e.timestamp || m.timestamp);
-    const day = Number.isFinite(ts.getTime()) ? `${ts.getFullYear()}-${String(ts.getMonth() + 1).padStart(2, '0')}-${String(ts.getDate()).padStart(2, '0')}` : 'unknown';
+    const day = Number.isFinite(tsMs) ? `${ts.getFullYear()}-${String(ts.getMonth() + 1).padStart(2, '0')}-${String(ts.getDate()).padStart(2, '0')}` : 'unknown';
     const stepMs = assistantStepDurationMs(e);
     const duration = stepMs || 0;
     const stepTtft = assistantStepTtftMs(e, stepMs);
@@ -995,7 +1125,8 @@ function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, ca
     const streamPairOut = streamPairMs ? out : 0;
     const fast = providerUnderFastTier(p, tiers.value);
     const api = assistantApiName(m, p);
-    const u = { ...fields(m.usage ?? EMPTY_FIELDS), cost: usageCost(candidate, p, mid, m.usage, estimateCost, fast) };
+    const cost = usageCost(candidate, p, mid, m.usage, estimateCost, fast);
+    const u = { ...fields(m.usage ?? EMPTY_FIELDS), cost };
     add(total, u, duration, genPairMs, genPairOut, stepTtft, streamPairMs, streamPairOut, fast);
     add(days[day] ||= {}, u, duration, genPairMs, genPairOut, stepTtft, streamPairMs, streamPairOut, fast);
     const modelBucket = models[ref] ||= { provider: p, model: mid, days: {} };
@@ -1004,9 +1135,22 @@ function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, ca
     }
     add(modelBucket, u, duration, genPairMs, genPairOut, stepTtft, streamPairMs, streamPairOut, fast);
     add(modelBucket.days[day] ||= {}, u, duration, genPairMs, genPairOut, stepTtft, streamPairMs, streamPairOut, fast);
+    if (canonicalPlanProvider(p) && Number.isFinite(tsMs)) {
+      recordPlanSlot(modelBucket.slots ||= {}, tsMs, cost?.total ?? 0, false);
+      touchedSlotModels.add(ref);
+    }
+  }
+  for (const ref of touchedSlotModels) {
+    const slots = models[ref]?.slots;
+    if (slots) prunePlanSlots(slots);
   }
   usage.cwd = cwd;
-  usage.state = { provider: model.provider, model: model.model, ...(tiers.value ? { serviceTier: tiers.value } : {}) };
+  usage.state = {
+    provider: model.provider,
+    model: model.model,
+    ...(tiers.value ? { serviceTier: tiers.value } : {}),
+    ...(forkAfterMs !== undefined ? { forkAfterMs } : {}),
+  };
   return usage;
 }
 

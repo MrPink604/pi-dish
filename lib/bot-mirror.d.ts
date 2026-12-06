@@ -37,4 +37,9 @@ export declare class BotMirror {
     appendModelChange(entryId: number, provider: string, modelId: string): void;
     /** A rename; the id is unique, as a bot may be renamed twice between two entries. */
     appendName(entryId: number, name: string): void;
+    /**
+     * Hidden usage record for a 60k idle-rollover draft (never shown in transcript).
+     * The id deliberately avoids `bot-<n>` so `lastEntryId` stays anchored on durable entries.
+     */
+    appendRolloverDraft(head: number, data: ProtocolRecord, at?: number): void;
 }

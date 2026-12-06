@@ -4,7 +4,7 @@ import test = require('node:test');
 import assert = require('node:assert/strict');
 const timers = new Map(); let nextTimer = 0;
 const context = loadSharedHelpers(browserSandbox({ setTimeout: (fn: unknown) => { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout: (id: string) => timers.delete(id) }));
-const { decodeUsageSummary, decodeUsageLimits, decodeCacheLifetimes, cacheLifetimeStatus, cacheLifetimesHtml, formatGap } = context.PiDishBrowser;
+const { decodeUsageSummary, decodeUsageLimits, decodePlanLimits, formatCostPlanLimits, decodeCacheLifetimes, cacheLifetimeStatus, cacheLifetimesHtml, formatGap } = context.PiDishBrowser;
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
 test('usage decoding preserves unavailable prices and qualifies even a single answering host', () => {
   const data = decodeUsageSummary({ totals: { calls: 2, tokens: { input: 50, output: 'wrong' }, costs: { input: 0.2, total: null }, costUnavailable: { total: 1 } }, groups: { sessions: [null, { id: 7 }, { id: 'same', host: 'forged', name: 'Name' }], workspaces: [{ key: '/project' }] } }, { hostId: 'peer', label: 'Peer' });
@@ -85,6 +85,49 @@ test('disposing the fan-out queue retires both pending and subsequent renders', 
   queue.dispose(); assert.equal(timers.size, 0);
   states[1] = 'ok'; queue();
   assert.equal(renders, 0); assert.equal(timers.size, 0);
+});
+
+test('plan-limit breakdown renders weekly bars only, handover share, external remainder and degrades cleanly without planLimits', () => {
+  const now = Date.parse('2026-12-06T20:00:00.000Z'), reset = Date.parse('2026-12-13T01:00:00.000Z');
+  const entries = [{
+    hostLabel: 'Beelink',
+    payload: {
+      harnesses: [{
+        harness: 'omp',
+        reports: [{
+          provider: 'anthropic',
+          limits: [
+            { id: 'anthropic:5h', label: 'Claude 5 Hour', windowLabel: '5 hours', usedFraction: 0.4, resetsAt: now + 7_200_000 },
+            { id: 'anthropic:7d', label: 'Claude 7 Day', windowLabel: '7 days', usedFraction: 0.31, resetsAt: reset },
+          ],
+        }],
+      }],
+    },
+  }];
+  const oldHtml = context.PiDishHelpers.usageLimitsHtml(entries, { now });
+  assert.ok(oldHtml.includes('Claude 7 Day') && !oldHtml.includes('Estimated breakdown'));
+  const planLimits = present(decodePlanLimits({
+    generatedAt: now, indexing: false,
+    unattributedHosts: [{ hostId: 'phone', label: 'phone', reason: 'sleeping' }],
+    rates: [{ provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', fractionPerUsd: 0.001, usdPerPercent: 10, calibrated: true }],
+    windows: [{
+      account: 'default', provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', planType: null,
+      sliding: false, usedFraction: 0.31, resetsAt: reset, sampledAt: now,
+      calibration: { status: 'calibrated', fractionPerUsd: 0.001, usdPerPercent: 10, intervals: 12, needIntervals: 5, scaled: false },
+      observedSpendUsd: 150, attributedFraction: 0.15, externalFraction: 0.16,
+      rows: [{
+        id: 'bot~b1', name: 'Ops Bot', hostId: 'beelink', hostLabel: 'Beelink', harnessId: 'bot', isBot: true,
+        spendUsd: 150, shareOfObserved: 1, estFraction: 0.15, handoverSpendUsd: 15, handoverFraction: 0.015, calls: 40,
+      }],
+      otherRow: null,
+    }],
+  }));
+  const html = context.PiDishHelpers.usageLimitsHtml(entries, { now, planLimits, openBreakdowns: new Set(['default:anthropic:anthropic:7d']) });
+  assert.equal((html.match(/Estimated breakdown/g) || []).length, 1, 'breakdown attaches to weekly bar only, never 5h');
+  assert.ok(html.includes('incl. 1.5% handover'));
+  assert.ok(html.includes('External / unattributed'));
+  assert.ok(html.includes('phone sleeping'));
+  assert.equal(formatCostPlanLimits(planLimits.rates, 'claude-code', 'claude-opus-5-5', 2.5), '~0.25% of Claude 7 Day');
 });
 
 export {};

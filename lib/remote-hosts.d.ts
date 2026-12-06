@@ -101,6 +101,8 @@ export declare function probe(target: Remote | string, { force }?: ProbeOptions)
  * consult it for free. null when absent or expired.
  */
 export declare function reachability(target: Remote | string): ReachabilityResult | null;
+/** True when contacting `target` will not wake a sleeping `deploy: true` SSH satellite. */
+export declare function isAwake(target: Remote | string): boolean;
 /**
  * Real traffic failures (the /hosts proxy's dials) overwrite a cached reachable
  * result and advance the same ladder a failed probe would.

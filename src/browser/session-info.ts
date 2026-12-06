@@ -2,7 +2,8 @@ import { errorMessage, jsonResponse, responseError, type ApiRequest, type HostEn
 import { requiredElement } from './dom';
 import type { SessionState, SelectionOwner, SessionEntry } from './session-state';
 import type { SessionShare, PublishedPage, BrainArtifact } from './session-info-data';
-import { decodeSessionStats, decodeSessionShare, decodePublishedPages, decodeBrainArtifacts } from './session-info-data';
+import { decodeSessionStats, decodeSessionShare, decodePublishedPages, decodeBrainArtifacts, type SessionPlanLimit } from './session-info-data';
+import { formatCostPlanLimits, formatHandoverPct, formatPlanLimitPct, type PlanLimitRateView } from './usage-data';
 import { escapeHtml } from '../core/helper-format';
 import { countLabel, formatTokSpeed, formatTokens, formatDuration, formatLatency, formatUsageCost, formatCacheStat, formatRuntime, formatRelativeTime } from './helper-format';
 
@@ -12,6 +13,7 @@ export function createSessionInfo(options: {
   reference: (session: SessionEntry) => string; copy: (text: string) => Promise<unknown>; status: (message: string, type?: string) => void; confirm: (message: string) => boolean;
   loadPrevious: () => Promise<unknown>; refreshSessions: () => Promise<unknown>; selectSession: (id: string, options: { host: string | null }) => Promise<unknown>;
   openFile?: (path: string) => void;
+  planLimitRates?: () => Promise<readonly PlanLimitRateView[]>;
 }) {
   const { document, sessionState } = options, location = document.defaultView!.location;
   const copyTextToClipboard = options.copy, setStatus = options.status, confirm = options.confirm, sessionRefFor = options.reference;
@@ -75,10 +77,37 @@ export function createSessionInfo(options: {
         later(statsTimers, () => { if (ownsStatsModal(owner, generation) && button.isConnected) { button.textContent = original; button.classList.remove('copied'); } });
       }, () => { if (ownsStatsModal(owner, generation)) setStatus('Copy failed (clipboard blocked)', 'error'); });
     }, { signal: statsEvents.signal });
+    function formatSessionPlanLimit(entries: readonly SessionPlanLimit[] | undefined): string | null {
+      if (!entries?.length) return null;
+      const parts: string[] = [];
+      for (const e of entries) {
+        if (e.calibrated && e.estimatedFraction != null) {
+          const extras: string[] = [];
+          if (e.currentWeekFraction != null && Math.abs(e.currentWeekFraction - e.estimatedFraction) > 0.0005) {
+            extras.push(`${formatPlanLimitPct(e.currentWeekFraction)} this week`);
+          }
+          if (e.avgTurnFraction != null) extras.push(`${formatPlanLimitPct(e.avgTurnFraction)}/turn`);
+          if (e.handoverFraction != null && e.handoverFraction > 0) extras.push(`incl. ${formatHandoverPct(e.handoverFraction)} handover`);
+          parts.push(`${formatPlanLimitPct(e.estimatedFraction)} of ${e.label}${extras.length ? ` (${extras.join(' · ')})` : ''}`);
+        } else {
+          parts.push(`${e.label}: learning…`);
+        }
+      }
+      return parts.length ? parts.join(' · ') : null;
+    }
     json(host, `/api/sessions/${encodeURIComponent(sessionId)}/stats`)
       .then(decodeSessionStats)
-      .then(s => {
+      .then(async s => {
         if (!ownsStatsModal(owner, generation)) return;
+        let planLimitText = formatSessionPlanLimit(s.planLimit);
+        // Fallback to hub-calibrated rates when viewing an older or uncalibrated peer host.
+        if (!planLimitText && options.planLimitRates && s.providers.length) {
+          try {
+            const rates = await options.planLimitRates();
+            if (!ownsStatsModal(owner, generation)) return;
+            planLimitText = formatCostPlanLimits(rates, s.providers[0], s.model, s.costs?.total ?? s.cost);
+          } catch {}
+        }
         const cu = s.contextUsage || {};
         // Only messages with measurable timing count toward speed.
         const avgSpeed = formatTokSpeed(s.genOutput, s.genMs);
@@ -110,6 +139,7 @@ export function createSessionInfo(options: {
           ['__section', 'Estimated spend'],
           ['Estimated total', formatUsageCost(s.costs?.total ?? s.cost, s.costUnavailable?.total)],
           ['Components', `input ${formatUsageCost(s.costs?.input, s.costUnavailable?.input)} · output ${formatUsageCost(s.costs?.output, s.costUnavailable?.output)} · cache read ${formatUsageCost(s.costs?.cacheRead, s.costUnavailable?.cacheRead)} · write ${formatUsageCost(s.costs?.cacheWrite, s.costUnavailable?.cacheWrite)}`],
+          planLimitText ? ['Estimated weekly limit', planLimitText] : null,
           ['__section', 'Location'],
           s.runtime ? ['Running in', formatRuntime(s.runtime)] : null,
           ['cwd', s.cwd || '—', !!s.cwd],

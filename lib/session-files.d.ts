@@ -3,6 +3,15 @@ import fs from 'node:fs';
 import type { CacheExpiry, SessionEntries, SessionInfo } from './session-metadata.js';
 import type { IndexedUsage, UsageCosts, UsageTokens } from './session-index-data.js';
 import type { UsageCostEstimator } from './harness-pricing.js';
+import type { PlanProvider, UsageSlotBucket } from './plan-limits.js';
+export declare const ROLLOVER_DRAFT_ENTRY_TYPE = "pi-dish-rollover-draft";
+export interface SessionPlanModelSpend {
+    readonly provider: PlanProvider;
+    readonly model: string;
+    readonly totalCostUsd: number;
+    readonly handoverCostUsd: number;
+    readonly slots: Readonly<Record<string, UsageSlotBucket>>;
+}
 export interface SessionFileProfile {
     readonly profileId?: string;
     readonly profileVersion?: number;
@@ -72,6 +81,7 @@ export interface SessionStats {
     readonly apis: readonly string[];
     readonly fastCalls: number;
     readonly hardCacheMisses: number;
+    readonly planModelSpends?: readonly SessionPlanModelSpend[];
 }
 /** Direct parser output retains malformed JSON tree ids; the index validates its leaf. */
 export interface SessionSearchProjection {

@@ -43,6 +43,7 @@ import { supportsComputerUseTransport } from './cu-viewer-data';
 import { createSearchView } from './search-view';
 import { createSkills } from './skills';
 import { createUsageView } from './usage-view';
+import { decodePlanLimits, type PlanLimitRateView } from './usage-data';
 import { createSessionInfo } from './session-info';
 import { createFileViews } from './file-views';
 import { createModelViewer, type ThreeGltfRuntime } from './model-view';
@@ -334,7 +335,37 @@ try {
     if (key?.startsWith('pi-dish-draft-spawn:') || key?.startsWith('pi-dish-draft-refs-spawn:')) localStorage.removeItem(key);
   }
 } catch {}
-const responseDetailsController: ReturnType<typeof createResponseDetails> = createResponseDetails({ document, sessionState, mode: () => displayPreferences.responseMode });
+let planLimitRatesCache: readonly PlanLimitRateView[] = [];
+let planLimitRatesAt = 0;
+let planLimitRatesInFlight: Promise<readonly PlanLimitRateView[]> | null = null;
+function setPlanLimitRates(rates: readonly PlanLimitRateView[]) {
+  planLimitRatesCache = rates;
+  planLimitRatesAt = Date.now();
+}
+function loadPlanLimitRates(): Promise<readonly PlanLimitRateView[]> {
+  if (planLimitRatesCache.length && Date.now() - planLimitRatesAt < 60_000) return Promise.resolve(planLimitRatesCache);
+  if (planLimitRatesInFlight) return planLimitRatesInFlight;
+  planLimitRatesInFlight = (async () => {
+    try {
+      await hostFleetReady;
+      const capable = pollableHosts().filter(h => h.capabilities?.planLimits);
+      const target = capable.find(h => h.self) || capable[0];
+      if (!target) return planLimitRatesCache;
+      const response = await request(Object.freeze({ ...target }), '/api/plan-limits', { timeoutMs: 15000 });
+      if (!response.ok) return planLimitRatesCache;
+      const decoded = decodePlanLimits(await response.json());
+      if (decoded) setPlanLimitRates(decoded.rates);
+    } catch {}
+    return planLimitRatesCache;
+  })().finally(() => { planLimitRatesInFlight = null; });
+  return planLimitRatesInFlight;
+}
+
+const responseDetailsController: ReturnType<typeof createResponseDetails> = createResponseDetails({
+  document, sessionState, mode: () => displayPreferences.responseMode,
+  cachedPlanLimitRates: () => planLimitRatesCache,
+  planLimitRates: loadPlanLimitRates,
+});
 
 const appChrome = createAppChrome({ document, storage: localStorage, older: container => transcriptController.maybeOlder(container) });
 function autosizePromptInput(input: HTMLTextAreaElement) { input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 160)}px`; }
@@ -1017,12 +1048,14 @@ const usageController: ReturnType<typeof createUsageView> = createUsageView({
   selectSession,
   findSession: (id, host) => !!sessionState.findSession(id, host),
   loadHostPrevious: host => sidebarLists.loadHost(host, true),
+  onPlanLimitRates: setPlanLimitRates,
 });
 
 const sessionInfo: ReturnType<typeof createSessionInfo> = createSessionInfo({
   document, request, sessionState, host: hostEntryFor,
   reference: session => sessionRefFor(session), copy: copyTextToClipboard, status: setStatus, confirm: text => confirm(text),
   loadPrevious, refreshSessions, selectSession, openFile: path => { void fileViews.openFile(path); },
+  planLimitRates: loadPlanLimitRates,
 });
 
 const fileViews: ReturnType<typeof createFileViews> = createFileViews({

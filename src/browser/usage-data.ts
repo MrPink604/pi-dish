@@ -73,7 +73,8 @@ export function decodeUsageLimits(value: unknown): NonNullable<UsageLimitEntry['
       const credits = object(report.resetCredits);
       return [{ provider: report.provider, planType: text(report.planType), fetchedAt: count(report.fetchedAt), limits: Array.isArray(report.limits) ? report.limits.flatMap((limit: unknown) => {
         if (!record(limit) || typeof limit.label !== 'string' || !finite(limit.usedFraction)) return [];
-        return [{ label: limit.label, windowLabel: text(limit.windowLabel), usedFraction: limit.usedFraction, resetsAt: finite(limit.resetsAt) ? limit.resetsAt : null }];
+        const id = typeof limit.id === 'string' && limit.id ? limit.id : undefined;
+        return [{ ...(id ? { id } : {}), label: limit.label, windowLabel: text(limit.windowLabel), usedFraction: limit.usedFraction, resetsAt: finite(limit.resetsAt) ? limit.resetsAt : null }];
       }) : [], resetCredits: record(report.resetCredits) ? {
         availableCount: finite(credits.availableCount) ? credits.availableCount : null,
         credits: Array.isArray(credits.credits) ? credits.credits.flatMap((credit: unknown) => record(credit) ? [{
@@ -83,4 +84,108 @@ export function decodeUsageLimits(value: unknown): NonNullable<UsageLimitEntry['
       } : null }];
     }) : [] }];
   }) };
+}
+
+export interface PlanLimitRowView {
+  readonly id: string; readonly name: string; readonly hostId: string; readonly hostLabel: string;
+  readonly harnessId: string; readonly isBot: boolean; readonly isPrivateAggregate?: boolean;
+  readonly spendUsd: number; readonly shareOfObserved: number; readonly estFraction: number | null;
+  readonly handoverSpendUsd: number; readonly handoverFraction: number | null; readonly calls: number;
+}
+export interface PlanLimitWindowView {
+  readonly account: string; readonly provider: string; readonly limitId: string; readonly label: string;
+  readonly planType: string | null; readonly sliding: boolean; readonly usedFraction: number;
+  readonly resetsAt: number | null; readonly sampledAt: number;
+  readonly calibration: {
+    readonly status: 'calibrated' | 'learning'; readonly fractionPerUsd: number | null; readonly usdPerPercent: number | null;
+    readonly intervals: number; readonly needIntervals: number; readonly scaled: boolean;
+  };
+  readonly observedSpendUsd: number; readonly attributedFraction: number | null; readonly externalFraction: number | null;
+  readonly rows: readonly PlanLimitRowView[];
+  readonly otherRow: { readonly count: number; readonly spendUsd: number; readonly shareOfObserved: number; readonly estFraction: number | null } | null;
+}
+export interface PlanLimitRateView {
+  readonly provider: string; readonly limitId: string; readonly label: string;
+  readonly fractionPerUsd: number | null; readonly usdPerPercent: number | null; readonly calibrated: boolean;
+}
+export interface UnattributedHostView { readonly hostId: string; readonly label: string; readonly reason: 'sleeping' | 'offline' | 'unsupported' }
+export interface PlanLimitsView {
+  readonly generatedAt: number; readonly indexing: boolean;
+  readonly windows: readonly PlanLimitWindowView[]; readonly rates: readonly PlanLimitRateView[];
+  readonly unattributedHosts: readonly UnattributedHostView[];
+}
+
+const NON_WEEKLY_RE = /(?:^|[:_\s-])(5h|five_hour|5\s*hours?|1d|daily|1mo|monthly)(?:$|[:_\s-])/i;
+const WEEKLY_RE = /(?:^|[:_\s-])(7d|seven_day|weekly|1w|7\s*days?)(?:$|[:_\s-])/i;
+export function canonicalPlanProviderView(provider: unknown): string | null {
+  if (typeof provider !== 'string') return null;
+  const p = provider.trim().toLowerCase();
+  return p === 'anthropic' || p === 'claude-code' ? 'anthropic' : (p === 'openai-codex' || p === 'google-antigravity' ? p : null);
+}
+export function isWeeklyLimitView(limit: { id?: string; label?: string; windowLabel?: string }): boolean {
+  const fields = [limit.id, limit.windowLabel, limit.label].filter((v): v is string => typeof v === 'string' && v.length > 0);
+  return !fields.some(f => NON_WEEKLY_RE.test(f)) && fields.some(f => WEEKLY_RE.test(f) || f.toLowerCase().includes(':7d'));
+}
+export function formatPlanLimitPct(fraction: number): string {
+  const pct = Math.max(0, fraction * 100);
+  return pct === 0 ? '~0%' : pct < 0.005 ? '<0.01%' : `~${pct.toFixed(pct >= 10 ? 1 : 2)}%`;
+}
+export function formatHandoverPct(fraction: number): string {
+  const pct = Math.max(0, fraction * 100);
+  return pct < 0.05 ? '<0.1%' : `${pct.toFixed(1)}%`;
+}
+
+export function decodePlanLimits(value: unknown): PlanLimitsView | null {
+  if (!record(value) || !Array.isArray(value.windows)) return null;
+  const num = (v: unknown) => finite(v) ? v : null;
+  const windows: PlanLimitWindowView[] = value.windows.flatMap((raw: unknown): PlanLimitWindowView[] => {
+    if (!record(raw) || typeof raw.provider !== 'string' || typeof raw.limitId !== 'string' || !finite(raw.usedFraction)) return [];
+    const cal = object(raw.calibration), other = record(raw.otherRow) ? raw.otherRow : null;
+    const rows: PlanLimitRowView[] = Array.isArray(raw.rows) ? raw.rows.flatMap((row: unknown): PlanLimitRowView[] => {
+      if (!record(row) || typeof row.id !== 'string' || !finite(row.spendUsd)) return [];
+      return [{
+        id: row.id, name: text(row.name) || row.id, hostId: text(row.hostId), hostLabel: text(row.hostLabel),
+        harnessId: text(row.harnessId), isBot: row.isBot === true, ...(row.isPrivateAggregate === true ? { isPrivateAggregate: true } : {}),
+        spendUsd: row.spendUsd, shareOfObserved: finite(row.shareOfObserved) ? row.shareOfObserved : 0,
+        estFraction: num(row.estFraction), handoverSpendUsd: finite(row.handoverSpendUsd) ? row.handoverSpendUsd : 0,
+        handoverFraction: num(row.handoverFraction), calls: count(row.calls),
+      }];
+    }) : [];
+    return [{
+      account: text(raw.account) || 'default', provider: raw.provider, limitId: raw.limitId, label: text(raw.label) || raw.limitId,
+      planType: text(raw.planType) || null, sliding: raw.sliding === true, usedFraction: raw.usedFraction,
+      resetsAt: num(raw.resetsAt), sampledAt: count(raw.sampledAt),
+      calibration: { status: cal.status === 'calibrated' ? 'calibrated' : 'learning', fractionPerUsd: num(cal.fractionPerUsd), usdPerPercent: num(cal.usdPerPercent), intervals: count(cal.intervals), needIntervals: count(cal.needIntervals) || 5, scaled: cal.scaled === true },
+      observedSpendUsd: finite(raw.observedSpendUsd) ? raw.observedSpendUsd : 0,
+      attributedFraction: num(raw.attributedFraction), externalFraction: num(raw.externalFraction), rows,
+      otherRow: other && finite(other.spendUsd) ? { count: count(other.count), spendUsd: other.spendUsd, shareOfObserved: finite(other.shareOfObserved) ? other.shareOfObserved : 0, estFraction: num(other.estFraction) } : null,
+    }];
+  });
+  const rates: PlanLimitRateView[] = Array.isArray(value.rates) ? value.rates.flatMap((raw: unknown): PlanLimitRateView[] =>
+    record(raw) && typeof raw.provider === 'string' && typeof raw.limitId === 'string'
+      ? [{ provider: raw.provider, limitId: raw.limitId, label: text(raw.label) || raw.limitId, fractionPerUsd: num(raw.fractionPerUsd), usdPerPercent: num(raw.usdPerPercent), calibrated: raw.calibrated === true }] : []) : [];
+  const unattributedHosts: UnattributedHostView[] = Array.isArray(value.unattributedHosts) ? value.unattributedHosts.flatMap((raw: unknown): UnattributedHostView[] =>
+    record(raw) && typeof raw.label === 'string' && raw.label
+      ? [{ hostId: text(raw.hostId), label: raw.label, reason: raw.reason === 'sleeping' || raw.reason === 'unsupported' ? raw.reason : 'offline' }] : []) : [];
+  return { generatedAt: count(value.generatedAt), indexing: value.indexing === true, windows, rates, unattributedHosts };
+}
+
+export function formatCostPlanLimits(rates: readonly PlanLimitRateView[], provider: unknown, model: unknown, costUsd: number | null | undefined): string | null {
+  const canon = canonicalPlanProviderView(provider);
+  const provRates = canon ? rates.filter(r => r.provider === canon) : [];
+  if (!provRates.length) return null;
+  const siblings = provRates.map(r => r.limitId.toLowerCase()), m = typeof model === 'string' ? model.toLowerCase() : '';
+  const parts = provRates.filter(r => {
+    const id = r.limitId.toLowerCase();
+    if (canon === 'anthropic') {
+      if (!id.startsWith('anthropic:7d:')) return true;
+      const q = id.slice('anthropic:7d:'.length);
+      return m.includes(q === 'oi' || q === 'overage_included' ? 'fable' : q);
+    }
+    const tag = canon === 'openai-codex' ? 'spark' : 'argon';
+    return id.includes(tag) ? m.includes(tag) : (siblings.some(s => s.includes(tag)) ? !m.includes(tag) : true);
+  }).flatMap(r => r.calibrated && r.fractionPerUsd != null && finite(costUsd) && costUsd >= 0
+    ? [`${formatPlanLimitPct(costUsd * r.fractionPerUsd)} of ${r.label}`]
+    : (!r.calibrated ? [`${r.label}: learning…`] : []));
+  return parts.length ? parts.join(' · ') : null;
 }

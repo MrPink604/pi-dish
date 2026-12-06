@@ -1,7 +1,8 @@
 /** Persisted index projections and their consumed disk-ingress validation. */
 import { finite, record as isRecord } from './helper-values';
+import type { UsageSlotBucket } from './plan-limits';
 
-export interface UsageState { provider: string | null; model: string; serviceTier?: Record<string, string> }
+export interface UsageState { provider: string | null; model: string; serviceTier?: Record<string, string>; forkAfterMs?: number }
 export interface UsageTokens {
   input: number;
   output: number;
@@ -48,6 +49,8 @@ export interface UsageModel extends UsageBucket {
   model: string;
   apis?: string[];
   days: Record<string, UsageBucket>;
+  /** Bounded last-9-day 15-minute UTC slots for weekly plan-limit attribution (target providers only). */
+  slots?: Record<string, UsageSlotBucket>;
 }
 export interface IndexedUsage {
   total: UsageTotal;
@@ -77,6 +80,7 @@ export interface SkillProjection { records: SkillActivation[]; state: SkillState
 function nullableString(value: unknown): value is string | null { return value === null || typeof value === 'string'; }
 function usageState(value: unknown): value is UsageState {
   return isRecord(value) && nullableString(value.provider) && typeof value.model === 'string' &&
+    (value.forkAfterMs === undefined || finite(value.forkAfterMs)) &&
     (value.serviceTier === undefined || isRecord(value.serviceTier) &&
       Object.entries(value.serviceTier).every(([family, tier]) =>
         ['openai', 'anthropic', 'google'].includes(family) && typeof tier === 'string'));
@@ -108,10 +112,16 @@ function usageTotal(value: unknown): value is UsageTotal {
 function usageDays(value: unknown): value is Record<string, UsageBucket> {
   return isRecord(value) && Object.values(value).every(usageBucket);
 }
+function usageSlotBucket(value: unknown): value is UsageSlotBucket {
+  return isRecord(value) && finite(value.cost) && finite(value.calls) &&
+    (value.rolloverCost === undefined || finite(value.rolloverCost)) &&
+    (value.rolloverCalls === undefined || finite(value.rolloverCalls));
+}
 function usageModel(value: unknown): value is UsageModel {
   return isRecord(value) && usageBucket(value) &&
     typeof value.provider === 'string' && typeof value.model === 'string' &&
     (value.apis === undefined || (Array.isArray(value.apis) && value.apis.every(api => typeof api === 'string'))) &&
+    (value.slots === undefined || (isRecord(value.slots) && Object.values(value.slots).every(usageSlotBucket))) &&
     usageDays(value.days);
 }
 function indexedUsage(value: unknown): value is IndexedUsage {

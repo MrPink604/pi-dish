@@ -47,21 +47,41 @@ function harnessCommandEnv(descriptor: HarnessDescriptor, specEnv: Record<string
 export function runHarnessJsonCommand(
   descriptor: HarnessDescriptor,
   commandArgs: string[],
-  { cwd, acceptCompleteJson = false }: { cwd?: unknown; acceptCompleteJson?: boolean } = {},
+  { cwd, acceptCompleteJson = false, timeoutMs = 15_000, killGraceMs = 2_000 }: {
+    cwd?: unknown;
+    acceptCompleteJson?: boolean;
+    timeoutMs?: number;
+    killGraceMs?: number;
+  } = {},
 ): Promise<unknown> {
   const spec = harnessLaunchSpec(descriptor);
   const args = [...spec.argv.slice(1), ...commandArgs];
   return new Promise((resolve, reject) => {
     let settled = false;
     let completeJsonTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
     let streamedStdout = '';
     let streamedStderr = '';
     let child: ChildProcess;
+    const clearTimers = () => {
+      clearTimeout(completeJsonTimer);
+      clearTimeout(killTimer);
+    };
     const settle = (callback: (value: unknown) => void, value: unknown) => {
       if (settled) return;
       settled = true;
       clearTimeout(completeJsonTimer);
       callback(value);
+    };
+    const forceTerminate = (reason?: Error) => {
+      if (reason) settle(reject, reason);
+      try { child.kill('SIGTERM'); } catch {}
+      if (!killTimer && child.exitCode === null && child.signalCode === null) {
+        killTimer = setTimeout(() => {
+          try { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch {}
+        }, killGraceMs);
+        killTimer.unref?.();
+      }
     };
     const rejectInteractiveAuth = () => {
       const combined = `${streamedStderr}\n${streamedStdout}`;
@@ -72,8 +92,7 @@ export function runHarnessJsonCommand(
       const hint = descriptor.id === 'agy'
         ? 'Antigravity is not signed in on this host; run `agy` or `agy acp --login` there'
         : `${descriptor.label} is not signed in on this host; run \`${descriptor.command}\` there`;
-      settle(reject, new Error(hint));
-      child.kill();
+      forceTerminate(new Error(hint));
     };
     const acceptStreamedJson = () => {
       if (!acceptCompleteJson || completeJsonTimer || !/[\r\n]\s*$/.test(streamedStdout)) return;
@@ -83,13 +102,13 @@ export function runHarnessJsonCommand(
       // a CLI whose extensions left the event loop alive.
       completeJsonTimer = setTimeout(() => {
         settle(resolve, parsed);
-        child.kill();
+        forceTerminate();
       }, HARNESS_JSON_EXIT_GRACE_MS);
     };
     child = execFile(spec.argv[0], args, {
       env: harnessCommandEnv(descriptor, spec.env),
       cwd: resolveHarnessCwd(cwd),
-      timeout: 15_000,
+      timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
     }, (error, stdout, stderr) => {
       if (settled) return;
@@ -105,6 +124,13 @@ export function runHarnessJsonCommand(
         settle(reject, new Error(`Could not parse ${descriptor.label} command output: ${parseError instanceof Error ? parseError.message : undefined}`));
       }
     });
+    child.once('exit', clearTimers);
+    // execFile timeout only sends SIGTERM; enforce a hard SIGKILL deadline if the child ignores it.
+    killTimer = setTimeout(() => {
+      try { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch {}
+      settle(reject, new Error(`${descriptor.label} command timed out after ${timeoutMs}ms`));
+    }, timeoutMs + killGraceMs);
+    killTimer.unref?.();
     child.stdin?.end();
     if (child.stdout) {
       child.stdout.setEncoding('utf8');

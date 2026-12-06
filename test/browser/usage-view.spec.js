@@ -264,3 +264,108 @@ async function mockSummary(page, indexing = false) {
     await providerRow.click();
     await fixtures_js_1.expect.poll(() => requestedModels.includes('google-antigravity/gemini-4-carbon')).toBe(true);
 });
+(0, fixtures_js_1.test)('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and surfaces estimates in stats and response details', async ({ page, fleet }) => {
+    await mockSummary(page);
+    const now = Date.now(), reset = now + 5 * 86_400_000;
+    await page.route('**/api/usage-limits', route => route.fulfill({ json: {
+            harnesses: [
+                { harness: 'omp', label: 'OMP', reports: [
+                        { provider: 'anthropic', limits: [
+                                { id: 'anthropic:5h', label: 'Claude 5 Hour', windowLabel: '5 hours', usedFraction: 0.2, resetsAt: now + 7_200_000 },
+                                { id: 'anthropic:7d', label: 'Claude 7 Day', windowLabel: '7 days', usedFraction: 0.31, resetsAt: reset },
+                            ] },
+                        { provider: 'openai-codex', planType: 'pro', limits: [
+                                { id: 'openai-codex:primary', label: '7 days', windowLabel: '7 days', usedFraction: 0.86, resetsAt: reset },
+                            ] },
+                    ] },
+                { harness: 'agy', label: 'Antigravity', reports: [
+                        { provider: 'google-antigravity', planType: 'Google AI Ultra', limits: [
+                                { id: 'gemini-5h', label: '5 hours', windowLabel: '5 hours', usedFraction: 0.05, resetsAt: now + 7_200_000 },
+                                { id: 'gemini-weekly', label: '7 days', windowLabel: '7 days', usedFraction: 0.12, resetsAt: reset },
+                            ] },
+                    ] },
+            ],
+        } }));
+    await page.route('**/api/plan-limits', route => route.fulfill({ json: {
+            generatedAt: now, indexing: false,
+            unattributedHosts: [{ hostId: 'phone', label: 'phone', reason: 'sleeping' }],
+            rates: [
+                { provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', fractionPerUsd: 0.001, usdPerPercent: 10, calibrated: true },
+                { provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', fractionPerUsd: 0.003, usdPerPercent: 3.33, calibrated: true },
+                { provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', fractionPerUsd: 0.002, usdPerPercent: 5, calibrated: false },
+            ],
+            windows: [
+                {
+                    account: 'default', provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', planType: null,
+                    sliding: false, usedFraction: 0.31, resetsAt: reset, sampledAt: now,
+                    calibration: { status: 'calibrated', fractionPerUsd: 0.001, usdPerPercent: 10, intervals: 14, needIntervals: 5, scaled: false },
+                    observedSpendUsd: 185, attributedFraction: 0.185, externalFraction: 0.125,
+                    rows: [
+                        { id: fixtures_js_1.CHILD, name: 'Ops Bot with a long descriptive name that truncates cleanly', hostId: fleet.peer.hostId, hostLabel: 'Peer', harnessId: 'bot', isBot: true, spendUsd: 145, shareOfObserved: 0.78, estFraction: 0.145, handoverSpendUsd: 12, handoverFraction: 0.012, calls: 88 },
+                        { id: fixtures_js_1.ROOT, name: 'Shared usage session', hostId: fleet.self.hostId, hostLabel: 'Self', harnessId: 'pi', isBot: false, spendUsd: 40, shareOfObserved: 0.22, estFraction: 0.04, handoverSpendUsd: 0, handoverFraction: null, calls: 15 },
+                    ],
+                    otherRow: null,
+                },
+                {
+                    account: 'default', provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', planType: 'pro',
+                    sliding: false, usedFraction: 0.86, resetsAt: reset, sampledAt: now,
+                    calibration: { status: 'calibrated', fractionPerUsd: 0.003, usdPerPercent: 3.33, intervals: 8, needIntervals: 5, scaled: false },
+                    observedSpendUsd: 110, attributedFraction: 0.33, externalFraction: 0.53,
+                    rows: [{ id: fixtures_js_1.ROOT, name: 'Codex refactor session', hostId: fleet.self.hostId, hostLabel: 'Self', harnessId: 'omp', isBot: false, spendUsd: 110, shareOfObserved: 1, estFraction: 0.33, handoverSpendUsd: 0, handoverFraction: null, calls: 52 }],
+                    otherRow: null,
+                },
+                {
+                    account: 'default', provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', planType: 'Google AI Ultra',
+                    sliding: true, usedFraction: 0.12, resetsAt: reset, sampledAt: now,
+                    calibration: { status: 'learning', fractionPerUsd: null, usdPerPercent: null, intervals: 2, needIntervals: 5, scaled: false },
+                    observedSpendUsd: 18, attributedFraction: null, externalFraction: null,
+                    rows: [{ id: fixtures_js_1.ROOT, name: 'Gemini design pass', hostId: fleet.self.hostId, hostLabel: 'Self', harnessId: 'agy', isBot: false, spendUsd: 18, shareOfObserved: 1, estFraction: null, handoverSpendUsd: 0, handoverFraction: null, calls: 9 }],
+                    otherRow: null,
+                },
+            ],
+        } }));
+    await page.route('**/api/sessions/*/stats', route => route.fulfill({ json: {
+            model: 'claude-opus-5-5', providers: ['claude-code'], apis: ['anthropic-messages'],
+            userMessages: 10, assistantMessages: 10, toolCalls: 4, compactions: 0,
+            tokens: { input: 5000, output: 2000, cacheRead: 90000, cacheWrite: 12000 },
+            cost: 24.5, costs: { input: 0.5, output: 4.0, cacheRead: 10.0, cacheWrite: 10.0, total: 24.5 },
+            planLimit: [{ provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', calibrated: true, estimatedFraction: 0.0245, currentWeekFraction: 0.0245, handoverFraction: 0.0024, avgTurnFraction: 0.00245, usdPerPercent: 10 }],
+        } }));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await page.waitForLoadState('networkidle');
+    await page.evaluate(() => fixtureApp.features.usageController.open());
+    await page.locator('[data-usage-tab="limits"]').click();
+    await (0, fixtures_js_1.expect)(page.locator('.plan-limit-breakdown')).toHaveCount(3);
+    await page.locator('.plan-limit-breakdown .plan-limit-summary').first().click();
+    const first = page.locator('.plan-limit-breakdown').first();
+    await (0, fixtures_js_1.expect)(first).toContainText('incl. 1.2% handover');
+    await (0, fixtures_js_1.expect)(first).toContainText('External / unattributed');
+    await (0, fixtures_js_1.expect)(first).toContainText('phone sleeping');
+    await (0, fixtures_js_1.expect)(first).toContainText('~14.5%');
+    await (0, fixtures_js_1.expect)(page.locator('.plan-limit-breakdown').nth(2)).toContainText('Learning… (2/5 intervals)');
+    (0, fixtures_js_1.expect)(await page.locator('#usageViewBody').evaluate(body => body.scrollWidth <= body.clientWidth)).toBe(true);
+    // Click a session row from the breakdown -> closes Usage and opens that session; check stats & response details
+    await first.locator('[data-pl-session-id]').nth(1).click();
+    await (0, fixtures_js_1.expect)(page.locator('.main')).not.toHaveClass(/usage-open/);
+    await page.evaluate(() => fixtureApp.features.sessionInfo.openStats());
+    await (0, fixtures_js_1.expect)(page.locator('#statsBody')).toContainText('Estimated weekly limit');
+    await (0, fixtures_js_1.expect)(page.locator('#statsBody')).toContainText('~2.45% of Claude 7 Day');
+    await (0, fixtures_js_1.expect)(page.locator('#statsBody')).toContainText('incl. 0.2% handover');
+    await page.evaluate(() => fixtureApp.features.sessionInfo.closeStats());
+    // Response details popup shows ~X.XX% for an assistant response
+    await page.evaluate(() => {
+        const html = fixtureApp.features.responseDetailsController.button({
+            role: 'assistant', provider: 'claude-code', model: 'claude-opus-5-5', durationMs: 4200, outputTokens: 320,
+            usage: { input: 200, output: 320, cacheRead: 25000, cacheWrite: 1200, cost: { input: 0.01, output: 0.12, cacheRead: 0.05, cacheWrite: 0.07, total: 0.25 } },
+        });
+        const host = document.createElement('div');
+        host.innerHTML = html;
+        const btn = host.querySelector('.message-metadata-btn');
+        document.body.appendChild(btn);
+        btn.click();
+        btn.remove();
+    });
+    await (0, fixtures_js_1.expect)(page.locator('#responseDetailsBody')).toContainText('Estimated weekly limit');
+    await (0, fixtures_js_1.expect)(page.locator('#responseDetailsBody')).toContainText('~0.03% of Claude 7 Day');
+});
