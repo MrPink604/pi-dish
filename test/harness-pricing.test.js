@@ -7,6 +7,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const childProcess = require("node:child_process");
+const node_stream_1 = require("node:stream");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-pricing-'));
 process.env.HOME = tmp;
 const fixture = path.join(__dirname, 'fixtures', 'fake-omp-models.js');
@@ -83,15 +84,20 @@ test('OMP catalog uses valid JSON already printed when the command times out', a
     });
     process.env.HOME = timeoutHome;
     pricing.resetForTests();
-    t.mock.method(childProcess, 'execFile', (_file, _args, _options, callback) => {
-        assert.ok(callback);
-        const error = new Error('Command timed out');
-        error.killed = true;
-        error.signal = 'SIGTERM';
-        process.nextTick(() => callback(error, JSON.stringify({ models: [{
-                    provider: 'anthropic', id: 'claude-test', cost: { input: 1, output: 2 },
-                }] }), ''));
-        return new childProcess.ChildProcess();
+    t.mock.method(childProcess, 'spawn', () => {
+        const fake = new childProcess.ChildProcess();
+        const stdout = new node_stream_1.PassThrough();
+        const stderr = new node_stream_1.PassThrough();
+        const stdin = new node_stream_1.PassThrough();
+        Object.assign(fake, { stdout, stderr, stdin, kill: () => true });
+        process.nextTick(() => {
+            stdout.end(JSON.stringify({ models: [{
+                        provider: 'anthropic', id: 'claude-test', cost: { input: 1, output: 2 },
+                    }] }));
+            stderr.end();
+            fake.emit('close', null, 'SIGTERM');
+        });
+        return fake;
     });
     const snapshot = await pricing.refreshHarnessPricing('omp', { force: true });
     assert.ok(snapshot);

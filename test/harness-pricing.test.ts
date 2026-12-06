@@ -6,6 +6,7 @@ import fs = require('node:fs');
 import os = require('node:os');
 import path = require('node:path');
 import childProcess = require('node:child_process');
+import { PassThrough } from 'node:stream';
 import type * as PiSDK from '../lib/pi-sdk.js';
 import type * as Pricing from '../lib/harness-pricing.js';
 import type * as SessionFiles from '../lib/session-files.js';
@@ -97,20 +98,20 @@ test('OMP catalog uses valid JSON already printed when the command times out', a
   });
   process.env.HOME = timeoutHome;
   pricing.resetForTests();
-  t.mock.method(childProcess, 'execFile', (
-    _file: Parameters<typeof childProcess.execFile>[0],
-    _args: Parameters<typeof childProcess.execFile>[1],
-    _options: Parameters<typeof childProcess.execFile>[2],
-    callback: Parameters<typeof childProcess.execFile>[3],
-  ) => {
-    assert.ok(callback);
-    const error: childProcess.ExecFileException = new Error('Command timed out');
-    error.killed = true;
-    error.signal = 'SIGTERM';
-    process.nextTick(() => callback(error, JSON.stringify({ models: [{
-      provider: 'anthropic', id: 'claude-test', cost: { input: 1, output: 2 },
-    }] }), ''));
-    return new childProcess.ChildProcess();
+  t.mock.method(childProcess, 'spawn', () => {
+    const fake = new childProcess.ChildProcess();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    Object.assign(fake, { stdout, stderr, stdin, kill: () => true });
+    process.nextTick(() => {
+      stdout.end(JSON.stringify({ models: [{
+        provider: 'anthropic', id: 'claude-test', cost: { input: 1, output: 2 },
+      }] }));
+      stderr.end();
+      fake.emit('close', null, 'SIGTERM');
+    });
+    return fake;
   });
 
   const snapshot = await pricing.refreshHarnessPricing('omp', { force: true });
