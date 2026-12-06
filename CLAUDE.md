@@ -1060,7 +1060,8 @@ the command line never reaches the capture, then `remain-on-exit`; both unset
 once it registers). A pane already dead before the hold lands is classified
 without capturing its output. A command that dies first stops the wait: after
 one final token scan (a surviving child that registered still wins) the launch
-fails at once with its exit status and the pane's last lines (stack frames
+fails at once with its exit status (if tmux reaps the command within 2 s of
+the pty closing) and the pane's last lines (stack frames
 dropped). The dead pane is closed only if still dead (`if-shell -F '#{pane_dead}'`),
 and there is never an RPC fallback: a wrapper's exit does not prove its child
 stopped writing the transcript. The output tail goes to the client and routine

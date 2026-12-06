@@ -648,7 +648,8 @@ test('alternate harness that dies at startup reports its output without waiting 
     });
     assert.equal(status, 500, JSON.stringify(body));
     const error = text(body.error);
-    assert.match(error, /Oh My Pi exited with status 1 during startup/);
+    // tmux can see the pty close well before it reaps the command, so the status is best effort.
+    assert.match(error, /Oh My Pi exited(?: with status 1)? during startup/);
     assert.match(error, /SQLiteError: Database ".*agent\.db": database is locked/);
     assert.match(error, /another process holds a write lock/);
     assert.doesNotMatch(error, /bun:sqlite:318/, 'stack frames are left out');
@@ -656,7 +657,7 @@ test('alternate harness that dies at startup reports its output without waiting 
     assert.doesNotMatch(error, /did not register/i);
     assert.ok(Date.now() - started < 10000, 'the failure does not wait for the 20 s registration timeout');
     const log = logged.join('\n');
-    assert.match(log, /Oh My Pi exited with status 1 during startup.*SQLite database locked/);
+    assert.match(log, /Oh My Pi exited(?: with status 1)? during startup.*SQLite database locked/);
     assert.doesNotMatch(log, /agent\.db|SQLiteError/, 'the output tail goes to the client, not the server log');
     const after = tmuxCmd(['list-panes', '-s', '-t', 'work', '-F', '#{pane_id}']).trim().split('\n').filter(Boolean);
     assert.deepEqual(after.sort(), before.sort(), 'the dead pane is closed');
@@ -690,7 +691,7 @@ test('a routine whose launch dies at startup keeps the output in its ledger, out
     assert.match(text(invocation.error), /SQLiteError: Database ".*agent\.db": database is locked/,
       'the routine ledger keeps the launch output');
     const log = logged.join('\n');
-    assert.match(log, /Routine crash-routine invocation failed: Oh My Pi exited with status 1 during startup.*SQLite database locked/);
+    assert.match(log, /Routine crash-routine invocation failed: Oh My Pi exited(?: with status 1)? during startup.*SQLite database locked/);
     assert.doesNotMatch(log, /Last output|SQLiteError|agent\.db/, 'no log line carries the output tail');
   } finally {
     console.error = consoleError;

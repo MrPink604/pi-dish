@@ -747,7 +747,7 @@ export async function killPaneIfDead(socket: string, paneId: string): Promise<vo
 }
 
 const MISSING_PANE_RE = /can't find (pane|window|session)|no such (pane|window|session)/i;
-const PANE_STATUS_RETRIES = 10;
+const PANE_STATUS_RETRIES = 40;
 const PANE_STATUS_RETRY_MS = 50;
 
 /**
