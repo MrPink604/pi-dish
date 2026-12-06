@@ -21,6 +21,8 @@ const { encodeSessionKey, validSessionId } = require('../lib/session-key');
 const { openBotRegistry } = require('../lib/bot-registry');
 const { createBotHandlers, changeLines, ROOM_HOP_CAP } = require('../lib/bot-handlers');
 const { turnEnd } = require('../lib/session-api');
+const { appendDecisionLog, IDLE_ROLLOVER_LOG } = require('../lib/bot-idle-rollover');
+const { readSessionMessages } = require('../lib/session-files');
 const BOT = {
     id: '0b0c5a1e-0000-4000-8000-000000000001', parentId: null, name: 'Fleet', status: 'active', model: 'faux/faux-1',
     thinking: null, identity: 'You are Fleet, the contact for the fleet.', places: [], revision: 1,
@@ -2289,6 +2291,84 @@ test('idle rollover: a draft that is not a notebook changes nothing, and the win
     assert.equal(decided(records, 'plan', 'skipped')[0].reason, 'already tried in this window');
     assert.ok(!liveRequests(bot).some(request => requestHas(request, 'I will keep this window.')), 'the declined draft is not in the live context');
     assert.deepEqual(time.pending(), []);
+});
+test('idle rollover: records hidden draft usage in mirror and draftInput totals in idle-rollover.jsonl for rolled-over and declined drafts', async (t) => {
+    // 1) Rolled-over draft (two assistant calls in fork: blocked tool call + notebook answer)
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-rollover-draft-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const logFile = path.join(dir, IDLE_ROLLOVER_LOG);
+    const time1 = fakeClock();
+    const records1 = [];
+    const ports1 = {
+        ...idlePorts(time1, records1),
+        record: entry => { records1.push(entry); appendDecisionLog(logFile, entry); },
+    };
+    const bot1 = await openTestBot(t, noSessions, { contextWindow: 30_000, idleRollover: ports1 });
+    bot1.respond(bot1.faux.fauxAssistantMessage('Noted.'), bot1.faux.fauxAssistantMessage('Good.'));
+    await bot1.runtime.prompt(MID_WINDOW, 'followUp');
+    await until(() => decided(records1, 'plan', 'armed').length === 1, 'armed 1');
+    await bot1.runtime.prompt('That is all for now.', 'followUp');
+    await until(() => decided(records1, 'plan', 'armed').length === 2, 'armed 2');
+    const liveMsgCount = readSessionMessages(bot1.mirrorPath).length;
+    bot1.respond(toolCall(bot1, 'spawn_worker', { name: 'x', brief: 'blocked' }), bot1.faux.fauxAssistantMessage(DRAFT));
+    time1.advance(55 * MINUTE);
+    await until(() => decided(records1, 'result', 'rolled-over').length === 1, 'rolled over with draft usage');
+    const rolledDraftEntries = bot1.mirrorLines().filter(line => line.type === 'custom' && line.customType === 'pi-dish-rollover-draft');
+    assert.equal(rolledDraftEntries.length, 2, 'each fork assistant call records a hidden draft entry');
+    let expectedInput1 = 0, expectedOutput1 = 0, expectedCacheRead1 = 0, expectedCacheWrite1 = 0;
+    for (const entry of rolledDraftEntries) {
+        assert.match(String(entry.id), /^draft-/, 'draft entry id avoids bot- prefix');
+        const data = entry.data;
+        assert.equal(data.outcome, 'rolled-over');
+        const usage = data.usage;
+        const promptTokens = Number(usage.input || 0) + Number(usage.cacheRead || 0) + Number(usage.cacheWrite || 0);
+        assert.ok(promptTokens > 0, 'draft entry records positive prompt tokens');
+        expectedInput1 += Number(usage.input || 0);
+        expectedOutput1 += Number(usage.output || 0);
+        expectedCacheRead1 += Number(usage.cacheRead || 0);
+        expectedCacheWrite1 += Number(usage.cacheWrite || 0);
+    }
+    const logLines1 = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const rolledLog = logLines1.find(l => l.event === 'result' && l.outcome === 'rolled-over');
+    assert.ok(rolledLog, 'idle-rollover.jsonl contains rolled-over result');
+    assert.strictEqual(typeof rolledLog.draftInput, 'number');
+    assert.equal(rolledLog.draftInput, expectedInput1, 'idle-rollover.jsonl draftInput matches hidden draft entries');
+    assert.equal(rolledLog.draftOutput, expectedOutput1, 'idle-rollover.jsonl draftOutput matches hidden draft entries');
+    assert.equal(rolledLog.draftCacheRead, expectedCacheRead1, 'idle-rollover.jsonl draftCacheRead matches hidden draft entries');
+    assert.equal(rolledLog.draftCacheWrite, expectedCacheWrite1, 'idle-rollover.jsonl draftCacheWrite matches hidden draft entries');
+    assert.ok(expectedCacheWrite1 > 0 && expectedCacheRead1 > 0 && expectedOutput1 > 0, 'rolled-over fork usage is non-zero');
+    // Hidden draft entries must not inflate visible transcript messages beyond the handoff reset.
+    assert.ok(readSessionMessages(bot1.mirrorPath).length <= liveMsgCount + 2);
+    // 2) Declined draft (not-rolled-over) still records hidden draft usage and draft totals in idle-rollover.jsonl
+    const logFile2 = path.join(dir, 'declined-idle-rollover.jsonl');
+    const time2 = fakeClock();
+    const records2 = [];
+    const ports2 = {
+        ...idlePorts(time2, records2),
+        record: entry => { records2.push(entry); appendDecisionLog(logFile2, entry); },
+    };
+    const bot2 = await openTestBot(t, noSessions, { contextWindow: 30_000, idleRollover: ports2 });
+    bot2.respond(bot2.faux.fauxAssistantMessage('Noted.'), bot2.faux.fauxAssistantMessage('Good.'));
+    await bot2.runtime.prompt(MID_WINDOW, 'followUp');
+    await until(() => decided(records2, 'plan', 'armed').length === 1, 'declined armed 1');
+    await bot2.runtime.prompt('That is all for now.', 'followUp');
+    await until(() => decided(records2, 'plan', 'armed').length === 2, 'declined armed 2');
+    bot2.respond(bot2.faux.fauxAssistantMessage('I will keep this window.'));
+    time2.advance(55 * MINUTE);
+    await until(() => decided(records2, 'result', 'not-rolled-over').length === 1, 'declined draft settles');
+    const declinedDraftEntries = bot2.mirrorLines().filter(line => line.type === 'custom' && line.customType === 'pi-dish-rollover-draft');
+    assert.equal(declinedDraftEntries.length, 1, 'declined draft records only the fork assistant call, not pre-fork history');
+    const declinedData = declinedDraftEntries[0].data;
+    assert.equal(declinedData.outcome, 'not-rolled-over');
+    const declinedUsage = declinedData.usage;
+    const logLines2 = fs.readFileSync(logFile2, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const declinedLog = logLines2.find(l => l.event === 'result' && l.outcome === 'not-rolled-over');
+    assert.ok(declinedLog, 'idle-rollover.jsonl contains not-rolled-over result');
+    assert.strictEqual(typeof declinedLog.draftInput, 'number');
+    assert.equal(declinedLog.draftInput, Number(declinedUsage.input || 0), 'declined draftInput matches hidden draft entry');
+    assert.equal(declinedLog.draftOutput, Number(declinedUsage.output || 0), 'declined draftOutput matches hidden draft entry');
+    assert.equal(declinedLog.draftCacheWrite, Number(declinedUsage.cacheWrite || 0), 'declined draftCacheWrite matches hidden draft entry');
+    assert.ok(Number(declinedLog.draftCacheWrite) > 0 && Number(declinedLog.draftOutput) > 0, 'declined draft usage is non-zero');
 });
 test('idle rollover: off per bot, a 5m cache, a small window or a routine due arm nothing; input before the due time cancels the timer', async (t) => {
     const cases = [

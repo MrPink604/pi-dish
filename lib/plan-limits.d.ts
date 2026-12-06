@@ -38,7 +38,6 @@ export interface HostPlanLimitSlice {
     working: boolean;
     indexing: boolean;
     sessions: readonly HostSessionSlotSpend[];
-    samples: readonly PlanLimitSample[];
 }
 export interface UnattributedHost {
     hostId: string;
@@ -106,6 +105,7 @@ export interface PlanLimitRate {
     totalDelta: number;
     resetsAt: number | null;
     usedFraction: number | null;
+    windowStart?: number | null;
     calibrated: boolean;
 }
 export interface PlanLimitsReport {
@@ -132,6 +132,10 @@ export declare const SLOT_MS: number;
 export declare const SLOT_RETENTION_MS: number;
 export declare const DEFAULT_POLL_INTERVAL_MS: number;
 export declare const FRESH_SAMPLE_SKIP_MS: number;
+export declare const SAMPLE_MAX_AGE_MS: number;
+export declare const MAX_SAMPLES = 4000;
+/** Only the hub (a host with configured remotes, or explicitly opted in) calibrates rates. */
+export declare function isPlanLimitsHub(remoteCount: number, settings?: Record<string, unknown>): boolean;
 export declare function canonicalPlanProvider(value: unknown): PlanProvider | null;
 /** True only for weekly (7d) windows; rejects 5h, daily and monthly buckets. */
 export declare function isWeeklyLimit(limit: {
@@ -145,7 +149,13 @@ export declare function modelMatchesWeeklyLimit(provider: unknown, model: unknow
 /** UTC 15-minute slot key `YYYY-MM-DDTHH:MM` (MM in 00/15/30/45). */
 export declare function utcSlotKey(ms: number): string;
 export declare function parseUtcSlotMs(key: string): number;
-export declare function sumSlotsInRange(slots: Readonly<Record<string, UsageSlotBucket>>, fromMs: number, toMs: number): {
+/** Validate and sanitize an untrusted peer slice on ingress; drops malformed entries and spend older than 9 days. */
+export declare function sanitizeHostPlanLimitSlice(raw: unknown, fallback: {
+    hostId: string;
+    hostLabel: string;
+    now?: number;
+}): HostPlanLimitSlice | null;
+export declare function sumSlotsInRange(slots: Readonly<Record<string, unknown>>, fromMs: number, toMs: number): {
     cost: number;
     calls: number;
     rolloverCost: number;
@@ -190,6 +200,8 @@ export declare function computePlanLimits(input: {
     samples: readonly PlanLimitSample[];
     now?: number;
     unattributedHosts?: readonly UnattributedHost[];
+    calibrate?: boolean;
+    cacheRates?: boolean;
     persistRates?: boolean;
 }): PlanLimitsReport;
 export declare function estimateSessionPlanLimits(models: readonly {
@@ -198,15 +210,20 @@ export declare function estimateSessionPlanLimits(models: readonly {
     totalCostUsd: number;
     currentWeekCostUsd: number;
     handoverCostUsd: number;
-}[], turns: number, rates?: readonly PlanLimitRate[]): SessionPlanLimitEntry[] | null;
+    currentWeekHandoverCostUsd?: number;
+    slots?: Readonly<Record<string, UsageSlotBucket>>;
+}[], turns: number, rates?: readonly PlanLimitRate[], now?: number): SessionPlanLimitEntry[] | null;
 /** 15-min background usage poller: runs ONLY while a session is working, with no overlap. */
 export declare function createPlanLimitsPoller(ports: {
     intervalMs?: number;
+    enabled?: () => boolean;
     hasLocalWorking(): boolean;
+    hasRemoteWorking?(): boolean;
     collectRemoteSlices(): Promise<{
         slices: HostPlanLimitSlice[];
         allOnline: boolean;
     }>;
+    onRemoteSlices?(slices: readonly HostPlanLimitSlice[]): void;
     buildLocalSlice(): HostPlanLimitSlice;
     pollUsageHarnesses(staleProviders: ReadonlySet<PlanProvider>): Promise<PlanLimitSample[]>;
     now?: () => number;

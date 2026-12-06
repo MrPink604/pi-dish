@@ -3575,9 +3575,15 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   /** A draft runs at most this long: like a script, it holds the relay from a restart while it runs. */
   const DRAFT_TIMEOUT_MS = 10 * 60_000;
 
-  async function failDraft(fork: Durable.Conversation, afterEntryId: number, head: number, reason: string): Promise<void> {
-    const totals = await recordDraftUsage(fork, afterEntryId, head, 'not-rolled-over');
-    if (draft?.fork === fork) endDraft(reason, totals);
+  async function failDraft(fork: Durable.Conversation, afterEntryId: number | null, head: number | null, reason: string): Promise<void> {
+    if (draft?.fork === fork) draft = null;
+    // Abort the draft fork BEFORE reading its usage so a timed-out or failing run settles cleanly first.
+    await fork.abort(ctx).catch((error: unknown) => log(`idle rollover: aborting the draft failed: ${describe(error)}`));
+    // Skip recording when attempt is absent; never fall back to 0 (which would count the fork's whole pre-fork history).
+    const totals = afterEntryId !== null && head !== null
+      ? await recordDraftUsage(fork, afterEntryId, head, 'not-rolled-over')
+      : null;
+    settleAttempt(reason, false, totals);
   }
 
   async function awaitDraft(fork: Durable.Conversation, submission: Durable.Submission): Promise<void> {
@@ -3587,7 +3593,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     const settled = await Promise.race([submission.wait(ctx), timedOut]);
     clearTimeout(timer);
     if (draft?.fork !== fork) return;
-    const afterEntryId = attempt?.latest ?? 0, head = attempt?.head ?? 0;
+    const afterEntryId = attempt ? attempt.latest : null, head = attempt ? attempt.head : null;
     if (settled === 'timeout') return failDraft(fork, afterEntryId, head, 'the draft took longer than 10 min');
     if (settled.status !== 'done') return failDraft(fork, afterEntryId, head, `the draft ended ${settled.status}${settled.reason ? `: ${settled.reason}` : ''}`);
     const answer = (await fork.entries({ minEntryId: settled.answer, maxEntryId: settled.answer }, 1, undefined, ctx)).items[0];
@@ -3603,7 +3609,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
    * and newest entry are those the draft started from, nothing runs, is queued or arrived, and the bot may roll over. The
    * reset (marked as the idle rollover's), the notebook, the closed window and the instructions land together.
    */
-  async function applyDraft(fork: Durable.Conversation, text: string, afterEntryId: number, head: number): Promise<void> {
+  async function applyDraft(fork: Durable.Conversation, text: string, afterEntryId: number | null, head: number | null): Promise<void> {
     const parsed = parseNotebookDraft(text, NOTEBOOK_MAX_BYTES);
     if ('error' in parsed) return failDraft(fork, afterEntryId, head, parsed.error);
     const current = draft;
@@ -3648,7 +3654,11 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     }, ctx);
     if (refused !== null) return failDraft(fork, afterEntryId, head, refused);
     draft = null;
-    const totals = await recordDraftUsage(fork, afterEntryId, head, 'rolled-over');
+    const finalAfter = afterEntryId ?? attempt?.latest ?? null;
+    const finalHead = head ?? attempt?.head ?? null;
+    const totals = finalAfter !== null && finalHead !== null
+      ? await recordDraftUsage(fork, finalAfter, finalHead, 'rolled-over')
+      : null;
     recordIdle({ event: 'result', key: `${attempt?.head}:result`, window: attempt?.window ?? null, head: attempt?.head ?? null,
       outcome: 'rolled-over',
       ...(totals ? { provider: totals.provider, model: totals.model } : {}),

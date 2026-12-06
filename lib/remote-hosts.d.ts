@@ -103,6 +103,10 @@ export declare function probe(target: Remote | string, { force }?: ProbeOptions)
 export declare function reachability(target: Remote | string): ReachabilityResult | null;
 /** True when contacting `target` will not wake a sleeping `deploy: true` SSH satellite. */
 export declare function isAwake(target: Remote | string): boolean;
+/** Record observed remote work (e.g. from a fetched slice reporting `working: true`). */
+export declare function noteRemoteWorking(target: Remote | string, at?: number): void;
+/** Pure in-memory check (never dials): true if any configured remote saw recent session work through this hub. */
+export declare function hasRecentRemoteWork(windowMs: number, now?: number): boolean;
 /**
  * Real traffic failures (the /hosts proxy's dials) overwrite a cached reachable
  * result and advance the same ladder a failed probe would.

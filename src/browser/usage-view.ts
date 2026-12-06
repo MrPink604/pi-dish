@@ -219,7 +219,10 @@ export function createUsageView(options: {
     await options.fleetReady();
     if (stale()) return;
     const capable = options.hosts().filter(host => host.capabilities?.planLimits);
-    const target = capable.find(host => host.self) || capable[0];
+    const target = capable.find(host => host.self && host.capabilities?.planLimitsHub)
+      || capable.find(host => host.capabilities?.planLimitsHub)
+      || capable.find(host => host.self)
+      || capable[0];
     if (!target) { planLimitsData = null; return; }
     const captured = Object.freeze({ ...target });
     try {

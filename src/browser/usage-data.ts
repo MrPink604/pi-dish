@@ -106,7 +106,18 @@ export interface PlanLimitWindowView {
 }
 export interface PlanLimitRateView {
   readonly provider: string; readonly limitId: string; readonly label: string;
-  readonly fractionPerUsd: number | null; readonly usdPerPercent: number | null; readonly calibrated: boolean;
+  readonly fractionPerUsd: number | null; readonly usdPerPercent: number | null;
+  readonly usedFraction: number | null; readonly calibrated: boolean;
+}
+export interface SessionPlanModelSpendView {
+  readonly provider: string; readonly model: string; readonly totalCostUsd: number;
+  readonly currentWeekCostUsd: number; readonly handoverCostUsd: number;
+  readonly currentWeekHandoverCostUsd: number;
+}
+export interface SessionPlanLimitEstimateView {
+  readonly provider: string; readonly limitId: string; readonly label: string; readonly calibrated: boolean;
+  readonly estimatedFraction: number | null; readonly currentWeekFraction: number | null;
+  readonly handoverFraction: number | null; readonly avgTurnFraction: number | null; readonly usdPerPercent: number | null;
 }
 export interface UnattributedHostView { readonly hostId: string; readonly label: string; readonly reason: 'sleeping' | 'offline' | 'unsupported' }
 export interface PlanLimitsView {
@@ -163,28 +174,71 @@ export function decodePlanLimits(value: unknown): PlanLimitsView | null {
   });
   const rates: PlanLimitRateView[] = Array.isArray(value.rates) ? value.rates.flatMap((raw: unknown): PlanLimitRateView[] =>
     record(raw) && typeof raw.provider === 'string' && typeof raw.limitId === 'string'
-      ? [{ provider: raw.provider, limitId: raw.limitId, label: text(raw.label) || raw.limitId, fractionPerUsd: num(raw.fractionPerUsd), usdPerPercent: num(raw.usdPerPercent), calibrated: raw.calibrated === true }] : []) : [];
+      ? [{ provider: raw.provider, limitId: raw.limitId, label: text(raw.label) || raw.limitId, fractionPerUsd: num(raw.fractionPerUsd), usdPerPercent: num(raw.usdPerPercent), usedFraction: num(raw.usedFraction), calibrated: raw.calibrated === true }] : []) : [];
   const unattributedHosts: UnattributedHostView[] = Array.isArray(value.unattributedHosts) ? value.unattributedHosts.flatMap((raw: unknown): UnattributedHostView[] =>
     record(raw) && typeof raw.label === 'string' && raw.label
       ? [{ hostId: text(raw.hostId), label: raw.label, reason: raw.reason === 'sleeping' || raw.reason === 'unsupported' ? raw.reason : 'offline' }] : []) : [];
   return { generatedAt: count(value.generatedAt), indexing: value.indexing === true, windows, rates, unattributedHosts };
 }
 
+function rateMatchesModel(rate: PlanLimitRateView, siblings: readonly string[], provider: string, model: unknown): boolean {
+  const canon = canonicalPlanProviderView(provider);
+  if (!canon || rate.provider !== canon) return false;
+  const id = rate.limitId.toLowerCase();
+  const m = typeof model === 'string' ? model.toLowerCase() : '';
+  if (canon === 'anthropic') {
+    if (!id.startsWith('anthropic:7d:')) return true;
+    const q = id.slice('anthropic:7d:'.length);
+    return m.includes(q === 'oi' || q === 'overage_included' ? 'fable' : q);
+  }
+  const tag = canon === 'openai-codex' ? 'spark' : 'argon';
+  return id.includes(tag) ? m.includes(tag) : (siblings.some(s => s.includes(tag)) ? !m.includes(tag) : true);
+}
+
+export function estimateSessionPlanLimitsFromRates(
+  models: readonly SessionPlanModelSpendView[],
+  turns: number,
+  rates: readonly PlanLimitRateView[],
+): SessionPlanLimitEstimateView[] | null {
+  if (!models.length || !rates.length) return null;
+  const byProvider = new Map<string, string[]>();
+  for (const r of rates) (byProvider.get(r.provider) || (byProvider.set(r.provider, []), byProvider.get(r.provider)!)).push(r.limitId.toLowerCase());
+  const out: SessionPlanLimitEstimateView[] = [];
+  for (const rate of rates) {
+    const siblings = byProvider.get(rate.provider) ?? [];
+    let totalCost = 0, weekCost = 0, weekHandover = 0, matched = false;
+    for (const m of models) {
+      if (!rateMatchesModel(rate, siblings, m.provider, m.model)) continue;
+      matched = true;
+      totalCost += m.totalCostUsd;
+      weekCost += m.currentWeekCostUsd;
+      weekHandover += m.currentWeekHandoverCostUsd;
+    }
+    if (!matched) continue;
+    const k = rate.fractionPerUsd;
+    const rawWeek = k != null ? weekCost * k : null;
+    const currentWeekFraction = rawWeek != null
+      ? (rate.usedFraction != null ? Math.min(rate.usedFraction, rawWeek) : rawWeek)
+      : null;
+    const rawHandover = k != null && weekHandover > 0 ? weekHandover * k : null;
+    const handoverFraction = rawHandover != null
+      ? (currentWeekFraction != null ? Math.min(currentWeekFraction, rawHandover) : rawHandover)
+      : null;
+    out.push({
+      provider: rate.provider, limitId: rate.limitId, label: rate.label, calibrated: rate.calibrated && k != null,
+      estimatedFraction: k != null ? totalCost * k : null, currentWeekFraction, handoverFraction,
+      avgTurnFraction: k != null && turns > 0 ? (totalCost * k) / turns : null, usdPerPercent: rate.usdPerPercent,
+    });
+  }
+  return out.length ? out : null;
+}
+
 export function formatCostPlanLimits(rates: readonly PlanLimitRateView[], provider: unknown, model: unknown, costUsd: number | null | undefined): string | null {
   const canon = canonicalPlanProviderView(provider);
   const provRates = canon ? rates.filter(r => r.provider === canon) : [];
   if (!provRates.length) return null;
-  const siblings = provRates.map(r => r.limitId.toLowerCase()), m = typeof model === 'string' ? model.toLowerCase() : '';
-  const parts = provRates.filter(r => {
-    const id = r.limitId.toLowerCase();
-    if (canon === 'anthropic') {
-      if (!id.startsWith('anthropic:7d:')) return true;
-      const q = id.slice('anthropic:7d:'.length);
-      return m.includes(q === 'oi' || q === 'overage_included' ? 'fable' : q);
-    }
-    const tag = canon === 'openai-codex' ? 'spark' : 'argon';
-    return id.includes(tag) ? m.includes(tag) : (siblings.some(s => s.includes(tag)) ? !m.includes(tag) : true);
-  }).flatMap(r => r.calibrated && r.fractionPerUsd != null && finite(costUsd) && costUsd >= 0
+  const siblings = provRates.map(r => r.limitId.toLowerCase());
+  const parts = provRates.filter(r => rateMatchesModel(r, siblings, canon!, model)).flatMap(r => r.calibrated && r.fractionPerUsd != null && finite(costUsd) && costUsd >= 0
     ? [`${formatPlanLimitPct(costUsd * r.fractionPerUsd)} of ${r.label}`]
     : (!r.calibrated ? [`${r.label}: learning…`] : []));
   return parts.length ? parts.join(' · ') : null;

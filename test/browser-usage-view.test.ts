@@ -4,7 +4,7 @@ import test = require('node:test');
 import assert = require('node:assert/strict');
 const timers = new Map(); let nextTimer = 0;
 const context = loadSharedHelpers(browserSandbox({ setTimeout: (fn: unknown) => { timers.set(++nextTimer, fn); return nextTimer; }, clearTimeout: (id: string) => timers.delete(id) }));
-const { decodeUsageSummary, decodeUsageLimits, decodePlanLimits, formatCostPlanLimits, decodeCacheLifetimes, cacheLifetimeStatus, cacheLifetimesHtml, formatGap } = context.PiDishBrowser;
+const { decodeUsageSummary, decodeUsageLimits, decodePlanLimits, estimateSessionPlanLimitsFromRates, formatCostPlanLimits, decodeCacheLifetimes, cacheLifetimeStatus, cacheLifetimesHtml, formatGap } = context.PiDishBrowser;
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
 test('usage decoding preserves unavailable prices and qualifies even a single answering host', () => {
   const data = decodeUsageSummary({ totals: { calls: 2, tokens: { input: 50, output: 'wrong' }, costs: { input: 0.2, total: null }, costUnavailable: { total: 1 } }, groups: { sessions: [null, { id: 7 }, { id: 'same', host: 'forged', name: 'Name' }], workspaces: [{ key: '/project' }] } }, { hostId: 'peer', label: 'Peer' });
@@ -109,7 +109,7 @@ test('plan-limit breakdown renders weekly bars only, handover share, external re
   const planLimits = present(decodePlanLimits({
     generatedAt: now, indexing: false,
     unattributedHosts: [{ hostId: 'phone', label: 'phone', reason: 'sleeping' }],
-    rates: [{ provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', fractionPerUsd: 0.001, usdPerPercent: 10, calibrated: true }],
+    rates: [{ provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', fractionPerUsd: 0.001, usdPerPercent: 10, usedFraction: 0.31, calibrated: true }],
     windows: [{
       account: 'default', provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', planType: null,
       sliding: false, usedFraction: 0.31, resetsAt: reset, sampledAt: now,
@@ -128,6 +128,13 @@ test('plan-limit breakdown renders weekly bars only, handover share, external re
   assert.ok(html.includes('External / unattributed'));
   assert.ok(html.includes('phone sleeping'));
   assert.equal(formatCostPlanLimits(planLimits.rates, 'claude-code', 'claude-opus-5-5', 2.5), '~0.25% of Claude 7 Day');
+  const clamped = present(estimateSessionPlanLimitsFromRates(
+    [{ provider: 'claude-code', model: 'claude-opus-5-5', totalCostUsd: 2500, currentWeekCostUsd: 800, handoverCostUsd: 500, currentWeekHandoverCostUsd: 400 }],
+    10,
+    planLimits.rates,
+  ));
+  assert.equal(clamped[0].currentWeekFraction, 0.31, 'browser helper clamps currentWeekFraction to window usedFraction');
+  assert.equal(clamped[0].handoverFraction, 0.31, 'browser helper clamps handoverFraction to currentWeekFraction');
 });
 
 export {};

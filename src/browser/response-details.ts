@@ -10,6 +10,7 @@ interface Detail { key: string | null; selectedModel: string; usage?: MessageUsa
 export function createResponseDetails(options: {
   document: Document; sessionState: SessionState; mode: () => ResponseMode;
   cachedPlanLimitRates?: () => readonly PlanLimitRateView[];
+  planLimitRatesFresh?: () => boolean;
   planLimitRates?: () => Promise<readonly PlanLimitRateView[]>;
 }) {
   const { document, sessionState } = options;
@@ -103,7 +104,7 @@ function openResponseDetails(id: string) {
   const cached = options.cachedPlanLimitRates?.() ?? [];
   renderDetailsTable(m, cached);
   document.getElementById('responseDetailsModal')!.style.display = 'flex';
-  if (!cached.length && options.planLimitRates && canonicalPlanProviderView(m.provider)) {
+  if (!options.planLimitRatesFresh?.() && options.planLimitRates && canonicalPlanProviderView(m.provider)) {
     void options.planLimitRates().then(rates => {
       if (disposed || seq !== openSeq || !current(m) || !rates.length) return;
       if (document.getElementById('responseDetailsModal')?.style.display === 'none') return;

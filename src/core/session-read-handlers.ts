@@ -23,7 +23,9 @@ import {
   getSessionStats, readSessionMessageById, readSessionMessages, readSessionMessagesAtLeaf, readSessionSearchText,
 } from './session-files';
 import type { SessionMessage } from './session-files';
-import { estimateSessionPlanLimits, sumSlotsInRange, WEEK_MS } from './plan-limits';
+import { estimateSessionPlanLimits, isPlanLimitsHub, sumSlotsInRange, WEEK_MS } from './plan-limits';
+import { readDishSettings } from './dish-store';
+import * as remoteHosts from './remote-hosts';
 import { liveSessionSupports, routeIdentity, sessionIdentityFields } from './session-ownership';
 import type { LiveSession, SessionOwnership } from './session-ownership';
 import type { SessionSource } from './session-source';
@@ -551,11 +553,25 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
         genMs, genOutput, streamMs, streamOutput, providers, apis, fastCalls, planModelSpends,
       } = getSessionStats(source);
       const now = Date.now();
-      const planLimit = planModelSpends?.length
-        ? estimateSessionPlanLimits(planModelSpends.map(m => ({
-          provider: m.provider, model: m.model, totalCostUsd: m.totalCostUsd,
-          currentWeekCostUsd: sumSlotsInRange(m.slots, now - WEEK_MS, now).cost, handoverCostUsd: m.handoverCostUsd,
-        })), Math.max(1, userMessages || assistantMessages))
+      const planModelSpendsWire = planModelSpends?.length
+        ? planModelSpends.map(m => {
+          const week = sumSlotsInRange(m.slots, now - WEEK_MS, now);
+          return {
+            provider: m.provider,
+            model: m.model,
+            totalCostUsd: m.totalCostUsd,
+            currentWeekCostUsd: week.cost,
+            handoverCostUsd: m.handoverCostUsd,
+            currentWeekHandoverCostUsd: week.rolloverCost,
+          };
+        })
+        : null;
+      const isHub = isPlanLimitsHub(remoteHosts.listRemotes().length, readDishSettings());
+      const planLimit = isHub && planModelSpends?.length
+        ? estimateSessionPlanLimits(planModelSpends.map((m, i) => ({
+          ...planModelSpendsWire![i],
+          slots: m.slots,
+        })), Math.max(1, userMessages || assistantMessages), undefined, now)
         : null;
       const reg = getRegisteredSession(sessionId);
       const contextUsage = getLiveContextUsage(sessionId);
@@ -574,6 +590,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
         cost, costs, costUnavailable, reasoningTokens, hardCacheMisses,
         responseTiming, ttftTiming, genMs, genOutput, streamMs, streamOutput, providers, apis, fastCalls,
         ...(planLimit ? { planLimit } : {}),
+        ...(planModelSpendsWire ? { planModelSpends: planModelSpendsWire } : {}),
         contextUsage: contextUsage || {
           tokens: info.contextTokens || null,
           contextWindow: info.contextWindow,

@@ -335,6 +335,7 @@ try {
     if (key?.startsWith('pi-dish-draft-spawn:') || key?.startsWith('pi-dish-draft-refs-spawn:')) localStorage.removeItem(key);
   }
 } catch {}
+const PLAN_LIMIT_RATES_TTL_MS = 60_000;
 let planLimitRatesCache: readonly PlanLimitRateView[] = [];
 let planLimitRatesAt = 0;
 let planLimitRatesInFlight: Promise<readonly PlanLimitRateView[]> | null = null;
@@ -342,20 +343,28 @@ function setPlanLimitRates(rates: readonly PlanLimitRateView[]) {
   planLimitRatesCache = rates;
   planLimitRatesAt = Date.now();
 }
+function planLimitRatesFresh(): boolean {
+  return planLimitRatesAt > 0 && Date.now() - planLimitRatesAt < PLAN_LIMIT_RATES_TTL_MS;
+}
 function loadPlanLimitRates(): Promise<readonly PlanLimitRateView[]> {
-  if (planLimitRatesCache.length && Date.now() - planLimitRatesAt < 60_000) return Promise.resolve(planLimitRatesCache);
+  if (planLimitRatesFresh()) return Promise.resolve(planLimitRatesCache);
   if (planLimitRatesInFlight) return planLimitRatesInFlight;
   planLimitRatesInFlight = (async () => {
     try {
       await hostFleetReady;
       const capable = pollableHosts().filter(h => h.capabilities?.planLimits);
-      const target = capable.find(h => h.self) || capable[0];
-      if (!target) return planLimitRatesCache;
+      const target = capable.find(h => h.self && h.capabilities?.planLimitsHub)
+        || capable.find(h => h.capabilities?.planLimitsHub)
+        || capable.find(h => h.self)
+        || capable[0];
+      if (!target) { setPlanLimitRates([]); return planLimitRatesCache; }
       const response = await request(Object.freeze({ ...target }), '/api/plan-limits', { timeoutMs: 15000 });
-      if (!response.ok) return planLimitRatesCache;
+      if (!response.ok) { planLimitRatesAt = Date.now(); return planLimitRatesCache; }
       const decoded = decodePlanLimits(await response.json());
-      if (decoded) setPlanLimitRates(decoded.rates);
-    } catch {}
+      setPlanLimitRates(decoded ? decoded.rates : []);
+    } catch {
+      planLimitRatesAt = Date.now();
+    }
     return planLimitRatesCache;
   })().finally(() => { planLimitRatesInFlight = null; });
   return planLimitRatesInFlight;
@@ -364,6 +373,7 @@ function loadPlanLimitRates(): Promise<readonly PlanLimitRateView[]> {
 const responseDetailsController: ReturnType<typeof createResponseDetails> = createResponseDetails({
   document, sessionState, mode: () => displayPreferences.responseMode,
   cachedPlanLimitRates: () => planLimitRatesCache,
+  planLimitRatesFresh,
   planLimitRates: loadPlanLimitRates,
 });
 
@@ -1053,6 +1063,7 @@ const usageController: ReturnType<typeof createUsageView> = createUsageView({
 
 const sessionInfo: ReturnType<typeof createSessionInfo> = createSessionInfo({
   document, request, sessionState, host: hostEntryFor,
+  isSelfHost: id => hostEntryFor(id)?.self === true,
   reference: session => sessionRefFor(session), copy: copyTextToClipboard, status: setStatus, confirm: text => confirm(text),
   loadPrevious, refreshSessions, selectSession, openFile: path => { void fileViews.openFile(path); },
   planLimitRates: loadPlanLimitRates,

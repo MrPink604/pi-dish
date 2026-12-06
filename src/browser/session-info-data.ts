@@ -1,4 +1,5 @@
 import type { Costs, Tokens, RuntimeInfo, CostKey } from './shared-helper-types';
+import type { SessionPlanModelSpendView } from './usage-data';
 import { record, finite, text, count } from '../core/helper-values';
 import { USAGE_MERGE_COST_KEYS, USAGE_MERGE_TOKEN_KEYS } from './helper-usage';
 export interface SessionPlanLimit {
@@ -22,6 +23,7 @@ export interface SessionStats {
   readonly ttftTiming: { readonly measured: number; readonly medianMs: number; readonly slowestMs: number };
   readonly costs: Costs; readonly costUnavailable: Readonly<Record<CostKey, number>>; readonly tokens: Tokens; readonly runtime: RuntimeInfo | null;
   readonly planLimit?: readonly SessionPlanLimit[];
+  readonly planModelSpends?: readonly SessionPlanModelSpendView[];
 }
 export interface PublishedPage { readonly token: string; readonly path: string; readonly url: string; readonly title: string; readonly root: string; readonly missing: boolean; readonly createdAt: number }
 export interface SessionShare { readonly path: string; readonly url: string }
@@ -47,6 +49,16 @@ export function decodeSessionStats(value: unknown): SessionStats {
         avgTurnFraction: nullable(raw.avgTurnFraction), usdPerPercent: nullable(raw.usdPerPercent),
       }];
     }) : undefined;
+  const planModelSpends: SessionPlanModelSpendView[] | undefined = Array.isArray(value.planModelSpends)
+    ? value.planModelSpends.flatMap((raw: unknown): SessionPlanModelSpendView[] => {
+      if (!record(raw) || typeof raw.provider !== 'string' || typeof raw.model !== 'string') return [];
+      const totalCostUsd = finite(raw.totalCostUsd) && raw.totalCostUsd >= 0 ? raw.totalCostUsd : 0;
+      const currentWeekCostUsd = finite(raw.currentWeekCostUsd) && raw.currentWeekCostUsd >= 0 ? raw.currentWeekCostUsd : 0;
+      const handoverCostUsd = finite(raw.handoverCostUsd) && raw.handoverCostUsd >= 0 ? raw.handoverCostUsd : 0;
+      const currentWeekHandoverCostUsd = finite(raw.currentWeekHandoverCostUsd) && raw.currentWeekHandoverCostUsd >= 0
+        ? raw.currentWeekHandoverCostUsd : Math.min(handoverCostUsd, currentWeekCostUsd);
+      return [{ provider: raw.provider, model: raw.model, totalCostUsd, currentWeekCostUsd, handoverCostUsd, currentWeekHandoverCostUsd }];
+    }) : undefined;
   return { model: text(value.model), thinkingLevel: text(value.thinkingLevel), cwd: text(value.cwd), sessionFile: text(value.sessionFile),
     userMessages: count(value.userMessages), assistantMessages: count(value.assistantMessages), toolCalls: count(value.toolCalls), compactions: count(value.compactions), hardCacheMisses: count(value.hardCacheMisses),
     genOutput: count(value.genOutput), genMs: count(value.genMs), streamOutput: count(value.streamOutput), streamMs: count(value.streamMs),
@@ -57,7 +69,8 @@ export function decodeSessionStats(value: unknown): SessionStats {
     ttftTiming: { measured: count(ttft.measured), medianMs: count(ttft.medianMs), slowestMs: count(ttft.slowestMs) },
     costs: Object.fromEntries(USAGE_MERGE_COST_KEYS.map(key => [key, nullable(costs[key])])), costUnavailable: Object.fromEntries(USAGE_MERGE_COST_KEYS.map(key => [key, count(unavailable[key])])) as Record<CostKey, number>, tokens: Object.fromEntries(USAGE_MERGE_TOKEN_KEYS.map(key => [key, count(tokens[key])])),
     runtime: typeof runtime.kind === 'string' ? { kind: runtime.kind, pid: nullable(runtime.pid), server: text(runtime.server), tmuxSession: text(runtime.tmuxSession), windowIndex: nullable(runtime.windowIndex), windowName: text(runtime.windowName) } : null,
-    ...(planLimit?.length ? { planLimit } : {}) };
+    ...(planLimit?.length ? { planLimit } : {}),
+    ...(planModelSpends?.length ? { planModelSpends } : {}) };
 }
 export function decodeSessionShare(value: unknown): SessionShare | null {
   if (!record(value) || value.error) return null;

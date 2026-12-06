@@ -2,7 +2,7 @@ import fs = require('node:fs');
 import os = require('node:os');
 import path = require('node:path');
 import { createHash } from 'node:crypto';
-import { execFile, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import type { HarnessDescriptor } from './contracts';
 import { harnessLaunchSpec } from './harness-launch-spec';
 import { normalizeModels, type CatalogModel } from './session-api';
@@ -43,6 +43,8 @@ function harnessCommandEnv(descriptor: HarnessDescriptor, specEnv: Record<string
   return { ...env, ...specEnv };
 }
 
+const MAX_HARNESS_JSON_BUFFER = 10 * 1024 * 1024;
+
 /** Run the configured harness, preserving its cwd, environment and extensions. */
 export function runHarnessJsonCommand(
   descriptor: HarnessDescriptor,
@@ -56,29 +58,45 @@ export function runHarnessJsonCommand(
 ): Promise<unknown> {
   const spec = harnessLaunchSpec(descriptor);
   const args = [...spec.argv.slice(1), ...commandArgs];
+  const detached = process.platform !== 'win32';
   return new Promise((resolve, reject) => {
     let settled = false;
-    let completeJsonTimer: NodeJS.Timeout | undefined;
-    let killTimer: NodeJS.Timeout | undefined;
+    let terminated = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let streamedStdout = '';
     let streamedStderr = '';
+    let completeJsonTimer: NodeJS.Timeout | undefined;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
     let child: ChildProcess;
     const clearTimers = () => {
       clearTimeout(completeJsonTimer);
+      clearTimeout(timeoutTimer);
       clearTimeout(killTimer);
     };
     const settle = (callback: (value: unknown) => void, value: unknown) => {
       if (settled) return;
       settled = true;
       clearTimeout(completeJsonTimer);
+      clearTimeout(timeoutTimer);
       callback(value);
     };
+    const signalGroup = (signal: NodeJS.Signals) => {
+      // Signal the detached process group (-pgid) so grandchild subprocesses cannot survive SIGKILL.
+      if (detached && typeof child.pid === 'number' && child.pid > 0) {
+        try { process.kill(-child.pid, signal); return; } catch {}
+      }
+      try { child.kill(signal); } catch {}
+    };
     const forceTerminate = (reason?: Error) => {
+      terminated = true;
       if (reason) settle(reject, reason);
-      try { child.kill('SIGTERM'); } catch {}
-      if (!killTimer && child.exitCode === null && child.signalCode === null) {
+      signalGroup('SIGTERM');
+      if (!killTimer) {
         killTimer = setTimeout(() => {
-          try { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch {}
+          signalGroup('SIGKILL');
+          if (reason) settle(reject, reason);
         }, killGraceMs);
         killTimer.unref?.();
       }
@@ -105,32 +123,48 @@ export function runHarnessJsonCommand(
         forceTerminate();
       }, HARNESS_JSON_EXIT_GRACE_MS);
     };
-    child = execFile(spec.argv[0], args, {
+    child = spawn(spec.argv[0], args, {
       env: harnessCommandEnv(descriptor, spec.env),
       cwd: resolveHarnessCwd(cwd),
-      timeout: timeoutMs,
-      maxBuffer: 10 * 1024 * 1024,
-    }, (error, stdout, stderr) => {
+      detached,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child.on('error', err => {
+      clearTimers();
+      settle(reject, new Error(err.message));
+    });
+    child.once('close', (code, signal) => {
+      clearTimers();
+      if (terminated) signalGroup('SIGKILL');
       if (settled) return;
+      const failed = code !== 0 || signal !== null;
       // A timed-out catalog command may still have printed complete JSON;
       // ordinary nonzero exits and partial JSON still fail.
-      if (error && !(acceptCompleteJson && error.killed)) {
-        return settle(reject, new Error((stderr || error.message).trim()));
+      if (failed && !(acceptCompleteJson && terminated)) {
+        const msg = streamedStderr.trim() || `${descriptor.label} command failed (${signal ?? `exit ${code}`})`;
+        return settle(reject, new Error(msg));
       }
       try {
-        const parsed: unknown = JSON.parse(stdout.trim() || '{}');
+        const parsed: unknown = JSON.parse(streamedStdout.trim() || '{}');
         settle(resolve, parsed);
       } catch (parseError) {
         settle(reject, new Error(`Could not parse ${descriptor.label} command output: ${parseError instanceof Error ? parseError.message : undefined}`));
       }
     });
-    child.once('exit', clearTimers);
-    // execFile timeout only sends SIGTERM; enforce a hard SIGKILL deadline if the child ignores it.
-    killTimer = setTimeout(() => {
-      try { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch {}
-      settle(reject, new Error(`${descriptor.label} command timed out after ${timeoutMs}ms`));
-    }, timeoutMs + killGraceMs);
-    killTimer.unref?.();
+    // Send SIGTERM to the process group at timeoutMs, then hard SIGKILL at timeoutMs + killGraceMs.
+    timeoutTimer = setTimeout(() => {
+      terminated = true;
+      signalGroup('SIGTERM');
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          signalGroup('SIGKILL');
+          settle(reject, new Error(`${descriptor.label} command timed out after ${timeoutMs}ms`));
+        }, killGraceMs);
+        killTimer.unref?.();
+      }
+    }, timeoutMs);
+    timeoutTimer.unref?.();
+    child.stdin?.on('error', () => {});
     child.stdin?.end();
     if (child.stdout) {
       child.stdout.setEncoding('utf8');
@@ -139,7 +173,12 @@ export function runHarnessJsonCommand(
           clearTimeout(completeJsonTimer);
           completeJsonTimer = undefined;
         }
-        if (streamedStdout.length <= 10 * 1024 * 1024) streamedStdout += chunk;
+        stdoutBytes += Buffer.byteLength(chunk, 'utf8');
+        if (stdoutBytes > MAX_HARNESS_JSON_BUFFER) {
+          forceTerminate(new Error('stdout maxBuffer length exceeded'));
+          return;
+        }
+        streamedStdout += chunk;
         rejectInteractiveAuth();
         acceptStreamedJson();
       });
@@ -147,7 +186,12 @@ export function runHarnessJsonCommand(
     if (child.stderr) {
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk: string) => {
-        if (streamedStderr.length <= 64 * 1024) streamedStderr += chunk;
+        stderrBytes += Buffer.byteLength(chunk, 'utf8');
+        if (stderrBytes > MAX_HARNESS_JSON_BUFFER) {
+          forceTerminate(new Error('stderr maxBuffer length exceeded'));
+          return;
+        }
+        streamedStderr += chunk;
         rejectInteractiveAuth();
       });
     }

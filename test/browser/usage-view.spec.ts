@@ -292,9 +292,9 @@ test('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and sur
     generatedAt: now, indexing: false,
     unattributedHosts: [{ hostId: 'phone', label: 'phone', reason: 'sleeping' }],
     rates: [
-      { provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', fractionPerUsd: 0.001, usdPerPercent: 10, calibrated: true },
-      { provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', fractionPerUsd: 0.003, usdPerPercent: 3.33, calibrated: true },
-      { provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', fractionPerUsd: 0.002, usdPerPercent: 5, calibrated: false },
+      { provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', fractionPerUsd: 0.001, usdPerPercent: 10, usedFraction: 0.31, calibrated: true },
+      { provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', fractionPerUsd: 0.003, usdPerPercent: 3.33, usedFraction: 0.86, calibrated: true },
+      { provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', fractionPerUsd: 0.002, usdPerPercent: 5, usedFraction: 0.12, calibrated: false },
     ],
     windows: [
       {
@@ -330,8 +330,8 @@ test('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and sur
     model: 'claude-opus-5-5', providers: ['claude-code'], apis: ['anthropic-messages'],
     userMessages: 10, assistantMessages: 10, toolCalls: 4, compactions: 0,
     tokens: { input: 5000, output: 2000, cacheRead: 90000, cacheWrite: 12000 },
-    cost: 24.5, costs: { input: 0.5, output: 4.0, cacheRead: 10.0, cacheWrite: 10.0, total: 24.5 },
-    planLimit: [{ provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', calibrated: true, estimatedFraction: 0.0245, currentWeekFraction: 0.0245, handoverFraction: 0.0024, avgTurnFraction: 0.00245, usdPerPercent: 10 }],
+    cost: 2450, costs: { input: 50, output: 400, cacheRead: 1000, cacheWrite: 1000, total: 2450 },
+    planLimit: [{ provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', calibrated: true, estimatedFraction: 2.45, currentWeekFraction: 0.0245, handoverFraction: 0.0024, avgTurnFraction: 0.00245, usdPerPercent: 10 }],
   } }));
 
   await page.setViewportSize({ width: 390, height: 844 });
@@ -349,12 +349,12 @@ test('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and sur
   await expect(page.locator('.plan-limit-breakdown').nth(2)).toContainText('Learning… (2/5 intervals)');
   expect(await page.locator('#usageViewBody').evaluate(body => body.scrollWidth <= body.clientWidth)).toBe(true);
 
-  // Click a session row from the breakdown -> closes Usage and opens that session; check stats & response details
+  // Click a session row from the breakdown -> closes Usage and opens that session; check stats leads with this-week figure (S3)
   await first.locator('[data-pl-session-id]').nth(1).click();
   await expect(page.locator('.main')).not.toHaveClass(/usage-open/);
   await page.evaluate(() => fixtureApp.features.sessionInfo.openStats());
   await expect(page.locator('#statsBody')).toContainText('Estimated weekly limit');
-  await expect(page.locator('#statsBody')).toContainText('~2.45% of Claude 7 Day');
+  await expect(page.locator('#statsBody')).toContainText('~2.45% of Claude 7 Day this week');
   await expect(page.locator('#statsBody')).toContainText('incl. 0.2% handover');
   await page.evaluate(() => fixtureApp.features.sessionInfo.closeStats());
 
@@ -373,6 +373,38 @@ test('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and sur
   });
   await expect(page.locator('#responseDetailsBody')).toContainText('Estimated weekly limit');
   await expect(page.locator('#responseDetailsBody')).toContainText('~0.03% of Claude 7 Day');
+});
+
+test('empty plan-limit rates are cached by timestamp across repeated Response Details opens (S4)', async ({ page, fleet }) => {
+  void fleet;
+  let planLimitFetches = 0;
+  await page.route('**/api/plan-limits', route => {
+    planLimitFetches++;
+    return route.fulfill({ json: { generatedAt: Date.now(), indexing: false, windows: [], rates: [], unattributedHosts: [] } });
+  });
+  await page.reload();
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(() => {
+    const html = fixtureApp.features.responseDetailsController.button({
+      role: 'assistant', provider: 'claude-code', model: 'claude-opus-5-5', durationMs: 1200, outputTokens: 100,
+      usage: { input: 100, output: 100, cacheRead: 0, cacheWrite: 0, cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03 } },
+    });
+    const host = document.createElement('div');
+    host.innerHTML = html;
+    const btn = host.querySelector<HTMLElement>('.message-metadata-btn')!;
+    btn.id = 'test-resp-btn';
+    document.body.appendChild(btn);
+    btn.click();
+  });
+  await expect.poll(() => planLimitFetches).toBe(1);
+  await page.evaluate(() => {
+    fixtureApp.features.responseDetailsController.close();
+    const btn = document.getElementById('test-resp-btn')!;
+    btn.click();
+    btn.remove();
+  });
+  await page.waitForTimeout(100);
+  expect(planLimitFetches).toBe(1);
 });
 
 export {};

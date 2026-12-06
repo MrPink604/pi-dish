@@ -57,7 +57,7 @@ export { decodeSessionTasks, decodeTaskLog, decodeSessionSwarm } from './agy-vie
 export { decodeSearchPayload, mergeSearchPayloads, queryHosts } from './search-data';
 
 export { createUsageView } from './usage-view';
-export { decodeUsageSummary, decodeUsageLimits, decodePlanLimits, formatCostPlanLimits } from './usage-data';
+export { decodeUsageSummary, decodeUsageLimits, decodePlanLimits, estimateSessionPlanLimitsFromRates, formatCostPlanLimits } from './usage-data';
 export { decodeCacheLifetimes, cacheLifetimeStatus, cacheLifetimesHtml, formatGap } from './cache-lifetimes';
 
 export { createThemes, decodeThemes, decodeThemeTokens, applyCachedTheme, terminalTheme } from './themes';

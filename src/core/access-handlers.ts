@@ -7,6 +7,8 @@ import type { IncomingMessage } from 'http';
 import type { ParsedQs } from 'qs';
 import { dishDir } from './dish-store';
 import hostIdentity = require('./host-identity');
+import * as remoteHosts from './remote-hosts';
+import { isPlanLimitsHub } from './plan-limits';
 import * as terminal from './terminal';
 import * as tmux from './tmux';
 import { PRIVATE_UNLOCK_HEADER } from './private-access';
@@ -229,7 +231,8 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
 
   function hostDescriptor(): HostDescriptor {
     const hostId = hostIdentity.getHostId();
-    const label = hostIdentity.getHostLabel(ports.readDishSettings());
+    const settings = ports.readDishSettings();
+    const label = hostIdentity.getHostLabel(settings);
     // Absent means unsupported; these are observations, never process authority.
     const capabilities: Record<string, true> = {
       sessions: true, search: true, usage: true, spawns: true,
@@ -245,6 +248,7 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
       [REVIEW_INBOX_CAPABILITY]: true,
       [REVIEWS_FULL_CAPABILITY]: true,
     };
+    if (isPlanLimitsHub(remoteHosts.listRemotes().length, settings)) capabilities.planLimitsHub = true;
     if (terminal.isTerminalEnabled()) capabilities.terminal = true;
     if (tmux.isTmuxAvailable()) capabilities.tmux = true;
     if (ports.sttAvailable()) capabilities.stt = true;

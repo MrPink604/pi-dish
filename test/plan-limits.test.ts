@@ -7,8 +7,9 @@ import { createTestTempDir } from './test-env.js';
 import {
   attributeWindow, calibrateLimit, computePlanLimits, createPlanLimitsPoller, DEFAULT_ACCOUNT,
   estimateSessionPlanLimits, extractRateLimitSamples, extractUsageLimitsSamples, flushPlanLimits,
-  getCachedPlanLimitRates, getStoredPlanLimitSamples, isWeeklyLimit, modelMatchesWeeklyLimit,
-  recordPlanLimitSamples, resetPlanLimitsForTests, utcSlotKey, WEEK_MS,
+  getCachedPlanLimitRates, getStoredPlanLimitSamples, isWeeklyLimit, MAX_SAMPLES,
+  modelMatchesWeeklyLimit, recordPlanLimitSamples, resetPlanLimitsForTests, SAMPLE_MAX_AGE_MS,
+  sanitizeHostPlanLimitSlice, SLOT_RETENTION_MS, utcSlotKey, WEEK_MS,
   type HostPlanLimitSlice, type PlanLimitSample,
 } from '../lib/plan-limits.js';
 import { BotMirror } from '../lib/bot-mirror.js';
@@ -26,7 +27,7 @@ const RESET = Date.parse('2026-12-13T01:00:00.000Z');
 function makeSlice(sessions: HostPlanLimitSlice['sessions'], overrides: Partial<HostPlanLimitSlice> = {}): HostPlanLimitSlice {
   return {
     hostId: 'beelink', hostLabel: 'Beelink', generatedAt: NOW, working: false, indexing: false,
-    sessions, samples: [], ...overrides,
+    sessions, ...overrides,
   };
 }
 
@@ -126,21 +127,21 @@ test('calibration handles resets, reset-credit drops, Antigravity sliding decay,
   assert.ok(calibration.usdPerPercent! >= 9.5 && calibration.usdPerPercent! <= 10.6,
     `weighted 75th percentile resists external left-skew (got $${calibration.usdPerPercent}/1%)`);
 
-  // 2) Antigravity sliding window ignores long decayed intervals and calibrates on <=15m bursts
+  // 2) Antigravity sliding window ignores long decayed intervals and calibrates on 15m+5s polls with moving resetsAt (S1)
   const agyStart = NOW - 5 * HOUR;
   const agySamples: PlanLimitSample[] = [];
   const agySpends = new Map<number, number>();
+  const stepMs = 15 * 60_000 + 5_000;
   // One long decayed interval (60m, u drops from 0.25 -> 0.24) must NOT break calibration or count
-  agySamples.push(makeSample({ provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', t: agyStart, u: 0.25 }));
-  agySamples.push(makeSample({ provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', t: agyStart + HOUR, u: 0.24 }));
-  // 5 crisp 10-min bursts (+0.005 each, $2.50 spend -> B = $500)
-  for (let i = 0; i < 5; i++) {
-    const a = agyStart + (2 + i * 0.5) * HOUR;
-    const b = a + 10 * 60_000;
-    const base = 0.20 + i * 0.005;
-    agySamples.push(makeSample({ provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', t: a, u: base }));
-    agySamples.push(makeSample({ provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', t: b, u: base + 0.005 }));
-    agySpends.set(b, 2.5);
+  agySamples.push(makeSample({ provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', t: agyStart, u: 0.25, r: RESET }));
+  agySamples.push(makeSample({ provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', t: agyStart + HOUR, u: 0.24, r: RESET + HOUR }));
+  // 6 consecutive 15m + 5s polls (+0.005 each, $2.50 spend -> B = $500) where resetsAt moves forward on every poll
+  const agyBurstStart = agyStart + 2 * HOUR;
+  for (let i = 0; i <= 5; i++) {
+    const t = agyBurstStart + i * stepMs;
+    const movingReset = RESET + (i + 2) * stepMs;
+    agySamples.push(makeSample({ provider: 'google-antigravity', limitId: 'gemini-weekly', label: '7 days', t, u: 0.20 + i * 0.005, r: movingReset }));
+    if (i > 0) agySpends.set(t, 2.5);
   }
   const agyCal = calibrateLimit(agySamples, (_a, b) => agySpends.get(b) ?? 0, { sliding: true, now: NOW });
   assert.equal(agyCal.calibration.status, 'calibrated');
@@ -181,7 +182,7 @@ test('calibration handles resets, reset-credit drops, Antigravity sliding decay,
   assert.ok(Math.abs(overSum - 0.05) < 1e-9, 'scaled rows sum to exact usedFraction');
 });
 
-test('bot rollover drafts fold into bot usage without polluting transcript, and /fork skips pre-header copies', () => {
+test('bot rollover drafts fold into bot usage without polluting transcript or lastEntryId', () => {
   const dir = createTestTempDir('pi-dish-plan-');
   const mirrorFile = path.join(dir, 'bot.jsonl');
   const mirror = new BotMirror(mirrorFile, { id: 'b1', cwd: '/work', name: 'Helper' });
@@ -190,12 +191,12 @@ test('bot rollover drafts fold into bot usage without polluting transcript, and 
     content: [{ type: 'text', text: 'Done.' }],
     usage: { input: 1000, output: 200, cacheRead: 10_000, cacheWrite: 0, cost: { input: 0.01, output: 0.02, cacheRead: 0.01, cacheWrite: 0, total: 1.0 } },
   });
-  mirror.appendRolloverDraft(10, {
+  // S6: use head (3) strictly below lastEntryId (10) so a `bot-3-...` prefix would regress lastEntryId to 3.
+  mirror.appendRolloverDraft(3, {
     outcome: 'not-rolled-over', provider: 'claude-code', model: 'claude-opus-5-5',
     usage: { input: 500, output: 100, cacheRead: 50_000, cacheWrite: 0, cost: { input: 0.01, output: 0.01, cacheRead: 0.08, cacheWrite: 0, total: 0.25 } },
     rateLimit: { unifiedWindows: { seven_day: { utilization: 0.32, resetsAt: Math.round(RESET / 1000) } } },
   }, NOW - HOUR);
-  // Reload mirror: lastEntryId must stay 10 (not perturbed by draft entry id)
   assert.equal(new BotMirror(mirrorFile, { id: 'b1', cwd: '/work', name: 'Helper' }).lastEntryId, 10);
   assert.equal(SF.readSessionMessages(mirrorFile).length, 1, 'hidden rollover draft never appears in transcript');
 
@@ -209,96 +210,123 @@ test('bot rollover drafts fold into bot usage without polluting transcript, and 
   const stats = SF.getSessionStats({ file: mirrorFile, harnessId: 'bot' });
   assert.ok(Math.abs(stats.cost - 1.25) < 1e-6);
   assert.ok(Math.abs((stats.planModelSpends?.[0]?.handoverCostUsd ?? 0) - 0.25) < 1e-6);
-
-  // /fork child skips copied ancestor messages predating header.timestamp
-  const forkFile = path.join(dir, 'fork.jsonl');
-  const forkTime = NOW - HOUR;
-  const forkEntries = [
-    { type: 'session', version: 3, id: 'fork-1', cwd: '/work', parentSession: '/sessions/parent.jsonl', timestamp: new Date(forkTime).toISOString() },
-    { type: 'message', id: 'old', timestamp: new Date(forkTime - 10 * 60_000).toISOString(), message: { role: 'assistant', provider: 'anthropic', model: 'claude-opus-5-5', content: [], usage: { input: 10, output: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 5.0 } } } },
-    { type: 'message', id: 'new', timestamp: new Date(forkTime + 5 * 60_000).toISOString(), message: { role: 'assistant', provider: 'anthropic', model: 'claude-opus-5-5', content: [], usage: { input: 10, output: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 1.5 } } } },
-  ];
-  fs.writeFileSync(forkFile, forkEntries.map(e => JSON.stringify(e)).join('\n') + '\n');
-  const forkUsage = SF.buildIndexedUsageFromContent(fs.readFileSync(forkFile, 'utf8'));
-  assert.equal(forkUsage.total.calls, 1, 'pre-fork copied message is not double-counted');
-  assert.ok(Math.abs(forkUsage.total.costs.total - 1.5) < 1e-6);
-  assert.equal(SF.getSessionStats(forkFile).assistantMessages, 1);
 });
 
-test('runHarnessJsonCommand SIGKILLs a subprocess that traps SIGTERM', async () => {
+test('runHarnessJsonCommand SIGKILLs a SIGTERM-trapping process group including grandchildren', { timeout: 5_000 }, async () => {
   const dir = createTestTempDir('pi-dish-sigkill-');
   const pidFile = path.join(dir, 'child.pid');
+  const grandFile = path.join(dir, 'grandchild.pid');
   const script = path.join(dir, 'stubborn.js');
   fs.writeFileSync(script, `
     const fs = require('fs');
+    const { spawn } = require('child_process');
     fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    const grand = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+    fs.writeFileSync(${JSON.stringify(grandFile)}, String(grand.pid));
     process.on('SIGTERM', () => {});
     setInterval(() => {}, 1000);
   `);
   const omp = getHarness('omp')!;
   const prev = process.env.PI_DISH_OMP_COMMAND;
   process.env.PI_DISH_OMP_COMMAND = `"${process.execPath}" "${script}"`;
+  const killPid = (file: string, group = false) => {
+    try {
+      const pid = Number(fs.readFileSync(file, 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        if (group && process.platform !== 'win32') { try { process.kill(-pid, 'SIGKILL'); } catch {} }
+        try { process.kill(pid, 'SIGKILL'); } catch {}
+      }
+    } catch {}
+  };
   try {
     const start = Date.now();
     await assert.rejects(
-      runHarnessJsonCommand(omp, [], { timeoutMs: 120, killGraceMs: 120 }),
+      runHarnessJsonCommand(omp, [], { timeoutMs: 250, killGraceMs: 150 }),
       /timed out|killed|SIGTERM|SIGKILL/i,
     );
-    assert.ok(Date.now() - start < 2000, 'hard deadline settled quickly');
+    assert.ok(Date.now() - start < 2500, 'hard deadline settled quickly');
     await new Promise(r => setTimeout(r, 80));
     const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    const grandPid = Number(fs.readFileSync(grandFile, 'utf8').trim());
     assert.throws(() => process.kill(pid, 0), 'stubborn child was SIGKILLed');
+    assert.throws(() => process.kill(grandPid, 0), 'grandchild in detached process group was SIGKILLed');
   } finally {
+    killPid(pidFile, true);
+    killPid(grandFile, false);
     if (prev === undefined) delete process.env.PI_DISH_OMP_COMMAND; else process.env.PI_DISH_OMP_COMMAND = prev;
   }
 });
 
-test('background poller polls only while a session is working, never overlaps, and skips fresh providers', async () => {
+test('background poller checks working before pulling slices, never overlaps, handles sync throws, and skips fresh providers', { timeout: 5_000 }, async () => {
   const home = createTestTempDir('pi-dish-poll-');
   const prevHome = process.env.HOME;
   process.env.HOME = home;
   resetPlanLimitsForTests();
+  const pendingReleases: (() => void)[] = [];
+  let poller: ReturnType<typeof createPlanLimitsPoller> | null = null;
   try {
-    let localWorking = false, remoteWorking = false, pollCalls = 0;
-    let releasePoll: (() => void) | null = null;
-    const poller = createPlanLimitsPoller({
+    // Seed a fresh anthropic sample locally (no peer sample shipping).
+    recordPlanLimitSamples([makeSample({ t: NOW - 2 * 60_000, u: 0.31 })], NOW);
+    let localWorking = false, remoteWorking = false, throwOnLocal = false;
+    let sliceCalls = 0, pollCalls = 0, blockFirstPoll = false;
+    const logs: string[] = [];
+    poller = createPlanLimitsPoller({
       intervalMs: 60_000,
-      hasLocalWorking: () => localWorking,
-      collectRemoteSlices: async () => ({
-        slices: [makeSlice([], { working: remoteWorking, samples: [makeSample({ t: NOW - 2 * 60_000, u: 0.31 })] })],
-        allOnline: true,
-      }),
+      hasLocalWorking: () => { if (throwOnLocal) throw new Error('sync boom'); return localWorking; },
+      hasRemoteWorking: () => remoteWorking,
+      collectRemoteSlices: async () => {
+        sliceCalls++;
+        return { slices: [makeSlice([], { working: remoteWorking })], allOnline: true };
+      },
       buildLocalSlice: () => makeSlice([]),
       pollUsageHarnesses: async stale => {
-        pollCalls++;
-        assert.equal(stale.has('anthropic'), false, 'fresh peer sample skips redundant anthropic CLI poll');
+        const call = ++pollCalls;
+        assert.equal(stale.has('anthropic'), false, 'fresh local sample skips redundant anthropic CLI poll');
         assert.equal(stale.has('openai-codex'), true);
-        await new Promise<void>(resolve => { releasePoll = resolve; });
+        if (blockFirstPoll && call === 1) {
+          await new Promise<void>(resolve => { pendingReleases.push(resolve); });
+        }
         return [makeSample({ provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', t: NOW, u: 0.86 })];
       },
       now: () => NOW,
+      log: msg => logs.push(msg),
     });
+
+    // B3: Idle tick must pull ZERO remote slices and trigger ZERO CLI polls (and never hang if mutated).
     assert.equal(await poller.tick(), false, 'idle fleet triggers zero polls');
+    assert.equal(sliceCalls, 0, 'idle poller never pulls remote slices');
     assert.equal(pollCalls, 0);
 
+    // Nit 1: synchronous throw inside hasLocalWorking must not wedge inFlight.
+    throwOnLocal = true;
+    assert.equal(await poller.tick(), false);
+    assert.equal(poller.isRunning(), false, 'inFlight clears after sync throw');
+    assert.ok(logs.some(m => m.includes('sync boom')));
+    throwOnLocal = false;
+
+    // Working via hub-held remote work state: polls once, ignores overlapping tick without hanging.
     remoteWorking = true;
+    blockFirstPoll = true;
     const first = poller.tick();
-    await new Promise(r => setImmediate(r));
+    await new Promise(r => setTimeout(r, 20));
     assert.equal(poller.isRunning(), true);
     assert.equal(await poller.tick(), false, 'overlapping tick is ignored while in-flight');
-    releasePoll!();
+    assert.equal(pollCalls, 1, 'second tick never started a concurrent poll');
+    pendingReleases.splice(0).forEach(fn => fn());
     assert.equal(await first, true);
+    assert.equal(sliceCalls, 1, 'slices pulled once after work was detected');
     assert.equal(pollCalls, 1);
     flushPlanLimits();
     assert.ok(getStoredPlanLimitSamples(NOW).some(s => s.limitId === 'openai-codex:primary'));
-    poller.stop();
   } finally {
+    pendingReleases.splice(0).forEach(fn => fn());
+    poller?.stop();
     resetPlanLimitsForTests();
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
   }
 });
 
-test('GET /api/plan-limits never wakes sleeping deploy:true remotes and tolerates older 404 peers', async () => {
+test('GET /api/plan-limits handles malformed slices, returns 500 on errors, never wakes sleeping remotes, and never writes rates on GET', async () => {
   const home = createTestTempDir('pi-dish-hub-');
   const dish = path.join(home, '.pi', 'dish');
   fs.mkdirSync(dish, { recursive: true });
@@ -307,15 +335,40 @@ test('GET /api/plan-limits never wakes sleeping deploy:true remotes and tolerate
   fs.mkdirSync(path.dirname(fakeSsh), { recursive: true });
   fs.writeFileSync(fakeSsh, `#!/bin/sh\necho "$@" >> ${JSON.stringify(sshLog)}\nexit 1\n`, { mode: 0o755 });
 
-  // Fake older peer server returning 404 on /api/plan-limits/host-slice
+  // Fake older peer returning 404 on /api/plan-limits/host-slice
   const oldPeer = http.createServer((_req, res) => { res.statusCode = 404; res.end('Not found'); });
   await new Promise<void>(resolve => oldPeer.listen(0, '127.0.0.1', resolve));
-  const peerPort = (oldPeer.address() as { port: number }).port;
+  const oldPort = (oldPeer.address() as { port: number }).port;
+
+  // Fake malformed peer returning null sessions/models/slots + one valid slot + one >9d old slot
+  const validSlot = utcSlotKey(Date.now() - HOUR);
+  const oldSlot = utcSlotKey(Date.now() - SLOT_RETENTION_MS - DAY);
+  const dirtyPeer = http.createServer((_req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({
+      hostId: 'dirty', hostLabel: 'Dirty', generatedAt: Date.now(), working: false, indexing: false,
+      sessions: [
+        null,
+        { id: '', models: [] },
+        {
+          id: 'good-sess', name: 'Valid', harnessId: 'omp', isBot: false,
+          models: [
+            null,
+            { provider: 'anthropic', model: 'claude-opus-5-5', slots: { [validSlot]: null, '2026-12-06T12:15': { cost: 'bad', calls: 1 }, [oldSlot]: { cost: 99, calls: 5 } } },
+            { provider: 'anthropic', model: 'claude-opus-5-5', slots: { [validSlot]: { cost: 12.5, calls: 3 }, [oldSlot]: { cost: 88, calls: 2 } } },
+          ],
+        },
+      ],
+    }));
+  });
+  await new Promise<void>(resolve => dirtyPeer.listen(0, '127.0.0.1', resolve));
+  const dirtyPort = (dirtyPeer.address() as { port: number }).port;
 
   fs.writeFileSync(path.join(dish, 'settings.json'), JSON.stringify({
     remotes: [
       { name: 'phone', sshDest: 'phone.invalid', deploy: true },
-      { name: 'oldpeer', url: `http://127.0.0.1:${peerPort}` },
+      { name: 'oldpeer', url: `http://127.0.0.1:${oldPort}` },
+      { name: 'dirtypeer', url: `http://127.0.0.1:${dirtyPort}` },
     ],
   }));
 
@@ -325,9 +378,13 @@ test('GET /api/plan-limits never wakes sleeping deploy:true remotes and tolerate
   process.env.PATH = `${path.dirname(fakeSsh)}:${prevPath || ''}`;
   resetPlanLimitsForTests();
   try {
+    // Seed a live recent sample so /api/plan-limits runs full attribution over the dirty peer slice.
+    const now = Date.now();
+    recordPlanLimitSamples([makeSample({ t: now - 5 * 60_000, u: 0.25, r: now + 5 * DAY })], now);
     assert.equal(remoteHosts.isAwake('phone'), false, 'closed deploy:true forward is sleeping');
+    let throwCatalog = false;
     const handlers = createFeatureHandlers({
-      catalog: { getActiveSessions: () => [] } as unknown as Parameters<typeof createFeatureHandlers>[0]['catalog'],
+      catalog: { getActiveSessions: () => { if (throwCatalog) throw new Error('catalog boom'); return []; } } as unknown as Parameters<typeof createFeatureHandlers>[0]['catalog'],
       ownership: {} as Parameters<typeof createFeatureHandlers>[0]['ownership'],
       findSessionSource: () => null,
       applicationRoot: process.cwd(),
@@ -341,17 +398,261 @@ test('GET /api/plan-limits never wakes sleeping deploy:true remotes and tolerate
       () => {},
     );
     assert.equal(fs.existsSync(sshLog), false, 'sleeping deploy:true SSH satellite was never dialed');
-    const report = payload as { unattributedHosts: { label: string; reason: string }[] };
+    assert.equal(fs.existsSync(path.join(dish, 'plan-limits-rates.json')), false, 'S4: GET /api/plan-limits never writes rates file');
+    const report = payload as { unattributedHosts: { label: string; reason: string }[]; windows: { observedSpendUsd: number; rows: { id: string; spendUsd: number }[] }[] };
     assert.deepEqual(report.unattributedHosts, [
       { hostId: 'oldpeer', label: 'oldpeer', reason: 'unsupported' },
       { hostId: 'phone', label: 'phone', reason: 'sleeping' },
     ]);
+    assert.equal(report.windows.length, 1);
+    assert.equal(report.windows[0].rows.length, 1, 'malformed peer entries dropped while valid session survived');
+    assert.equal(report.windows[0].rows[0].id, 'good-sess');
+    assert.ok(Math.abs(report.windows[0].rows[0].spendUsd - 12.5) < 1e-6, '9-day bound dropped >9d slot on ingress');
+
+    // Host slice endpoint ships spend only (no samples property)
+    let sliceBody: unknown;
+    handlers.planLimitsHostSlice(
+      { query: {}, headers: {} } as Parameters<typeof handlers.planLimitsHostSlice>[0],
+      { json: (body: unknown) => { sliceBody = body; } } as Parameters<typeof handlers.planLimitsHostSlice>[1],
+      () => {},
+    );
+    assert.equal('samples' in (sliceBody as Record<string, unknown>), false, 'B3: host-slice never ships samples');
+
+    // B1: both handlers catch exceptions and return 500 JSON instead of unhandled rejections
+    throwCatalog = true;
+    let status1 = 0, errBody1: unknown;
+    await handlers.planLimits(
+      { query: {}, headers: {} } as Parameters<typeof handlers.planLimits>[0],
+      { status: (c: number) => ({ json: (b: unknown) => { status1 = c; errBody1 = b; } }) } as unknown as Parameters<typeof handlers.planLimits>[1],
+      () => {},
+    );
+    assert.equal(status1, 500);
+    assert.match(String((errBody1 as { error: string }).error), /catalog boom/);
+
+    let status2 = 0, errBody2: unknown;
+    handlers.planLimitsHostSlice(
+      { query: {}, headers: {} } as Parameters<typeof handlers.planLimitsHostSlice>[0],
+      { status: (c: number) => ({ json: (b: unknown) => { status2 = c; errBody2 = b; } }) } as unknown as Parameters<typeof handlers.planLimitsHostSlice>[1],
+      () => {},
+    );
+    assert.equal(status2, 500);
+    assert.match(String((errBody2 as { error: string }).error), /catalog boom/);
   } finally {
     oldPeer.close();
+    dirtyPeer.close();
     resetPlanLimitsForTests();
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevPath === undefined) delete process.env.PATH; else process.env.PATH = prevPath;
   }
+});
+
+test('B1: computePlanLimits and sanitizeHostPlanLimitSlice tolerate null sessions, models, and slot buckets', () => {
+  const validSlot = utcSlotKey(NOW - HOUR);
+  const dirty = {
+    hostId: 'peer', hostLabel: 'Peer', generatedAt: NOW, working: false, indexing: false,
+    sessions: [
+      null,
+      { id: 's1', name: 'S1', harnessId: 'pi', isBot: false, models: [
+        null,
+        { provider: 'anthropic', model: 'claude-opus-5-5', slots: { [validSlot]: null, '2026-12-06T12:15': { cost: Number.NaN, calls: 1 }, [utcSlotKey(NOW - 30 * 60_000)]: { cost: 5, calls: 2 } } },
+      ] },
+    ],
+  } as unknown as HostPlanLimitSlice;
+  const sanitized = sanitizeHostPlanLimitSlice(dirty, { hostId: 'peer', hostLabel: 'Peer', now: NOW });
+  assert.ok(sanitized);
+  assert.equal(sanitized.sessions.length, 1);
+  assert.equal(Object.keys(sanitized.sessions[0].models[0].slots).length, 1);
+  // Direct call with unvalidated dirty slice must not throw either
+  const report = computePlanLimits({
+    slices: [dirty],
+    samples: [makeSample({ t: NOW - 5 * 60_000, u: 0.2 })],
+    now: NOW,
+  });
+  assert.equal(report.windows.length, 1);
+  assert.ok(Math.abs(report.windows[0].observedSpendUsd - 5) < 1e-6);
+});
+
+test('B2: sample store rejects old samples on record, compacts expired/over-cap files on load, and bounds growth', () => {
+  const home = createTestTempDir('pi-dish-plret-');
+  const prevHome = process.env.HOME;
+  process.env.HOME = home;
+  resetPlanLimitsForTests();
+  try {
+    const file = path.join(home, '.pi', 'dish', 'plan-limits.ndjson');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // Reject samples older than SAMPLE_MAX_AGE_MS on record
+    assert.equal(recordPlanLimitSamples([makeSample({ t: NOW - SAMPLE_MAX_AGE_MS - HOUR, u: 0.1 })], NOW), 0);
+    assert.equal(getStoredPlanLimitSamples(NOW).length, 0);
+
+    // Seed an on-disk file with 50 expired lines + (MAX_SAMPLES + 40) fresh lines -> load drops expired, caps at MAX_SAMPLES, compacts on disk
+    const seedLines: string[] = [];
+    for (let i = 0; i < 50; i++) {
+      seedLines.push(JSON.stringify(makeSample({ t: NOW - SAMPLE_MAX_AGE_MS - (i + 1) * HOUR, u: 0.1 + (i % 10) * 0.01 })));
+    }
+    for (let i = 0; i < MAX_SAMPLES + 40; i++) {
+      seedLines.push(JSON.stringify(makeSample({ t: NOW - (MAX_SAMPLES + 40 - i) * 2 * 60_000, u: (i % 100) / 100 })));
+    }
+    fs.writeFileSync(file, seedLines.join('\n') + '\n');
+    const sizeBefore = fs.statSync(file).size;
+    resetPlanLimitsForTests();
+    const loaded = getStoredPlanLimitSamples(NOW);
+    assert.equal(loaded.length, MAX_SAMPLES, 'load caps per-key samples at MAX_SAMPLES and drops expired');
+    const diskLinesAfterLoad = fs.readFileSync(file, 'utf8').trim().split('\n');
+    assert.equal(diskLinesAfterLoad.length, MAX_SAMPLES, 'load compacts file immediately when expired/excess lines were dropped');
+    assert.ok(fs.statSync(file).size < sizeBefore, 'file shrank on compaction');
+
+    // Advance time by 40 days and record new samples across many evictions -> real dead-byte accounting triggers compaction
+    const future = NOW + 40 * DAY;
+    for (let i = 0; i < MAX_SAMPLES + 500; i++) {
+      recordPlanLimitSamples([makeSample({ t: future - (MAX_SAMPLES + 500 - i) * 2 * 60_000, u: (i % 100) / 100 })], future);
+    }
+    flushPlanLimits();
+    const finalSize = fs.statSync(file).size;
+    assert.ok(finalSize < 2 * 1024 * 1024, `file stays bounded after eviction/expiration (got ${finalSize} bytes)`);
+  } finally {
+    resetPlanLimitsForTests();
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+  }
+});
+
+test('S2 & Nit 3: sleeping remotes stay online, offline/unsupported remotes mark samples offline, and poller shares usage CLI flight', { timeout: 5_000 }, async () => {
+  const home = createTestTempDir('pi-dish-s2n3-');
+  const dish = path.join(home, '.pi', 'dish');
+  fs.mkdirSync(dish, { recursive: true });
+  const runsFile = path.join(home, 'omp-runs.log');
+  const fakeOmp = path.join(home, 'fake-omp.js');
+  const now = Date.now();
+  fs.writeFileSync(fakeOmp, `
+    const fs = require('fs');
+    fs.appendFileSync(${JSON.stringify(runsFile)}, '1\\n');
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        reports: [{
+          provider: 'anthropic', fetchedAt: ${now},
+          limits: [{ id: 'anthropic:7d', label: 'Claude 7 Day', window: { label: '7 days', durationMs: ${WEEK_MS}, resetsAt: ${now + 5 * DAY} }, amount: { usedFraction: 0.42 } }],
+        }],
+      }));
+    }, 120);
+  `);
+
+  // Case 1: Only a sleeping deploy:true remote -> allOnline MUST be true (sample has no online: false)
+  // AND concurrent /api/usage-limits + poller.tick() invoke fakeOmp only ONCE.
+  fs.writeFileSync(path.join(dish, 'settings.json'), JSON.stringify({
+    remotes: [{ name: 'phone', sshDest: 'phone.invalid', deploy: true }],
+  }));
+  const prevHome = process.env.HOME;
+  const prevOmp = process.env.PI_DISH_OMP_COMMAND;
+  const prevAgy = process.env.PI_DISH_AGY_COMMAND;
+  process.env.HOME = home;
+  process.env.PI_DISH_OMP_COMMAND = `"${process.execPath}" "${fakeOmp}"`;
+  process.env.PI_DISH_AGY_COMMAND = '/nonexistent/agy';
+  resetPlanLimitsForTests();
+  try {
+    const handlers = createFeatureHandlers({
+      catalog: { getActiveSessions: () => [{ turnInProgress: true }] } as unknown as Parameters<typeof createFeatureHandlers>[0]['catalog'],
+      ownership: {} as Parameters<typeof createFeatureHandlers>[0]['ownership'],
+      findSessionSource: () => null,
+      applicationRoot: process.cwd(),
+      piSettingsFile: path.join(home, '.pi', 'agent', 'settings.json'),
+      privateUnlocked: () => false,
+    });
+    let resBody: unknown;
+    await Promise.all([
+      handlers.usageLimits(
+        { query: {}, headers: {} } as Parameters<typeof handlers.usageLimits>[0],
+        { json: (b: unknown) => { resBody = b; } } as Parameters<typeof handlers.usageLimits>[1],
+        () => {},
+      ),
+      handlers.planLimitsPoller.tick(),
+    ]);
+    assert.ok(resBody);
+    const runCount = fs.readFileSync(runsFile, 'utf8').trim().split('\n').filter(Boolean).length;
+    assert.equal(runCount, 1, 'Nit 3: concurrent /api/usage-limits and poller share one in-flight omp run');
+    const samples = getStoredPlanLimitSamples(now + 1000);
+    assert.equal(samples.length, 1);
+    assert.notEqual(samples[0].online, false, 'S2: sleeping remote does not mark sample offline');
+
+    // Case 2: Add an unsupported awake peer (returns /api/host without planLimits capability) -> /api/usage-limits marks sample online: false
+    const oldPeer = http.createServer((_req, res) => {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ hostId: 'old-peer', label: 'Old', version: '0.1', capabilities: {} }));
+    });
+    await new Promise<void>(resolve => oldPeer.listen(0, '127.0.0.1', resolve));
+    const oldPort = (oldPeer.address() as { port: number }).port;
+    try {
+      fs.writeFileSync(path.join(dish, 'settings.json'), JSON.stringify({
+        remotes: [
+          { name: 'phone', sshDest: 'phone.invalid', deploy: true },
+          { name: 'legacy', url: `http://127.0.0.1:${oldPort}` },
+        ],
+      }));
+      // Wipe stored samples so the new sample isn't deduped against the earlier one.
+      fs.rmSync(path.join(dish, 'plan-limits.ndjson'), { force: true });
+      resetPlanLimitsForTests();
+      await handlers.usageLimits(
+        { query: {}, headers: {} } as Parameters<typeof handlers.usageLimits>[0],
+        { json: () => {} } as Parameters<typeof handlers.usageLimits>[1],
+        () => {},
+      );
+      const offlineSamples = getStoredPlanLimitSamples(now + 1000);
+      assert.equal(offlineSamples.length, 1);
+      assert.equal(offlineSamples[0].online, false, 'S2: unsupported awake remote marks /api/usage-limits sample online: false');
+    } finally {
+      oldPeer.close();
+    }
+  } finally {
+    resetPlanLimitsForTests();
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevOmp === undefined) delete process.env.PI_DISH_OMP_COMMAND; else process.env.PI_DISH_OMP_COMMAND = prevOmp;
+    if (prevAgy === undefined) delete process.env.PI_DISH_AGY_COMMAND; else process.env.PI_DISH_AGY_COMMAND = prevAgy;
+  }
+});
+
+test('S3 & S7: non-hub skips calibration, past reset zeroes bar, stale >7d windows drop, and currentWeekFraction clamps', () => {
+  const t0 = NOW - 12 * HOUR;
+  const slots: Record<string, { cost: number; calls: number }> = {};
+  const samples: PlanLimitSample[] = [];
+  for (let i = 0; i <= 6; i++) {
+    const t = t0 + i * HOUR;
+    samples.push(makeSample({ t, u: 0.04 * i }));
+    if (i > 0) slots[utcSlotKey(t - 30 * 60_000)] = { cost: 40, calls: 2 };
+  }
+  const slice = makeSlice([{
+    id: 's1', name: 'Work', harnessId: 'omp', isBot: false,
+    models: [{ provider: 'anthropic', model: 'claude-opus-5-5', slots }],
+  }]);
+
+  // S3: calibrate: false (non-hub) stays learning with null rate
+  const nonHub = computePlanLimits({ slices: [slice], samples, now: NOW, calibrate: false });
+  assert.equal(nonHub.windows[0].calibration.status, 'learning');
+  assert.equal(nonHub.windows[0].calibration.fractionPerUsd, null);
+  assert.equal(nonHub.rates[0].calibrated, false);
+
+  // S7a: stored reset time in the past -> treated as reset (used = 0, windowStart = old reset)
+  const pastReset = NOW - 2 * HOUR;
+  const pastSamples = samples.map(s => ({ ...s, r: pastReset }));
+  const afterReset = computePlanLimits({ slices: [slice], samples: pastSamples, now: NOW });
+  assert.equal(afterReset.windows.length, 1);
+  assert.equal(afterReset.windows[0].usedFraction, 0);
+  assert.equal(afterReset.windows[0].windowStart, pastReset);
+  assert.equal(afterReset.windows[0].resetsAt, null);
+
+  // S7b: window last sampled > 7 days ago -> dropped completely
+  const staleSamples = samples.map(s => ({ ...s, t: s.t - 8 * DAY }));
+  const staleReport = computePlanLimits({ slices: [slice], samples: staleSamples, now: NOW });
+  assert.equal(staleReport.windows.length, 0, 'windows last sampled >7d ago are dropped');
+  assert.equal(staleReport.rates.length, 0);
+
+  // S3: clamp currentWeekFraction to window's usedFraction
+  const clamped = estimateSessionPlanLimits(
+    [{ provider: 'claude-code', model: 'claude-opus-5-5', totalCostUsd: 2500, currentWeekCostUsd: 800, handoverCostUsd: 400 }],
+    20,
+    [{ account: 'default', provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', fractionPerUsd: 0.001, usdPerPercent: 10, intervals: 12, totalDelta: 0.5, resetsAt: RESET, usedFraction: 0.31, calibrated: true }],
+  );
+  assert.ok(clamped);
+  assert.equal(clamped[0].currentWeekFraction, 0.31, 'currentWeekFraction clamps to window usedFraction');
+  assert.equal(clamped[0].handoverFraction, 0.31, 'handoverFraction clamps to currentWeekFraction');
+  assert.ok((clamped[0].estimatedFraction ?? 0) > 2, 'lifetime remains unclamped for reference');
 });
 
 test('sample store deduplicates, persists across reloads, and computePlanLimits persists calibrated rates', () => {

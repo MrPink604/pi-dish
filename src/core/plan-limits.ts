@@ -21,7 +21,7 @@ export interface HostSessionSlotSpend {
 }
 export interface HostPlanLimitSlice {
   hostId: string; hostLabel: string; generatedAt: number; working: boolean; indexing: boolean;
-  sessions: readonly HostSessionSlotSpend[]; samples: readonly PlanLimitSample[];
+  sessions: readonly HostSessionSlotSpend[];
 }
 export interface UnattributedHost { hostId: string; label: string; reason: 'sleeping' | 'offline' | 'unsupported' }
 export interface PlanLimitCalibration {
@@ -43,7 +43,8 @@ export interface PlanLimitWindowAttribution {
 export interface PlanLimitRate {
   account: string; provider: PlanProvider; limitId: string; label: string;
   fractionPerUsd: number | null; usdPerPercent: number | null; intervals: number;
-  totalDelta: number; resetsAt: number | null; usedFraction: number | null; calibrated: boolean;
+  totalDelta: number; resetsAt: number | null; usedFraction: number | null;
+  windowStart?: number | null; calibrated: boolean;
 }
 export interface PlanLimitsReport {
   generatedAt: number; indexing: boolean; windows: PlanLimitWindowAttribution[];
@@ -62,23 +63,31 @@ export const SLOT_RETENTION_MS = 9 * 86_400_000;
 export const DEFAULT_POLL_INTERVAL_MS = 15 * 60_000;
 export const FRESH_SAMPLE_SKIP_MS = 14 * 60_000;
 
-const SAMPLE_MAX_AGE_MS = 35 * 86_400_000;
+export const SAMPLE_MAX_AGE_MS = 35 * 86_400_000;
 const HALF_LIFE_MS = 14 * 86_400_000;
 const MIN_INTERVALS = 5;
 const MIN_DELTA_TUMBLING = 0.03;
 const MIN_TOTAL_TUMBLING = 0.15;
 const MIN_DELTA_SLIDING = 0.002;
 const MIN_TOTAL_SLIDING = 0.02;
-const MAX_SLIDING_SPAN_MS = 15 * 60_000;
+// Must be at least 2x the 15m poll interval (+ jitter) so consecutive polls keep an anchor.
+const MAX_SLIDING_SPAN_MS = 2 * DEFAULT_POLL_INTERVAL_MS + 5 * 60_000;
 const RESET_SHIFT_MS = 2 * 60_000;
 const RESET_CREDIT_DROP = 0.05;
 const DEDUP_MS = 60_000;
-const MAX_SAMPLES = 4000;
+export const MAX_SAMPLES = 4000;
 const MAX_ROWS = 15;
 const COMPACT_DEAD_BYTES = 256 * 1024;
 const FLUSH_MS = 500;
 const NON_WEEKLY_RE = /(?:^|[:_\s-])(5h|five_hour|5\s*hours?|1d|daily|1mo|monthly)(?:$|[:_\s-])/i;
 const WEEKLY_RE = /(?:^|[:_\s-])(7d|seven_day|weekly|1w|7\s*days?)(?:$|[:_\s-])/i;
+
+/** Only the hub (a host with configured remotes, or explicitly opted in) calibrates rates. */
+export function isPlanLimitsHub(remoteCount: number, settings?: Record<string, unknown>): boolean {
+  if (settings?.planLimitsCalibrate === true) return true;
+  if (settings?.planLimitsCalibrate === false) return false;
+  return remoteCount > 0;
+}
 
 export function canonicalPlanProvider(value: unknown): PlanProvider | null {
   if (typeof value !== 'string') return null;
@@ -128,10 +137,66 @@ export function parseUtcSlotMs(key: string): number {
   return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(key) ? Date.parse(`${key}:00.000Z`) : NaN;
 }
 
-export function sumSlotsInRange(slots: Readonly<Record<string, UsageSlotBucket>>, fromMs: number, toMs: number): { cost: number; calls: number; rolloverCost: number } {
+/** Validate and sanitize an untrusted peer slice on ingress; drops malformed entries and spend older than 9 days. */
+export function sanitizeHostPlanLimitSlice(
+  raw: unknown,
+  fallback: { hostId: string; hostLabel: string; now?: number },
+): HostPlanLimitSlice | null {
+  if (!isRecord(raw) || !Array.isArray(raw.sessions)) return null;
+  const now = finite(fallback.now) ? fallback.now : Date.now();
+  const cutoff = now - SLOT_RETENTION_MS;
+  const sessions: HostSessionSlotSpend[] = [];
+  for (const rawSess of raw.sessions) {
+    if (!isRecord(rawSess) || typeof rawSess.id !== 'string' || !rawSess.id || !Array.isArray(rawSess.models)) continue;
+    const models: HostModelSlotSpend[] = [];
+    for (const rawModel of rawSess.models) {
+      if (!isRecord(rawModel)) continue;
+      const provider = canonicalPlanProvider(rawModel.provider);
+      if (!provider || typeof rawModel.model !== 'string' || !isRecord(rawModel.slots)) continue;
+      const slots: Record<string, UsageSlotBucket> = {};
+      let hasSlot = false;
+      for (const [slotKey, rawBucket] of Object.entries(rawModel.slots)) {
+        const ms = parseUtcSlotMs(slotKey);
+        if (!Number.isFinite(ms) || ms < cutoff || !isRecord(rawBucket)) continue;
+        if (!finite(rawBucket.cost) || rawBucket.cost < 0 || !finite(rawBucket.calls) || rawBucket.calls < 0) continue;
+        if (rawBucket.rolloverCost !== undefined && (!finite(rawBucket.rolloverCost) || rawBucket.rolloverCost < 0)) continue;
+        if (rawBucket.rolloverCalls !== undefined && (!finite(rawBucket.rolloverCalls) || rawBucket.rolloverCalls < 0)) continue;
+        slots[slotKey] = {
+          cost: rawBucket.cost,
+          calls: rawBucket.calls,
+          ...(finite(rawBucket.rolloverCost) && rawBucket.rolloverCost > 0 ? { rolloverCost: rawBucket.rolloverCost } : {}),
+          ...(finite(rawBucket.rolloverCalls) && rawBucket.rolloverCalls > 0 ? { rolloverCalls: rawBucket.rolloverCalls } : {}),
+        };
+        hasSlot = true;
+      }
+      if (hasSlot) models.push({ provider, model: rawModel.model, slots });
+    }
+    if (models.length) {
+      sessions.push({
+        id: rawSess.id,
+        name: typeof rawSess.name === 'string' && rawSess.name ? rawSess.name : rawSess.id,
+        harnessId: typeof rawSess.harnessId === 'string' ? rawSess.harnessId : '',
+        isBot: rawSess.isBot === true,
+        ...(rawSess.isPrivateAggregate === true ? { isPrivateAggregate: true } : {}),
+        models,
+      });
+    }
+  }
+  return {
+    hostId: typeof raw.hostId === 'string' && raw.hostId ? raw.hostId : fallback.hostId,
+    hostLabel: typeof raw.hostLabel === 'string' && raw.hostLabel ? raw.hostLabel : fallback.hostLabel,
+    generatedAt: finite(raw.generatedAt) ? raw.generatedAt : now,
+    working: raw.working === true,
+    indexing: raw.indexing === true,
+    sessions,
+  };
+}
+
+export function sumSlotsInRange(slots: Readonly<Record<string, unknown>>, fromMs: number, toMs: number): { cost: number; calls: number; rolloverCost: number } {
   let cost = 0, calls = 0, rolloverCost = 0;
-  if (!(toMs > fromMs)) return { cost, calls, rolloverCost };
+  if (!(toMs > fromMs) || !isRecord(slots)) return { cost, calls, rolloverCost };
   for (const [key, b] of Object.entries(slots)) {
+    if (!isRecord(b)) continue;
     const start = parseUtcSlotMs(key);
     if (!Number.isFinite(start)) continue;
     const overlap = Math.min(toMs, start + SLOT_MS) - Math.max(fromMs, start);
@@ -227,12 +292,14 @@ export function extractUsageLimitsSamples(harnesses: readonly unknown[], options
   return out;
 }
 
+interface StoredSample { sample: PlanLimitSample; bytes: number }
 interface StoreState {
-  file: string; ratesFile: string; samples: Map<string, PlanLimitSample[]>; rates: PlanLimitRate[] | null;
+  file: string; ratesFile: string; samples: Map<string, StoredSample[]>; rates: PlanLimitRate[] | null;
   buffer: string[]; flushTimer: NodeJS.Timeout | null; deadBytes: number; liveBytes: number;
 }
 const stores = new Map<string, StoreState>();
 const keyOf = (s: Pick<PlanLimitSample, 'account' | 'provider' | 'limitId'>) => `${s.account}\0${s.provider}\0${s.limitId}`;
+const lineBytes = (line: string) => Buffer.byteLength(line, 'utf8') + 1;
 
 function parseSample(value: unknown): PlanLimitSample | null {
   if (!isRecord(value)) return null;
@@ -261,7 +328,18 @@ function isDuplicate(list: readonly PlanLimitSample[], c: PlanLimitSample): bool
   return false;
 }
 
-function getStore(): StoreState {
+function isDuplicateStored(list: readonly StoredSample[], c: PlanLimitSample): boolean {
+  const uKey = Math.round(c.u * 10_000);
+  for (let i = list.length - 1; i >= 0; i--) {
+    const p = list[i].sample;
+    if (Math.abs(p.t - c.t) <= DEDUP_MS && Math.round(p.u * 10_000) === uKey
+      && (p.r === c.r || (p.r != null && c.r != null && Math.abs(p.r - c.r) <= RESET_SHIFT_MS))) return true;
+    if (c.t - p.t > DEDUP_MS) break;
+  }
+  return false;
+}
+
+function getStore(now = Date.now()): StoreState {
   const dir = dishDir();
   let st = stores.get(dir);
   if (st) return st;
@@ -269,20 +347,40 @@ function getStore(): StoreState {
     file: path.join(dir, 'plan-limits.ndjson'), ratesFile: path.join(dir, 'plan-limits-rates.json'),
     samples: new Map(), rates: null, buffer: [], flushTimer: null, deadBytes: 0, liveBytes: 0,
   };
+  let dropped = false;
+  let loadedFile = false;
   try {
-    for (const line of fs.readFileSync(st.file, 'utf8').split('\n')) {
+    const content = fs.readFileSync(st.file, 'utf8');
+    loadedFile = true;
+    const cutoff = now - SAMPLE_MAX_AGE_MS;
+    for (const line of content.split('\n')) {
       if (!line) continue;
+      const bytes = lineBytes(line);
       let sample: PlanLimitSample | null = null;
       try { sample = parseSample(JSON.parse(line)); } catch {}
-      if (!sample) { st.deadBytes += line.length; continue; }
+      if (!sample || sample.t < cutoff) { st.deadBytes += bytes; dropped = true; continue; }
       const k = keyOf(sample);
       const list = st.samples.get(k) || (st.samples.set(k, []), st.samples.get(k)!);
-      if (isDuplicate(list, sample)) { st.deadBytes += line.length; continue; }
-      list.push(sample);
-      st.liveBytes += line.length;
+      list.push({ sample, bytes });
     }
-    for (const list of st.samples.values()) list.sort((a, b) => a.t - b.t);
+    for (const [k, list] of st.samples) {
+      list.sort((a, b) => a.sample.t - b.sample.t);
+      const deduped: StoredSample[] = [];
+      for (const item of list) {
+        if (isDuplicateStored(deduped, item.sample)) { st.deadBytes += item.bytes; dropped = true; continue; }
+        deduped.push(item);
+      }
+      if (deduped.length > MAX_SAMPLES) {
+        const evicted = deduped.splice(0, deduped.length - MAX_SAMPLES);
+        for (const item of evicted) st.deadBytes += item.bytes;
+        dropped = true;
+      }
+      if (!deduped.length) { st.samples.delete(k); continue; }
+      st.samples.set(k, deduped);
+      for (const item of deduped) st.liveBytes += item.bytes;
+    }
   } catch {}
+  if (loadedFile && dropped) compactStore(st, now);
   try {
     const raw: unknown = JSON.parse(fs.readFileSync(st.ratesFile, 'utf8'));
     if (Array.isArray(raw)) {
@@ -307,30 +405,52 @@ function compactStore(st: StoreState, now: number): void {
   const lines: string[] = [];
   let live = 0;
   for (const [k, list] of st.samples) {
-    const kept = list.filter(s => s.t >= cutoff).slice(-MAX_SAMPLES);
+    const kept = list.filter(item => item.sample.t >= cutoff).slice(-MAX_SAMPLES);
     if (!kept.length) { st.samples.delete(k); continue; }
-    st.samples.set(k, kept);
-    for (const s of kept) { const line = JSON.stringify(s); lines.push(line); live += line.length; }
+    const rewritten: StoredSample[] = [];
+    for (const item of kept) {
+      const line = JSON.stringify(item.sample);
+      const bytes = lineBytes(line);
+      lines.push(line);
+      rewritten.push({ sample: item.sample, bytes });
+      live += bytes;
+    }
+    st.samples.set(k, rewritten);
   }
   try { replaceFile(st.file, lines.length ? lines.join('\n') + '\n' : '', 0o600); st.liveBytes = live; st.deadBytes = 0; } catch {}
 }
 
 export function recordPlanLimitSamples(samples: readonly PlanLimitSample[], now = Date.now()): number {
   if (!samples.length) return 0;
-  const st = getStore();
+  const st = getStore(now);
+  const cutoff = now - SAMPLE_MAX_AGE_MS;
   let added = 0;
   for (const raw of samples) {
     const s = parseSample(raw);
-    if (!s) continue;
+    if (!s || s.t < cutoff) continue;
     const k = keyOf(s);
     const list = st.samples.get(k) || (st.samples.set(k, []), st.samples.get(k)!);
-    if (isDuplicate(list, s)) continue;
-    list.push(s);
-    if (list.length > 1 && list[list.length - 2].t > s.t) list.sort((a, b) => a.t - b.t);
-    if (list.length > MAX_SAMPLES) { list.splice(0, list.length - MAX_SAMPLES); st.deadBytes += 120; }
+    let expired = 0;
+    while (expired < list.length && list[expired].sample.t < cutoff) expired++;
+    if (expired > 0) {
+      for (const item of list.splice(0, expired)) {
+        st.deadBytes += item.bytes;
+        st.liveBytes = Math.max(0, st.liveBytes - item.bytes);
+      }
+    }
+    if (isDuplicateStored(list, s)) continue;
     const line = JSON.stringify(s);
+    const bytes = lineBytes(line);
+    list.push({ sample: s, bytes });
+    if (list.length > 1 && list[list.length - 2].sample.t > s.t) list.sort((a, b) => a.sample.t - b.sample.t);
     st.buffer.push(line);
-    st.liveBytes += line.length;
+    st.liveBytes += bytes;
+    if (list.length > MAX_SAMPLES) {
+      for (const item of list.splice(0, list.length - MAX_SAMPLES)) {
+        st.deadBytes += item.bytes;
+        st.liveBytes = Math.max(0, st.liveBytes - item.bytes);
+      }
+    }
     added++;
   }
   if (added && !st.flushTimer) { st.flushTimer = setTimeout(() => flushStore(st), FLUSH_MS); st.flushTimer.unref?.(); }
@@ -340,7 +460,7 @@ export function recordPlanLimitSamples(samples: readonly PlanLimitSample[], now 
 
 export function getStoredPlanLimitSamples(now = Date.now()): PlanLimitSample[] {
   const cutoff = now - SAMPLE_MAX_AGE_MS;
-  return [...getStore().samples.values()].flatMap(list => list.filter(s => s.t >= cutoff));
+  return [...getStore(now).samples.values()].flatMap(list => list.filter(item => item.sample.t >= cutoff).map(item => item.sample));
 }
 
 export function getCachedPlanLimitRates(): PlanLimitRate[] { return getStore().rates ?? []; }
@@ -358,9 +478,11 @@ function weightedPercentile(points: readonly { value: number; weight: number }[]
 }
 
 function isNewEpoch(prev: PlanLimitSample, next: PlanLimitSample, sliding: boolean): boolean {
+  // Sliding windows (Antigravity) decay continuously and shift resetsAt; never reset calibration epochs on r.
+  if (sliding) return false;
   return (prev.r != null && next.r != null && next.r - prev.r > RESET_SHIFT_MS)
     || (prev.r != null && next.t > prev.r + 60_000)
-    || (!sliding && next.u < prev.u - RESET_CREDIT_DROP);
+    || next.u < prev.u - RESET_CREDIT_DROP;
 }
 
 export function calibrateLimit(
@@ -388,6 +510,7 @@ export function calibrateLimit(
       if (cur.t <= anchor.t) continue;
       if (sliding && cur.t - anchor.t > MAX_SLIDING_SPAN_MS && anchor.u > 0.001) { anchor = cur; continue; }
       const du = cur.u - anchor.u;
+      if (sliding && du < 0) { anchor = cur; continue; }
       if (!sliding && du < -0.015) { anchor = cur; continue; }
       if (du < minStep) continue;
       if (cur.online !== false && anchor.online !== false) {
@@ -425,18 +548,22 @@ export function attributeWindow(input: {
     isPrivateAggregate?: boolean; spendUsd: number; handoverSpendUsd: number; calls: number;
   }[] = [];
   for (const slice of slices) {
+    if (!isRecord(slice)) continue;
     for (const sess of Array.isArray(slice.sessions) ? slice.sessions : []) {
+      if (!isRecord(sess) || typeof sess.id !== 'string' || !sess.id) continue;
       let spendUsd = 0, handoverSpendUsd = 0, calls = 0;
       for (const m of Array.isArray(sess.models) ? sess.models : []) {
-        if (!isRecord(m.slots) || !modelMatchesWeeklyLimit(m.provider, m.model, limitId, siblingLimitIds)) continue;
+        if (!isRecord(m) || !isRecord(m.slots) || !modelMatchesWeeklyLimit(m.provider, m.model, limitId, siblingLimitIds)) continue;
         const s = sumSlotsInRange(m.slots, windowStart, now);
         spendUsd += s.cost; handoverSpendUsd += s.rolloverCost; calls += s.calls;
       }
       if (spendUsd > 0 || calls > 0) {
         rawRows.push({
-          id: sess.id, name: sess.name, hostId: slice.hostId, hostLabel: slice.hostLabel,
-          harnessId: sess.harnessId, isBot: sess.isBot,
-          ...(sess.isPrivateAggregate ? { isPrivateAggregate: true } : {}),
+          id: sess.id, name: typeof sess.name === 'string' && sess.name ? sess.name : sess.id,
+          hostId: typeof slice.hostId === 'string' ? slice.hostId : '',
+          hostLabel: typeof slice.hostLabel === 'string' ? slice.hostLabel : '',
+          harnessId: typeof sess.harnessId === 'string' ? sess.harnessId : '', isBot: sess.isBot === true,
+          ...(sess.isPrivateAggregate === true ? { isPrivateAggregate: true } : {}),
           spendUsd, handoverSpendUsd, calls: Math.round(calls),
         });
       }
@@ -470,11 +597,13 @@ export function attributeWindow(input: {
 
 export function computePlanLimits(input: {
   slices: readonly HostPlanLimitSlice[]; samples: readonly PlanLimitSample[];
-  now?: number; unattributedHosts?: readonly UnattributedHost[]; persistRates?: boolean;
+  now?: number; unattributedHosts?: readonly UnattributedHost[];
+  calibrate?: boolean; cacheRates?: boolean; persistRates?: boolean;
 }): PlanLimitsReport {
   const now = finite(input.now) ? input.now : Date.now();
+  const allowCalibrate = input.calibrate !== false;
   const byKey = new Map<string, PlanLimitSample[]>();
-  for (const raw of [...input.samples, ...input.slices.flatMap(s => Array.isArray(s.samples) ? s.samples : [])]) {
+  for (const raw of input.samples) {
     const s = parseSample(raw);
     if (!s || now - s.t > SAMPLE_MAX_AGE_MS) continue;
     const k = keyOf(s);
@@ -496,45 +625,73 @@ export function computePlanLimits(input: {
   for (const list of byKey.values()) {
     if (!list.length) continue;
     const latest = list[list.length - 1];
+    // Drop windows whose last sample is more than a week old (stale bar).
+    if (now - latest.t > WEEK_MS) continue;
     const sliding = latest.provider === 'google-antigravity';
     const siblingLimitIds = limitIdsByProvider.get(latest.provider) ?? [];
     const spendInRange = (fromMs: number, toMs: number) => {
       let sum = 0;
-      for (const slice of input.slices) for (const sess of Array.isArray(slice.sessions) ? slice.sessions : []) {
-        for (const m of Array.isArray(sess.models) ? sess.models : []) {
-          if (isRecord(m.slots) && modelMatchesWeeklyLimit(m.provider, m.model, latest.limitId, siblingLimitIds)) sum += sumSlotsInRange(m.slots, fromMs, toMs).cost;
+      for (const slice of input.slices) {
+        if (!isRecord(slice)) continue;
+        for (const sess of Array.isArray(slice.sessions) ? slice.sessions : []) {
+          if (!isRecord(sess)) continue;
+          for (const m of Array.isArray(sess.models) ? sess.models : []) {
+            if (isRecord(m) && isRecord(m.slots) && modelMatchesWeeklyLimit(m.provider, m.model, latest.limitId, siblingLimitIds)) {
+              sum += sumSlotsInRange(m.slots, fromMs, toMs).cost;
+            }
+          }
         }
       }
       return sum;
     };
-    const { calibration, currentEpochStart } = calibrateLimit(list, spendInRange, { sliding, now });
+    const needDelta = sliding ? MIN_TOTAL_SLIDING : MIN_TOTAL_TUMBLING;
+    const { calibration, currentEpochStart } = allowCalibrate
+      ? calibrateLimit(list, spendInRange, { sliding, now })
+      : {
+        calibration: {
+          status: 'learning' as const, fractionPerUsd: null, usdPerPercent: null,
+          intervals: 0, needIntervals: MIN_INTERVALS, totalDelta: 0, needDelta, scaled: false, scale: 1,
+        },
+        currentEpochStart: sliding ? now - WEEK_MS : (latest.r != null ? latest.r - WEEK_MS : now - WEEK_MS),
+      };
+    // If the stored reset time has already passed, treat the window as reset.
+    const pastReset = latest.r != null && latest.r <= now;
+    const usedFraction = pastReset ? 0 : latest.u;
+    const windowStart = pastReset ? latest.r! : currentEpochStart;
+    const resetsAt = pastReset ? null : latest.r;
     const planType = [...list].reverse().find(s => s.plan)?.plan ?? null;
     windows.push(attributeWindow({
       account: latest.account, provider: latest.provider, limitId: latest.limitId, label: latest.label, planType,
-      sliding, usedFraction: latest.u, resetsAt: latest.r, sampledAt: latest.t, windowStart: currentEpochStart,
+      sliding, usedFraction, resetsAt, sampledAt: latest.t, windowStart,
       now, calibration, slices: input.slices, siblingLimitIds,
     }));
     rates.push({
       account: latest.account, provider: latest.provider, limitId: latest.limitId, label: latest.label,
       fractionPerUsd: calibration.fractionPerUsd, usdPerPercent: calibration.usdPerPercent,
       intervals: calibration.intervals, totalDelta: calibration.totalDelta,
-      resetsAt: latest.r, usedFraction: latest.u, calibrated: calibration.status === 'calibrated',
+      resetsAt, usedFraction, windowStart, calibrated: calibration.status === 'calibrated',
     });
   }
   windows.sort((a, b) => a.provider.localeCompare(b.provider) || a.limitId.localeCompare(b.limitId));
   rates.sort((a, b) => a.provider.localeCompare(b.provider) || a.limitId.localeCompare(b.limitId));
-  if (input.persistRates) {
-    const st = getStore();
+  if (allowCalibrate && (input.persistRates || input.cacheRates)) {
+    const st = getStore(now);
     st.rates = rates;
-    try { replaceFile(st.ratesFile, JSON.stringify(rates) + '\n', 0o600); } catch {}
+    if (input.persistRates) {
+      try { replaceFile(st.ratesFile, JSON.stringify(rates) + '\n', 0o600); } catch {}
+    }
   }
-  return { generatedAt: now, indexing: input.slices.some(s => s.indexing), windows, rates, unattributedHosts: [...(input.unattributedHosts ?? [])] };
+  return { generatedAt: now, indexing: input.slices.some(s => isRecord(s) && s.indexing === true), windows, rates, unattributedHosts: [...(input.unattributedHosts ?? [])] };
 }
 
 export function estimateSessionPlanLimits(
-  models: readonly { provider: string; model: string; totalCostUsd: number; currentWeekCostUsd: number; handoverCostUsd: number }[],
+  models: readonly {
+    provider: string; model: string; totalCostUsd: number; currentWeekCostUsd: number; handoverCostUsd: number;
+    currentWeekHandoverCostUsd?: number; slots?: Readonly<Record<string, UsageSlotBucket>>;
+  }[],
   turns: number,
   rates: readonly PlanLimitRate[] = getCachedPlanLimitRates(),
+  now = Date.now(),
 ): SessionPlanLimitEntry[] | null {
   if (!rates.length || !models.length) return null;
   const byProvider = new Map<PlanProvider, string[]>();
@@ -542,17 +699,34 @@ export function estimateSessionPlanLimits(
   const out: SessionPlanLimitEntry[] = [];
   for (const rate of rates) {
     const siblings = byProvider.get(rate.provider) ?? [];
-    let totalCost = 0, weekCost = 0, handoverCost = 0, matched = false;
+    const weekStart = finite(rate.windowStart) ? rate.windowStart : (now - WEEK_MS);
+    let totalCost = 0, weekCost = 0, weekHandoverCost = 0, matched = false;
     for (const m of models) {
       if (!modelMatchesWeeklyLimit(m.provider, m.model, rate.limitId, siblings)) continue;
-      matched = true; totalCost += m.totalCostUsd; weekCost += m.currentWeekCostUsd; handoverCost += m.handoverCostUsd;
+      matched = true;
+      totalCost += m.totalCostUsd;
+      if (m.slots) {
+        const range = sumSlotsInRange(m.slots, weekStart, now);
+        weekCost += range.cost;
+        weekHandoverCost += range.rolloverCost;
+      } else {
+        weekCost += m.currentWeekCostUsd;
+        weekHandoverCost += finite(m.currentWeekHandoverCostUsd) ? m.currentWeekHandoverCostUsd : Math.min(m.handoverCostUsd, m.currentWeekCostUsd);
+      }
     }
     if (!matched) continue;
     const k = rate.fractionPerUsd;
+    const rawWeek = k != null ? weekCost * k : null;
+    const currentWeekFraction = rawWeek != null
+      ? (finite(rate.usedFraction) ? Math.min(rate.usedFraction, rawWeek) : rawWeek)
+      : null;
+    const rawHandover = k != null && weekHandoverCost > 0 ? weekHandoverCost * k : null;
+    const handoverFraction = rawHandover != null
+      ? (currentWeekFraction != null ? Math.min(currentWeekFraction, rawHandover) : rawHandover)
+      : null;
     out.push({
       provider: rate.provider, limitId: rate.limitId, label: rate.label, calibrated: rate.calibrated && k != null,
-      estimatedFraction: k != null ? totalCost * k : null, currentWeekFraction: k != null ? weekCost * k : null,
-      handoverFraction: k != null && handoverCost > 0 ? handoverCost * k : null,
+      estimatedFraction: k != null ? totalCost * k : null, currentWeekFraction, handoverFraction,
       avgTurnFraction: k != null && turns > 0 ? (totalCost * k) / turns : null, usdPerPercent: rate.usdPerPercent,
     });
   }
@@ -561,8 +735,12 @@ export function estimateSessionPlanLimits(
 
 /** 15-min background usage poller: runs ONLY while a session is working, with no overlap. */
 export function createPlanLimitsPoller(ports: {
-  intervalMs?: number; hasLocalWorking(): boolean;
+  intervalMs?: number;
+  enabled?: () => boolean;
+  hasLocalWorking(): boolean;
+  hasRemoteWorking?(): boolean;
   collectRemoteSlices(): Promise<{ slices: HostPlanLimitSlice[]; allOnline: boolean }>;
+  onRemoteSlices?(slices: readonly HostPlanLimitSlice[]): void;
   buildLocalSlice(): HostPlanLimitSlice;
   pollUsageHarnesses(staleProviders: ReadonlySet<PlanProvider>): Promise<PlanLimitSample[]>;
   now?: () => number; log?: (message: string) => void;
@@ -572,34 +750,42 @@ export function createPlanLimitsPoller(ports: {
   let timer: NodeJS.Timeout | null = null;
   let inFlight: Promise<boolean> | null = null;
   let stopped = false;
-  async function tick(): Promise<boolean> {
-    if (stopped || inFlight) return false;
-    inFlight = (async () => {
+  function tick(): Promise<boolean> {
+    if (stopped || inFlight) return Promise.resolve(false);
+    // Assign inFlight before any port runs so a synchronous throw inside a port cannot wedge the poller.
+    const run = Promise.resolve().then(async (): Promise<boolean> => {
       try {
-        const localWorking = ports.hasLocalWorking();
-        const remote = await ports.collectRemoteSlices();
-        if (!localWorking && !remote.slices.some(s => s.working)) return false;
+        if (ports.enabled && !ports.enabled()) return false;
+        // Check local working first, then hub-held remote work state; never pull peer slices when idle.
+        if (!ports.hasLocalWorking() && !ports.hasRemoteWorking?.()) return false;
         const ts = now();
-        const peerSamples = remote.slices.flatMap(s => s.samples);
-        if (peerSamples.length) recordPlanLimitSamples(peerSamples, ts);
         const existing = getStoredPlanLimitSamples(ts);
         const stale = new Set<PlanProvider>();
         for (const p of ['anthropic', 'openai-codex', 'google-antigravity'] as const) {
           const newest = existing.filter(s => s.provider === p).reduce((m, s) => Math.max(m, s.t), 0);
           if (ts - newest >= FRESH_SAMPLE_SKIP_MS) stale.add(p);
         }
+        const remote = await ports.collectRemoteSlices();
+        ports.onRemoteSlices?.(remote.slices);
         if (stale.size) {
           const fresh = await ports.pollUsageHarnesses(stale);
           recordPlanLimitSamples(remote.allOnline ? fresh : fresh.map(s => ({ ...s, online: false })), now());
         }
-        computePlanLimits({ slices: [ports.buildLocalSlice(), ...remote.slices], samples: getStoredPlanLimitSamples(now()), now: now(), persistRates: true });
+        computePlanLimits({
+          slices: [ports.buildLocalSlice(), ...remote.slices],
+          samples: getStoredPlanLimitSamples(now()),
+          now: now(),
+          calibrate: true,
+          persistRates: true,
+        });
         return true;
       } catch (error) {
         ports.log?.(`plan-limits poll failed: ${error instanceof Error ? error.message : String(error)}`);
         return false;
       } finally { inFlight = null; }
-    })();
-    return inFlight;
+    });
+    inFlight = run;
+    return run;
   }
   return {
     start() { if (!stopped && !timer) { timer = setInterval(() => { void tick(); }, intervalMs); timer.unref?.(); } },

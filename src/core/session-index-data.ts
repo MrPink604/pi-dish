@@ -2,7 +2,7 @@
 import { finite, record as isRecord } from './helper-values';
 import type { UsageSlotBucket } from './plan-limits';
 
-export interface UsageState { provider: string | null; model: string; serviceTier?: Record<string, string>; forkAfterMs?: number }
+export interface UsageState { provider: string | null; model: string; serviceTier?: Record<string, string> }
 export interface UsageTokens {
   input: number;
   output: number;
@@ -80,7 +80,6 @@ export interface SkillProjection { records: SkillActivation[]; state: SkillState
 function nullableString(value: unknown): value is string | null { return value === null || typeof value === 'string'; }
 function usageState(value: unknown): value is UsageState {
   return isRecord(value) && nullableString(value.provider) && typeof value.model === 'string' &&
-    (value.forkAfterMs === undefined || finite(value.forkAfterMs)) &&
     (value.serviceTier === undefined || isRecord(value.serviceTier) &&
       Object.entries(value.serviceTier).every(([family, tier]) =>
         ['openai', 'anthropic', 'google'].includes(family) && typeof tier === 'string'));

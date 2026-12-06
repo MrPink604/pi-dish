@@ -896,8 +896,6 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
   const model: ModelContinuity = { provider: null, model: null };
   const tiers: { value: ServiceTierContinuity } = { value: null };
   const planSpends = new Map<string, { provider: PlanProvider; model: string; totalCostUsd: number; handoverCostUsd: number; slots: Record<string, UsageSlotBucket> }>();
-  let seenHeader = false;
-  let forkAfterMs: number | undefined;
   const addPlanSpend = (provider: unknown, modelId: unknown, costTotal: number | undefined, tsMs: number, isRollover: boolean) => {
     const canon = canonicalPlanProvider(provider);
     if (!canon) return;
@@ -912,13 +910,6 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
   };
   for (const raw of readSessionFileEntries(filePath, stats, candidate.profileId).entries) {
     const entry = fields(raw);
-    if (!seenHeader && entry.type === 'session') {
-      seenHeader = true;
-      if (typeof entry.parentSession === 'string' && entry.parentSession) {
-        const headerMs = entryDate(entry.timestamp).getTime();
-        if (Number.isFinite(headerMs)) forkAfterMs = headerMs;
-      }
-    }
     if (entry.type === 'model_change') advanceModelChange(entry, model, candidate.profileId, 'display');
     advanceServiceTierChange(entry, tiers);
     const draft = rolloverDraftFromEntry(entry);
@@ -943,7 +934,6 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
     else if (m.role === 'toolResult') toolResults++;
     else if (m.role === 'assistant') {
       const tsMs = entryDate(entry.timestamp || m.timestamp).getTime();
-      if (forkAfterMs !== undefined && Number.isFinite(tsMs) && tsMs < forkAfterMs) continue;
       assistantMessages++;
       if (Array.isArray(m.content)) toolCalls += m.content.filter(c => fields(c).type === 'toolCall').length;
       const provider = typeof m.provider === 'string' && m.provider
@@ -1029,17 +1019,15 @@ export function buildIndexedUsageFromEntries(entries: SessionEntries, candidate:
 /** O(delta) for append-only files; requires `state` and mutates `usage`. */
 export function extendIndexedUsageFromEntries(usage: IndexedUsage, entries: SessionEntries, candidate: SessionFileProfile = {},
   estimateCost: UsageCostEstimator = createUsageCostEstimator(candidate.harnessId)): IndexedUsage {
-  return accumulateIndexedUsage(usage, entries, candidate, estimateCost, true);
+  return accumulateIndexedUsage(usage, entries, candidate, estimateCost);
 }
 
-function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, candidate: SessionFileProfile, estimateCost: UsageCostEstimator, extending = false): IndexedUsage {
+function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, candidate: SessionFileProfile, estimateCost: UsageCostEstimator): IndexedUsage {
   const profileId = candidate.profileId || 'pi-v3';
   const { total, days, models } = usage;
   const model = { provider: usage.state?.provider ?? null, model: usage.state?.model ?? 'unknown' };
   const tiers: { value: ServiceTierContinuity } = { value: usage.state?.serviceTier ?? null };
   let cwd = usage.cwd ?? null;
-  let seenHeader = extending;
-  let forkAfterMs = usage.state?.forkAfterMs;
   const touchedSlotModels = new Set<string>();
   const add = (
     bucket: UsageBucket,
@@ -1066,16 +1054,7 @@ function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, ca
   };
   for (const raw of entries) {
     const e = fields(raw);
-    if (e.type === 'session') {
-      if (!seenHeader) {
-        seenHeader = true;
-        if (typeof e.parentSession === 'string' && e.parentSession) {
-          const headerMs = entryDate(e.timestamp).getTime();
-          if (Number.isFinite(headerMs)) forkAfterMs = headerMs;
-        }
-      }
-      if (typeof e.cwd === 'string' && e.cwd) cwd = e.cwd;
-    }
+    if (e.type === 'session' && typeof e.cwd === 'string' && e.cwd) cwd = e.cwd;
     if (e.type === 'model_change') advanceModelChange(e, model, profileId, 'usage');
     advanceServiceTierChange(e, tiers);
     const draft = rolloverDraftFromEntry(e);
@@ -1106,8 +1085,6 @@ function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, ca
     if (isEmptyFailedUsage(m)) continue;
     const ts = entryDate(e.timestamp || m.timestamp);
     const tsMs = ts.getTime();
-    // Skip ancestor messages copied verbatim into a `/fork` child session before the fork header.
-    if (forkAfterMs !== undefined && Number.isFinite(tsMs) && tsMs < forkAfterMs) continue;
     const p = (typeof m.provider === 'string' && m.provider) || model.provider || 'unknown';
     // Routed models (OpenRouter `auto`) bill under the concrete response model.
     const mid = (typeof m.responseModel === 'string' && m.responseModel)
@@ -1145,12 +1122,7 @@ function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, ca
     if (slots) prunePlanSlots(slots);
   }
   usage.cwd = cwd;
-  usage.state = {
-    provider: model.provider,
-    model: model.model,
-    ...(tiers.value ? { serviceTier: tiers.value } : {}),
-    ...(forkAfterMs !== undefined ? { forkAfterMs } : {}),
-  };
+  usage.state = { provider: model.provider, model: model.model, ...(tiers.value ? { serviceTier: tiers.value } : {}) };
   return usage;
 }
 

@@ -108,6 +108,7 @@ interface RemoteState {
   reachableSince: number;
   forward: ForwardState | null;
   forwardFailures: number;
+  lastWorkAt: number;
 }
 
 type PendingProbeResult = Omit<ReachableProbeResult, 'at'> | Omit<UnreachableProbeResult, 'at'>;
@@ -199,11 +200,13 @@ export function getRemote(name: unknown): Remote | null {
 // Keyed by dish dir too: a test's temp HOME is a different fleet and run dir.
 const states = new Map<string, RemoteState>();
 
+const REMOTE_WORK_PATH_RE = /^\/api\/sessions\/(?:new|[^/]+\/(?:prompt|steer|follow-up|resume|command))(?:\?|$)/;
+
 function stateFor(name: string): RemoteState {
   const key = `${dishDir()}\u0000${name}`;
   let st = states.get(key);
   if (!st) {
-    st = { probe: null, probeUntil: 0, inFlight: null, failures: 0, reachableSince: 0, forward: null, forwardFailures: 0 };
+    st = { probe: null, probeUntil: 0, inFlight: null, failures: 0, reachableSince: 0, forward: null, forwardFailures: 0, lastWorkAt: 0 };
     states.set(key, st);
   }
   return st;
@@ -678,6 +681,9 @@ export async function request(target: Remote | string, options: RemoteRequestOpt
   const remote = target && typeof target === 'object' ? target : getRemote(target);
   if (!remote) throw transportError('unknown_host');
   const { method = 'GET', path: reqPath = '/', headers = {}, upgrade = false } = options;
+  if (method.toUpperCase() === 'POST' && REMOTE_WORK_PATH_RE.test(reqPath)) {
+    stateFor(remote.name).lastWorkAt = Date.now();
+  }
 
   if (remote.kind === 'ssh') {
     const socketPath = await ensureForward(remote);
@@ -815,6 +821,23 @@ export function isAwake(target: Remote | string): boolean {
   if (remote.kind !== 'ssh' || !remote.deploy) return true;
   const forward = stateFor(remote.name).forward;
   return !!(forward && !forward.dead && !forward.closed && forward.ready !== null);
+}
+
+/** Record observed remote work (e.g. from a fetched slice reporting `working: true`). */
+export function noteRemoteWorking(target: Remote | string, at = Date.now()): void {
+  const remote = target && typeof target === 'object' ? target : getRemote(target);
+  if (!remote) return;
+  const st = stateFor(remote.name);
+  if (at > st.lastWorkAt) st.lastWorkAt = at;
+}
+
+/** Pure in-memory check (never dials): true if any configured remote saw recent session work through this hub. */
+export function hasRecentRemoteWork(windowMs: number, now = Date.now()): boolean {
+  for (const remote of listRemotes()) {
+    const st = stateFor(remote.name);
+    if (st.lastWorkAt > 0 && now - st.lastWorkAt <= windowMs) return true;
+  }
+  return false;
 }
 
 /**

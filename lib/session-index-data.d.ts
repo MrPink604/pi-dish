@@ -4,7 +4,6 @@ export interface UsageState {
     provider: string | null;
     model: string;
     serviceTier?: Record<string, string>;
-    forkAfterMs?: number;
 }
 export interface UsageTokens {
     input: number;

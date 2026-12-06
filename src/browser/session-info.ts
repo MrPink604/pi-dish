@@ -3,7 +3,7 @@ import { requiredElement } from './dom';
 import type { SessionState, SelectionOwner, SessionEntry } from './session-state';
 import type { SessionShare, PublishedPage, BrainArtifact } from './session-info-data';
 import { decodeSessionStats, decodeSessionShare, decodePublishedPages, decodeBrainArtifacts, type SessionPlanLimit } from './session-info-data';
-import { formatCostPlanLimits, formatHandoverPct, formatPlanLimitPct, type PlanLimitRateView } from './usage-data';
+import { estimateSessionPlanLimitsFromRates, formatCostPlanLimits, formatHandoverPct, formatPlanLimitPct, type PlanLimitRateView } from './usage-data';
 import { escapeHtml } from '../core/helper-format';
 import { countLabel, formatTokSpeed, formatTokens, formatDuration, formatLatency, formatUsageCost, formatCacheStat, formatRuntime, formatRelativeTime } from './helper-format';
 
@@ -13,6 +13,7 @@ export function createSessionInfo(options: {
   reference: (session: SessionEntry) => string; copy: (text: string) => Promise<unknown>; status: (message: string, type?: string) => void; confirm: (message: string) => boolean;
   loadPrevious: () => Promise<unknown>; refreshSessions: () => Promise<unknown>; selectSession: (id: string, options: { host: string | null }) => Promise<unknown>;
   openFile?: (path: string) => void;
+  isSelfHost?: (id: string | null) => boolean;
   planLimitRates?: () => Promise<readonly PlanLimitRateView[]>;
 }) {
   const { document, sessionState } = options, location = document.defaultView!.location;
@@ -81,33 +82,46 @@ export function createSessionInfo(options: {
       if (!entries?.length) return null;
       const parts: string[] = [];
       for (const e of entries) {
-        if (e.calibrated && e.estimatedFraction != null) {
+        if (e.calibrated && (e.currentWeekFraction != null || e.estimatedFraction != null)) {
+          const headline = e.currentWeekFraction ?? e.estimatedFraction!;
+          const lead = e.currentWeekFraction != null
+            ? `${formatPlanLimitPct(headline)} of ${e.label} this week`
+            : `${formatPlanLimitPct(headline)} of ${e.label}`;
           const extras: string[] = [];
-          if (e.currentWeekFraction != null && Math.abs(e.currentWeekFraction - e.estimatedFraction) > 0.0005) {
-            extras.push(`${formatPlanLimitPct(e.currentWeekFraction)} this week`);
-          }
           if (e.avgTurnFraction != null) extras.push(`${formatPlanLimitPct(e.avgTurnFraction)}/turn`);
           if (e.handoverFraction != null && e.handoverFraction > 0) extras.push(`incl. ${formatHandoverPct(e.handoverFraction)} handover`);
-          parts.push(`${formatPlanLimitPct(e.estimatedFraction)} of ${e.label}${extras.length ? ` (${extras.join(' · ')})` : ''}`);
+          if (e.currentWeekFraction != null && e.estimatedFraction != null && e.estimatedFraction - e.currentWeekFraction > 0.005) {
+            extras.push(`${formatPlanLimitPct(e.estimatedFraction)} lifetime`);
+          }
+          parts.push(`${lead}${extras.length ? ` (${extras.join(' · ')})` : ''}`);
         } else {
           parts.push(`${e.label}: learning…`);
         }
       }
       return parts.length ? parts.join(' · ') : null;
     }
+    const isSelf = options.isSelfHost ? options.isSelfHost(owner.host) : (!owner.host || host.base === '');
     json(host, `/api/sessions/${encodeURIComponent(sessionId)}/stats`)
       .then(decodeSessionStats)
       .then(async s => {
         if (!ownsStatsModal(owner, generation)) return;
-        let planLimitText = formatSessionPlanLimit(s.planLimit);
-        // Fallback to hub-calibrated rates when viewing an older or uncalibrated peer host.
-        if (!planLimitText && options.planLimitRates && s.providers.length) {
+        let planLimitText: string | null = null;
+        if (isSelf && s.planLimit?.some(e => e.calibrated)) {
+          planLimitText = formatSessionPlanLimit(s.planLimit);
+        } else if (options.planLimitRates && (s.planModelSpends?.length || s.providers.length)) {
+          // Non-hub peers and uncalibrated hosts always use the hub's fleet-wide rates.
           try {
             const rates = await options.planLimitRates();
             if (!ownsStatsModal(owner, generation)) return;
-            planLimitText = formatCostPlanLimits(rates, s.providers[0], s.model, s.costs?.total ?? s.cost);
+            if (s.planModelSpends?.length && rates.length) {
+              const computed = estimateSessionPlanLimitsFromRates(s.planModelSpends, Math.max(1, s.userMessages || s.assistantMessages), rates);
+              planLimitText = formatSessionPlanLimit(computed ?? undefined);
+            } else if (rates.length && s.providers.length) {
+              planLimitText = formatCostPlanLimits(rates, s.providers[0], s.model, s.costs?.total ?? s.cost);
+            }
           } catch {}
         }
+        if (!planLimitText && (isSelf || !options.planLimitRates) && s.planLimit?.length) planLimitText = formatSessionPlanLimit(s.planLimit);
         const cu = s.contextUsage || {};
         // Only messages with measurable timing count toward speed.
         const avgSpeed = formatTokSpeed(s.genOutput, s.genMs);

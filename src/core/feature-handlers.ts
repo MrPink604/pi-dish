@@ -25,13 +25,12 @@ import { discoverHarnessSessions } from './session-discovery';
 import * as sessionIndex from './session-index';
 import {
   canonicalPlanProvider, computePlanLimits, createPlanLimitsPoller, DEFAULT_POLL_INTERVAL_MS,
-  extractUsageLimitsSamples, flushPlanLimits, getStoredPlanLimitSamples, parseUtcSlotMs,
-  recordPlanLimitSamples, SLOT_RETENTION_MS,
+  extractUsageLimitsSamples, flushPlanLimits, getStoredPlanLimitSamples, isPlanLimitsHub, parseUtcSlotMs,
+  recordPlanLimitSamples, sanitizeHostPlanLimitSlice, SLOT_RETENTION_MS,
 } from './plan-limits';
 import type {
   HostModelSlotSpend, HostPlanLimitSlice, HostSessionSlotSpend, PlanProvider, UnattributedHost, UsageSlotBucket,
 } from './plan-limits';
-import { finite, record as isRecord } from './helper-values';
 
 export type FeatureHandler = RequestHandler<Record<string, string>, unknown, unknown, Record<string, unknown>, Record<string, unknown>>;
 
@@ -185,20 +184,9 @@ function fetchRemoteHostSlice(remote: remoteHosts.Remote): Promise<{ slice: Host
         res.on('end', () => {
           try {
             const parsed: unknown = JSON.parse(body);
-            if (!isRecord(parsed) || !Array.isArray(parsed.sessions) || !Array.isArray(parsed.samples)) {
-              return finish({ slice: null, reason: 'unsupported' });
-            }
-            finish({
-              slice: {
-                hostId: typeof parsed.hostId === 'string' && parsed.hostId ? parsed.hostId : remote.name,
-                hostLabel: typeof parsed.hostLabel === 'string' && parsed.hostLabel ? parsed.hostLabel : remote.name,
-                generatedAt: finite(parsed.generatedAt) ? parsed.generatedAt : Date.now(),
-                working: parsed.working === true,
-                indexing: parsed.indexing === true,
-                sessions: parsed.sessions as HostSessionSlotSpend[],
-                samples: parsed.samples as HostPlanLimitSlice['samples'],
-              },
-            });
+            const slice = sanitizeHostPlanLimitSlice(parsed, { hostId: remote.name, hostLabel: remote.name });
+            if (!slice) return finish({ slice: null, reason: 'unsupported' });
+            finish({ slice });
           } catch {
             finish({ slice: null, reason: 'offline' });
           }
@@ -210,11 +198,13 @@ function fetchRemoteHostSlice(remote: remoteHosts.Remote): Promise<{ slice: Host
 }
 
 export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
-  let usageLimitsInFlight: Promise<unknown[]> | null = null;
+  // Shared per-harness in-flight map between GET /api/usage-limits and the background poller so only one CLI runs per harness at a time.
+  const usageHarnessInFlight = new Map<string, Promise<unknown>>();
 
-  async function runUsageLimitsHarnesses(filter?: (harnessId: string) => boolean): Promise<unknown[]> {
-    const harnesses = listHarnesses().filter(d => d.argv.usage && harnessCommandAvailable(d) && (!filter || filter(d.id)));
-    const results = await Promise.all(harnesses.map(async d => {
+  function runUsageHarness(d: ReturnType<typeof listHarnesses>[number]): Promise<unknown> {
+    const existing = usageHarnessInFlight.get(d.id);
+    if (existing) return existing;
+    const run = (async () => {
       try {
         const parsed = await runHarnessJsonCommand(d, d.argv.usage!, { timeoutMs: 20_000, killGraceMs: 2_000 });
         if (d.id === 'agy') {
@@ -242,21 +232,44 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
       } catch (e) {
         return { harness: d.id, label: d.label, error: asRecord(e).message };
       }
+    })().finally(() => { usageHarnessInFlight.delete(d.id); });
+    usageHarnessInFlight.set(d.id, run);
+    return run;
+  }
+
+  async function runUsageLimitsHarnesses(filter?: (harnessId: string) => boolean): Promise<unknown[]> {
+    const harnesses = listHarnesses().filter(d => d.argv.usage && harnessCommandAvailable(d) && (!filter || filter(d.id)));
+    return Promise.all(harnesses.map(runUsageHarness));
+  }
+
+  /** True when no awake remote is offline or lacking plan-limits support; sleeping deploy:true satellites never wake or fail this check. */
+  async function awakeRemotesOnline(): Promise<boolean> {
+    const remotes = remoteHosts.listRemotes();
+    if (!remotes.length) return true;
+    const checks = await Promise.all(remotes.map(async remote => {
+      if (!remoteHosts.isAwake(remote)) return true;
+      const cached = remoteHosts.reachability(remote);
+      const probe = cached ?? await remoteHosts.probe(remote).catch(() => ({ reachable: false as const }));
+      return probe.reachable && probe.descriptor?.capabilities?.planLimits === true;
     }));
-    const weeklySamples = extractUsageLimitsSamples(results);
-    if (weeklySamples.length) {
-      recordPlanLimitSamples(weeklySamples);
-      flushPlanLimits();
-    }
-    return results;
+    return checks.every(Boolean);
   }
 
   const usageLimits: FeatureHandler = async (_req, res) => {
-    if (!usageLimitsInFlight) {
-      usageLimitsInFlight = runUsageLimitsHarnesses().finally(() => { usageLimitsInFlight = null; });
+    try {
+      const [results, allOnline] = await Promise.all([
+        runUsageLimitsHarnesses(),
+        awakeRemotesOnline(),
+      ]);
+      const weeklySamples = extractUsageLimitsSamples(results, { online: allOnline });
+      if (weeklySamples.length) {
+        recordPlanLimitSamples(weeklySamples);
+        flushPlanLimits();
+      }
+      res.json({ generatedAt: Date.now(), harnesses: results });
+    } catch (e) {
+      res.status(500).json({ error: errorMessage(e) });
     }
-    const results = await usageLimitsInFlight;
-    res.json({ generatedAt: Date.now(), harnesses: results });
   };
 
   function buildLocalPlanLimitSlice(showPrivate: boolean): HostPlanLimitSlice {
@@ -325,7 +338,6 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
       working,
       indexing: scan.indexing,
       sessions,
-      samples: getStoredPlanLimitSamples(now),
     };
   }
 
@@ -344,33 +356,53 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
         return;
       }
       const result = await fetchRemoteHostSlice(remote);
-      if (result.slice) slices.push(result.slice);
-      else unattributedHosts.push({ hostId: remote.name, label: remote.name, reason: result.reason ?? 'offline' });
+      if (result.slice) {
+        if (result.slice.working) remoteHosts.noteRemoteWorking(remote);
+        slices.push(result.slice);
+      } else {
+        unattributedHosts.push({ hostId: remote.name, label: remote.name, reason: result.reason ?? 'offline' });
+      }
     }));
     unattributedHosts.sort((a, b) => a.label.localeCompare(b.label));
-    return { slices, unattributedHosts, allOnline: unattributedHosts.length === 0 };
+    // Sleeping deploy:true satellites are idle by definition and never poison calibration online-ness.
+    const allOnline = !unattributedHosts.some(h => h.reason === 'offline' || h.reason === 'unsupported');
+    return { slices, unattributedHosts, allOnline };
   }
 
   const planLimitsHostSlice: FeatureHandler = (req, res) => {
-    res.json(buildLocalPlanLimitSlice(ports.privateUnlocked(req)));
+    try {
+      res.json(buildLocalPlanLimitSlice(ports.privateUnlocked(req)));
+    } catch (e) {
+      res.status(500).json({ error: errorMessage(e) });
+    }
   };
 
   const planLimits: FeatureHandler = async (req, res) => {
-    const ownSlice = buildLocalPlanLimitSlice(ports.privateUnlocked(req));
-    const remote = await collectAwakeRemoteSlices();
-    const report = computePlanLimits({
-      slices: [ownSlice, ...remote.slices],
-      samples: getStoredPlanLimitSamples(),
-      unattributedHosts: remote.unattributedHosts,
-      persistRates: true,
-    });
-    res.json(report);
+    try {
+      const ownSlice = buildLocalPlanLimitSlice(ports.privateUnlocked(req));
+      const remote = await collectAwakeRemoteSlices();
+      const calibrate = isPlanLimitsHub(remoteHosts.listRemotes().length, readDishSettings());
+      const report = computePlanLimits({
+        slices: [ownSlice, ...remote.slices],
+        samples: getStoredPlanLimitSamples(),
+        unattributedHosts: remote.unattributedHosts,
+        calibrate,
+        cacheRates: calibrate,
+        persistRates: false,
+      });
+      res.json(report);
+    } catch (e) {
+      res.status(500).json({ error: errorMessage(e) });
+    }
   };
 
   const pollEnvMs = Number(process.env.PI_DISH_PLAN_LIMITS_POLL_MS);
+  const pollIntervalMs = Number.isFinite(pollEnvMs) && pollEnvMs >= 1000 ? pollEnvMs : DEFAULT_POLL_INTERVAL_MS;
   const planLimitsPoller = createPlanLimitsPoller({
-    intervalMs: Number.isFinite(pollEnvMs) && pollEnvMs >= 1000 ? pollEnvMs : DEFAULT_POLL_INTERVAL_MS,
+    intervalMs: pollIntervalMs,
+    enabled: () => isPlanLimitsHub(remoteHosts.listRemotes().length, readDishSettings()),
     hasLocalWorking: () => ports.catalog.getActiveSessions().some(s => s.turnInProgress === true || s.compacting === true),
+    hasRemoteWorking: () => remoteHosts.hasRecentRemoteWork(pollIntervalMs + 60_000),
     collectRemoteSlices: async () => {
       const remote = await collectAwakeRemoteSlices();
       return { slices: remote.slices, allOnline: remote.allOnline };
