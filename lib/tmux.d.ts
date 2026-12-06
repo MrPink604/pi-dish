@@ -105,7 +105,7 @@ export declare function tmuxTmpdir(): string;
 export declare function headlessTmuxSocket(): string;
 export declare function listServers(): Promise<TmuxServer[]>;
 export declare function isSocketAllowed(socket: unknown): socket is string;
-/** Open a detached window or session with child argv and tmux -e KEY=VALUE flags. */
+/** Open a detached window or session running child argv with `env` added to its environment. */
 export declare function spawnInTmux({ socket, tmuxSession, newTmuxSessionName, windowName, cwd, command, env, expectedServer }: SpawnOptions): Promise<{
     paneId: string;
 }>;

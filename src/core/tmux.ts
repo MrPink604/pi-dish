@@ -4,11 +4,12 @@
  * execFile with argv and a timeout, never a shell string.
  */
 import { execFile, execFileSync } from 'child_process';
+import crypto = require('crypto');
 import fs = require('fs');
 import path = require('path');
 import { setTimeout as delay } from 'timers/promises';
 import type { ProcessIdentity, ProcessIdentityInput } from './contracts';
-import { readStore, writeStore } from './dish-store';
+import { dishDir, readStore, writeStore } from './dish-store';
 import { processIdentity, processIdentityAlive } from './process-identity';
 import { record } from './helper-values';
 
@@ -355,11 +356,65 @@ function sameServerIdentity(left: ProcessIdentity | null, right: ProcessIdentity
   return !!left && left.pid === right.pid && String(left.startTime) === String(right.startTime);
 }
 
-/** Open a detached window or session with child argv and tmux -e KEY=VALUE flags. */
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Sources the one-shot env file named by $1, removes it, then execs the rest of
+ * argv in place: the pane root keeps its pid and birth time.
+ */
+const PANE_ENV_SCRIPT = 'f=$1; shift; . "$f" || exit 127; rm -f -- "$f"; exec "$@"';
+// A launch sources its file within milliseconds; older files belong to panes that never started.
+const STALE_PANE_ENV_MS = 60 * 60 * 1000;
+
+function paneEnvDir(): string {
+  const dir = path.join(dishDir(), 'pane-env');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = fs.statSync(dir);
+  if (!stat.isDirectory() || (typeof process.getuid === 'function' && stat.uid !== process.getuid())) {
+    throw new Error(`pane environment directory is not owned by this user: ${dir}`);
+  }
+  if ((stat.mode & 0o777) !== 0o700) fs.chmodSync(dir, 0o700);
+  const now = Date.now();
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name);
+    try { if (now - fs.statSync(file).mtimeMs > STALE_PANE_ENV_MS) fs.unlinkSync(file); } catch {}
+  }
+  return dir;
+}
+
+interface PaneLaunch {
+  argv: readonly unknown[];
+  envFile: string | null;
+}
+
+/**
+ * Pane environment never travels in tmux argv. Every argv is world-readable in
+ * /proc/<pid>/cmdline, and a tmux server keeps the argv of the client that
+ * started it for its whole life; `-e` would also leave the values in the tmux
+ * session environment for later sibling panes. The values go to a 0600 file
+ * that the pane's shell sources and deletes before exec'ing `command`.
+ */
+function paneLaunch(command: readonly unknown[], env: SpawnEnvironment | null | undefined): PaneLaunch {
+  const entries = Object.entries(env || {});
+  if (!entries.length) return { argv: command, envFile: null };
+  const lines = entries.map(([key, value]) => {
+    if (!ENV_VAR_NAME_RE.test(key)) throw new Error(`invalid environment variable name: ${JSON.stringify(key)}`);
+    return `export ${key}='${String(value).replace(/'/g, `'\\''`)}'\n`;
+  });
+  const envFile = path.join(paneEnvDir(), `${crypto.randomBytes(16).toString('hex')}.sh`);
+  const fd = fs.openSync(envFile, 'wx', 0o600);
+  try { fs.writeFileSync(fd, lines.join('')); } finally { fs.closeSync(fd); }
+  const shell = executableOnPath('sh', process.env.PATH) ?? '/bin/sh';
+  return { argv: [shell, '-c', PANE_ENV_SCRIPT, 'pi-dish-pane-env', envFile, ...command], envFile };
+}
+
+function discardPaneEnv(launch: PaneLaunch): void {
+  if (launch.envFile) fs.rmSync(launch.envFile, { force: true });
+}
+
+/** Open a detached window or session running child argv with `env` added to its environment. */
 export async function spawnInTmux({ socket, tmuxSession, newTmuxSessionName, windowName, cwd, command, env, expectedServer = null }: SpawnOptions): Promise<{ paneId: string }> {
   if (!Array.isArray(command) || !command.length) throw new Error('command argv required');
-  const envFlags: string[] = [];
-  for (const [k, v] of Object.entries(env || {})) envFlags.push('-e', `${k}=${v}`);
 
   let args: unknown[];
   if (newTmuxSessionName) {
@@ -374,7 +429,8 @@ export async function spawnInTmux({ socket, tmuxSession, newTmuxSessionName, win
   }
   if (newTmuxSessionName) args.push('-c', path.resolve(String(cwd || '.')));
   else if (cwd) args.push('-c', cwd);
-  args.push(...envFlags, '-P', '-F', '#{pane_id}', '--', ...command);
+  const launch = paneLaunch(command, env);
+  args.push('-P', '-F', '#{pane_id}', '--', ...launch.argv);
 
   if (expectedServer) {
     const current = await serverIdentity(socket);
@@ -387,6 +443,7 @@ export async function spawnInTmux({ socket, tmuxSession, newTmuxSessionName, win
       // -N: a launch bound to one replacement server must never start a third server.
       out = await runFile('tmux', ['-N', '-S', socket, ...args], 5000, '/');
     } catch (error) {
+      discardPaneEnv(launch);
       if (isNoServerError(error)) {
         notifyHeadlessNoServer(socket);
         throw new TmuxServerLostError(`expected tmux server pid ${expectedServer.pid} died before launch`, true);
@@ -405,12 +462,15 @@ export async function spawnInTmux({ socket, tmuxSession, newTmuxSessionName, win
     return { paneId };
   }
 
-  const out = newTmuxSessionName
-    ? await runTmuxStartingServer(socket, args, 5000)
-    : await runTmux(['-S', socket, ...args], { timeout: 5000 }).catch(error => {
+  const out = await (newTmuxSessionName
+    ? runTmuxStartingServer(socket, args, 5000)
+    : runTmux(['-S', socket, ...args], { timeout: 5000 }).catch(error => {
       if (isNoServerError(error)) notifyHeadlessNoServer(socket);
       throw error;
-    });
+    })).catch(error => {
+    discardPaneEnv(launch);
+    throw error;
+  });
   return { paneId: out.trim() };
 }
 
@@ -425,15 +485,16 @@ export async function respawnPane({ socket, paneId, cwd, command, env, expectedP
   }
   const args: unknown[] = ['-S', socket, 'respawn-pane', '-k', '-t', paneId];
   if (cwd) args.push('-c', cwd);
-  for (const [key, value] of Object.entries(env || {})) args.push('-e', `${key}=${value}`);
-  args.push('--', ...command);
   if (beforeAction) {
     const finalCheck = await beforeAction();
     finalCheck();
   }
+  const launch = paneLaunch(command, env);
+  args.push('--', ...launch.argv);
   try {
     await runTmux(args, { timeout: 5000 });
   } catch (error) {
+    discardPaneEnv(launch);
     if (isNoServerError(error)) notifyHeadlessNoServer(socket);
     throw error;
   }
@@ -916,8 +977,6 @@ export async function getPrefixKey(socket: string): Promise<string | null> {
     return null;
   }
 }
-
-const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
  * Lists environment variable names starting with `prefix` in the tmux server

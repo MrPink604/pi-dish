@@ -1041,10 +1041,17 @@ the normal BridgeSession path. `lib/tmux.js` wraps tmux via execFile (argv array
 a shell string): `listServers()` scans sockets under `$TMUX_TMPDIR ||
 /tmp/tmux-$UID/` (`:` field separator in `-F`, since tmux sanitizes a tab to
 `_` and forbids `:` in session names), `spawnInTmux()` new-window/new-session
-with `-e KEY=VALUE` env and `-P -F '#{pane_id}'`, plus `sendKeys`/`paneExists`.
+with `-P -F '#{pane_id}'`, plus `sendKeys`/`paneExists`. Pane environment never
+goes into tmux argv (no `-e`): a tmux server keeps the argv of the client that
+started it for its whole life, every argv is world-readable in
+`/proc/<pid>/cmdline`, and `-e` would also leave the values in the session
+environment for later sibling panes. `spawnInTmux`/`respawnPane` write the
+variables to a one-shot 0600 file under `~/.pi/dish/pane-env/` (0700) and run
+`sh -c '. "$1"; rm -f "$1"; exec …'` in the pane, which keeps the pane root's
+pid and birth time; files left by panes that never started are swept after an hour.
 
 Correlation: the launch owner generates a token, passes `PI_DISH_SPAWN_TOKEN`
-into the spawned Pi's env (via tmux `-e`), and the bridge stamps it as `spawnToken`
+into the spawned Pi's env (through that pane env file), and the bridge stamps it as `spawnToken`
 on its registry entry. The agy and bot relays take the token out of their own
 environment at startup (`takeSpawnToken` in `src/core/relay-socket.ts`) and keep
 it in memory for the claim, so their agy/model children, the tools those run
@@ -1072,7 +1079,8 @@ print, via `logSafeErrorMessage`, `util.inspect`, and wrappers built with
 locked` rather than "did not register".
 
 Wrapper-token harnesses (OMP) normally get a generated
-`~/.pi/dish/launch-wrappers/<harness>-<token>.ts` injected in place of the
+`~/.pi/dish/launch-wrappers/<harness>-<nonce>.ts` (its own random name; the path
+rides in the harness argv, the token only in the 0600 file) injected in place of the
 descriptor's `wrapperEntrypoint`. Prime 0.10 loads no extensions: its managed
 launch runs the TUI on `--daemon-socket <primeDaemonSocket()>` and ownership
 comes from the daemon roster, with no wrapper token. For OMP, install.sh also
