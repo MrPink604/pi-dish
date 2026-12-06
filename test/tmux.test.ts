@@ -18,6 +18,7 @@ import os = require('node:os');
 import path = require('node:path');
 import net = require('node:net');
 import { setTimeout as delay } from 'node:timers/promises';
+import util = require('node:util');
 import { execFileSync } from 'node:child_process';
 const { encodeSessionKey, VERSION: SESSION_KEY_VERSION }: typeof import('../lib/session-key') = require('../lib/session-key');
 const { privateRootPath }: typeof import('../lib/private-sessions') = require('../lib/private-sessions');
@@ -628,6 +629,11 @@ test('alternate harness that dies at startup reports its output without waiting 
   const before = tmuxCmd(['list-panes', '-s', '-t', 'work', '-F', '#{pane_id}']).trim().split('\n').filter(Boolean);
   process.env.PI_DISH_OMP_COMMAND = `env PI_FIXTURE_HARNESS=omp PI_FIXTURE_STARTUP_CRASH=1 ${process.execPath} ${FIXTURE}`;
   process.env.PI_DISH_SPAWN_TIMEOUT_MS = '20000';
+  // A user exit notice that prints the command line must never reach the captured output.
+  tmuxCmd(['set-option', '-gw', 'remain-on-exit-format', 'LEAKED #{pane_start_command}']);
+  const logged: string[] = [];
+  const consoleError = console.error;
+  console.error = (...args: unknown[]) => { logged.push(util.format(...args)); };
   const started = Date.now();
   try {
     const { status, body } = await post('/api/sessions/new', {
@@ -640,13 +646,57 @@ test('alternate harness that dies at startup reports its output without waiting 
     assert.match(error, /SQLiteError: Database ".*agent\.db": database is locked/);
     assert.match(error, /another process holds a write lock/);
     assert.doesNotMatch(error, /bun:sqlite:318/, 'stack frames are left out');
+    assert.doesNotMatch(error, /LEAKED|PI_FIXTURE_STARTUP_CRASH/, 'no exit notice or command line in the output');
     assert.doesNotMatch(error, /did not register/i);
     assert.ok(Date.now() - started < 10000, 'the failure does not wait for the 20 s registration timeout');
+    const log = logged.join('\n');
+    assert.match(log, /Oh My Pi exited with status 1 during startup.*SQLite database locked/);
+    assert.doesNotMatch(log, /agent\.db|SQLiteError/, 'the output tail goes to the client, not the server log');
     const after = tmuxCmd(['list-panes', '-s', '-t', 'work', '-F', '#{pane_id}']).trim().split('\n').filter(Boolean);
     assert.deepEqual(after.sort(), before.sort(), 'the dead pane is closed');
   } finally {
+    console.error = consoleError;
+    tmuxCmd(['set-option', '-gwu', 'remain-on-exit-format']);
     process.env.PI_DISH_OMP_COMMAND = `env PI_FIXTURE_HARNESS=omp ${process.execPath} ${FIXTURE}`;
     delete process.env.PI_DISH_SPAWN_TIMEOUT_MS;
+  }
+});
+
+test('a launch wrapper that exits early never starts an RPC writer beside its surviving child', { skip: !tmuxOk }, async () => {
+  const id = '2026-12-06T12-00-00-wrapperexit';
+  const dir = path.join(tmpHome, '.pi', 'agent', 'sessions', 'wrapperexit');
+  const sessionFile = path.join(dir, `${id}.jsonl`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(sessionFile, JSON.stringify({ type: 'session', cwd: tmpHome }) + '\n');
+  const rpcFixture = path.join(__dirname, 'fixtures', 'fake-rpc-pi.js');
+  const startLog = path.join(tmpHome, 'wrapper-exit-rpc-starts.jsonl');
+  const childFile = path.join(tmpHome, 'wrapper-exit-child.pid');
+  // The wrapper detaches the real Pi (which has not registered yet) and exits 0.
+  const router = `if [ "$1" = "--mode" ]; then exec ${process.execPath} ${rpcFixture} "$@"; fi; `
+    + `setsid ${process.execPath} ${FIXTURE} "$@" </dev/null >/dev/null 2>&1 & echo $! > ${childFile}; sleep 0.5; exit 0`;
+  process.env.PI_DISH_SPAWN_TIMEOUT_MS = '8000';
+  process.env.PI_DISH_PI_COMMAND = `env PI_FIXTURE_NOREGISTER=1 PI_FIXTURE_START_LOG=${startLog} sh -c '${router}' --`;
+  let childPid = 0;
+  try {
+    const { status, body } = await post(`/api/sessions/${id}/resume`, {});
+    assert.equal(status, 500, JSON.stringify(body));
+    assert.match(text(body.error), /Pi exited with status 0 during startup/);
+    assert.doesNotMatch(text(body.error), /RPC/);
+    childPid = Number(fs.readFileSync(childFile, 'utf8'));
+    assert.doesNotThrow(() => process.kill(childPid, 0), 'the wrapper child is still alive');
+    assert.equal(fs.existsSync(startLog), false, 'no RPC fallback started');
+    // Harness processes only: a tmux server started for this launch carries the whole argv too.
+    const writers = fs.readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).filter(pid => {
+      try {
+        const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+        return argv[0] === process.execPath && argv.includes(sessionFile);
+      } catch { return false; }
+    });
+    assert.deepEqual(writers, [String(childPid)], 'only the surviving child has the transcript open');
+  } finally {
+    if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch {} }
+    delete process.env.PI_DISH_SPAWN_TIMEOUT_MS;
+    process.env.PI_DISH_PI_COMMAND = `${process.execPath} ${FIXTURE}`;
   }
 });
 

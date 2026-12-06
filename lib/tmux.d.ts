@@ -137,10 +137,15 @@ export declare function paneLocation(socket: string, paneId: string): Promise<Pa
  */
 export declare function findPaneByPid(pid: number | string | null | undefined): Promise<(PaneTarget & PaneLocation) | null>;
 export declare function paneExists(socket: string, paneId: string): Promise<boolean>;
+/** Fixed exit notice for a held pane, so a user's `remain-on-exit-format` (which may print the command line) never reaches captured output. */
+export declare const HELD_PANE_NOTICE = "pi-dish: launch command exited";
 /**
  * Keep (or stop keeping) a pane open after its command exits, so a launch can
- * read why the command died before registering. Unsetting restores whatever
- * the window/server inherits. False when tmux refused (pane gone, tmux < 3.0).
+ * read why the command died before registering. Only pane-scoped options are
+ * set, never window-wide: tmux reads `remain-on-exit` from the pane from 3.0a
+ * (3.0 reads it from the window, so the hold has no effect there and an early
+ * exit reads as gone, without output). Releasing unsets both options so the
+ * pane inherits again. False when no hold is in place.
  */
 export declare function holdPaneOnExit(socket: string, paneId: string, hold: boolean): Promise<boolean>;
 export type PaneCommandState = {
@@ -152,8 +157,10 @@ export type PaneCommandState = {
     status: number | null;
     output: string;
 };
-/** Lines of the dead pane's screen worth showing: no blank lines, stack frames or tmux's own notice. */
+/** Lines of the dead pane's screen worth showing: no blank lines, stack frames or tmux's exit notice. */
 export declare function paneExitOutput(screen: string, maxLines?: number, maxChars?: number): string;
+/** Close the pane only if it is still dead when tmux runs the command, so a respawned pane is never killed. */
+export declare function killPaneIfDead(socket: string, paneId: string): Promise<void>;
 /**
  * Whether the pane's command still runs; a dead pane (remain-on-exit) also
  * yields its last output. Only tmux saying the pane (or its server) is gone
