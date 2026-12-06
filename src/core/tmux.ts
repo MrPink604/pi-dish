@@ -747,6 +747,8 @@ export async function killPaneIfDead(socket: string, paneId: string): Promise<vo
 }
 
 const MISSING_PANE_RE = /can't find (pane|window|session)|no such (pane|window|session)/i;
+const PANE_STATUS_RETRIES = 10;
+const PANE_STATUS_RETRY_MS = 50;
 
 /**
  * Whether the pane's command still runs; a dead pane (remain-on-exit) also
@@ -754,24 +756,31 @@ const MISSING_PANE_RE = /can't find (pane|window|session)|no such (pane|window|s
  * counts as gone: a slow or failed query reads as still running.
  */
 export async function paneCommandState(socket: string, paneId: string, { capture = true } = {}): Promise<PaneCommandState> {
-  let fields: string;
-  try {
-    fields = (await runTmuxOn(socket, ['display-message', '-p', '-t', paneId, '#{pane_id}\t#{pane_dead}\t#{pane_dead_status}'])).trim();
-  } catch (error) {
-    const stderr = record(error) && typeof error.stderr === 'string' ? error.stderr : '';
-    return MISSING_PANE_RE.test(stderr) || isNoServerError(error) ? { state: 'gone' } : { state: 'running' };
+  let fields: string[];
+  // tmux marks the pane dead at pty EOF and records the exit only once it reaps
+  // the child, so a pane can read dead with no status yet: give the reap a moment.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fields = (await runTmuxOn(socket, ['display-message', '-p', '-t', paneId,
+        '#{pane_id}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}'])).trim().split('\t');
+    } catch (error) {
+      const stderr = record(error) && typeof error.stderr === 'string' ? error.stderr : '';
+      return MISSING_PANE_RE.test(stderr) || isNoServerError(error) ? { state: 'gone' } : { state: 'running' };
+    }
+    const [id, dead, status, signal] = fields;
+    // Some tmux versions answer a missing pane with empty fields.
+    if (!id) return { state: 'gone' };
+    if (dead !== '1') return { state: 'running' };
+    if (status || signal || attempt >= PANE_STATUS_RETRIES) break;
+    await delay(PANE_STATUS_RETRY_MS);
   }
-  const [id, dead, status] = fields.split('\t');
-  // Some tmux versions answer a missing pane with empty fields.
-  if (!id) return { state: 'gone' };
-  if (dead !== '1') return { state: 'running' };
   let screen = '';
   if (capture) {
     try {
       screen = await runTmuxOn(socket, ['capture-pane', '-p', '-J', '-S', '-60', '-t', paneId]);
     } catch {}
   }
-  const code = status === '' || status === undefined ? null : Number(status);
+  const code = fields[2] ? Number(fields[2]) : null;
   return { state: 'dead', status: Number.isInteger(code) ? code : null, output: paneExitOutput(screen) };
 }
 
