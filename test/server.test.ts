@@ -6088,6 +6088,106 @@ test('the private gate authorizes every source a handler can resolve for overlap
   }
 });
 
+// A v3 transcript the share exporter accepts.
+const shareableTranscript = (headerId: string, words: string) => [
+  { type: 'session', version: 3, id: headerId, cwd: '/home/user/shared', timestamp: '2026-07-07T09:00:00.000Z' },
+  { type: 'message', id: 's1', parentId: null, timestamp: '2026-07-07T09:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: words }], timestamp: '2026-07-07T09:00:01.000Z' } },
+].map(e => JSON.stringify(e)).join('\n') + '\n';
+const privatePiFile = (id: string) => path.join(tmpHome, '.local', 'state', 'pi-dish', 'private-sessions', 'pi', `${id}.jsonl`);
+const sharesFile = () => path.join(tmpHome, '.pi', 'dish', 'shares.json');
+
+test('a share token never retargets to another (private) session once its own transcript is gone (pd-7hi7)', async () => {
+  const privateId = '2026-07-07T09-00-00-shrv0001';
+  const publicId = `${privateId}-pub`;
+  const publicFile = path.join(sessionDir, `${publicId}.jsonl`);
+  const privateFile = privatePiFile(privateId);
+  fs.writeFileSync(publicFile, shareableTranscript('shrv-public', 'numbatpublic hello'));
+  try {
+    // Shared through a partial id that, today, matches only the public session.
+    const created = await post('/api/sessions/shrv0001/share', {});
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    const token = text(created.body.token);
+    const served = await fetch(`${base}/share/${token}`);
+    assert.equal(served.status, 200);
+    assert.match(await served.text(), /<html/);
+
+    fs.rmSync(publicFile);
+    fs.mkdirSync(path.dirname(privateFile), { recursive: true });
+    fs.writeFileSync(privateFile, shareableTranscript('shrv-private', 'numbatprivate secret'));
+    const after = await fetch(`${base}/share/${token}`);
+    const body = await after.text();
+    assert.equal(after.status, 404, 'the token must not export the private session that now matches the prefix');
+    assert.ok(!body.includes('<html'), 'no export is served');
+    assert.equal(record(record(JSON.parse(fs.readFileSync(sharesFile(), 'utf8')))[token]).sessionId, publicId,
+      'the record names the resolved session, not the typed prefix');
+  } finally {
+    fs.rmSync(publicFile, { force: true });
+    fs.rmSync(privateFile, { force: true });
+    await get('/api/sessions');
+  }
+});
+
+test('legacy share records serve only an exact, unambiguous id and are then bound (pd-7hi7)', async () => {
+  const privateId = '2026-07-07T10-00-00-legc0001';
+  const publicId = `${privateId}-pub`;
+  const publicFile = path.join(sessionDir, `${publicId}.jsonl`);
+  const privateFile = privatePiFile(privateId);
+  fs.writeFileSync(publicFile, shareableTranscript('legc-public', 'legacy public'));
+  fs.mkdirSync(path.dirname(privateFile), { recursive: true });
+  fs.writeFileSync(privateFile, shareableTranscript('legc-private', 'legacy private'));
+  const saved = fs.existsSync(sharesFile()) ? fs.readFileSync(sharesFile(), 'utf8') : null;
+  const legacy = { createdAt: 1 };
+  fs.writeFileSync(sharesFile(), JSON.stringify({
+    ...(saved ? JSON.parse(saved) : {}),
+    exactLegacyToken: { ...legacy, sessionId: publicId },
+    partialLegacyToken: { ...legacy, sessionId: 'legc0001-pu' },
+    // Exact in the private root, but the partial lookup finds the public one.
+    ambiguousLegacyToken: { ...legacy, sessionId: privateId },
+    // Bound to a transcript that is gone; the id now resolves to another file.
+    reboundToken: { ...legacy, sessionId: publicId, harnessId: 'pi', file: path.join(sessionDir, 'gone.jsonl') },
+  }));
+  try {
+    assert.equal((await fetch(`${base}/share/exactLegacyToken`)).status, 200, 'an exact legacy id keeps working');
+    const upgraded = record(record(JSON.parse(fs.readFileSync(sharesFile(), 'utf8'))).exactLegacyToken);
+    assert.equal(upgraded.harnessId, 'pi');
+    assert.equal(upgraded.file, publicFile, 'the first successful serve binds the record to its source');
+    assert.equal((await fetch(`${base}/share/partialLegacyToken`)).status, 404, 'a legacy prefix is never matched partially');
+    assert.equal((await fetch(`${base}/share/ambiguousLegacyToken`)).status, 404, 'an ambiguous legacy id fails closed');
+    assert.equal(record(record(JSON.parse(fs.readFileSync(sharesFile(), 'utf8'))).ambiguousLegacyToken).file, undefined);
+    assert.equal((await fetch(`${base}/share/reboundToken`)).status, 404, 'a bound token never follows its id to another file');
+  } finally {
+    if (saved === null) fs.rmSync(sharesFile(), { force: true });
+    else fs.writeFileSync(sharesFile(), saved);
+    fs.rmSync(publicFile, { force: true });
+    fs.rmSync(privateFile, { force: true });
+    await get('/api/sessions');
+  }
+});
+
+test('an unlocked private session can still be shared on purpose (pd-7hi7)', async () => {
+  const privateId = '2026-07-07T11-00-00-shrpriv1';
+  const privateFile = privatePiFile(privateId);
+  fs.mkdirSync(path.dirname(privateFile), { recursive: true });
+  fs.writeFileSync(privateFile, shareableTranscript('shrpriv-header', 'intentional private share'));
+  const route = `${base}/api/sessions/${encodeURIComponent(privateId)}/share`;
+  try {
+    await put('/api/private-sessions/pin', { pin: '2468' });
+    assert.equal((await fetch(route, { method: 'POST' })).status, 404, 'a locked private session cannot be shared');
+    const unlock = { 'X-Pi-Dish-Private-Unlock': text((await post('/api/private-sessions/unlock', { pin: '2468' })).body.token) };
+    const created = await fetch(route, { method: 'POST', headers: { ...unlock, 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(created.status, 200);
+    const token = text(record(await created.json()).token);
+    const served = await fetch(`${base}/share/${token}`);
+    assert.equal(served.status, 200, 'the public token serves the private session it was created for');
+    assert.match(await served.text(), /<html/);
+    assert.equal(record(record(JSON.parse(fs.readFileSync(sharesFile(), 'utf8')))[token]).file, privateFile);
+  } finally {
+    fs.rmSync(privateFile, { force: true });
+    fs.rmSync(path.join(tmpHome, '.pi', 'dish', 'private-pin.json'), { force: true });
+    await get('/api/sessions');
+  }
+});
+
 test('wrong private-session PINs escalate to a timed lockout', () => {
   const { createPrivateAccess }: typeof import('../lib/private-access') = require('../lib/private-access');
   let now = 1_000_000;

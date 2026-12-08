@@ -1074,7 +1074,10 @@ of that one session — pi's own exporter, the same output as `/export`. It
 exposes nothing else: no API, no other sessions, no way to drive the agent.
 Handy for handing a specific trace to someone without opening the whole
 (unauthenticated) UI to them. **Revoke** in the same modal invalidates the
-token immediately.
+token immediately. A token stays bound to the transcript it was created for:
+if that file goes away the link answers 404 rather than showing another
+session. Links from older releases keep working only while their stored id
+names exactly one session.
 
 The share route (`GET /share/<token>`) is always served by the main server.
 Three env vars tune how links are exposed:

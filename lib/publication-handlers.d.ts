@@ -11,7 +11,9 @@ type PublicationHandler = RequestHandler<Record<string, string>, unknown, unknow
 export interface PublicationPorts {
     ownership: SessionOwnership;
     catalog: CatalogRuntime;
-    findSessionSource(id: string): SessionSource | null;
+    findSessionSource(id: string, options?: {
+        exact?: boolean;
+    }): SessionSource | null;
     reads: SessionReadHandlers;
     relay: PublicArtifactRelay;
     resourceRoot: string;

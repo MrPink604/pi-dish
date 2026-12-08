@@ -32,7 +32,7 @@ type PublicationHandler = RequestHandler<Record<string, string>, unknown, unknow
 export interface PublicationPorts {
   ownership: SessionOwnership;
   catalog: CatalogRuntime;
-  findSessionSource(id: string): SessionSource | null;
+  findSessionSource(id: string, options?: { exact?: boolean }): SessionSource | null;
   reads: SessionReadHandlers;
   relay: PublicArtifactRelay;
   resourceRoot: string;
@@ -81,6 +81,7 @@ export interface PublicationHandlers {
 }
 
 interface ShareExportCacheEntry {
+  file: string;
   mtimeMs: number;
   size: number;
   snapshotKey: string | null;
@@ -116,9 +117,27 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     return { token, path: sharePath, url: publicLink(sharePath) };
   }
 
-  // Per-token export cache keyed on the JSONL's (mtimeMs, size) and live export
-  // snapshot, so repeated hits on an unchanged session don't re-run the exporter.
+  // Per-token export cache keyed on the bound JSONL's (mtimeMs, size) and live
+  // export snapshot, so repeated hits on an unchanged session don't re-run the exporter.
   const shareExportCache = new Map<string, ShareExportCacheEntry>();
+
+  // Exact lookup only: a token serves the transcript it was created for, and
+  // a 404 once that is gone, never whichever session now matches (pd-7hi7).
+  function sharedSource(token: string, share: shares.SessionShareDto): SessionSource | null {
+    if (typeof share.sessionId !== 'string') return null;
+    const source = findSessionSource(share.sessionId, { exact: true });
+    if (!source) return null;
+    if (!share.legacy) {
+      return source.harnessId === share.harnessId && typeof share.file === 'string'
+        && shares.sameShareFile(source.file, share.file) ? source : null;
+    }
+    // A legacy record names only an id: serve it while no other transcript
+    // would claim that id (the partial lookup agrees), then bind it.
+    const partial = findSessionSource(share.sessionId);
+    if (!partial || !shares.sameShareFile(partial.file, source.file)) return null;
+    shares.bindShare(token, { harnessId: source.harnessId, file: source.file });
+    return source;
+  }
 
   async function serveSharedSession(req: PublicationRequest, res: PublicationResponse) {
     const share = shares.getShare(req.params.token);
@@ -131,7 +150,7 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
       res.type('html');
       return res.sendFile(htmlPath);
     }
-    const session = typeof share.sessionId === 'string' ? findSessionSource(share.sessionId) : null;
+    const session = sharedSource(req.params.token, share);
     if (!session || (session.harnessId !== 'pi' && session.harnessId !== 'omp' && session.harnessId !== 'agy')) {
       return res.status(404).type('text/plain').send('Not found');
     }
@@ -142,14 +161,14 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
       const snapshotKey = shareSnapshot ? JSON.stringify(shareSnapshot) : null;
       const cached = shareExportCache.get(req.params.token);
       let htmlPath;
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size
+      if (cached && cached.file === sessionFile && cached.mtimeMs === st.mtimeMs && cached.size === st.size
         && cached.snapshotKey === snapshotKey && fs.existsSync(cached.htmlPath)) {
         htmlPath = cached.htmlPath;
       } else {
         // Token is base64url (A-Za-z0-9_-), so it's already a safe basename.
         const outPath = path.join(os.tmpdir(), `pi-dish-share-${req.params.token}.html`);
         htmlPath = await exportSessionHtml(session, outPath, { shareSnapshot, snapshotResolved: true });
-        shareExportCache.set(req.params.token, { mtimeMs: st.mtimeMs, size: st.size, snapshotKey, htmlPath });
+        shareExportCache.set(req.params.token, { file: sessionFile, mtimeMs: st.mtimeMs, size: st.size, snapshotKey, htmlPath });
       }
       res.type('html');
       res.sendFile(htmlPath);
@@ -192,21 +211,33 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     if (session.harnessId !== 'pi' && session.harnessId !== 'omp' && session.harnessId !== 'agy') {
       return res.status(409).json({ error: 'Public HTML sharing is only supported for Pi, OMP, and Antigravity sessions.' });
     }
-    const token = shares.createShare(req.params.id);
+    const token = shares.createShare(session.routeId, { harnessId: session.harnessId, file: session.file });
     res.json(sharePayload(token));
   };
 
+  // Records name the resolved session; a legacy one the id its caller typed.
+  function shareIds(id: string): string[] {
+    const resolved = findSessionSource(id)?.routeId;
+    return resolved ? [resolved, id] : [id];
+  }
+
   const revokeShare: PublicationHandler = (req, res) => {
-    const existing = shares.getShareForSession(req.params.id);
-    const revoked = shares.revokeShare(req.params.id);
-    if (existing) shareExportCache.delete(existing.token);
+    let existing: shares.SessionShareToken | null = null;
+    let revoked = false;
+    for (const id of shareIds(req.params.id)) {
+      const found = shares.getShareForSession(id);
+      if (!found) continue;
+      existing ||= found;
+      revoked = shares.revokeShare(id) || revoked;
+      shareExportCache.delete(found.token);
+    }
     // The token is reported so a hub fronting this session can drop its fleet
     // mapping immediately instead of waiting to serve a 404.
     res.json({ revoked, token: existing?.token || null });
   };
 
   const getShare: PublicationHandler = (req, res) => {
-    const existing = shares.getShareForSession(req.params.id);
+    const existing = shareIds(req.params.id).map(id => shares.getShareForSession(id)).find(Boolean);
     if (!existing) return res.status(404).json({ error: 'No share' });
     res.json(sharePayload(existing.token));
   };

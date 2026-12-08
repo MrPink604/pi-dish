@@ -1506,13 +1506,18 @@ asked for (see the sidebar section). Agent-facing contract:
 ## Share links (lib/shares.js, /share/:token)
 
 Public read-only session traces. `lib/shares.js` persists
-`{ token: { sessionId, createdAt } }` in `~/.pi/dish/shares.json` (base64url
+`{ token: { sessionId, createdAt, harnessId, file } }` in `~/.pi/dish/shares.json` (base64url
 tokens, temp-file + rename write, HOME resolved per call so tests' temp HOME
 works). Authed management API on the main app: `POST/GET/DELETE
 /api/sessions/:id/share` (POST is idempotent per session; GET 404s when none).
+Creation stores the *resolved* full id and source file, never the typed id:
+`serveSharedSession` resolves exactly and serves only while that is still the
+bound file, else 404 — a partial re-resolve once let a token export a
+different (private) session (pd-7hi7). A legacy record without `file` serves
+only while its id resolves exactly and the partial lookup agrees, then is bound.
 Public `GET /share/:token` → `piSDK.exportSessionHtml` served **inline**
 (not a download); one shared handler (`serveSharedSession`), export cached per
-token on the JSONL's (mtimeMs, size). An unknown token is a bare 404 — never
+token on the bound JSONL's path, (mtimeMs, size). An unknown token is a bare 404 — never
 reveal whether a session exists. The route is always on the main app;
 `PI_DISH_SHARE_PORT` additionally mounts a second app that serves *only*
 `/share/:token` (host `PI_DISH_SHARE_HOST`, else the main HOST default), closed
