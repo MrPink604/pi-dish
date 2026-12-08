@@ -403,8 +403,7 @@ wakeTest.describe('production wake recovery', () => {
                 for (let j = 0; j < n; j++) {
                     const c = b.text.charCodeAt(j);
                     mix(c);
-                    if (c > 0xff)
-                        mix(c >>> 8);
+                    mix(c >>> 8);
                 }
             }
             return { len, hash: (hash >>> 0).toString(16).padStart(8, '0') };
@@ -446,8 +445,7 @@ wakeTest.describe('production wake recovery', () => {
                 for (let j = 0; j < n; j++) {
                     const c = b.text.charCodeAt(j);
                     mix(c);
-                    if (c > 0xff)
-                        mix(c >>> 8);
+                    mix(c >>> 8);
                 }
             }
             return { len, hash: (hash >>> 0).toString(16).padStart(8, '0') };
@@ -485,9 +483,43 @@ wakeTest.describe('production wake recovery', () => {
         `http://original/api/sessions/${fixtures_js_1.ROOT}/stream?modes=full&delta=1`,
         `http://original/api/sessions/${fixtures_js_1.ROOT}/stream?modes=full&delta=1`,
     ]);
-    // 2nd consecutive mismatch (missing base / seq gap on reconnect): falls back to full frames without delta=1.
+    // 2nd mismatch occurs AFTER a valid delta succeeds on the reconnected stream:
+    // mismatch count is per-selection (not reset by one good patch), so the 2nd mismatch disables delta=1.
     await page.evaluate(() => {
+        const integrity = (blocks) => {
+            let hash = 0x811c9dc5, len = 0;
+            const mix = (v) => { hash ^= v & 0xff; hash = Math.imul(hash, 0x01000193); };
+            mix(blocks.length);
+            for (const b of blocks) {
+                mix(0x1f);
+                mix(b.type === 'text' ? 1 : 2);
+                const n = b.text.length;
+                len += n;
+                mix(n);
+                mix(n >>> 8);
+                mix(n >>> 16);
+                for (let j = 0; j < n; j++) {
+                    const c = b.text.charCodeAt(j);
+                    mix(c);
+                    mix(c >>> 8);
+                }
+            }
+            return { len, hash: (hash >>> 0).toString(16).padStart(8, '0') };
+        };
         window.emitOwnedStream(1, 'init', { turnInProgress: true, compacting: false, delta: 1 });
+        const r0 = [{ type: 'text', text: 'Recovered' }];
+        const r1 = [{ type: 'text', text: 'Recovered ok' }];
+        window.emitOwnedStream(1, 'message_update', {
+            message: { role: 'assistant', timestamp: 21, content: [{ type: 'text', text: r0[0].text }] },
+            delta: { base: 1, seq: 0, ...integrity(r0) },
+        });
+        window.emitOwnedStream(1, 'message_delta', {
+            base: 1, seq: 1, ...integrity(r1),
+            blocks: [{ i: 0, type: 'text', append: ' ok' }],
+        });
+    });
+    await (0, fixtures_js_1.expect)(page.locator('#messages [data-streaming="true"]')).toContainText('Recovered ok');
+    await page.evaluate(() => {
         window.emitOwnedStream(1, 'message_delta', {
             base: 1, seq: 9, len: 5, hash: '00000000',
             blocks: [{ i: 0, type: 'text', append: 'GAP' }],
@@ -498,6 +530,61 @@ wakeTest.describe('production wake recovery', () => {
         `http://original/api/sessions/${fixtures_js_1.ROOT}/stream?modes=full&delta=1`,
         `http://original/api/sessions/${fixtures_js_1.ROOT}/stream?modes=full`,
     ]);
+    // Once deltaDisabled, unsolicited message_delta frames (even if init still says delta: 1) are ignored without reconnecting.
+    await page.evaluate(() => {
+        window.emitOwnedStream(2, 'init', { turnInProgress: true, compacting: false, delta: 1 });
+        window.emitOwnedStream(2, 'message_delta', {
+            base: 1, seq: 1, len: 5, hash: '00000000',
+            blocks: [{ i: 0, type: 'text', append: 'UNSOLICITED_AFTER_DISABLE' }],
+        });
+    });
+    await (0, fixtures_js_1.expect)(page.locator('#messages [data-streaming="true"]')).not.toContainText('UNSOLICITED_AFTER_DISABLE');
+    (0, fixtures_js_1.expect)(await page.evaluate(() => window.streamSources.length)).toBe(3);
+    await page.evaluate(() => window.ownedStream.dispose());
+});
+(0, fixtures_js_1.test)('deduplicated message_update render still installs validated delta base for subsequent appends', async ({ page, fleet }) => {
+    await setup(page, fleet);
+    await page.evaluate(() => {
+        const integrity = (blocks) => {
+            let hash = 0x811c9dc5, len = 0;
+            const mix = (v) => { hash ^= v & 0xff; hash = Math.imul(hash, 0x01000193); };
+            mix(blocks.length);
+            for (const b of blocks) {
+                mix(0x1f);
+                mix(b.type === 'text' ? 1 : 2);
+                const n = b.text.length;
+                len += n;
+                mix(n);
+                mix(n >>> 8);
+                mix(n >>> 16);
+                for (let j = 0; j < n; j++) {
+                    const c = b.text.charCodeAt(j);
+                    mix(c);
+                    mix(c >>> 8);
+                }
+            }
+            return { len, hash: (hash >>> 0).toString(16).padStart(8, '0') };
+        };
+        window.streamEndpoint.token = null;
+        window.ownedStream.start();
+        window.emitOwnedStream(0, 'init', { turnInProgress: true, compacting: false, delta: 1 });
+        window.emitOwnedStream(0, 'message_end', {
+            message: { role: 'assistant', timestamp: 30, content: [{ type: 'text', text: 'Hello' }] },
+        });
+        const b0 = [{ type: 'text', text: 'Hello' }];
+        const b1 = [{ type: 'text', text: 'Hello there' }];
+        // Fresh base equal to the ended message suppresses the duplicate paint, yet installs the delta base.
+        window.emitOwnedStream(0, 'message_update', {
+            message: { role: 'assistant', timestamp: 30, content: [{ type: 'text', text: 'Hello' }] },
+            delta: { base: 2, seq: 0, ...integrity(b0) },
+        });
+        window.emitOwnedStream(0, 'message_delta', {
+            base: 2, seq: 1, ...integrity(b1),
+            blocks: [{ i: 0, type: 'text', append: ' there' }],
+        });
+    });
+    await (0, fixtures_js_1.expect)(page.locator('#messages [data-streaming="true"] .markdown-body')).toContainText('Hello there');
+    (0, fixtures_js_1.expect)(await page.evaluate(() => window.streamSources.length)).toBe(1);
     await page.evaluate(() => window.ownedStream.dispose());
 });
 fixtures_js_1.test.describe('live SSE delta streaming and mid-stream reconnect', () => {

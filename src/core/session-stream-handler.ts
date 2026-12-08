@@ -222,6 +222,7 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     sub('session_switch', (data) => {
       const routed = sessionSwitchRouteData(session, data);
       if (routed && routed.sessionId !== routed.previousSessionId) {
+        // Discard any coalesced update from the outgoing session before announcing the switch.
         clearPendingUpdate();
         toolEvents.clear();
         send('session_switch', routed);

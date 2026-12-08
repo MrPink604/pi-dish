@@ -48,6 +48,7 @@ export interface MessageStreamSideChat {
 function parseRecord(text: string): Record<string, unknown> { const value: unknown = JSON.parse(text); return record(value) ? value : {}; }
 // Two missed 25s heartbeats plus scheduling slack. Check on wake, never poll.
 const STALE_STREAM_MS = 60_000;
+const MAX_DELTA_MISMATCHES = 2;
 export function createMessageStream(options: {
   document: Document; sessionState: SessionState; endpoint: (host: string | null) => HostEndpoint; ticket: (host: HostEndpoint) => Promise<string>; source?: (url: string) => EventSource;
   /** Adds the private-session unlock query; EventSource cannot send its header. */
@@ -189,9 +190,9 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
     const resetDeltaState = () => { deltaBase = null; deltaBlocks = null; deltaBaseId = 0; deltaSeq = 0; };
     const resyncFromDeltaMismatch = () => {
       resetDeltaState();
-      if (deltaResyncing || !ownsStream()) return;
+      if (deltaDisabled || deltaResyncing || !ownsStream()) return;
       deltaResyncing = true;
-      if (++deltaMismatches >= 2) deltaDisabled = true;
+      if (++deltaMismatches >= MAX_DELTA_MISMATCHES) deltaDisabled = true;
       void start(owner, true);
     };
     // OMP can redeliver completed messages. Custom messages key on the full
@@ -214,7 +215,7 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
     addOwnedListener('init', (e) => {
       try {
         const data = parseRecord(e.data);
-        serverConfirmedDelta = data.delta === 1;
+        serverConfirmedDelta = !deltaDisabled && data.delta === 1;
         resetDeltaState();
         deltaResyncing = false;
         turnCleanupDone = !data.turnInProgress;
@@ -291,10 +292,6 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
           return;
         }
         if (message.role !== 'assistant') return;
-        if (seenMessageEnds.size && seenMessageEnds.has(messageEndKey(message))) {
-          resetDeltaState();
-          return;
-        }
         const baseMeta = serverConfirmedDelta ? decodeDeltaBaseMeta(payload.delta) : null;
         const blocks = baseMeta ? extractDeltaBlocks(message) : null;
         const integrity = blocks ? deltaBlocksIntegrity(blocks) : null;
@@ -309,12 +306,13 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
 
     addOwnedListener('message_delta', (e) => {
       try {
+        if (deltaDisabled) return;
         if (!serverConfirmedDelta || !deltaBase || !deltaBlocks || deltaBaseId <= 0) { resyncFromDeltaMismatch(); return; }
         const frame = decodeDeltaFrame(parseRecord(e.data));
         if (!frame || frame.base !== deltaBaseId || frame.seq !== deltaSeq + 1) { resyncFromDeltaMismatch(); return; }
         const nextBlocks = applyDeltaPatches(deltaBlocks, frame);
         if (!nextBlocks) { resyncFromDeltaMismatch(); return; }
-        deltaBlocks = nextBlocks; deltaSeq = frame.seq; deltaMismatches = 0;
+        deltaBlocks = nextBlocks; deltaSeq = frame.seq;
         queueAssistantUpdate({
           ...deltaBase,
           content: nextBlocks.map(b => b.type === 'text' ? { type: 'text', text: b.text } : { type: 'thinking', thinking: b.text }),

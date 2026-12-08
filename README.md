@@ -1795,9 +1795,14 @@ pi has no API to dismiss it programmatically.
   dismissible loading menu. OMP effort choices still come from its model's
   native catalog; other harnesses' fixed effort choices need no model request.
 - **Streaming** is SSE end to end: bridge socket → server (which coalesces
-  `message_update` deltas, ~50ms window, each carries the full message so
-  far) → an incremental block-level renderer that only touches changed
-  blocks, so `<details>` stay open and markdown renders mid-stream.
+  `message_update` snapshots on a ~50ms window; clients that opt in with
+  `?delta=1` and receive `delta: 1` in `init` get compact `message_delta`
+  append frames carrying rendered `text`/`thinking` diffs plus integrity checks,
+  falling back to full `message_update` frames on rewrites, tool calls, or
+  envelope changes — usage-only/non-rendered metadata changes are not conveyed
+  mid-stream, and `message_end` remains authoritative) → an incremental
+  block-level renderer that only touches changed blocks, so `<details>` stay
+  open and markdown renders mid-stream.
 - **Context usage** comes from the horse's mouth — the bridge writes
   `ctx.getContextUsage()` into its registry entry on every turn/model
   change, so 1M-context models report correctly instead of being guessed.

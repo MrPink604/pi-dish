@@ -396,4 +396,37 @@ test('applyDeltaPatches rejects corrupted checksum, length, block type, and out-
     assert.equal((0, stream_delta_js_1.applyDeltaPatches)(base, { base: 1, seq: 1, len: good.len, hash: good.hash, blocks: [{ i: 0, type: 'thinking', append: ' world' }] }), null);
     assert.equal((0, stream_delta_js_1.applyDeltaPatches)(base, { base: 1, seq: 1, len: good.len, hash: good.hash, blocks: [{ i: 5, type: 'text', append: ' world' }] }), null);
     assert.deepEqual(base, [{ type: 'text', text: 'hello' }], 'failed patches must never mutate the base blocks');
+    // Fixed-width UTF-16 hashing must distinguish byte-boundary collisions (0x0141,0x0042 vs 0x0041,0x4201).
+    const a = (0, stream_delta_js_1.deltaBlocksIntegrity)([{ type: 'text', text: 'ŁB' }]);
+    const b = (0, stream_delta_js_1.deltaBlocksIntegrity)([{ type: 'text', text: 'A䈁' }]);
+    assert.equal(a.len, b.len);
+    assert.notEqual(a.hash, b.hash, 'fixed-width UTF-16 hashing must separate ŁB from A䈁');
+});
+test('session_switch discards any pending coalesced message_update for both legacy and delta streams', async () => {
+    for (const query of [{}, { delta: '1' }]) {
+        const live = createFakeLiveSession();
+        const handler = (0, session_stream_handler_js_1.createSessionStreamHandler)({
+            getLiveSession: async () => live,
+            viewers: new Map(),
+            heartbeatMs: 0,
+        });
+        const sse = createMockSse(query);
+        await handler(sse.req, sse.res, () => { });
+        try {
+            // First update flushes immediately and arms the 50ms coalesce window.
+            live.emit('message_update', { message: { role: 'assistant', timestamp: 1, content: [{ type: 'text', text: 'initial' }] } });
+            // Second update is queued pending inside the coalesce window, then superseded by session_switch.
+            live.emit('message_update', { message: { role: 'assistant', timestamp: 1, content: [{ type: 'text', text: 'initial STALE_PRE_SWITCH' }] } });
+            live.emit('session_switch', { sessionId: 'next-session', previousSessionId: 'prev-session' });
+            await new Promise(r => setTimeout(r, 80));
+            const frames = sse.frames();
+            const switchIdx = frames.findIndex(f => f.event === 'session_switch');
+            assert.ok(switchIdx >= 0, `expected session_switch frame for query=${JSON.stringify(query)}`);
+            const afterSwitch = frames.slice(switchIdx + 1);
+            assert.deepEqual(afterSwitch, [], `pending pre-switch update must not flush after session_switch for query=${JSON.stringify(query)}`);
+        }
+        finally {
+            sse.close();
+        }
+    }
 });
