@@ -26,3 +26,7 @@ Pre-existing; surfaced by Astra review of pd-wq2a.
 **2026-12-08T08:38:31Z**
 
 From pd-7hi7 review (Astra round 2): (1) the public-share serve try in publication-handlers.ts serveSharedSession is not handler-wide - token lookup (shares.getShare), HTML-share serving and relay dispatch (ports.relay.serve) run before it, so a store read failure there is an unhandled rejection under Express 4. (2) The public relay writes its mapping store on discovery and on a peer 404 (relay-handlers.ts:919-922, 1015-1019) from the unauthenticated listener. (3) The privacy predicate isPrivateSession (server-app.ts:538-547) re-resolves by route id rather than checking the file a handler actually opened.
+
+**2026-12-08T11:08:13Z**
+
+From Astra round 1 on bc1ee6d2 (pd-ozdd/pd-9frk): (1) file preview, raw file and path completion can still reach private transcripts from a public session's workspace (file-handlers.ts, file-mention.ts); (2) upload directories fold route punctuation to '_', so distinct route ids can share an upload directory (upload-handlers.ts); (3) terminal replay/PTY keys collide across modes and route spellings (terminal-handlers.ts, terminal.ts).

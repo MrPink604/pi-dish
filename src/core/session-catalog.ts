@@ -4,7 +4,7 @@ import type { ServedCacheExpiry } from './cache-lifetime';
 import { loadCacheRetentionConfig } from './cache-retention';
 import { hasPendingAskDialog } from './extension-ui-state';
 import { canonicalCallerId, canonicalSessionId, encodeSessionKey, parseHostQualifiedCaller } from './session-key';
-import { isPrivateSessionFile } from './private-sessions';
+import { pathMayBePrivate } from './private-sessions';
 import { record as isRecord } from './helper-values';
 import { asRecord } from './wire-protocol';
 import type { HarnessDescriptor, HarnessId, NativeSessionId, SessionCapabilities, SessionId, SessionIdentity } from './contracts';
@@ -256,9 +256,8 @@ function buildActiveSession(live: CatalogLiveObservation, options: SessionCatalo
   const model = registered ? fields.model || info?.model : fields.model;
   const percent = registered ? fields.contextPercent ?? info?.contextPercent : fields.contextPercent;
   const parentSession = live.info?.parentSession || (registered ? live.source?.parentSession : null) || null;
-  // A bridge may claim a transcript in another harness's private root.
-  const claimed = live.claimedFile || live.source?.file;
-  const isPrivate = [...options.harnesses.values()].some(descriptor => isPrivateSessionFile(descriptor, claimed));
+  // A bridge may claim a transcript in another harness's private root, or one that cannot be placed.
+  const isPrivate = pathMayBePrivate(live.claimedFile || live.source?.file, options.harnesses.values());
   return {
     ...identityFields(live.harnessId, live.nativeSessionId, options),
     capabilities: { ...live.advice.capabilities }, closeMode: live.advice.closeMode,
@@ -314,7 +313,7 @@ function projectHistory(source: SessionSource, raw: Readonly<SessionInfo>, advic
     parentSessionSource: isAgyBrain && parentSession
       ? 'agy-brain-subagent'
       : (!info.parentSession && source.parentSession ? 'omp-subsession-layout' : null),
-    ...(isPrivateSessionFile(options.harnesses.get(source.harnessId), source.file) ? { private: true } : {}),
+    ...(pathMayBePrivate(source.file, options.harnesses.values()) ? { private: true } : {}),
   };
 }
 function buildSourceSession(source: SessionSource, info: Readonly<SessionInfo>, advice: CatalogAdvice,
@@ -390,8 +389,8 @@ function composeSessionCatalog(input: SessionCatalogInput, options: SessionCatal
       session.routineInvocationId = routine.routineInvocationId;
     }
   }
-  const deferred = (input.deferred || []).filter(candidate =>
-    !seen.has(candidate.routeId) && (!input.hidePrivate || !candidate.private));
+  const deferred = (input.deferred || []).filter(candidate => !seen.has(candidate.routeId)
+    && (!input.hidePrivate || !(candidate.private || pathMayBePrivate(candidate.file, options.harnesses.values()))));
   return { list, active, previous, children, byId, byPath, deferred,
     indexing: input.indexing, discoveryTruncated: input.discoveryTruncated, discoverySkipped: input.discoverySkipped };
 }

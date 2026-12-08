@@ -88,6 +88,24 @@ test('private roots are walked as one workspace, flagged private, and keep OMP p
     assert.equal(child.nativeSessionId, 'private-child', 'nested private subagents use their header identity');
     assert.equal(child.parentSession, ompParent, 'the sibling-directory parent edge survives the private walk');
 });
+test('a nested candidate inside another harness private root is flagged private', () => {
+    const previous = process.env.XDG_STATE_HOME;
+    const state = path.join(root, 'cross-root-state');
+    process.env.XDG_STATE_HOME = state;
+    try {
+        const parent = path.join(state, 'pi-dish', 'private-sessions', 'pi', '2026-01-01_cross.jsonl');
+        write(parent, { type: 'session', id: 'cross', cwd: '/workspace' });
+        write(path.join(parent.slice(0, -'.jsonl'.length), 'Worker.jsonl'), { type: 'session', id: 'cross-child', cwd: '/workspace' });
+        const children = discoverSubsessionCandidates(parent, { descriptor: registry.omp });
+        assert.deepEqual(children.map(child => [child.nativeSessionId, child.private]), [['cross-child', true]]);
+    }
+    finally {
+        if (previous === undefined)
+            delete process.env.XDG_STATE_HOME;
+        else
+            process.env.XDG_STATE_HOME = previous;
+    }
+});
 test('discovery revalidates shared parent headers and same-size replaced child identities', () => {
     const sessions = path.join(root, 'sessions-parent-revalidation');
     const parent = path.join(sessions, 'workspace', 'parent.jsonl');

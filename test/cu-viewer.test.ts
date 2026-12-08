@@ -743,7 +743,7 @@ test('hub and guest CU header allowlists strip cookies, Cf-Access-*, auth, and C
   assert.equal(hubWs['sec-websocket-protocol'], 'rcdp.v2');
   assert.equal(hubWs['sec-websocket-version'], '13');
   assert.equal(hubWs['sec-websocket-extensions'], undefined);
-  for (const forbidden of ['authorization', 'cookie', 'cf-access-jwt-assertion', 'cf-access-authenticated-user-email', 'origin', 'x-custom-hop']) {
+  for (const forbidden of ['authorization', 'cookie', 'cf-access-jwt-assertion', 'cf-access-authenticated-user-email', 'origin', 'x-custom-hop', 'x-pi-dish-private-unlock']) {
     assert.equal(hubWs[forbidden], undefined, `hubWs must drop ${forbidden}`);
   }
 });

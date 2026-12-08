@@ -2,7 +2,7 @@ import fs = require('fs');
 import path = require('path');
 import { encodeSessionKey, canonicalSessionId, validSessionId } from './session-key';
 import { getHarness, listHarnesses } from './harnesses';
-import { isPrivateSessionFile, sessionRootsFor } from './private-sessions';
+import { pathMayBePrivate, sessionRootsFor } from './private-sessions';
 import { record as isRecord } from './helper-values';
 import type { HarnessDescriptor, HarnessId, NativeSessionId, SessionId } from './contracts';
 import type { DiscoveryCandidate, DiscoveryOptions, DiscoveryResult, LiveSourceObservation } from './session-source';
@@ -128,7 +128,7 @@ function decorateCandidate(candidate: CandidateHint, descriptor: HarnessDescript
     sessionKey,
     routeId: canonicalSessionId(sessionKey),
     parentSession: candidate.parentSession ?? null,
-    ...(options.private || isPrivateSessionFile(descriptor, candidate.file) ? { private: true } : {}),
+    ...(options.private || pathMayBePrivate(candidate.file, listHarnesses()) ? { private: true } : {}),
   };
 }
 

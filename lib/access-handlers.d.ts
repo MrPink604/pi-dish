@@ -42,8 +42,11 @@ export interface AccessHandlers {
     hostDescriptor(): HostDescriptor;
     hasAuthToken(): boolean;
     upgradeAuthorized(req: IncomingMessage, url: URL): boolean;
+    /** A live ticket this host minted for `purpose`. */
+    ownTicket(ticket: string, purpose: TicketPurpose): boolean;
     bearerUpgradeAuthorized(req: IncomingMessage): boolean;
 }
+type TicketPurpose = 'stream' | 'terminal';
 /**
  * PI_DISH_PUBLIC_ORIGINS: comma-separated bare http(s) origins. Anything
  * else (a path, query, credentials, another scheme, an unparsable value) is
@@ -61,3 +64,4 @@ export declare function checkCuMutationOrigin(req: IncomingMessage, publicOrigin
 export declare function checkCuMutationIngressRequest(req: TransportRequest, res: TransportResponse, publicOrigins?: ReadonlySet<string>): boolean;
 /** One startup-scoped auth owner; public listeners deliberately do not mount it. */
 export declare function createAccessHandlers(ports: AccessPorts): AccessHandlers;
+export {};

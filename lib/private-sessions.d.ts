@@ -11,10 +11,17 @@ declare function privateRootFor(descriptor: Pick<HarnessDescriptor, 'privateRoot
 /** Create the root (0700) before a spawn writes into it. */
 declare function ensurePrivateRoot(root: string): void;
 /**
- * Realpath-safe containment so a symlink cannot change privacy; a missing
- * root answers false. The lexical check spares ordinary rows a realpath call.
+ * Private when the path is inside the root lexically or canonically, so a
+ * symlinked root or ancestor cannot move a file out of it. `canonical` lets a
+ * caller checking several roots realpath the file once.
  */
-declare function isPrivateSessionFile(descriptor: Pick<HarnessDescriptor, 'privateRootPath'> | null | undefined, file: string | null | undefined): boolean;
+declare function isPrivateSessionFile(descriptor: Pick<HarnessDescriptor, 'privateRootPath'> | null | undefined, file: string | null | undefined, canonical?: string): boolean;
+/**
+ * The one privacy rule for a transcript path: a bridge may name any harness's
+ * private root, so every root counts, and a path that cannot be placed (not an
+ * absolute string) is private. No path at all proves nothing.
+ */
+declare function pathMayBePrivate(file: unknown, descriptors: Iterable<Pick<HarnessDescriptor, 'privateRootPath'>>): boolean;
 interface SessionRoot {
     readonly root: string;
     readonly singleWorkspace: boolean;
@@ -35,6 +42,7 @@ declare const _default: {
     privateRootFor: typeof privateRootFor;
     ensurePrivateRoot: typeof ensurePrivateRoot;
     isPrivateSessionFile: typeof isPrivateSessionFile;
+    pathMayBePrivate: typeof pathMayBePrivate;
     sessionRootsFor: typeof sessionRootsFor;
 };
 export = _default;

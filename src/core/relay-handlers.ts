@@ -156,19 +156,21 @@ const HUB_CU_READ_HEADERS: readonly string[] = [
   'user-agent',
 ];
 
-// The WebSocket handshake (CU media and the terminal); Connection is set downstream.
+// The WebSocket handshake for CU media; Connection is set downstream.
 const HUB_WS_HEADERS: readonly string[] = [
   'upgrade',
   'sec-websocket-key',
   'sec-websocket-version',
   'sec-websocket-protocol',
 ];
+// A terminal also carries the peer's PIN unlock (CU media never does).
+const HUB_TERMINAL_WS_HEADERS: readonly string[] = [...HUB_WS_HEADERS, PRIVATE_UNLOCK_HEADER];
 
 // The generic /hosts/:name/api relay forwards only what peer routes read, so the
 // hub's cookies, Cf-Access-*, forwarded-identity headers and Authorization (the
 // peer bearer replaces it downstream) never reach a peer.
 const HUB_API_RELAY_HEADERS: readonly string[] = [
-  'accept', 'accept-encoding', 'content-type', 'content-length',
+  'accept', 'accept-encoding', 'content-type', 'content-length', 'content-encoding',
   'if-none-match', 'if-modified-since', 'range', 'if-range', 'last-event-id',
   PRIVATE_UNLOCK_HEADER, REVIEW_CLIENT_HEADER, 'x-pi-dish-session-id', 'x-pi-dish-session-source',
 ];
@@ -303,6 +305,8 @@ export interface RelayPorts {
   publicBaseUrl(): string | undefined;
   hostDescriptor(): HostDescriptor;
   upgradeAuthorized(req: IncomingMessage, url: URL): boolean;
+  /** Whether `ticket` is one this hub minted for `purpose` (its gate consumed it). */
+  ownTicket?(ticket: string, purpose: 'stream' | 'terminal'): boolean;
   checkCuMutationIngress?(req: TransportRequest, res: TransportResponse): boolean;
   proxyResponseTimeoutMs?: number;
   cuProxyResponseTimeoutMs?: number;
@@ -480,6 +484,21 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
   const cuProxyResponseTimeoutMs = ports.cuProxyResponseTimeoutMs ?? CU_PROXY_RESPONSE_TIMEOUT_MS;
   const checkCuMutationIngress = ports.checkCuMutationIngress
     ?? ((req: TransportRequest, res: TransportResponse) => checkCuMutationIngressRequest(req, res));
+  // This hub's gate consumed its own ticket; a peer must not receive a credential
+  // it could replay here. Peer and CU media tickets (unknown to this hub) and every
+  // other parameter pass unchanged.
+  function withoutHubTickets(pathAndQuery: string, purpose: 'stream' | 'terminal'): string {
+    const at = pathAndQuery.indexOf('?');
+    if (at < 0 || !ports.ownTicket) return pathAndQuery;
+    const params = new URLSearchParams(pathAndQuery.slice(at + 1));
+    const tickets = params.getAll('ticket');
+    const kept = tickets.filter(ticket => !ports.ownTicket!(ticket, purpose));
+    if (kept.length === tickets.length) return pathAndQuery;
+    params.delete('ticket');
+    for (const ticket of kept) params.append('ticket', ticket);
+    const query = params.toString();
+    return pathAndQuery.slice(0, at) + (query ? `?${query}` : '');
+  }
 
   const rawApi: TransportHandler = (req, res) => {
     const remote = remoteHosts.getRemote(req.params.name);
@@ -565,7 +584,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
       }
       const headers = buildHubCuReadHeaders(req.headers);
       proxyToRemote(remote, req, res, null, {
-        path: `/api${rawPath}${search}`,
+        path: withoutHubTickets(`/api${rawPath}${search}`, 'stream'),
         headers,
         timeoutMs: cuProxyResponseTimeoutMs,
         cuResponseKind: rawPath === '/cu/stream' ? 'sse' : 'json',
@@ -667,7 +686,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     // A hooked response is parsed, not relayed byte for byte, so it must be uncompressed.
     const baseHeaders = override.headers ?? allowlistHeaders(req.headers, HUB_API_RELAY_HEADERS);
     const headers = hook ? { ...baseHeaders, 'accept-encoding': 'identity' } : baseHeaders;
-    const targetPath = override.path ?? `/api${req.url}`;
+    const targetPath = override.path ?? withoutHubTickets(`/api${req.url}`, 'stream');
     const timeoutMs = override.timeoutMs ?? proxyResponseTimeoutMs;
     relayFirstResponse(
       remoteHosts.request(remote, { method: req.method, path: targetPath, headers }),
@@ -1223,7 +1242,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
       // identity headers never reach the sandbox; remoteHosts attaches peer bearer.
       cuUpgradeOverride = {
         headers: buildHubCuWsHeaders(req.headers),
-        peerPath: `/api/cu/spaces${safe.pathname}${safe.search}`,
+        peerPath: withoutHubTickets(`/api/cu/spaces${safe.pathname}${safe.search}`, 'terminal'),
         cuWs: true,
       };
     }
@@ -1247,8 +1266,9 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     override?: { headers: OutgoingHttpHeaders; peerPath: string; cuWs?: true },
   ) {
     const teardown = () => { try { socket.destroy(); } catch {} };
-    const peerPath = override?.peerPath ?? (url.pathname.slice(`/hosts/${remote.name}`.length) + url.search);
-    const headers = override?.headers ?? allowlistHeaders(req.headers, HUB_WS_HEADERS, { keepUpgradeToken: true });
+    const peerPath = override?.peerPath
+      ?? withoutHubTickets(url.pathname.slice(`/hosts/${remote.name}`.length) + url.search, 'terminal');
+    const headers = override?.headers ?? allowlistHeaders(req.headers, HUB_TERMINAL_WS_HEADERS, { keepUpgradeToken: true });
 
     remoteHosts.request(remote, { method: 'GET', path: peerPath, headers, upgrade: true })
       .then((upstream) => {

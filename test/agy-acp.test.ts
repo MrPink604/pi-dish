@@ -868,3 +868,15 @@ test('agy relay accepts image-only prompt and steer while still rejecting empty 
     await post(sessionPath(sessionId, '/close'), {});
   }
 });
+
+test('agy-relay resumes a relative mirror path as an absolute one, against its own cwd', () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-agy-relay-args-'));
+  try {
+    const parsed = execFileSync(process.execPath, ['-e',
+      `process.stdout.write(JSON.stringify(require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'agy-relay.js'))}).parseRelayArgs(['resume', 'mirrors/s.jsonl'])))`,
+    ], { cwd, encoding: 'utf8' });
+    assert.deepEqual(JSON.parse(parsed), { mode: 'resume', file: path.join(fs.realpathSync(cwd), 'mirrors', 's.jsonl') });
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});

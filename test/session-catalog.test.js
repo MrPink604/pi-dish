@@ -294,6 +294,15 @@ test('catalog rows mark transcripts inside a private root and leave ordinary row
     // A live claim with no file yet cannot prove containment.
     const pending = registeredSessionObservation({}, context(privateSrc, null, { source: null }));
     assert.equal(buildActiveSession(pending, { ...options, harnesses }).private, undefined);
+    // Any harness's private root counts, and an unplaceable claim is private.
+    const crossRoot = source('omp', (0, test_types_js_1.nativeId)('cross-root'), { file: '/private-root/2026-01-01_cross-root/Worker.jsonl' });
+    assert.equal(buildHistoricalSession(history(crossRoot), { ...options, harnesses }).private, true);
+    const relative = registeredSessionObservation({ sessionFile: 'relative/cross-root.jsonl' }, context(crossRoot, null, { source: null }));
+    assert.equal(buildActiveSession(relative, { ...options, harnesses }).private, true);
+    // A deferred candidate is classified by its path, not only by discovery's flag.
+    const deferred = [{ ...crossRoot, dirName: '--workspace--', depth: 0, identitySource: 'basename' }];
+    assert.deepEqual(compose({ deferred, hidePrivate: true }, { harnesses }).deferred, []);
+    assert.equal(compose({ deferred }, { harnesses }).deferred.length, 1);
 });
 test('activeOnly catalog preserves bridge ancestors in previous without marking them subagentLive', () => {
     const root = source('pi', (0, test_types_js_1.nativeId)('bridge-root'));

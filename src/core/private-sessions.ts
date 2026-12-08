@@ -26,21 +26,52 @@ function ensurePrivateRoot(root: string): void {
   fs.chmodSync(root, 0o700);
 }
 
-function resolvedPath(file: string): string {
-  try { return fs.realpathSync(file); } catch { return path.resolve(file); }
+/** Realpath of the file, or of its nearest existing ancestor plus the rest (a fresh /new has no file yet). */
+function canonicalPath(file: string): string {
+  let head = path.resolve(file);
+  const tail: string[] = [];
+  for (;;) {
+    try { return path.join(fs.realpathSync.native(head), ...tail); } catch {}
+    const parent = path.dirname(head);
+    if (parent === head) return path.resolve(file);
+    tail.unshift(path.basename(head));
+    head = parent;
+  }
+}
+// Roots are few and stable; only an existing root's realpath is remembered.
+const canonicalRoots = new Map<string, string>();
+function canonicalRoot(root: string): string {
+  const cached = canonicalRoots.get(root);
+  if (cached) return cached;
+  const canonical = canonicalPath(root);
+  if (fs.existsSync(root)) canonicalRoots.set(root, canonical);
+  return canonical;
+}
+const inside = (file: string, root: string) => file.startsWith(root + path.sep);
+
+/**
+ * Private when the path is inside the root lexically or canonically, so a
+ * symlinked root or ancestor cannot move a file out of it. `canonical` lets a
+ * caller checking several roots realpath the file once.
+ */
+function isPrivateSessionFile(descriptor: Pick<HarnessDescriptor, 'privateRootPath'> | null | undefined,
+  file: string | null | undefined, canonical?: string): boolean {
+  const root = privateRootFor(descriptor);
+  if (!root || typeof file !== 'string' || !path.isAbsolute(file)) return false;
+  return inside(path.resolve(file), path.resolve(root)) || inside(canonical ?? canonicalPath(file), canonicalRoot(root));
 }
 
 /**
- * Realpath-safe containment so a symlink cannot change privacy; a missing
- * root answers false. The lexical check spares ordinary rows a realpath call.
+ * The one privacy rule for a transcript path: a bridge may name any harness's
+ * private root, so every root counts, and a path that cannot be placed (not an
+ * absolute string) is private. No path at all proves nothing.
  */
-function isPrivateSessionFile(descriptor: Pick<HarnessDescriptor, 'privateRootPath'> | null | undefined,
-  file: string | null | undefined): boolean {
-  const root = privateRootFor(descriptor);
-  if (!root || typeof file !== 'string' || !path.isAbsolute(file)) return false;
-  const lexicalRoot = path.resolve(root);
-  if (!path.resolve(file).startsWith(lexicalRoot + path.sep)) return false;
-  return resolvedPath(file).startsWith(resolvedPath(root) + path.sep);
+function pathMayBePrivate(file: unknown, descriptors: Iterable<Pick<HarnessDescriptor, 'privateRootPath'>>): boolean {
+  if (file == null) return false;
+  if (typeof file !== 'string' || !path.isAbsolute(file)) return true;
+  const canonical = canonicalPath(file);
+  for (const descriptor of descriptors) if (isPrivateSessionFile(descriptor, file, canonical)) return true;
+  return false;
 }
 
 interface SessionRoot {
@@ -67,4 +98,4 @@ function sessionRootsFor(descriptor: HarnessDescriptor,
   return roots;
 }
 
-export = { privateRootPath, privateRootFor, ensurePrivateRoot, isPrivateSessionFile, sessionRootsFor };
+export = { privateRootPath, privateRootFor, ensurePrivateRoot, isPrivateSessionFile, pathMayBePrivate, sessionRootsFor };

@@ -81,7 +81,8 @@ function parseRelayArgs(argv: readonly string[]): RelayOptions {
   if (mode === 'new') options = { mode };
   else if (mode === 'resume') {
     if (!rest[0] || rest[0].startsWith('--')) throw new Error('resume requires a mirror path');
-    options = { mode, file: rest[0] };
+    // Absolute against this process's cwd: the claim must name a placeable transcript.
+    options = { mode, file: path.resolve(rest[0]) };
     rest.shift();
   } else {
     throw new Error('usage: agy-relay new --cwd <dir> | agy-relay resume <mirror.jsonl>');
@@ -702,7 +703,12 @@ async function main(): Promise<void> {
   log(`Antigravity session ${session.id} relay listening on ${socketPath}`);
 }
 
-void main().catch((error: unknown) => {
-  log(`failed to start: ${errorMessage(error)}`);
-  process.exit(1);
-});
+// Loaded only as the pane command; `require` (tests) gets the argument parser alone.
+if (require.main === module) {
+  void main().catch((error: unknown) => {
+    log(`failed to start: ${errorMessage(error)}`);
+    process.exit(1);
+  });
+}
+
+export { parseRelayArgs };

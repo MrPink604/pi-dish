@@ -80,7 +80,7 @@ import { record as isRecord } from './helper-values';
 import { listRegisteredSessions, invalidateRegistryCache, BridgeSession } from './bridge-session';
 import { createPrivateAccess } from './private-access';
 import { createPrivateSessionHandlers } from './private-session-handlers';
-import { isPrivateSessionFile } from './private-sessions';
+import { pathMayBePrivate as pathInAnyPrivateRoot } from './private-sessions';
 import { createSessionDelete } from './session-delete';
 import { createUploadHandlers, uploadMaxBytes } from './upload-handlers';
 import { createOmpModelsHandlers } from './omp-models';
@@ -220,6 +220,7 @@ export function startServer(rootDirectory: string): Server {
     publicBaseUrl: () => process.env.PI_DISH_SHARE_BASE_URL,
     hostDescriptor: accessHandlers.hostDescriptor,
     upgradeAuthorized: accessHandlers.upgradeAuthorized,
+    ownTicket: accessHandlers.ownTicket,
     checkCuMutationIngress: accessHandlers.checkCuMutationIngress,
   });
   app.use('/hosts', accessHandlers.hostsGate);
@@ -507,25 +508,9 @@ export function startServer(rootDirectory: string): Server {
   // current live/discovered source across session gates, reports, and retries.
   const privateAccess = createPrivateAccess();
   const privateUnlocked = (req: IncomingMessage) => privateAccess.unlocked(req);
-  function fileIsPrivate(harnessId: unknown, file: unknown): boolean {
-    if (typeof file !== 'string' || !file) return false;
-    const descriptor = getHarness(harnessId);
-    if (!descriptor) return false;
-    if (isPrivateSessionFile(descriptor, file)) return true;
-    try {
-      const real = fs.realpathSync(file);
-      return real !== file && isPrivateSessionFile(descriptor, real);
-    } catch {
-      return false;
-    }
-  }
-  // A bridge or recovery record may name another harness's private root, so a
-  // transcript path is checked against every root; one that cannot be placed
-  // (not an absolute string) is private. No path at all proves nothing.
-  function pathMayBePrivate(file: unknown): boolean {
-    return file != null && (typeof file !== 'string' || !path.isAbsolute(file)
-      || listHarnesses().some(descriptor => fileIsPrivate(descriptor.id, file)));
-  }
+  // Every harness's private root, fail closed (private-sessions.ts): a bridge
+  // or recovery record may name another harness's root.
+  const pathMayBePrivate = (file: unknown) => pathInAnyPrivateRoot(file, listHarnesses());
   function isPrivateSession(routeId: string | null, saved: recoveryStore.RecoveryRecord | null = null): boolean {
     if (saved && pathMayBePrivate(saved.sessionFile)) return true;
     const identity = routeId ? routeIdentity(routeId) : null;

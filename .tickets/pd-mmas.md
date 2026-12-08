@@ -2,7 +2,7 @@
 id: pd-mmas
 status: open
 deps: []
-links: []
+links: [pd-juac]
 created: 2026-12-08T10:03:05Z
 type: bug
 priority: 2

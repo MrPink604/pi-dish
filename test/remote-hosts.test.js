@@ -29,6 +29,7 @@ const http = require("node:http");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const zlib = require("node:zlib");
 const sse_reader_js_1 = require("./sse-reader.js");
 const session_stream_handler_js_1 = require("../lib/session-stream-handler.js");
 const SERVER = path.join(__dirname, '..', 'server.js');
@@ -444,7 +445,8 @@ let peer;
 let echo; // in-process reflector, registered as a second remote
 let echoPort = 0;
 let downPort = 0; // nothing listens here
-let echoUpgradeHeaders = null;
+let echoUpgrade = null;
+const echoUrls = [];
 test('boot a peer, an echo peer and a hub that knows about them', async () => {
     const peerHome = makeHome();
     writeFixtureSession(peerHome);
@@ -459,17 +461,18 @@ test('boot a peer, an echo peer and a hub that knows about them', async () => {
                 label: 'echo', version: '9.9.9', capabilities: { sessions: true, terminal: true },
             }));
         }
-        let body = '';
-        req.setEncoding('utf8');
-        req.on('data', (chunk) => { body += chunk; });
+        echoUrls.push(req.url);
+        const chunks = [];
+        req.on('data', (chunk) => { chunks.push(chunk); });
         req.on('end', () => {
+            const bytes = Buffer.concat(chunks);
             res.writeHead(200, { 'content-type': 'application/json' });
-            res.end(JSON.stringify({ url: req.url, method: req.method, headers: req.headers, body }));
+            res.end(JSON.stringify({ url: req.url, method: req.method, headers: req.headers, body: bytes.toString('utf8'), raw: bytes.toString('base64') }));
         });
     });
     // Records a terminal handshake's headers, then refuses it.
     echoServer.on('upgrade', (req, socket) => {
-        echoUpgradeHeaders = req.headers;
+        echoUpgrade = { url: req.url, headers: req.headers };
         socket.end('HTTP/1.1 418 Teapot\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
     });
     closables.push(echoServer);
@@ -671,17 +674,25 @@ test('proxied requests carry the peer token and only allowlisted caller headers'
     // The body reached the peer as bytes: nothing parsed or re-serialized it.
     assert.equal(seen.body, body);
 });
-test('a proxied terminal handshake carries only the WebSocket headers and the peer token', async () => {
-    echoUpgradeHeaders = null;
-    const key = Buffer.from('0123456789abcdef').toString('base64');
-    const status = await new Promise((resolve, reject) => {
-        const url = new URL(`${hub.base}/hosts/echo/api/sessions/abc/terminal?privateUnlock=peer-unlock-token`);
+test('a compressed request body reaches the peer with its Content-Encoding', async () => {
+    const body = JSON.stringify({ message: 'compressed hello' });
+    const res = await fetch(`${hub.base}/hosts/echo/api/sessions/abc/prompt`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' }, body: zlib.gzipSync(body),
+    });
+    const seen = (0, test_types_js_1.record)(await res.json());
+    assert.equal((0, test_types_js_1.record)(seen.headers)['content-encoding'], 'gzip');
+    assert.equal(zlib.gunzipSync(Buffer.from(String(seen.raw), 'base64')).toString('utf8'), body);
+});
+/** A WebSocket handshake through `base`; resolves the status the client sees. */
+function upgradeThrough(base, pathAndQuery, headers = {}) {
+    return new Promise((resolve, reject) => {
+        const url = new URL(base + pathAndQuery);
         const req = http.request({
             hostname: url.hostname, port: url.port, path: url.pathname + url.search,
             headers: {
-                ...HUB_IDENTITY_HEADERS,
                 Connection: 'Upgrade', Upgrade: 'websocket',
-                'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': key,
+                'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': Buffer.from('0123456789abcdef').toString('base64'),
+                ...headers,
             },
         });
         req.on('response', response => { response.resume(); resolve(response.statusCode ?? 0); });
@@ -689,16 +700,40 @@ test('a proxied terminal handshake carries only the WebSocket headers and the pe
         req.on('error', reject);
         req.end();
     });
+}
+test('a proxied terminal handshake carries only the WebSocket headers, the peer unlock and the peer token', async () => {
+    echoUpgrade = null;
+    const status = await upgradeThrough(hub.base, '/hosts/echo/api/sessions/abc/terminal?privateUnlock=peer-unlock-token', { ...HUB_IDENTITY_HEADERS, 'X-Pi-Dish-Private-Unlock': 'peer-unlock-token' });
     assert.equal(status, 418);
-    const { host, ...headers } = (0, test_types_js_1.record)(echoUpgradeHeaders);
+    const { host, ...headers } = (0, test_types_js_1.record)((0, test_types_js_1.present)(echoUpgrade).headers);
     assert.equal(host, `127.0.0.1:${echoPort}`);
     assert.deepEqual(headers, {
         authorization: `Bearer ${ECHO_TOKEN}`,
         connection: 'Upgrade',
         upgrade: 'websocket',
-        'sec-websocket-key': key,
+        'sec-websocket-key': Buffer.from('0123456789abcdef').toString('base64'),
         'sec-websocket-version': '13',
+        'x-pi-dish-private-unlock': 'peer-unlock-token',
     });
+});
+test('a gated hub strips its own tickets from session SSE, CU SSE and terminal URLs, keeping the peer\'s', async () => {
+    const home = makeHome();
+    writeSettings(home, { remotes: [{ name: 'echo', url: `http://127.0.0.1:${echoPort}`, token: ECHO_TOKEN }] });
+    fs.writeFileSync(path.join(home, '.pi', 'dish', 'token'), `${HUB_TOKEN}\n`);
+    const gated = await boot(home);
+    const mint = async (purpose) => String((0, test_types_js_1.record)(await (await fetch(`${gated.base}/api/auth/ticket`, {
+        method: 'POST', headers: { Authorization: `Bearer ${HUB_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ purpose }),
+    })).json()).ticket);
+    const stream = await mint('stream');
+    const terminal = await mint('terminal');
+    echoUrls.length = 0;
+    await (await fetch(`${gated.base}/hosts/echo/api/sessions/abc/stream?privateUnlock=U&ticket=${stream}&delta=1`)).arrayBuffer();
+    await (await fetch(`${gated.base}/hosts/echo/api/cu/stream?ticket=${stream}&privateUnlock=U`)).arrayBuffer();
+    assert.deepEqual(echoUrls, ['/api/sessions/abc/stream?privateUnlock=U&delta=1', '/api/cu/stream?privateUnlock=U']);
+    echoUpgrade = null;
+    assert.equal(await upgradeThrough(gated.base, `/hosts/echo/api/sessions/abc/terminal?ticket=${terminal}&privateUnlock=U&ticket=peer-ticket`), 418);
+    assert.equal((0, test_types_js_1.present)(echoUpgrade).url, '/api/sessions/abc/terminal?privateUnlock=U&ticket=peer-ticket');
 });
 test('unknown and malformed host names are bare 404s; peer statuses pass through', async () => {
     for (const name of ['nobody', 'PEER', '-peer', 'peer.evil', 'x'.repeat(40)]) {

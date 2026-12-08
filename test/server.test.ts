@@ -5507,8 +5507,16 @@ test('the HTTP gate refuses a live claim in another harness private root or at a
     const response = await fetch(`${base}/api/sessions/${route}/${suffix}`, token ? { headers: { 'X-Pi-Dish-Private-Unlock': token } } : {});
     return { status: response.status, text: await response.text() };
   };
-  const listed = async (token?: string) => records(responseObject(await (await fetch(`${base}/api/sessions?active=1`,
-    token ? { headers: { 'X-Pi-Dish-Private-Unlock': token } } : {})).json()).active).find(session => session.id === bridge.route(id));
+  const as = (token?: string) => token ? { headers: { 'X-Pi-Dish-Private-Unlock': token } } : {};
+  const ids = async (pathAndQuery: string, key: string, token?: string) =>
+    records(responseObject(await (await fetch(`${base}${pathAndQuery}`, as(token))).json())[key]).map(session => session.id);
+  const childId = 'omp-ozdd-http-child';
+  const childFile = path.join(file.slice(0, -'.jsonl'.length), 'Worker.jsonl');
+  fs.mkdirSync(path.dirname(childFile), { recursive: true });
+  fs.writeFileSync(childFile, [
+    { type: 'session', version: 3, id: childId, cwd: ompCwd },
+    { type: 'message', id: 'ozdd-c1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: marker }] } },
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
   try {
     await withTzroPin(async unlockQuery => {
       const token = present(new URLSearchParams(unlockQuery).get('privateUnlock'));
@@ -5516,8 +5524,13 @@ test('the HTTP gate refuses a live claim in another harness private root or at a
       for (const suffix of reads) {
         assert.deepEqual(await read(suffix), { status: 404, text: JSON.stringify({ error: 'Session not found' }) }, suffix);
       }
-      assert.equal(await listed(), undefined, 'a locked list hides the row');
-      assert.equal(present(await listed(token)).private, true);
+      for (const unlock of [undefined, token]) {
+        const visible = unlock !== undefined;
+        assert.equal((await ids('/api/sessions?active=1', 'active', unlock)).includes(bridge.route(id)), visible, `list, unlocked=${visible}`);
+        assert.equal((await ids('/api/sessions?active=1', 'children', unlock)).includes(bridge.route(childId)), visible, `child, unlocked=${visible}`);
+        const found = await ids(`/api/search?q=${marker}`, 'results', unlock);
+        assert.equal(found.includes(bridge.route(id)) || found.includes(bridge.route(childId)), visible, `search, unlocked=${visible}`);
+      }
       for (const suffix of reads.slice(0, 3)) {
         const unlocked = await read(suffix, token);
         assert.equal(unlocked.status, 200, suffix);
@@ -5528,9 +5541,44 @@ test('the HTTP gate refuses a live claim in another harness private root or at a
       for (const suffix of ['messages?limit=10', 'related']) {
         assert.deepEqual(await read(suffix), { status: 404, text: JSON.stringify({ error: 'Session not found' }) }, `relative ${suffix}`);
       }
+      for (const unlock of [undefined, token]) {
+        const visible = unlock !== undefined;
+        assert.equal((await ids('/api/sessions?active=1', 'active', unlock)).includes(bridge.route(id)), visible, `relative list, unlocked=${visible}`);
+        const query = encodeURIComponent(`id:${bridge.route(id)}`);
+        assert.equal((await ids(`/api/search?q=${query}`, 'results', unlock)).includes(bridge.route(id)), visible, `relative search, unlocked=${visible}`);
+      }
     });
   } finally {
+    fs.rmSync(file.slice(0, -'.jsonl'.length), { recursive: true, force: true });
     fs.rmSync(file, { force: true });
+    await bridge.close();
+  }
+});
+
+test('a claim naming the physical path under a symlinked private root is private (pd-ozdd)', async () => {
+  const bridge = await startTzroBridge('linked-root');
+  const id = 'omp-ozdd-linked-root';
+  const physical = path.join(tmpHome, 'ozdd-physical-state');
+  const linked = path.join(tmpHome, 'ozdd-linked-state');
+  const physicalRoot = path.join(physical, 'pi-dish', 'private-sessions', 'pi');
+  fs.mkdirSync(physicalRoot, { recursive: true });
+  fs.symlinkSync(physical, linked);
+  const file = path.join(physicalRoot, `2026-12-08T00-00-00-000Z_${id}.jsonl`);
+  fs.writeFileSync(file, JSON.stringify({ type: 'session', version: 3, id, cwd: ompCwd }) + '\n'
+    + JSON.stringify({ type: 'message', id: 'ozdd-l1', message: { role: 'user', content: [{ type: 'text', text: 'ozdd-linked-secret' }] } }) + '\n');
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = linked;
+  try {
+    await withTzroPin(async () => {
+      bridge.register(id, file);
+      const response = await fetch(`${base}/api/sessions/${encodeURIComponent(bridge.route(id))}/messages?limit=10`);
+      assert.deepEqual({ status: response.status, text: await response.text() }, { status: 404, text: JSON.stringify({ error: 'Session not found' }) });
+    });
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+    fs.rmSync(linked, { force: true });
+    fs.rmSync(physical, { recursive: true, force: true });
     await bridge.close();
   }
 });
