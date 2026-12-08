@@ -1042,11 +1042,13 @@ test('All tab renders 1,500 sessions incrementally, supports full-corpus search,
   const restoredScroll = await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop);
   expect(Math.abs(restoredScroll - scrolledBeforePoll)).toBeLessThanOrEqual(4);
 
-  // 5. Search/filter covers ALL 1,500 sessions, including unrendered session #1450.
+  // 5. Search/filter covers ALL 1,500 sessions (including unrendered #1450), and clearing search waits for unfiltered history before restoring scroll.
   await page.locator('#filterInput').fill('Needle 1450');
   await expect(page.locator('#sessionList .session-item[data-id="hist-1450"]')).toHaveCount(1);
   await page.locator('#filterInput').fill('');
-  await expect.poll(() => page.locator('#sessionList .session-item').count()).toBeGreaterThanOrEqual(24);
+  await expect.poll(() => page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop)).toBeGreaterThan(500);
+  const afterClearScroll = await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop);
+  expect(Math.abs(afterClearScroll - scrolledBeforePoll)).toBeLessThanOrEqual(4);
 
   // 6. Selecting/revealing a far-down session (#1400) renders it with .active highlight and scrolls it into view WITHOUT rendering 1,400 intervening rows.
   await page.evaluate(host => fixtureApp.features.sessionView.select('hist-1400', { host }), fleet.self.hostId);
@@ -1065,6 +1067,73 @@ test('All tab renders 1,500 sessions incrementally, supports full-corpus search,
   expect(afterReveal.items).toBeLessThan(120);
   expect(afterReveal.inView).toBe(true);
   expect(afterReveal.groupCount).toBe('50');
+});
+
+test('multi-host All tab keeps last-host bottom pagination advancing after expanding the first host 3x', async ({ page, fleet }) => {
+  const now = Date.now();
+  const selfHist = Array.from({ length: 120 }, (_, i) => ({
+    id: `self-${String(i).padStart(3, '0')}`, host: fleet.self.hostId, name: `Self ${i}`,
+    isActive: false, cwd: `/work/self-${String(Math.floor(i / 40)).padStart(2, '0')}`,
+    lastActivity: new Date(now - (i + 1) * 60_000).toISOString(),
+  }));
+  const peerHist = Array.from({ length: 180 }, (_, i) => ({
+    id: `peer-${String(i).padStart(3, '0')}`, host: fleet.peer.hostId, name: `Peer ${i}`,
+    isActive: false, cwd: `/srv/peer-${String(Math.floor(i / 40)).padStart(2, '0')}`,
+    lastActivity: new Date(now - (i + 1) * 60_000).toISOString(),
+  }));
+
+  await page.evaluate(({ selfHost, peerHost, selfHist, peerHist }) => {
+    fixtureApp.features.sidebarLists.dispose();
+    fixtureApp.features.sessionState.setSessionLists([
+      { hostId: selfHost, active: [], previous: selfHist },
+      { hostId: peerHost, active: [], previous: peerHist },
+    ]);
+  }, { selfHost: fleet.self.hostId, peerHost: fleet.peer.hostId, selfHist, peerHist });
+
+  const hostCounts = () => page.evaluate(({ selfHost, peerHost }) => ({
+    self: document.querySelectorAll(`#sessionList .session-item[data-host="${selfHost}"]`).length,
+    peer: document.querySelectorAll(`#sessionList .session-item[data-host="${peerHost}"]`).length,
+    moreLabel: document.querySelector('#sessionList .sidebar-load-more-host')?.textContent?.trim() ?? null,
+  }), { selfHost: fleet.self.hostId, peerHost: fleet.peer.hostId });
+
+  await expect.poll(() => hostCounts()).toEqual({ self: 20, peer: 24, moreLabel: 'Show more' });
+
+  // Expand the first host 3x via its Show more button (20 -> 44 -> 68 -> 92).
+  for (const expectedSelf of [44, 68, 92]) {
+    await page.locator('#sessionList .sidebar-load-more-host').click();
+    await expect.poll(() => hostCounts().then(c => c.self)).toBe(expectedSelf);
+  }
+  expect((await hostCounts()).peer).toBe(24);
+
+  // Scrolling to the bottom must advance the second (last) host through all 180 rows, never stalling at 20/24.
+  for (let step = 0; step < 12; step++) {
+    const current = await hostCounts();
+    if (current.peer === 180) break;
+    await page.evaluate(() => {
+      const list = fixtureElement(document.getElementById('sessionList'), '#sessionList');
+      list.scrollTop = list.scrollHeight;
+    });
+    await expect.poll(() => hostCounts().then(c => c.peer)).toBeGreaterThan(current.peer);
+  }
+  const finalCounts = await hostCounts();
+  expect(finalCounts.self).toBe(92);
+  expect(finalCounts.peer).toBe(180);
+  expect(await page.locator('#sessionList .sidebar-scroll-sentinel').count()).toBe(0);
+});
+
+test('familyRoots resolves cross-host parent references regardless of host UUID casing', async ({ page, fleet }) => {
+  await setup(page);
+  const resolved = await page.evaluate(() => {
+    const HUB_LOWER = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const HUB_UPPER = HUB_LOWER.toUpperCase();
+    const PEER = '22222222-2222-4222-8222-222222222222';
+    window.controlsState.setSessionLists([
+      { hostId: HUB_UPPER, active: [{ id: 'root', cwd: '/repo' }] },
+      { hostId: PEER, active: [{ id: 'child', parentId: `${HUB_LOWER}:root`, cwd: '/repo' }] },
+    ]);
+    return window.customSidebar.familyRoots().get(`${PEER} child`);
+  });
+  expect(resolved).toBe('AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE root');
 });
 
 export {};

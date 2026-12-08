@@ -730,8 +730,25 @@ test('incremental All-tab renderLimit caps DOM rows while keeping full counts, s
     assert.match(multi.html, /host-section-name">desktop<\/span>[\s\S]*?host-section-count">60</);
     assert.match(multi.html, /host-section-name">tycho<\/span>[\s\S]*?host-section-count">1</);
     assert.match(multi.html, /data-id="remote-1"/, 'peer host renders immediately despite large first host');
-    assert.match(multi.html, /sidebar-load-more-host" data-host-more="self"/);
+    assert.match(multi.html, /<button type="button" class="sidebar-load-more-host" data-host-more="self">Show more<\/button>/, 'per-host Show more button omits count');
     assert.equal(multi.hasMore, false, 'last host is complete so bottom infinite-scroll sentinel is omitted');
+    // 6b. Expanding an earlier host never starves the last host's independent renderLimit budget.
+    const twoBigHosts = [
+        ...previous.slice(0, 120).map(s => ({ ...s, host: SELF })),
+        ...Array.from({ length: 120 }, (_, i) => ({
+            id: `peer-${String(i).padStart(3, '0')}`, host: PEER, name: `Peer ${i}`,
+            cwd: `/srv/app-${String(Math.floor(i / 40)).padStart(2, '0')}`, isActive: false, lastActivity: now - (i + 1) * 60_000,
+        })),
+    ];
+    const expandedFirst = render({
+        previous: twoBigHosts, tab: 'all', view: 'workspace', multiHost: true, hosts, selfHostId: SELF,
+        renderLimit: 48, hostRenderLimits: new Map([['self', 92]]),
+    });
+    const selfRendered = expandedFirst.rows.filter(r => r.html.includes(`data-host="${SELF}"`)).length;
+    const peerRendered = expandedFirst.rows.filter(r => r.html.includes(`data-host="${PEER}"`)).length;
+    assert.equal(selfRendered, 92);
+    assert.equal(peerRendered, 48, 'last host advances strictly with renderLimit even after earlier host expanded 3x');
+    assert.equal(expandedFirst.hasMore, true);
     // 7. Memo invalidates when renderLimit, revealKey, or hostRenderLimits change.
     const memo = {};
     const m1 = renderSidebar(options({ previous, tab: 'all', view: 'workspace', renderLimit: 10 }), memo);

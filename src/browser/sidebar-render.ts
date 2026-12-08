@@ -45,6 +45,7 @@ export interface SidebarProjection {
   readonly mode?: string;
   readonly visibleHostIds?: readonly (string | null)[];
   readonly hasMore?: boolean;
+  readonly awaitingQuery?: boolean;
   readonly html: string;
 }
 export const INITIAL_HOST_RENDER_LIMIT = 20;
@@ -690,15 +691,15 @@ function renderSessions() {
 
   const visibleHostIds = [...visibleHostSet];
   const mode = sidebarMode(options.tab, options.view, options.query, options.scope);
-  return { layout: html, rows, count: active.length + pending.length, mode, visibleHostIds, hasMore,
+  return { layout: html, rows, count: active.length + pending.length, mode, visibleHostIds, hasMore, awaitingQuery: options.query !== options.queriedFor,
     // String consumers get complete markup; the DOM controller only parses changed rows.
     get html() { let index = 0; return html.replace(/<template data-sidebar-row="[^"]*"><\/template>/g, () => rows[index++].html); } };
 }
 
 const FAMILY_BUDGET_UNIT = 4;
-interface RenderBudget { remainingUnits: number; truncated: boolean; priority: ReadonlySet<SessionFamily<SessionEntry>>; renderedSessions: number }
+interface RenderBudget { remainingUnits: number; truncated: boolean; priority: ReadonlySet<SessionFamily<SessionEntry>> }
 function createBudget(limit: number, priority: ReadonlySet<SessionFamily<SessionEntry>>): RenderBudget {
-  return { remainingUnits: Number.isFinite(limit) ? limit * FAMILY_BUDGET_UNIT : Infinity, truncated: false, priority, renderedSessions: 0 };
+  return { remainingUnits: Number.isFinite(limit) ? limit * FAMILY_BUDGET_UNIT : Infinity, truncated: false, priority };
 }
 function consumeCollapsedUnit(budget: RenderBudget, hasPriority: boolean): boolean {
   if (budget.remainingUnits <= 0 && !hasPriority) { budget.truncated = true; return false; }
@@ -706,19 +707,14 @@ function consumeCollapsedUnit(budget: RenderBudget, hasPriority: boolean): boole
   return true;
 }
 function takeBudgetedFamilies(families: readonly SessionFamily<SessionEntry>[], budget: RenderBudget): readonly SessionFamily<SessionEntry>[] {
-  if (!Number.isFinite(budget.remainingUnits)) {
-    for (const family of families) budget.renderedSessions += family.size;
-    return families;
-  }
+  if (!Number.isFinite(budget.remainingUnits)) return families;
   const shown: SessionFamily<SessionEntry>[] = [];
   for (const family of families) {
     if (budget.priority.has(family)) {
       shown.push(family);
-      budget.renderedSessions += family.size;
     } else if (budget.remainingUnits >= FAMILY_BUDGET_UNIT) {
       budget.remainingUnits -= FAMILY_BUDGET_UNIT;
       shown.push(family);
-      budget.renderedSessions += family.size;
     } else {
       budget.truncated = true;
     }
@@ -788,24 +784,22 @@ function renderWorkspaceTrees(families: readonly SessionFamily<SessionEntry>[], 
     return [{ host, hostId, mine, down, key, isCollapsed: options.collapsed.has(key) }];
   });
   const lastOpenKey = entries.filter(entry => !entry.isCollapsed && entry.mine.length > 0).at(-1)?.host.key ?? null;
-  let nonLastRendered = 0, html = '', hasMore = false;
+  let html = '', hasMore = false;
   for (const { host, hostId, mine, down, key, isCollapsed } of entries) {
     const mineSessions = flattenSessionFamilies(mine);
     let body = '';
     if (!isCollapsed) {
       if (mine.length) {
         const isLastOpen = host.key === lastOpenKey;
+        const explicitLimit = options.hostRenderLimits?.get(host.key);
         const hostLimit = !Number.isFinite(renderLimit) ? Infinity
-          : isLastOpen ? Math.max(INITIAL_HOST_RENDER_LIMIT, renderLimit - nonLastRendered)
-            : (options.hostRenderLimits?.get(host.key) ?? Math.min(renderLimit, INITIAL_HOST_RENDER_LIMIT));
+          : isLastOpen ? renderLimit + Math.max(0, (explicitLimit ?? INITIAL_HOST_RENDER_LIMIT) - INITIAL_HOST_RENDER_LIMIT)
+            : (explicitLimit ?? INITIAL_HOST_RENDER_LIMIT);
         const slice = renderTreeSlice(mine, hostId, hostLimit, priority);
         body = slice.html;
         if (isLastOpen) { if (slice.budget.truncated) hasMore = true; }
-        else {
-          nonLastRendered += Number.isFinite(hostLimit) ? Math.min(mine.length, hostLimit) : mine.length;
-          if (slice.budget.truncated) {
-            body += `<button type="button" class="sidebar-load-more-host" data-host-more="${escapeHtml(host.key)}">Show more (${countLabel(Math.max(1, mineSessions.length - slice.budget.renderedSessions), 'older session')})</button>`;
-          }
+        else if (slice.budget.truncated) {
+          body += `<button type="button" class="sidebar-load-more-host" data-host-more="${escapeHtml(host.key)}">Show more</button>`;
         }
       } else {
         body = `<div class="host-section-empty">${escapeHtml(host.state === 'blocked'

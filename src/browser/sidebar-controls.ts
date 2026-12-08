@@ -272,7 +272,7 @@ export function createSidebarControls(options: {
     loadMorePending = false;
     const structureChanged = layout !== projection.layout;
     const changed = projection.rows.filter(row => renderedRows.get(row.key)?.html !== row.html);
-    if (!structureChanged && !changed.length) {
+    if (!structureChanged && !changed.length && !(restoreTarget && !projection.awaitingQuery)) {
       lastMode = projection.mode;
       hasMore = !!projection.hasMore;
       toggleAnchor = null;
@@ -302,8 +302,8 @@ export function createSidebarControls(options: {
       saveModeState(lastMode); cancelRestore();
       const saved = nextMode ? modeState.get(nextMode) : undefined;
       hostLimits = saved ? new Map(saved.hostLimits) : new Map();
-      if (saved && saved.renderLimit > INITIAL_ALL_RENDER_LIMIT) {
-        activeLimit = INITIAL_ALL_RENDER_LIMIT;
+      if (saved && (saved.renderLimit > INITIAL_ALL_RENDER_LIMIT || (saved.scrollTop > 0 && projection.awaitingQuery))) {
+        activeLimit = Math.min(saved.renderLimit, INITIAL_ALL_RENDER_LIMIT);
         restoreTarget = { mode: nextMode!, scrollTop: saved.scrollTop, renderLimit: saved.renderLimit };
       } else {
         activeLimit = saved?.renderLimit ?? INITIAL_ALL_RENDER_LIMIT;
@@ -357,15 +357,21 @@ export function createSidebarControls(options: {
     }
     for (const [key, row] of replacements) rowKeys.set(row.element, key);
     layout = projection.layout; renderedRows = next; lastMode = nextMode; hasMore = !!projection.hasMore;
-    if (restoreScrollNow > 0) list.scrollTop = restoreScrollNow;
+    let appliedRestore = false;
+    if (restoreScrollNow > 0) { list.scrollTop = restoreScrollNow; appliedRestore = true; }
     else if (restoreTarget && nextMode === restoreTarget.mode) {
-      if (activeLimit >= restoreTarget.renderLimit || !hasMore) { list.scrollTop = restoreTarget.scrollTop; restoreTarget = null; }
-      else if (restoreFrame === null) restoreFrame = window.requestAnimationFrame(() => {
-        restoreFrame = null;
-        if (!disposed && restoreTarget && lastMode === restoreTarget.mode) { activeLimit = Math.min(restoreTarget.renderLimit, activeLimit + ALL_RENDER_BATCH_SIZE); render(); }
-      });
+      if (!projection.awaitingQuery) {
+        if (activeLimit >= restoreTarget.renderLimit || !hasMore) {
+          list.scrollTop = restoreTarget.scrollTop;
+          restoreTarget = null;
+          appliedRestore = true;
+        } else if (restoreFrame === null) restoreFrame = window.requestAnimationFrame(() => {
+          restoreFrame = null;
+          if (!disposed && restoreTarget && lastMode === restoreTarget.mode) { activeLimit = Math.min(restoreTarget.renderLimit, activeLimit + ALL_RENDER_BATCH_SIZE); render(); }
+        });
+      }
     } else if (!preserveScroll) list.scrollTop = 0;
-    if (savedScrollTop > 0) {
+    if (!appliedRestore && savedScrollTop > 0) {
       if (list.scrollTop !== savedScrollTop) list.scrollTop = savedScrollTop;
       const nextListTop = list.getBoundingClientRect().top;
       let bestDelta: number | null = null;
@@ -451,15 +457,23 @@ export function createSidebarControls(options: {
     const rows = sessions(), map = new Map<string, string>();
     const linked = rows.filter(row => !!sessionFamilyParentId(row));
     if (linked.length) {
+      const hostByLower = new Map<string, string>();
+      const byKey = new Map<string, SessionEntry>();
+      for (const row of rows) {
+        if (row.host) {
+          const lower = row.host.toLowerCase();
+          if (!hostByLower.has(lower)) hostByLower.set(lower, row.host);
+        }
+        byKey.set(sessionRefKey(row), row);
+      }
       const needed = new Set<string>();
-      const byKey = new Map(rows.map(row => [sessionRefKey(row), row]));
       for (const row of linked) {
         let cur: SessionEntry | undefined = row;
         while (cur) {
           const key = sessionRefKey(cur);
           if (needed.has(key)) break;
           needed.add(key);
-          const parent = resolveParentKey(cur.host, sessionFamilyParentId(cur));
+          const parent = resolveParentKey(cur.host, sessionFamilyParentId(cur), hostByLower);
           cur = parent ? byKey.get(parent) : undefined;
         }
       }
@@ -470,7 +484,7 @@ export function createSidebarControls(options: {
       for (const [member, visibleRoot] of map) {
         let canonical = visibleRoot, cursor = byKey.get(visibleRoot); const seen = new Set([canonical]);
         while (cursor) {
-          const parent = resolveParentKey(cursor.host, sessionFamilyParentId(cursor));
+          const parent = resolveParentKey(cursor.host, sessionFamilyParentId(cursor), hostByLower);
           if (!parent || seen.has(parent)) break;
           canonical = parent; seen.add(canonical); cursor = byKey.get(canonical);
         }

@@ -101,69 +101,52 @@ test('sidebar magnifier opens the current filter through its owned click binding
   expect(await page.locator('#searchViewInput').inputValue()).toBe('button query');
 });
 
-test('All-tab background 10s polls use active=1 while history is fresh, reload full history when a live session closes or after 60s', async ({ page, fleet }) => {
+test('All-tab background 10s polls send the full view=client fetch as on main and pick up history-only changes', async ({ page, fleet }) => {
   await page.clock.install();
   await setup(page);
   await page.clock.pauseAt(Date.now());
-  const result = await page.evaluate(async () => {
+  const initial = await page.evaluate(async () => {
     const state = PiDishBrowser.createSessionState({ getSelfHostId: () => 'self', getHostLabel: id => id, onListsChanged() {}, onCurrentChanged() {} });
     const activity = PiDishBrowser.createSidebarActivity({ document, storage: { getItem: () => null, setItem() {} }, sessionState: state });
     const hosts = [{ hostId: 'self', base: '', self: true, key: 'self' }];
     const paths: string[] = [];
-    let liveOpen = true;
+    let historyRows = [{ id: 'hist-1', name: 'Historical 1', isActive: false, cwd: '/repo' }];
     const lists = PiDishBrowser.createSidebarLists({
       document, sessionState: state, activity, hosts: () => hosts, pollable: () => hosts, selfId: () => 'self',
       query: () => '', all: () => true, refreshFleet() {}, connection() {},
       request: async (_host, path) => {
         paths.push(path);
-        const activeOnly = new URL('http://x' + path).searchParams.get('active') === '1';
-        const active = liveOpen ? [{ id: 'live-1', name: 'Live 1', isActive: true, cwd: '/repo' }] : [];
-        const previous = activeOnly ? [] : [
-          ...(!liveOpen ? [{ id: 'live-1', name: 'Live 1', isActive: false, cwd: '/repo' }] : []),
-          { id: 'hist-1', name: 'Historical 1', isActive: false, cwd: '/repo' },
-        ];
-        return new Response(JSON.stringify({ active, previous, indexing: false }));
+        return new Response(JSON.stringify({ active: [], previous: historyRows, indexing: false }));
       },
     });
-    (window as unknown as { __bgPollLists?: typeof lists; __bgPollPaths?: string[]; __bgPollState?: typeof state; __closeLive?: () => void }).__bgPollLists = lists;
-    (window as unknown as { __bgPollPaths?: string[] }).__bgPollPaths = paths;
-    (window as unknown as { __bgPollState?: typeof state }).__bgPollState = state;
-    (window as unknown as { __closeLive?: () => void }).__closeLive = () => { liveOpen = false; };
+    const w = window as unknown as { __bgPollLists?: typeof lists; __bgPollPaths?: string[]; __bgPollState?: typeof state; __addCliHistory?: () => void };
+    w.__bgPollLists = lists;
+    w.__bgPollPaths = paths;
+    w.__bgPollState = state;
+    w.__addCliHistory = () => {
+      historyRows = [
+        { id: 'cli-new', name: 'Short-lived CLI run', isActive: false, cwd: '/repo' },
+        { id: 'hist-1', name: 'Historical 1 renamed', isActive: false, cwd: '/repo' },
+      ];
+    };
     await lists.load();
     lists.mount();
-    return { initialPaths: [...paths], prevCount: state.sessions.previous.length };
+    return { paths: [...paths], prevIds: state.sessions.previous.map(s => s.id) };
   });
-  expect(result).toEqual({ initialPaths: ['/api/sessions?view=client'], prevCount: 1 });
+  expect(initial).toEqual({ paths: ['/api/sessions?view=client'], prevIds: ['hist-1'] });
 
-  // 10s tick while history is fresh: polls active=1 only and keeps cached historical rows intact.
+  // History-only changes (short-lived CLI session never seen active + rename) appear on the very next 10s poll.
+  await page.evaluate(() => (window as unknown as { __addCliHistory: () => void }).__addCliHistory());
   await page.clock.runFor(10_000);
   await expect.poll(() => page.evaluate(() => (window as unknown as { __bgPollPaths: string[] }).__bgPollPaths.length)).toBe(2);
-  const afterTick1 = await page.evaluate(() => ({
+  const afterTick = await page.evaluate(() => ({
     paths: [...(window as unknown as { __bgPollPaths: string[] }).__bgPollPaths],
-    prevIds: (window as unknown as { __bgPollState: { sessions: { previous: { id: string }[] } } }).__bgPollState.sessions.previous.map(s => s.id),
+    prev: (window as unknown as { __bgPollState: { sessions: { previous: { id: string; name?: string }[] } } }).__bgPollState.sessions.previous.map(s => [s.id, s.name]),
   }));
-  expect(afterTick1).toEqual({ paths: ['/api/sessions?view=client', '/api/sessions?active=1&view=client'], prevIds: ['hist-1'] });
-
-  // Active session closes elsewhere: next 10s active=1 poll detects the drop and immediately fetches full history so live-1 appears in previous.
-  await page.evaluate(() => (window as unknown as { __closeLive: () => void }).__closeLive());
-  await page.clock.runFor(10_000);
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __bgPollState: { sessions: { previous: { id: string }[] } } }).__bgPollState.sessions.previous.length)).toBe(2);
-  const afterClose = await page.evaluate(() => ({
-    paths: [...(window as unknown as { __bgPollPaths: string[] }).__bgPollPaths],
-    prevIds: (window as unknown as { __bgPollState: { sessions: { previous: { id: string }[] } } }).__bgPollState.sessions.previous.map(s => s.id),
-  }));
-  expect(afterClose.paths.slice(2)).toEqual(['/api/sessions?active=1&view=client', '/api/sessions?view=client']);
-  expect(afterClose.prevIds).toEqual(['live-1', 'hist-1']);
-
-  // Advance 60s across 6 ten-second ticks past the last full-history fetch: 5 active=1 ticks then the 60s full-history sweep.
-  const beforeSweepCount = afterClose.paths.length;
-  for (let tick = 1; tick <= 6; tick++) {
-    await page.clock.runFor(10_000);
-    await expect.poll(() => page.evaluate(() => (window as unknown as { __bgPollPaths: string[] }).__bgPollPaths.length)).toBe(beforeSweepCount + tick);
-  }
-  const sweepPaths = await page.evaluate(n => (window as unknown as { __bgPollPaths: string[] }).__bgPollPaths.slice(n), beforeSweepCount);
-  expect(sweepPaths.slice(0, 5)).toEqual(Array(5).fill('/api/sessions?active=1&view=client'));
-  expect(sweepPaths[5]).toBe('/api/sessions?view=client');
+  expect(afterTick).toEqual({
+    paths: ['/api/sessions?view=client', '/api/sessions?view=client'],
+    prev: [['cli-new', 'Short-lived CLI run'], ['hist-1', 'Historical 1 renamed']],
+  });
 
   await page.evaluate(() => (window as unknown as { __bgPollLists: { dispose(): void } }).__bgPollLists.dispose());
 });
