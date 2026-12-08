@@ -63,6 +63,10 @@ if (args[0] === 'usage' && args.includes('--json')) {
                     ],
                 },
             }, { provider: 'nolimits', limits: [] }],
+        accountsWithoutUsage: [
+            { provider: 'opencode-go', type: 'api_key', accountId: 'acct-123' },
+            { provider: 'opencode-go', type: 'oauth' }, { type: 'api_key' }, { provider: 'fakeprov', type: 'oauth' },
+        ],
     }) + '\n');
     process.exit(0);
 }

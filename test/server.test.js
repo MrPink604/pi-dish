@@ -3381,6 +3381,7 @@ test('usage limits come from the harness CLI, sanitized and failure-tolerant', a
         availableCount: 1,
         credits: [{ title: 'Launch reset', expiresAt: Date.parse('2023-12-01T00:00:00.000Z'), remainingCount: 2 }],
     }, 'only unused grants reach the wire, as display fields with epoch expiry');
+    assert.deepEqual(omp.accountsWithoutUsage, ['opencode-go', 'fakeprov'], 'accounts without usage reach the wire as deduplicated provider names only');
     assert.ok(!JSON.stringify(body).includes('promo-secret-id'));
     // Account identifiers never reach the wire, even in fields the fixture
     // left unredacted (email, scope.accountId, metadata.accountId).

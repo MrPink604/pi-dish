@@ -228,7 +228,11 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
             resetCredits: normalizeResetCredits(report.resetCredits),
           };
         }).filter(report => report.limits.length);
-        return { harness: d.id, label: d.label, reports };
+        // Credentialed accounts omp could not fetch usage for; only the provider name reaches the wire.
+        const rawWithout = asRecord(parsed).accountsWithoutUsage;
+        const accountsWithoutUsage = [...new Set((Array.isArray(rawWithout) ? rawWithout as unknown[] : [])
+          .map(value => asRecord(value).provider).filter((p): p is string => typeof p === 'string' && p !== '').map(p => p.slice(0, 60)))];
+        return { harness: d.id, label: d.label, reports, ...(accountsWithoutUsage.length ? { accountsWithoutUsage } : {}) };
       } catch (e) {
         return { harness: d.id, label: d.label, error: asRecord(e).message };
       }

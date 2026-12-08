@@ -82,7 +82,7 @@ export function decodeUsageLimits(value: unknown): NonNullable<UsageLimitEntry['
           remainingCount: finite(credit.remainingCount) && credit.remainingCount > 0 ? credit.remainingCount : 1,
         }] : []) : [],
       } : null }];
-    }) : [] }];
+    }) : [], accountsWithoutUsage: Array.isArray(harness.accountsWithoutUsage) ? harness.accountsWithoutUsage.filter((p: unknown): p is string => typeof p === 'string' && p !== '') : [] }];
   }) };
 }
 

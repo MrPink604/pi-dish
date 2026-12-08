@@ -369,6 +369,27 @@ async function mockSummary(page, indexing = false) {
     await (0, fixtures_js_1.expect)(page.locator('#responseDetailsBody')).toContainText('Estimated weekly limit');
     await (0, fixtures_js_1.expect)(page.locator('#responseDetailsBody')).toContainText('~0.03% of Claude 7 Day');
 });
+(0, fixtures_js_1.test)('accounts without usage render as one "no usage data" row per provider, not duplicating providers with usage', async ({ page, fleet }) => {
+    void fleet;
+    await mockSummary(page);
+    await page.route('**/api/usage-limits', route => route.fulfill({ json: { harnesses: [{
+                    harness: 'omp', label: 'OMP', accountsWithoutUsage: ['opencode-go', 'anthropic', 'opencode-go'],
+                    reports: [{ provider: 'anthropic', limits: [{ label: '7 days', windowLabel: '7 days', usedFraction: 0.3 }] }],
+                }] } }));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await page.waitForLoadState('networkidle');
+    await page.evaluate(() => fixtureApp.features.usageController.open());
+    await page.locator('[data-usage-tab="limits"]').click();
+    const noData = page.locator('.usage-limits-no-data');
+    await (0, fixtures_js_1.expect)(noData).toHaveCount(1);
+    await (0, fixtures_js_1.expect)(noData).toHaveText('opencode-go no usage data');
+    await (0, fixtures_js_1.expect)(noData.locator('.usage-limit-track')).toHaveCount(0);
+    await (0, fixtures_js_1.expect)(page.locator('.usage-limits-provider-name', { hasText: 'anthropic' })).toHaveCount(1);
+    (0, fixtures_js_1.expect)(await page.locator('#usageViewBody').evaluate(body => body.scrollWidth <= body.clientWidth)).toBe(true);
+    if (process.env.PI_DISH_SHOT)
+        await page.screenshot({ path: process.env.PI_DISH_SHOT });
+});
 (0, fixtures_js_1.test)('empty plan-limit rates are cached by timestamp across repeated Response Details opens (S4)', async ({ page, fleet }) => {
     void fleet;
     let planLimitFetches = 0;

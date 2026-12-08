@@ -375,9 +375,11 @@ export function formatLimitReset(resetsAt: unknown, now = Date.now()) {
 export function mergeUsageLimits(entries: readonly UsageLimitEntry[] | null | undefined, { fractionTolerance = 0.02, resetToleranceMs = 15 * 60000 } = {}) {
   const providers = new Map<string, { provider: string; planTypes: Set<string>; groups: Map<string, { rows: HostUsageLimit[] }>; credits: Map<string, { credit: UsageResetCredit; hosts: Set<string> }>; availableCount: number | null }>();
   const errors: { hostLabel: string; harnessLabel: string | undefined; error: string }[] = [];
+  const withoutUsage = new Set<string>();
   for (const entry of entries || []) {
     for (const h of entry?.payload?.harnesses || []) {
       if (h.error) { errors.push({ hostLabel: entry.hostLabel, harnessLabel: h.label || h.harness, error: h.error }); continue; }
+      for (const provider of h.accountsWithoutUsage || []) withoutUsage.add(provider);
       for (const report of h.reports || []) {
         let prov = providers.get(report.provider);
         if (!prov) providers.set(report.provider, prov = { provider: report.provider, planTypes: new Set(), groups: new Map(), credits: new Map(), availableCount: null });
@@ -433,7 +435,9 @@ export function mergeUsageLimits(entries: readonly UsageLimitEntry[] | null | un
       availableCount: prov.availableCount,
     };
   }).filter(p => p.limits.length);
-  return { reports, errors };
+  // A provider any host reported usage for already has its rows.
+  const noUsage = [...withoutUsage].filter(provider => !reports.some(r => r.provider === provider)).sort();
+  return { reports, errors, noUsage };
 }
 
 function formatUsdShort(value: number): string {
@@ -508,7 +512,7 @@ export function usageLimitsHtml(
     now?: number; planLimits?: PlanLimitsView | null; openBreakdowns?: ReadonlySet<string> | null; multiHost?: boolean;
   } = {},
 ) {
-  const { reports, errors } = mergeUsageLimits(entries);
+  const { reports, errors, noUsage } = mergeUsageLimits(entries);
   const windows = planLimits?.windows || [], unattributedHosts = planLimits?.unattributedHosts || [];
   const matchedKeys = new Set<string>();
   const barHtml = (label: string, usedFraction: number, resetsAt: number | null | undefined, hosts: readonly string[] | null, win: PlanLimitWindowView | null) => {
@@ -548,8 +552,10 @@ export function usageLimitsHtml(
     const plan = list[0]?.planType ? ` <small>${escapeHtml(list[0].planType)}</small>` : '';
     return `<div class="usage-limits-provider"><div class="usage-limits-provider-name">${escapeHtml(provider)}${plan}</div>${list.map(w => barHtml(w.label, w.usedFraction, w.resetsAt, null, w)).join('')}</div>`;
   }).join('');
-  if (!reports.length && !passive.size && !errors.length) return '';
+  const noUsageBody = noUsage.map(provider =>
+    `<div class="usage-limits-provider usage-limits-no-data"><div class="usage-limits-provider-name">${escapeHtml(provider)} <small>no usage data</small></div></div>`).join('');
+  if (!reports.length && !passive.size && !errors.length && !noUsage.length) return '';
   const errHtml = errors.map(e =>
     `<div class="usage-limits-error">${escapeHtml(e.harnessLabel)} on ${escapeHtml(e.hostLabel)}: ${escapeHtml(e.error)}</div>`).join('');
-  return `<section class="usage-section usage-limits"><h4>Subscription limits <span class="usage-hint">reported by the harness CLI — quota, not spend</span></h4>${body}${passiveBody}${errHtml}</section>`;
+  return `<section class="usage-section usage-limits"><h4>Subscription limits <span class="usage-hint">reported by the harness CLI — quota, not spend</span></h4>${body}${passiveBody}${noUsageBody}${errHtml}</section>`;
 }
