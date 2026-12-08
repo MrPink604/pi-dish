@@ -183,7 +183,8 @@ const HUB_CU_RESPONSE_HEADERS: Readonly<Record<CuResponseKind, readonly string[]
   'grpc-web': ['content-type', 'content-length', 'cache-control', 'grpc-status', 'grpc-message', 'grpc-encoding', 'grpc-status-details-bin'],
 };
 
-const HUB_CU_WS_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
+// The only peer headers a relayed WebSocket handshake (terminal or CU media) returns.
+const HUB_WS_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
   'upgrade',
   'connection',
   'sec-websocket-accept',
@@ -349,10 +350,20 @@ const MAX_CU_MUTATION_BODY_BYTES = 64 * 1024;
 const CU_READ_PATHS = new Set(['/cu/status', '/cu/stream', '/cu/audit']);
 const CU_MUTATION_PATHS = new Set(['/cu/takeover', '/cu/heartbeat', '/cu/release', '/cu/viewer/ticket']);
 const HOSTS_PROBE_DEADLINE_MS = 3000;
-const HOP_BY_HOP_HEADERS: Record<string, true> = {
-  connection: true, 'keep-alive': true, 'transfer-encoding': true, te: true,
-  trailer: true, upgrade: true, 'proxy-authenticate': true,
-};
+// Peer response headers a relayed HTTP reply may carry to the browser. Anything
+// else (Set-Cookie, Location, HSTS, CORS, hop-by-hop) would act on this hub's
+// origin, so it is dropped and the hub's own headers apply.
+const RELAY_RESPONSE_HEADERS: readonly string[] = [
+  // Body framing and range/video reads (model-view-data reads Content-Range/Length).
+  'content-type', 'content-length', 'content-encoding', 'content-range', 'accept-ranges',
+  // Revalidation and downloads (review inbox ETag, export Content-Disposition).
+  'etag', 'last-modified', 'cache-control', 'vary', 'content-disposition',
+  // SSE buffering hint and a 405's method list.
+  'x-accel-buffering', 'allow',
+  // Restrictions the peer puts on its own document (a raw HTML/SVG file, a
+  // file-rendered page): they only narrow what that response may do.
+  'content-security-policy', 'x-content-type-options', 'referrer-policy',
+];
 
 // The request promise includes SSH setup, so deadlines arm only once it yields a
 // request; any response clears both the socket inactivity timeout and response
@@ -461,12 +472,21 @@ export function relayFirstResponse(
   }).catch(error);
 }
 
-function copyRelayResponseHeaders(peerRes: IncomingMessage, res: TransportResponse): void {
-  for (const [key, value] of Object.entries(peerRes.headers)) {
-    const lower = key.toLowerCase();
-    if (HOP_BY_HOP_HEADERS[lower] === true || lower.startsWith('access-control-')) continue;
-    res.setHeader(key, value!);
+/**
+ * Copies the allowlisted peer response headers. `routeLocation` is the one
+ * redirect target the caller relays (the owner's own path, identical on this
+ * host); any other Location is dropped.
+ */
+function copyRelayResponseHeaders(peerRes: IncomingMessage, res: TransportResponse, routeLocation?: string): void {
+  const nominated = connectionNominatedHeaders(peerRes.headers.connection);
+  for (const name of RELAY_RESPONSE_HEADERS) {
+    const value = peerRes.headers[name];
+    if (value === undefined || nominated.has(name)) continue;
+    // Vary accumulates: the hub's CORS `Vary: Origin` must survive the peer's own.
+    if (name === 'vary') res.append(name, value);
+    else res.setHeader(name, value);
   }
+  if (routeLocation !== undefined && peerRes.headers.location === routeLocation) res.setHeader('Location', routeLocation);
 }
 
 // The race keeps one wedged peer from holding the fleet list open.
@@ -718,6 +738,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
           }
           res.status(peerRes.statusCode!);
           copyRelayResponseHeaders(peerRes, res);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
           if (hook && String(peerRes.headers['content-type'] || '').includes('application/json')) {
             // The body may be rewritten, changing its length.
             res.removeHeader('Content-Length');
@@ -1052,7 +1073,8 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
             return notFound();
           }
           res.status(peerRes.statusCode!);
-          copyRelayResponseHeaders(peerRes, res);
+          // A directory page's bare token redirects to its slash form, the same path here.
+          copyRelayResponseHeaders(peerRes, res, kind === 'page' && rest === '' ? `/page/${token}/` : undefined);
           isolateArtifact(res, kind);
           peerRes.pipe(res);
           res.on('close', () => { try { peerRes.destroy(); } catch {} });
@@ -1285,10 +1307,9 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
           }
           const lines = [`HTTP/1.1 ${peerRes.statusCode} ${peerRes.statusMessage || 'Switching Protocols'}`];
           for (const [key, value] of Object.entries(peerRes.headers)) {
-            if (override?.cuWs && !HUB_CU_WS_RESPONSE_HEADERS.has(key.toLowerCase())) continue;
+            if (!HUB_WS_RESPONSE_HEADERS.has(key.toLowerCase())) continue;
             for (const one of Array.isArray(value) ? value : [value]) {
-              if (one === undefined) continue;
-              if (override?.cuWs && /[\r\n]/.test(one)) continue;
+              if (one === undefined || /[\r\n]/.test(one)) continue;
               lines.push(`${key}: ${one}`);
             }
           }

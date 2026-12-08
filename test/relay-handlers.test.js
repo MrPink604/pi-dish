@@ -44,8 +44,12 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const express = require("express");
 const node_events_1 = require("node:events");
+const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
 const node_stream_1 = require("node:stream");
+const access_handlers_1 = require("../lib/access-handlers");
 const fleetArtifacts = __importStar(require("../lib/fleet-artifacts"));
 const remoteHosts = __importStar(require("../lib/remote-hosts"));
 const relay_handlers_1 = require("../lib/relay-handlers");
@@ -85,9 +89,14 @@ function makeFakePeerResponse(statusCode = 200) {
     return response;
 }
 async function listen(t, server) {
+    // closeAllConnections misses upgraded sockets, which would hold close() open.
+    const sockets = new Set();
+    server.on('connection', (socket) => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });
     await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve()));
     t.after(() => new Promise((resolve) => {
         server.closeAllConnections?.();
+        for (const socket of sockets)
+            socket.destroy();
         server.close(() => resolve());
     }));
     return server.address().port;
@@ -102,6 +111,8 @@ async function mountRawApi(t, proxyResponseTimeoutMs) {
         proxyResponseTimeoutMs,
     });
     const app = express();
+    // As the hub's CORS middleware does for an allowlisted origin once a token is set.
+    app.use((_req, res, next) => { res.setHeader('Vary', 'Origin'); next(); });
     app.use('/hosts/:name/api', handlers.rawApi);
     const server = http.createServer(app);
     const port = await listen(t, server);
@@ -520,4 +531,200 @@ test('namesAlertsRoute blocks case, encoded, slash, and traversal variants from 
         assert.equal(res.status, 404, variant);
     }
     assert.equal(peerHit, false, 'blocked alerts paths must never reach peer');
+});
+// --- response headers the browser receives through the relay ---------------
+// Headers Node/Express add on the hub itself, not copied from the peer.
+const HUB_OWN_HEADERS = new Set(['date', 'connection', 'keep-alive', 'transfer-encoding', 'x-powered-by']);
+const relayedNames = (headers) => Object.keys(headers).filter(name => !HUB_OWN_HEADERS.has(name)).sort();
+// Everything here would act on the hub's origin if it reached the browser.
+const HOSTILE_RESPONSE_HEADERS = {
+    'set-cookie': ['hub_session=peer; Path=/', 'other=1; Path=/'],
+    location: 'https://evil.example/steal',
+    'strict-transport-security': 'max-age=31536000; includeSubDomains',
+    'access-control-allow-origin': '*',
+    'access-control-allow-credentials': 'true',
+    'clear-site-data': '"*"',
+    refresh: '0; url=https://evil.example/',
+    link: '<https://evil.example/x.js>; rel=preload; as=script',
+    'x-frame-options': 'ALLOWALL',
+    'x-pi-dish-injected': '1',
+};
+function rawRequest(url) {
+    return new Promise((resolve, reject) => {
+        http.get(url, (res) => { res.resume(); res.once('end', () => resolve(res)); }).on('error', reject);
+    });
+}
+test('the /hosts API relay passes only allowlisted response headers to the browser', async (t) => {
+    const peer = http.createServer((req, res) => {
+        if (req.url === '/api/video') {
+            res.writeHead(206, {
+                ...HOSTILE_RESPONSE_HEADERS,
+                'content-type': 'video/mp4', 'content-length': '4', 'content-range': 'bytes 0-3/10', 'accept-ranges': 'bytes',
+                etag: '"v1"', 'last-modified': 'Tue, 08 Dec 2026 00:00:00 GMT', 'cache-control': 'private, no-cache', vary: 'Range',
+                'content-disposition': 'attachment; filename="clip.mp4"',
+                'content-security-policy': "default-src 'none'; sandbox", 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
+            });
+            return res.end('abcd');
+        }
+        if (req.url === '/api/stream') {
+            res.writeHead(200, { ...HOSTILE_RESPONSE_HEADERS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });
+            return res.end('data: {}\n\n');
+        }
+        // A redirect the peer issues is never followed on the hub's origin.
+        res.writeHead(302, { ...HOSTILE_RESPONSE_HEADERS, location: '/api/elsewhere', 'content-length': '0' });
+        res.end();
+    });
+    const peerPort = await listen(t, peer);
+    const base = await mountRawApi(t, 2000);
+    bindDirectPeer(t, 'peer', peerPort);
+    const video = await rawRequest(`${base}/hosts/peer/api/video`);
+    assert.equal(video.statusCode, 206);
+    assert.deepEqual(relayedNames(video.headers), [
+        'accept-ranges', 'cache-control', 'content-disposition', 'content-length', 'content-range', 'content-security-policy',
+        'content-type', 'etag', 'last-modified', 'referrer-policy', 'vary', 'x-content-type-options',
+    ]);
+    assert.equal(video.headers['content-range'], 'bytes 0-3/10');
+    assert.equal(video.headers.etag, '"v1"');
+    assert.equal(video.headers['content-disposition'], 'attachment; filename="clip.mp4"');
+    assert.equal(video.headers['content-security-policy'], "default-src 'none'; sandbox");
+    assert.equal(video.headers.vary, 'Origin, Range', 'the hub\'s own Vary survives the peer\'s');
+    const stream = await rawRequest(`${base}/hosts/peer/api/stream`);
+    assert.equal(stream.statusCode, 200);
+    assert.deepEqual(relayedNames(stream.headers), ['cache-control', 'content-type', 'vary', 'x-accel-buffering', 'x-content-type-options']);
+    assert.equal(stream.headers['x-content-type-options'], 'nosniff', 'the hub adds nosniff to every relayed API reply');
+    const redirect = await rawRequest(`${base}/hosts/peer/api/redirect`);
+    assert.equal(redirect.statusCode, 302);
+    assert.deepEqual(relayedNames(redirect.headers), ['content-length', 'vary', 'x-content-type-options']);
+});
+test('the public artifact relay keeps only the owner\'s own slash redirect and still sandboxes the page', async (t) => {
+    const peer = http.createServer((req, res) => {
+        const extra = { ...HOSTILE_RESPONSE_HEADERS, 'content-length': '0' };
+        if (req.url === '/page/tokA')
+            return res.writeHead(302, { ...extra, location: '/page/tokA/' }).end();
+        if (req.url === '/page/tokB')
+            return res.writeHead(302, { ...extra, location: 'https://evil.example/page/tokB/' }).end();
+        if (req.url === '/page/tokA/sub')
+            return res.writeHead(302, { ...extra, location: '/page/tokA/' }).end();
+        res.writeHead(200, { ...HOSTILE_RESPONSE_HEADERS, 'content-type': 'text/html', 'content-security-policy': "default-src 'none'" });
+        res.end('<p>page</p>');
+    });
+    const peerPort = await listen(t, peer);
+    bindDirectPeer(t, 'peer', peerPort);
+    const mapped = new Set(['tokA', 'tokB']);
+    const store = {
+        ...fleetArtifacts,
+        get: (token) => (typeof token === 'string' && mapped.has(token) ? { host: 'peer', kind: 'page', createdAt: null } : null),
+        isSuppressed: () => false,
+        remove: () => false,
+    };
+    const handlers = (0, relay_handlers_1.createRelayHandlers)({
+        fleetArtifacts: store,
+        localPageExists: () => false,
+        publicBaseUrl: () => undefined,
+        hostDescriptor: () => ({ hostId: '00000000-0000-4000-8000-000000000001', label: 'hub', version: '1.0.0', capabilities: {} }),
+        upgradeAuthorized: () => false,
+    });
+    const app = express();
+    app.get('/page/:token', (req, res) => handlers.publicArtifacts.serve(req, res, 'page'));
+    // As publication-handlers' pageAsset does: the rest with its leading slash.
+    app.get('/page/:token/*', (req, res) => {
+        const params = req.params;
+        params[0] = `/${params[0] || ''}`;
+        handlers.publicArtifacts.serve(req, res, 'page');
+    });
+    const base = `http://127.0.0.1:${await listen(t, http.createServer(app))}`;
+    const own = await rawRequest(`${base}/page/tokA`);
+    assert.equal(own.statusCode, 302);
+    assert.equal(own.headers.location, '/page/tokA/');
+    assert.equal(own.headers['set-cookie'], undefined);
+    for (const pathname of ['/page/tokB', '/page/tokA/sub']) {
+        const other = await rawRequest(`${base}${pathname}`);
+        assert.equal(other.statusCode, 302, pathname);
+        assert.equal(other.headers.location, undefined, `${pathname}: a peer Location other than its own slash form is dropped`);
+    }
+    const page = await rawRequest(`${base}/page/tokA/`);
+    assert.equal(page.statusCode, 200);
+    assert.deepEqual(relayedNames(page.headers), ['access-control-allow-origin', 'content-security-policy', 'content-type']);
+    assert.equal(page.headers['access-control-allow-origin'], '*', 'the hub\'s own page CORS, not the peer\'s');
+    assert.match(String(page.headers['content-security-policy']), /^default-src 'none', sandbox allow-scripts/);
+});
+function startFakeTerminalPeer(t) {
+    const peer = http.createServer((_req, res) => { res.writeHead(404).end(); });
+    peer.on('upgrade', (_req, socket) => {
+        socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+            + 'Sec-WebSocket-Accept: peer-accept\r\nSet-Cookie: hub_session=peer; Path=/\r\n'
+            + 'Strict-Transport-Security: max-age=31536000\r\nX-Pi-Dish-Injected: 1\r\n\r\n');
+        socket.on('error', () => { });
+    });
+    return listen(t, peer);
+}
+async function mountUpgradeRelay(t, upgradeAuthorized) {
+    const handlers = (0, relay_handlers_1.createRelayHandlers)({
+        fleetArtifacts,
+        localPageExists: () => false,
+        publicBaseUrl: () => undefined,
+        hostDescriptor: () => ({ hostId: '00000000-0000-4000-8000-000000000001', label: 'hub', version: '1.0.0', capabilities: {} }),
+        upgradeAuthorized,
+    });
+    const hub = http.createServer((_req, res) => { res.writeHead(404).end(); });
+    hub.on('upgrade', (req, socket, head) => {
+        if (!handlers.upgrade(req, socket, head, new URL(req.url || '/', 'http://localhost')))
+            socket.destroy();
+    });
+    return listen(t, hub);
+}
+function terminalUpgrade(port, headers = {}) {
+    return new Promise((resolve, reject) => {
+        const req = http.request({
+            hostname: '127.0.0.1', port, path: '/hosts/peer/api/sessions/s1/terminal',
+            headers: {
+                Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
+                'Sec-WebSocket-Key': Buffer.from('0123456789abcdef').toString('base64'), ...headers,
+            },
+        });
+        req.on('response', (res) => { res.resume(); resolve({ status: res.statusCode ?? 0, headers: res.headers }); });
+        req.on('upgrade', (res, socket) => { socket.destroy(); resolve({ status: 101, headers: res.headers }); });
+        req.on('error', reject);
+        req.end();
+    });
+}
+test('a relayed terminal 101 carries only the WebSocket handshake headers', async (t) => {
+    bindDirectPeer(t, 'peer', await startFakeTerminalPeer(t));
+    const hubPort = await mountUpgradeRelay(t, () => true);
+    const upgraded = await terminalUpgrade(hubPort);
+    assert.equal(upgraded.status, 101);
+    assert.deepEqual(Object.keys(upgraded.headers).sort(), ['connection', 'sec-websocket-accept', 'upgrade']);
+    assert.equal(upgraded.headers['sec-websocket-accept'], 'peer-accept');
+});
+test('without a token, a relayed WebSocket upgrade still refuses a cross-site Origin', async (t) => {
+    const previousHome = process.env.HOME;
+    const previousToken = process.env.PI_DISH_TOKEN;
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-relay-origin-'));
+    process.env.HOME = home;
+    delete process.env.PI_DISH_TOKEN;
+    t.after(() => {
+        if (previousHome === undefined)
+            delete process.env.HOME;
+        else
+            process.env.HOME = previousHome;
+        if (previousToken !== undefined)
+            process.env.PI_DISH_TOKEN = previousToken;
+        fs.rmSync(home, { recursive: true, force: true });
+    });
+    const access = (0, access_handlers_1.createAccessHandlers)({
+        version: '1.0.0', readDishSettings: () => ({}), sttAvailable: () => false,
+        usageLimitsAvailable: () => false, botsAvailable: () => false, knowledgeAvailable: () => false,
+    });
+    assert.equal(access.hasAuthToken(), false);
+    bindDirectPeer(t, 'peer', await startFakeTerminalPeer(t));
+    const hubPort = await mountUpgradeRelay(t, access.upgradeAuthorized);
+    // The same-origin app (behind a tunnel or on the tailnet, Host names it) and non-browser clients pass.
+    assert.equal((await terminalUpgrade(hubPort)).status, 101);
+    assert.equal((await terminalUpgrade(hubPort, { Origin: `http://127.0.0.1:${hubPort}` })).status, 101);
+    assert.equal((await terminalUpgrade(hubPort, { Host: 'dish.example', Origin: 'https://dish.example' })).status, 101);
+    // An auth proxy's cookie would ride along on a cross-site page's WebSocket.
+    assert.equal((await terminalUpgrade(hubPort, { Origin: 'https://evil.example' })).status, 401);
+    assert.equal((await terminalUpgrade(hubPort, { Origin: 'null' })).status, 401);
+    assert.equal(access.bearerUpgradeAuthorized({ headers: { origin: 'https://evil.example', host: 'dish.example' } }), false);
+    assert.equal(access.bearerUpgradeAuthorized({ headers: { origin: 'https://dish.example', host: 'dish.example' } }), true);
 });

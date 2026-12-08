@@ -712,8 +712,9 @@ function upgradeThrough(base: string, pathAndQuery: string, headers: http.Outgoi
 
 test('a proxied terminal handshake carries only the WebSocket headers, the peer unlock and the peer token', async () => {
   echoUpgrade = null;
+  // The hub's own page opens it (a cross-site Origin is refused at the hub); the peer still sees none.
   const status = await upgradeThrough(hub.base, '/hosts/echo/api/sessions/abc/terminal?privateUnlock=peer-unlock-token',
-    { ...HUB_IDENTITY_HEADERS, 'X-Pi-Dish-Private-Unlock': 'peer-unlock-token' });
+    { ...HUB_IDENTITY_HEADERS, Origin: hub.base, 'X-Pi-Dish-Private-Unlock': 'peer-unlock-token' });
   assert.equal(status, 418);
   const { host, ...headers } = record(present(echoUpgrade as EchoUpgrade | null).headers);
   assert.equal(host, `127.0.0.1:${echoPort}`);

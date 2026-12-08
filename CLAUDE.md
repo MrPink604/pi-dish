@@ -1965,7 +1965,10 @@ Raw API, public artifact and parsed comment relays remain separate policies.
   listener. CORS (`allowedOrigins` in settings.json, exact match) is emitted
   **only when a token is configured** — CORS without auth would let any page
   on the network drive agents; the WS upgrade re-applies both gates by hand
-  (browsers get no CORS veto on WebSockets). `settingsForClient` never
+  (browsers get no CORS veto on WebSockets). Its Origin check runs with or
+  without a token: an auth proxy's cookie rides on a cross-site WebSocket too,
+  so same-origin, `PI_DISH_PUBLIC_ORIGINS` and `allowedOrigins` pass, and a
+  request with no Origin (CLIs, hub→peer hops) passes. `settingsForClient` never
   carries the token or allowlist; fleet/auth config is deliberately
   file-level, not UI/API-editable.
 - **Fleet config** (`remotes` in `~/.pi/dish/settings.json`, re-read per
@@ -2025,8 +2028,12 @@ Raw API, public artifact and parsed comment relays remain separate policies.
 - **Proxy**: `GET /api/hosts` = self entry + per-remote probe results
   (parallel, bounded ~3s). `/hosts/:name/api/*` streams both directions
   unbuffered (the only exception: the tiny JSON bodies the fleet-artifact
-  hook must read), strips caller `Authorization`/`host`/`origin`, attaches
-  the peer credential, and is excluded from compression and `express.json`
+  hook must read), forwards an allowlist of request headers (never caller
+  cookies, `Authorization`, `host` or `origin`), attaches the peer credential,
+  returns only allowlisted response headers (`RELAY_RESPONSE_HEADERS`: body
+  framing, ranges, caching, downloads and the peer's own CSP/nosniff/referrer
+  restrictions; never Set-Cookie, Location, HSTS or CORS; a relayed 101 only the
+  WebSocket handshake headers), and is excluded from compression and `express.json`
   entirely. WS upgrades use the dispatcher constructed before listener binding;
   handlers claim or pass each socket in the existing order;
   the proxied terminal splices raw sockets and works with the hub's own

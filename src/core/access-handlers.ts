@@ -220,15 +220,15 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
     return allowedOrigins().includes(origin);
   }
 
+  // A browser opens cross-site WebSockets with no CORS veto, so the Origin check
+  // applies with or without a token (an auth proxy's cookie rides along either way).
   function upgradeAuthorized(req: IncomingMessage, url: URL): boolean {
-    if (!authToken) return true;
-    if (!tokenMatches(bearerToken(req)) && !ticketValid(url.searchParams.get('ticket'), 'terminal')) return false;
+    if (authToken && !tokenMatches(bearerToken(req)) && !ticketValid(url.searchParams.get('ticket'), 'terminal')) return false;
     return upgradeOriginAllowed(req);
   }
 
   function bearerUpgradeAuthorized(req: IncomingMessage): boolean {
-    if (!authToken) return true;
-    if (!tokenMatches(bearerToken(req))) return false;
+    if (authToken && !tokenMatches(bearerToken(req))) return false;
     return upgradeOriginAllowed(req);
   }
 

@@ -1159,7 +1159,8 @@ Who can answer a form is exactly who can drive the session it reports to:
   `PI_DISH_PUBLIC_ORIGINS` (comma-separated bare origins, e.g.
   `PI_DISH_PUBLIC_ORIGINS=https://pi.example.com`; entries with a path,
   credentials or another scheme are ignored with a startup warning), or the
-  form view's requests are refused as cross-origin.
+  form view's requests are refused as cross-origin. Terminal and computer-use
+  WebSockets follow the same origin rule, with or without a token.
 - **Trusted-network access** (no token, no proxy): anyone who can reach the port
   can answer, as they can already prompt any session.
 - **Never**: a browser request from another origin or an opaque one (the
