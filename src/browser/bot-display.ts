@@ -1,4 +1,5 @@
 import { escapeHtml, truncate } from '../core/helper-format';
+import { parseJsonToolOutput } from '../core/helper-content';
 import { decodeRouteSessionId, SESSION_UUID_TAIL_RE } from '../core/helper-refs';
 import { record } from '../core/helper-values';
 import { renderAgentRefCard, renderAgentRefChip, type AgentRefSession } from './agent-ref';
@@ -573,11 +574,8 @@ function compactJsonPreview(value: unknown): string {
 
 /** Try to pretty-print a JSON object or array tool output into a syntax-highlighted code block. */
 export function formatJsonToolOutput(content: string): FormattedToolOutput | null {
-  const trimmed = content.trim();
-  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
-  let parsed: unknown;
-  try { parsed = JSON.parse(trimmed); } catch { return null; }
-  if (typeof parsed !== 'object' || parsed === null) return null;
+  const parsed = parseJsonToolOutput(content);
+  if (!parsed) return null;
   const pretty = JSON.stringify(parsed, null, 2);
   const shown = truncate(pretty, OUTPUT_LIMIT);
   return {

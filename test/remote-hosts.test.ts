@@ -538,6 +538,7 @@ test('the proxy reaches the peer with the peer\'s own credential', async () => {
 test('proxied ?view=client projection works end-to-end through /hosts/peer while preserving legacy default shape', async () => {
   const relayTrimId = '2026-12-08T01-00-00-relaytr1';
   const relayFile = path.join(peer.home, '.pi', 'agent', 'sessions', '--tmp--', `${relayTrimId}.jsonl`);
+  const longPeerOutput = Array.from({ length: 90 }, (_, i) => `peer-output-${i}: ${'q'.repeat(40)}`).join('\n');
   fs.mkdirSync(path.dirname(relayFile), { recursive: true });
   fs.writeFileSync(relayFile, [
     { type: 'session', version: 3, id: relayTrimId, cwd: '/tmp', timestamp: '2026-12-08T01:00:00.000Z' },
@@ -548,6 +549,10 @@ test('proxied ?view=client projection works end-to-end through /hosts/peer while
     {
       type: 'message', id: 'peer-r1', timestamp: '2026-12-08T01:00:02.000Z',
       message: { role: 'toolResult', toolCallId: 'c1', toolName: 'read', content: [{ type: 'text', text: 'peer file text' }], details: { raw: 'drop-on-client' } },
+    },
+    {
+      type: 'message', id: 'peer-r2', timestamp: '2026-12-08T01:00:03.000Z',
+      message: { role: 'toolResult', toolCallId: 'c2', toolName: 'bash', content: [{ type: 'text', text: longPeerOutput }] },
     },
   ].map(e => JSON.stringify(e)).join('\n') + '\n');
   try {
@@ -566,6 +571,14 @@ test('proxied ?view=client projection works end-to-end through /hosts/peer while
     const resultRow = present(records(clientPage.messages)[1]);
     assert.equal(resultRow.details, undefined);
     assert.equal(records(resultRow.content)[0]?.text, 'peer file text');
+
+    // Capped page and the browser's one-message full read both cross the relay unchanged.
+    const cappedPage = record(await (await fetch(`${hub.base}/hosts/peer/api/sessions/${relayTrimId}/messages?limit=10&view=client&outputCap=1`)).json());
+    const capped = present(records(cappedPage.messages)[2]);
+    assert.deepEqual(capped.outputCap, { lines: 90, chars: longPeerOutput.length });
+    assert.equal(String(records(capped.content)[0]?.text).length, 2048);
+    const fullRead = record(await (await fetch(`${hub.base}/hosts/peer/api/sessions/${relayTrimId}/messages?limit=1&before=3&view=client`)).json());
+    assert.deepEqual(records(fullRead.messages).map(m => [m.id, records(m.content)[0]?.text, m.outputCap]), [['peer-r2', longPeerOutput, undefined]]);
   } finally {
     fs.rmSync(relayFile, { force: true });
   }

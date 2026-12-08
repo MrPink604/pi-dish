@@ -10,7 +10,9 @@ import { record as isRecord } from './helper-values';
 import { primeLiveSession } from './live-sessions';
 import type { CatalogRuntime } from './session-catalog-runtime';
 import { errorMessage } from './http-boundary';
-import { extractTextContent, getToolSummary } from './helper-content.js';
+import {
+  extractImageBlocks, extractTextContent, extractVideoBlocks, getToolSummary, parseIpythonResult, parseJsonToolOutput,
+} from './helper-content.js';
 import { isVideoMimeType } from './helper-media';
 import { sendRangedBuffer } from './range-response';
 import { collectActivePath, walkBranchTree } from './helper-tree';
@@ -64,6 +66,29 @@ export interface SessionReadHandlers {
 const VALID_ENTRY_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9])?$/;
 const BLOB_REF_RE = /^blob:sha256:([0-9a-f]{64})$/;
 const CLIENT_THINKING_DROP_KEYS = new Set(['thinkingSignature', 'signature', 'encrypted_content']);
+/** Above the browser's 2,000-char `<pre>` preview, so the capped page renders the same preview and "(truncated)" note. */
+const TOOL_OUTPUT_CAP = 2048;
+/** Results the browser renders through a parser or a card rather than the plain preview. */
+const UNCAPPED_TOOL_NAMES: Record<string, true> = { spawn_worker: true, codemode: true, wait: true, eval: true };
+
+/**
+ * `?view=client&outputCap=1` only: the plain-text preview prefix and the full text's counts, or null when the
+ * browser would render this result through anything that reads past the preview. The entry id binds the
+ * on-demand full read (`limit=1&before=index+1`) to this exact message.
+ */
+function capToolOutput(message: SessionMessage): { content: unknown; outputCap: { lines: number; chars: number } } | null {
+  if (message.role !== 'toolResult' || typeof message.id !== 'string' || !message.id) return null;
+  if (typeof message.toolName === 'string' && Object.hasOwn(UNCAPPED_TOOL_NAMES, message.toolName)) return null;
+  if (extractImageBlocks(message.content).length || extractVideoBlocks(message.content).length) return null;
+  const full = extractTextContent(message.content);
+  if (full.length <= TOOL_OUTPUT_CAP || parseIpythonResult(full) || parseJsonToolOutput(full)) return null;
+  const high = full.charCodeAt(TOOL_OUTPUT_CAP - 1);
+  const end = high >= 0xd800 && high <= 0xdbff ? TOOL_OUTPUT_CAP - 1 : TOOL_OUTPUT_CAP;
+  let lines = 1;
+  for (let at = full.indexOf('\n'); at !== -1; at = full.indexOf('\n', at + 1)) lines++;
+  const prefix = full.slice(0, end);
+  return { content: typeof message.content === 'string' ? prefix : [{ type: 'text', text: prefix }], outputCap: { lines, chars: full.length } };
+}
 
 function stripClientBlockKeys(block: Record<string, unknown>, keys: ReadonlySet<string>): Record<string, unknown> | null {
   if (!Object.keys(block).some(key => keys.has(key))) return null;
@@ -188,6 +213,7 @@ function messageForClient(
   index: number,
   taskProjection?: TaskMessageProjection,
   clientView = false,
+  capOutput = false,
 ) {
   let content: unknown = message.content;
   let contentChanged = false;
@@ -268,10 +294,12 @@ function messageForClient(
       details = projectToolDetails(message.toolName, message.details, { historical: true });
     }
   }
+  const capped = capOutput ? capToolOutput(message) : null;
   return {
     ...message,
     ...(contentChanged ? { content } : {}),
     ...(detailsChanged ? { details } : {}),
+    ...(capped || {}),
     index,
   };
 }
@@ -456,6 +484,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
   const messages: ReadHandler = async (req, res) => {
     const sessionId = req.params.id;
     const clientView = req.query.view === 'client';
+    const capOutput = clientView && req.query.outputCap === '1';
     const viewField = clientView ? { view: 'client' as const } : {};
     const isActive = isLive(sessionId);
     const source = findSessionSource(sessionId);
@@ -547,7 +576,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
         };
       }
     }
-    const slice = pageMessages.map((m, i) => messageForClient(routeId, m, startIdx + i, taskProjection, clientView));
+    const slice = pageMessages.map((m, i) => messageForClient(routeId, m, startIdx + i, taskProjection, clientView, capOutput));
     res.json({ ...viewField, messages: slice, session: { ...identity, isActive, ...info }, totalMessages,
       firstIndex: startIdx, lastIndex: endIdx, hasMore: startIdx > 0 });
   };

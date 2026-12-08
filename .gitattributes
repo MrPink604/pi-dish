@@ -511,6 +511,7 @@ test/browser/spawn-targets.spec.js linguist-generated=true
 test/browser/task-link.spec.js linguist-generated=true
 test/browser/terminal-ownership.spec.js linguist-generated=true
 test/browser/thinking-selector.spec.js linguist-generated=true
+test/browser/tool-output-cap.spec.js linguist-generated=true
 test/browser/transcript-tree.spec.js linguist-generated=true
 test/browser/transcript.spec.js linguist-generated=true
 test/browser/usage-view.spec.js linguist-generated=true

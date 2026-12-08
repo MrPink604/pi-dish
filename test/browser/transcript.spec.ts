@@ -216,7 +216,7 @@ test('deep windows preserve gaps, grouped nodes and the live cursor across host-
   }, { id: ROOT, self: fleet.self.hostId, peer: fleet.peer.hostId });
   expect(result.deep).toEqual({ requests: 1, mounted: 100, oldest: 0, last: 19999, gap: '19900 messages not loaded' });
   expect(result.retained).toEqual({ wrongHost: false, restored: true, hit: true, group: true, open: true, tail: true, last: 20000,
-    catchup: `/api/sessions/${ROOT}/messages?after=19999&view=client` });
+    catchup: `/api/sessions/${ROOT}/messages?after=19999&view=client&outputCap=1` });
   expect(result.newer).toEqual({ first: true, last: true });
   expect(result.older).toBe(true); expect(result.sortedUnique).toBe(true); expect(result.last).toBe(20000);
 });
@@ -248,7 +248,7 @@ test('live catchup fills a search window ahead of the live cursor without reorde
   await page.evaluate(() => window.newPage);
   expect(await page.evaluate(() => window.ownedTranscript.lastIndex)).toBe(100);
   await page.evaluate(() => { window.newCatchup = window.ownedTranscript.catchup(); });
-  expect(await page.evaluate(() => fixtureElement(window.transcriptReplies[2], 'live catchup').path)).toBe(`/api/sessions/${ROOT}/messages?after=100&view=client`);
+  expect(await page.evaluate(() => fixtureElement(window.transcriptReplies[2], 'live catchup').path)).toBe(`/api/sessions/${ROOT}/messages?after=100&view=client&outputCap=1`);
   await reply(page, 2, { messages: Array.from({ length: 110 }, (_, offset) => ({ index: offset + 101, role: 'user', content: `live output ${offset + 101}` })), firstIndex: 101, lastIndex: 210, totalMessages: 211 });
   await page.evaluate(() => window.newCatchup);
   expect(await page.evaluate(() => ({

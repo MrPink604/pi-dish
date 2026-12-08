@@ -102,6 +102,7 @@
     "test/browser/live-transcript.spec.ts",
     "test/browser/feature-ownership.spec.ts",
     "test/browser/transcript.spec.ts",
+    "test/browser/tool-output-cap.spec.ts",
     "test/browser/app-shell.spec.ts",
     "test/browser/extension-dialogs.spec.ts",
     "test/browser/message-stream.spec.ts",

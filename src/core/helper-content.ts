@@ -232,6 +232,16 @@ export function parseIpythonResult(text: unknown) {
   return { exitCode: Number(m[1]), output: pythonReprUnescape(m[3]), durationMs: m[4] != null ? Math.round(Number(m[4]) * 1000) : null };
 }
 
+/** The object or array formatJsonToolOutput pretty-prints, else null; the server shares it so it never caps output the browser would format. */
+export function parseJsonToolOutput(content: string): object | null {
+  const trimmed = content.trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return typeof parsed === 'object' && parsed !== null ? parsed : null;
+  } catch { return null; }
+}
+
 export function pythonReprUnescape(text: string) {
   return text.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[\s\S])/g, (_all, seq) => {
     if (seq[0] === 'x') return String.fromCharCode(parseInt(seq.slice(1), 16));

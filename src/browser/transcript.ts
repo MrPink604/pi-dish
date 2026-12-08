@@ -4,6 +4,7 @@ import type { SessionState, SelectionOwner } from './session-state';
 import { decodeRenderMessage, type RenderMessage } from './message-data';
 import { decodeSessionTranscriptPatch, type SessionTranscriptPatch } from '../core/session-api';
 import { record, finite } from '../core/helper-values';
+import { extractTextContent } from '../core/helper-content';
 import { sessionRefKey } from './helper-identity';
 import { escapeHtml } from '../core/helper-format';
 import { createTranscriptCache } from './transcript-cache';
@@ -39,9 +40,10 @@ export function createTranscript(options: {
   pinned: (root: HTMLElement) => boolean; scroll: (root: HTMLElement) => void; jump: (root: HTMLElement) => void;
   consumeEcho: (id: string, content: unknown) => void;
   originFailure?: (failure: OriginFailure | null) => void;
+  copy?: (text: string) => Promise<unknown>;
 }) {
   const { document, sessionState } = options, container = document.getElementById('messages')!;
-  const cache = createTranscriptCache(document), requests = new Set<AbortController>();
+  const cache = createTranscriptCache(document), requests = new Set<AbortController>(), lifecycle = new AbortController();
   /** Retained indexed messages, and the context kept around the reader or a search hit. */
   const MAX_ACTIVE = 300, ACTIVE_CONTEXT = 25;
   let disposed = false, generation = 0, catchupSequence = 0, seekSequence = 0, older: symbol | null = null, olderFlight: Promise<void> | null = null, barEvents = new AbortController();
@@ -71,15 +73,46 @@ export function createTranscript(options: {
     }
   }
   function reset() { retire(); loaded = null; cursors = { oldestIndex: null, lastIndex: null, hasOlder: false, total: 0 }; }
-  async function page(owner: Owner, suffix: string) {
+  /** Transcript pages cap long plain tool output; the full read of one capped result omits `outputCap`. */
+  async function page(owner: Owner, suffix: string, capOutput = true) {
     const endpoint = options.host(owner.selection.host); if (!owns(owner) || !endpoint) throw new Error('Transcript ownership changed');
     const controller = new AbortController(); requests.add(controller);
-    const query = suffix ? `${suffix}&view=client` : 'view=client';
+    const query = `${suffix ? suffix + '&' : ''}view=client${capOutput ? '&outputCap=1' : ''}`;
     try {
       const response = await options.request({ ...owner.endpoint, token: endpoint.token }, `/api/sessions/${encodeURIComponent(owner.selection.id)}/messages?${query}`, { signal: controller.signal });
       return decodeTranscriptPage(await jsonResponse(response, `Transcript request failed (${response.status})`));
     } finally { requests.delete(controller); }
   }
+  /**
+   * Replaces a capped preview with the full text, read through the same gated `/messages` route and owner
+   * endpoint as the page itself and accepted only if it is still the rendered entry. Once shown, the text
+   * lives in the transcript DOM (and its cache budget) and the button copies it within the click.
+   */
+  async function showFullOutput(button: HTMLButtonElement) {
+    const message = button.closest<HTMLElement>('.message.tool-result[data-msg-index]'), pre = message?.querySelector<HTMLElement>('.tool-result-content > pre');
+    const owner = capture(), index = Number(message?.dataset.msgIndex), entryId = button.dataset.entryId, label = button.textContent;
+    if (!owner || !pre || !entryId || !Number.isSafeInteger(index) || index < 0) return;
+    if (button.dataset.copy) {
+      options.copy?.(pre.textContent || '').then(() => { button.textContent = 'Copied'; }, () => { button.textContent = 'Copy failed — retry'; });
+      return;
+    }
+    let next = label;
+    button.disabled = true; button.textContent = 'Loading…';
+    try {
+      const data = await page(owner, `limit=1&before=${index + 1}`, false);
+      if (!owns(owner) || !container.contains(button)) return;
+      const full = data.messages.find(row => row.index === index);
+      if (full?.role !== 'toolResult' || full.id !== entryId || full.outputCap) throw new Error('this output has changed; reload the session');
+      pre.textContent = extractTextContent(full.content);
+      button.dataset.copy = '1'; next = 'Copy full output';
+    } catch (error) {
+      if (owns(owner) && container.contains(button)) next = `Failed: ${errorMessage(error)} — retry`;
+    } finally { button.disabled = false; button.textContent = next; }
+  }
+  container.addEventListener('click', event => {
+    const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('.tool-output-btn') : null;
+    if (button && container.contains(button) && !button.disabled) void showFullOutput(button);
+  }, { signal: lifecycle.signal });
   function barHtml() { return cursors.hasOlder ? `<div class="load-older-bar" id="loadOlderBar"><button class="load-older-btn">Load older messages (${cursors.oldestIndex ?? 0} earlier)</button></div>` : ''; }
   function bindBar() {
     barEvents.abort(); barEvents = new AbortController(); const owner = capture(), button = container.querySelector<HTMLButtonElement>('#loadOlderBar .load-older-btn');
@@ -333,5 +366,5 @@ export function createTranscript(options: {
   return { load, loadOlder, ensureMessage, catchup, render, stash, restore, reset, retire, barHtml, maybeOlder(root: HTMLElement | null) { if (root && root.scrollTop <= 200) void loadOlder(); },
     deleteCached: (key: string) => cache.delete(key), retainedRoots: cache.roots, pruneCache: cache.prune,
     get oldestIndex() { return cursors.oldestIndex; }, get lastIndex() { return cursors.lastIndex; }, get hasOlder() { return cursors.hasOlder; }, get total() { return cursors.total; }, get loadingOlder() { return !!older; },
-    dispose() { if (disposed) return; retire(); disposed = true; cache.clear(); loaded = null; } };
+    dispose() { if (disposed) return; lifecycle.abort(); retire(); disposed = true; cache.clear(); loaded = null; } };
 }

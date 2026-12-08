@@ -395,8 +395,10 @@ function renderToolResult(msg: RenderMessage, attrs = '') {
     }
   }
   // Prime's ipython results are a BashResult repr; show the wrapped command
-  // output (and a nonzero-exit chip) instead of the Python repr.
-  const parsed = parseIpythonResult(content);
+  // output (and a nonzero-exit chip) instead of the Python repr. A capped
+  // result is a prefix the server classified as plain text: no parser sees it.
+  const cap = msg.outputCap;
+  const parsed = cap ? null : parseIpythonResult(content);
   let exitBadge = '';
   if (parsed) {
     content = parsed.output;
@@ -405,7 +407,7 @@ function renderToolResult(msg: RenderMessage, attrs = '') {
   const chip = (text: string, cls = '', title = '') =>
     `<span class="tool-result-meta${cls ? ' ' + cls : ''}"${title ? ` title="${escapeHtml(title)}"` : ''}>${escapeHtml(text)}</span>`;
   const details = msg.toolDetails;
-  const isCodemode = msg.toolName === 'codemode' || details?.kind === 'codemode';
+  const isCodemode = !cap && (msg.toolName === 'codemode' || details?.kind === 'codemode');
   const parsedCodemode = isCodemode ? parseCodemodeResult(content) : null;
   const codemodeFailed = isError || (parsedCodemode !== null && !parsedCodemode.ok);
   const resultChips = details?.kind === 'bash' ? bashResultChipsHtml(details, chip)
@@ -426,11 +428,11 @@ function renderToolResult(msg: RenderMessage, attrs = '') {
   const title = evalDetails ? evalTitle(evalDetails) : '';
 
   const formattedCodemode = isCodemode ? formatCodemodeOutput(parsedCodemode ? parsedCodemode.output : content, options.markdown) : null;
-  const formattedJson = !isCodemode && !waitJobs && !evalDetails ? formatJsonToolOutput(content) : null;
+  const formattedJson = !cap && !isCodemode && !waitJobs && !evalDetails ? formatJsonToolOutput(content) : null;
   const formatted = formattedCodemode || formattedJson;
   const rawLines = content.split('\n');
-  const lineCount = formatted ? formatted.lines : rawLines.length;
-  const charCount = formatted ? formatted.chars : content.length;
+  const lineCount = cap ? cap.lines : formatted ? formatted.lines : rawLines.length;
+  const charCount = cap ? cap.chars : formatted ? formatted.chars : content.length;
   const codemodeCallCount = details?.kind === 'codemode' ? details.calls.length : 0;
   const isLong = lineCount > 5 || charCount > 400 || codemodeCallCount > 3;
   const preview = waitJobs ? waitStatusSummary(waitJobs) : (formatted ? formatted.preview : truncate(rawLines[0], 80));
@@ -445,7 +447,8 @@ function renderToolResult(msg: RenderMessage, attrs = '') {
   const videosHtml = videoBlocksHtml(msg.content);
   // A wait snapshot reads as job rows (status, run time, output) instead of
   // the model-facing markdown dump of the same data.
-  const outputHtml = formatted ? formatted.html : `<pre>${escapeHtml(truncate(content, 2000))}</pre>`;
+  const capBar = cap && msg.id ? `<div class="tool-output-cap"><button type="button" class="tool-output-btn" data-entry-id="${escapeHtml(msg.id)}">Show full output (${lineCount.toLocaleString()} lines)</button></div>` : '';
+  const outputHtml = formatted ? formatted.html : `<pre>${escapeHtml(truncate(content, 2000))}</pre>${capBar}`;
   const bodyHtml = waitJobs ? waitJobsHtml(waitJobs)
     : evalDetails ? evalBodyHtml(evalDetails, outputHtml, true)
     : details?.kind === 'codemode' ? evalActivityHtml(details.calls) + outputHtml

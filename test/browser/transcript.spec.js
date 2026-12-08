@@ -273,7 +273,7 @@ async function initial(page) { await page.evaluate(() => { window.transcriptLoad
     }, { id: fixtures_js_1.ROOT, self: fleet.self.hostId, peer: fleet.peer.hostId });
     (0, fixtures_js_1.expect)(result.deep).toEqual({ requests: 1, mounted: 100, oldest: 0, last: 19999, gap: '19900 messages not loaded' });
     (0, fixtures_js_1.expect)(result.retained).toEqual({ wrongHost: false, restored: true, hit: true, group: true, open: true, tail: true, last: 20000,
-        catchup: `/api/sessions/${fixtures_js_1.ROOT}/messages?after=19999&view=client` });
+        catchup: `/api/sessions/${fixtures_js_1.ROOT}/messages?after=19999&view=client&outputCap=1` });
     (0, fixtures_js_1.expect)(result.newer).toEqual({ first: true, last: true });
     (0, fixtures_js_1.expect)(result.older).toBe(true);
     (0, fixtures_js_1.expect)(result.sortedUnique).toBe(true);
@@ -307,7 +307,7 @@ async function initial(page) { await page.evaluate(() => { window.transcriptLoad
     await page.evaluate(() => window.newPage);
     (0, fixtures_js_1.expect)(await page.evaluate(() => window.ownedTranscript.lastIndex)).toBe(100);
     await page.evaluate(() => { window.newCatchup = window.ownedTranscript.catchup(); });
-    (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureElement(window.transcriptReplies[2], 'live catchup').path)).toBe(`/api/sessions/${fixtures_js_1.ROOT}/messages?after=100&view=client`);
+    (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureElement(window.transcriptReplies[2], 'live catchup').path)).toBe(`/api/sessions/${fixtures_js_1.ROOT}/messages?after=100&view=client&outputCap=1`);
     await reply(page, 2, { messages: Array.from({ length: 110 }, (_, offset) => ({ index: offset + 101, role: 'user', content: `live output ${offset + 101}` })), firstIndex: 101, lastIndex: 210, totalMessages: 211 });
     await page.evaluate(() => window.newCatchup);
     (0, fixtures_js_1.expect)(await page.evaluate(() => ({

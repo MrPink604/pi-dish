@@ -5833,11 +5833,14 @@ test('GET /api/agent-docs/:topic serves markdown and gates the topic name', asyn
 test('private sessions stay hidden from lists, search and session routes until the PIN unlocks them', async () => {
     const privateId = '2026-07-05T10-00-00-privat01';
     const privateFile = path.join(tmpHome, '.local', 'state', 'pi-dish', 'private-sessions', 'pi', `${privateId}.jsonl`);
+    const privateOutput = `private-secret-output ${'s'.repeat(3000)}`;
     fs.mkdirSync(path.dirname(privateFile), { recursive: true });
     fs.writeFileSync(privateFile, [
         { type: 'session', cwd: '/home/user/hidden', timestamp: '2026-07-05T10:00:00.000Z' },
         { type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'quokkaprivate hidden question' }], timestamp: '2026-07-05T10:00:01.000Z' } },
+        { type: 'message', id: 'priv-out', message: { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: privateOutput }], timestamp: '2026-07-05T10:00:02.000Z' } },
     ].map(e => JSON.stringify(e)).join('\n') + '\n');
+    const capRead = '/messages?limit=50&view=client&outputCap=1', fullRead = '/messages?limit=1&before=2&view=client';
     const route = `/api/sessions/${encodeURIComponent(privateId)}`;
     const unlocked = (token) => ({ 'X-Pi-Dish-Private-Unlock': token });
     const listed = async (headers = {}) => {
@@ -5852,6 +5855,8 @@ test('private sessions stay hidden from lists, search and session routes until t
         assert.equal(await listed(), undefined, 'a locked list omits the row');
         assert.deepEqual(await searched(), [], 'a locked search omits its content');
         assert.equal((await get(`${route}/messages`)).status, 404, 'a locked route looks unknown');
+        for (const read of [capRead, fullRead])
+            assert.equal((await get(`${route}${read}`)).status, 404, `a locked ${read} looks unknown`);
         assert.equal((await get(`/api/sessions/resolve?id=${privateId.slice(0, 12)}`)).status, 404);
         assert.equal((await post('/api/private-sessions/unlock', { pin: '1234' })).status, 409, 'no PIN set yet');
         assert.equal((await put('/api/private-sessions/pin', { pin: '12' })).status, 400);
@@ -5866,9 +5871,14 @@ test('private sessions stay hidden from lists, search and session routes until t
         assert.deepEqual(await searched(unlocked(token)), [privateId]);
         assert.equal((await fetch(`${base}${route}/messages`, { headers: unlocked(token) })).status, 200);
         assert.equal((await fetch(`${base}${route}/messages?privateUnlock=${encodeURIComponent(token)}`)).status, 200, 'EventSource-style query tokens unlock too');
+        const cappedRow = (0, test_types_js_1.present)((0, test_types_js_1.records)((0, test_types_js_1.record)(await (await fetch(`${base}${route}${capRead}`, { headers: unlocked(token) })).json()).messages).find(m => m.id === 'priv-out'));
+        assert.deepEqual(cappedRow.outputCap, { lines: 1, chars: privateOutput.length });
+        const fullRows = (0, test_types_js_1.records)((0, test_types_js_1.record)(await (await fetch(`${base}${route}${fullRead}`, { headers: unlocked(token) })).json()).messages);
+        assert.deepEqual(fullRows.map(m => [m.id, (0, test_types_js_1.records)(m.content)[0]?.text]), [['priv-out', privateOutput]]);
         assert.deepEqual(await (await fetch(`${base}/api/private-sessions`, { headers: unlocked(token) })).json(), { pinSet: true, unlocked: true });
         await fetch(`${base}/api/private-sessions/lock`, { method: 'POST', headers: unlocked(token) });
         assert.equal((await fetch(`${base}${route}/messages`, { headers: unlocked(token) })).status, 404, 'locking revokes the token');
+        assert.equal((await fetch(`${base}${route}${fullRead}`, { headers: unlocked(token) })).status, 404, 'locking revokes the full read');
         assert.equal(await listed(unlocked(token)), undefined);
     }
     finally {
@@ -6436,5 +6446,69 @@ test('GET /api/sessions/:id/messages?view=client opts into projection without cl
     }
     finally {
         fs.rmSync(trimFile, { force: true });
+    }
+});
+test('GET /api/sessions/:id/messages?view=client&outputCap=1 caps only plain previews and the full read returns the bound entry', async () => {
+    const capId = '2026-12-08T02-00-00-capout01';
+    const capFile = path.join(sessionDir, `${capId}.jsonl`);
+    const plain = Array.from({ length: 120 }, (_, i) => `plain-line-${String(i + 1).padStart(3, '0')}: ${'payload_'.repeat(3)}`).join('\n');
+    const jsonPrefix = `{"a":1}${' '.repeat(2100)}tail is not json`;
+    const surrogate = `${'a'.repeat(2047)}\u{1F600}${'b'.repeat(100)}`;
+    const longJson = JSON.stringify({ rows: Array.from({ length: 80 }, (_, i) => ({ id: i, label: 'x'.repeat(30) })) });
+    const ipython = `BashResult(exit_code=0, output='${'v'.repeat(2500)}')`;
+    const tool = (id, toolName, content) => ({
+        type: 'message', ...(id ? { id } : {}), timestamp: '2026-12-08T02:00:01.000Z',
+        message: { role: 'toolResult', toolCallId: `call-${id ?? 'none'}`, toolName, content },
+    });
+    fs.writeFileSync(capFile, [
+        { type: 'session', version: 3, id: capId, cwd: tmpHome, timestamp: '2026-12-08T02:00:00.000Z' },
+        tool('r-plain', 'read', [{ type: 'text', text: plain }]),
+        tool('r-string', 'bash', plain),
+        tool('r-json-prefix', 'bash', [{ type: 'text', text: jsonPrefix }]),
+        tool('r-surrogate', 'bash', [{ type: 'text', text: surrogate }]),
+        tool('r-edge', 'bash', [{ type: 'text', text: 'e'.repeat(2048) }]),
+        tool(null, 'bash', [{ type: 'text', text: plain }]),
+        tool('r-json', 'bash', [{ type: 'text', text: longJson }]),
+        tool('r-ipy', 'ipython', [{ type: 'text', text: ipython }]),
+        tool('r-image', 'read', [{ type: 'text', text: plain }, { type: 'image', data: Buffer.from('png').toString('base64'), mimeType: 'image/png' }]),
+        tool('r-video-file', 'read', [{ type: 'text', text: plain }, { type: 'file', path: '/tmp/clip.mp4' }]),
+        ...['spawn_worker', 'codemode', 'wait', 'eval'].map(name => tool(`r-${name}`, name, [{ type: 'text', text: plain }])),
+    ].map(e => JSON.stringify(e)).join('\n') + '\n');
+    const textOf = (message) => typeof message.content === 'string' ? message.content : String((0, test_types_js_1.records)(message.content)[0]?.text);
+    try {
+        const capped = (0, test_types_js_1.records)((await get(`/api/sessions/${capId}/messages?limit=50&view=client&outputCap=1`)).body.messages);
+        const byId = (id) => (0, test_types_js_1.present)(capped.find(m => m.id === id));
+        const read = byId('r-plain');
+        assert.deepEqual(read.outputCap, { lines: 120, chars: plain.length });
+        assert.deepEqual(read.content, [{ type: 'text', text: plain.slice(0, 2048) }]);
+        assert.equal(byId('r-string').content, plain.slice(0, 2048), 'string content stays a string');
+        assert.deepEqual(byId('r-json-prefix').outputCap, { lines: 1, chars: jsonPrefix.length }, 'a JSON-looking prefix of plain text is still capped');
+        assert.equal(textOf(byId('r-surrogate')), 'a'.repeat(2047), 'the cut never splits a surrogate pair');
+        const uncapped = ['r-edge', 'r-json', 'r-ipy', 'r-image', 'r-video-file', 'r-spawn_worker', 'r-codemode', 'r-wait', 'r-eval'];
+        for (const id of uncapped)
+            assert.equal(byId(id).outputCap, undefined, `${id} is not capped`);
+        assert.equal(textOf(byId('r-json')), longJson);
+        assert.equal(textOf(byId('r-ipy')), ipython);
+        assert.equal(textOf(byId('r-video-file')), plain);
+        const anonymous = (0, test_types_js_1.present)(capped.find(m => m.toolCallId === 'call-none'));
+        assert.equal(anonymous.outputCap, undefined, 'a result without an entry id cannot be bound, so it is not capped');
+        assert.equal(textOf(anonymous), plain);
+        // Older browsers send view=client without outputCap; outputCap alone is not a client view.
+        for (const query of ['view=client', 'outputCap=1']) {
+            const old = (0, test_types_js_1.present)((0, test_types_js_1.records)((await get(`/api/sessions/${capId}/messages?limit=50&${query}`)).body.messages).find(m => m.id === 'r-plain'));
+            assert.equal(old.outputCap, undefined, query);
+            assert.equal(textOf(old), plain, query);
+        }
+        // The browser's full read: the same route, one message, no outputCap.
+        const index = Number(read.index);
+        const full = (await get(`/api/sessions/${capId}/messages?limit=1&before=${index + 1}&view=client`)).body;
+        const only = (0, test_types_js_1.records)(full.messages);
+        assert.equal(only.length, 1);
+        assert.equal(only[0]?.id, 'r-plain');
+        assert.equal(only[0]?.index, index);
+        assert.equal(textOf((0, test_types_js_1.present)(only[0])), plain);
+    }
+    finally {
+        fs.rmSync(capFile, { force: true });
     }
 });

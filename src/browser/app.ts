@@ -1096,7 +1096,7 @@ const anchoredCommentController: ReturnType<typeof createAnchoredComments> = cre
 
 const transcriptController: ReturnType<typeof createTranscript> = createTranscript({
   document, sessionState, request: readHostApi, host: hostEntryFor,
-  originFailure: failure => noteReachability('transcript', failure),
+  originFailure: failure => noteReachability('transcript', failure), copy: copyTextToClipboard,
   renderMessage: message => messageRenderer.message(message), finalize: (root, options) => finalizeRender(root, options),
   closeSearch: () => sessionSearch.close(), cancelStreaming: () => streamingRenderer.cancel(), mood: (description, face) => moodController.set(description, face),
   updateMood: messages => moodController.fromMessages(messages), ...chromeScroll,

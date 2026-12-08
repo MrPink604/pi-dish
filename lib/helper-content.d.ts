@@ -15,6 +15,8 @@ export declare function parseIpythonResult(text: unknown): {
     output: string;
     durationMs: number | null;
 } | null;
+/** The object or array formatJsonToolOutput pretty-prints, else null; the server shares it so it never caps output the browser would format. */
+export declare function parseJsonToolOutput(content: string): object | null;
 export declare function pythonReprUnescape(text: string): string;
 /** Drives `.message.no-text` (focus mode, tool grouping); shared by static and streaming renderers. */
 export declare function messageHasVisibleText(msg: unknown): boolean;

@@ -3247,6 +3247,36 @@ button.swarm-board-link:focus-visible {
   word-wrap: break-word;
 }
 
+/* A capped tool preview's full-output control: a real tap target on touch. */
+.tool-output-cap {
+  padding: 6px 12px 8px;
+  background: var(--bg-darker);
+}
+
+.tool-output-btn {
+  min-height: 28px;
+  padding: 4px 12px;
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tool-output-btn:hover:not(:disabled) {
+  background: var(--border);
+  color: var(--text);
+}
+
+@media (hover: none) {
+  .tool-output-btn {
+    min-height: 44px;
+    padding: 8px 16px;
+  }
+}
+
 /* Bash command block (tool call and live panel): the shell line, prompt-marked,
    with its execution options underneath; output lives in the result block. */
 .tool-call-content pre.tool-command {

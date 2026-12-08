@@ -248,7 +248,7 @@ fixtures_js_1.test.describe('hidden-tab pause and boot dedup', () => {
         (0, fixtures_js_1.expect)(selfCounts.get('/api/settings')).toBe(1);
         (0, fixtures_js_1.expect)(selfCounts.get('/api/vault')).toBe(1);
         (0, fixtures_js_1.expect)(selfCounts.get('/api/reviews')).toBe(1);
-        (0, fixtures_js_1.expect)(selfCounts.get(`/api/sessions/${fixtures_js_1.ROOT}/messages?limit=50&view=client`)).toBe(1);
+        (0, fixtures_js_1.expect)(selfCounts.get(`/api/sessions/${fixtures_js_1.ROOT}/messages?limit=50&view=client&outputCap=1`)).toBe(1);
         (0, fixtures_js_1.expect)(peerIdentityCalls).toBe(1);
         // Parallel bootstrap: /api/hosts, /config, /themes, /settings, /vault start while /api/host is held,
         // while /api/sessions waits for self identity before publishing.
