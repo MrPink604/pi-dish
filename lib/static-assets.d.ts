@@ -29,5 +29,6 @@ export declare function staticCacheControl(filePath: string, version: RawVersion
 export declare function ifNoneMatchMatches(header: string | string[] | undefined, etag: string): boolean;
 export declare function createStaticAssetMiddleware(publicRoot: string, options?: StaticAssetOptions): {
     serve: TransportHandler;
+    fallbackErrorGuard: TransportHandler;
     fallbackSetHeaders(res: ServerResponse, filePath: string): void;
 };

@@ -5070,13 +5070,17 @@ test('verified-hash static assets get immutable caching, HTML/SW never immutable
     assert.equal(ranged.headers['cache-control'], 'no-store', 'Range fallback must never grant immutable');
     assert.match(ranged.headers.vary || '', /Accept-Encoding/i);
     assert.deepEqual(ranged.body, identity.body.subarray(0, 64));
-    // Unsatisfiable Range (416) and failed If-Match (412, for both br and identity) must return no-store and no asset ETag.
+    // Unsatisfiable Range (416), failed If-Match (412), and versioned static misses (404) must return no-store and no asset ETag.
     for (const errUrl of [appUrl, '/vendor/nerd-symbols.woff2']) {
         const r416 = await rawReq('GET', errUrl, { 'Accept-Encoding': 'br, gzip', Range: 'bytes=99999999-99999999' });
         assert.equal(r416.status, 416, errUrl);
         assert.equal(r416.headers['cache-control'], 'no-store', `416 error must be no-store for ${errUrl}`);
         assert.equal(r416.headers.etag, undefined, `416 error must carry no asset ETag for ${errUrl}`);
     }
+    const r404 = await rawReq('GET', '/missing.js?v=0123456789abcdef', { 'Accept-Encoding': 'br, gzip' });
+    assert.equal(r404.status, 404);
+    assert.equal(r404.headers['cache-control'], 'no-store', 'versioned static 404 miss must be no-store');
+    assert.equal(r404.headers.etag, undefined, '404 miss must carry no ETag');
     for (const ae of ['br, gzip', 'identity']) {
         const r412 = await rawReq('GET', appUrl, { 'Accept-Encoding': ae, 'If-Match': '"nonexistent-etag"' });
         assert.equal(r412.status, 412, `If-Match failure must return 412 for Accept-Encoding: ${ae}`);
@@ -5128,7 +5132,8 @@ test('static asset cache invalidates immediately on file rewrite, atomic replace
         beforeRead(filePath) { beforeReadHook?.(filePath); },
     });
     miniApp.use(staticAssets.serve);
-    miniApp.use(express.static(dir, { setHeaders: staticAssets.fallbackSetHeaders }));
+    miniApp.use(staticAssets.fallbackErrorGuard);
+    miniApp.use(express.static(dir, { dotfiles: 'ignore', setHeaders: staticAssets.fallbackSetHeaders }));
     const miniServer = await new Promise(resolve => {
         const srv = miniApp.listen(0, '127.0.0.1', () => resolve(srv));
     });
@@ -5143,12 +5148,22 @@ test('static asset cache invalidates immediately on file rewrite, atomic replace
         req.on('error', reject);
     });
     try {
-        // Dotfiles must never be served by staticAssets.serve (falls through to Express dotfile ignore -> 404).
+        // Dotfiles and files inside hidden/encoded-dot directories must never be served (404 + no-store).
         const hiddenFile = path.join(dir, '.secret.js');
         const hiddenContent = Buffer.from('export const secret = 1;\n'.repeat(80));
         fs.writeFileSync(hiddenFile, hiddenContent);
         const hiddenRes = await fetchMini(`/.secret.js?v=${(0, static_assets_js_1.sha16Of)(hiddenContent)}`, { 'Accept-Encoding': 'br' });
         assert.equal(hiddenRes.status, 404, 'dotfiles must not be served');
+        assert.equal(hiddenRes.headers['cache-control'], 'no-store');
+        fs.mkdirSync(path.join(dir, '.hidden'), { recursive: true });
+        fs.writeFileSync(path.join(dir, '.hidden', 'a.js'), hiddenContent);
+        fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+        fs.writeFileSync(path.join(dir, '.git', 'config'), '[core]\n');
+        for (const dotPath of ['/.hidden/a.js', '/%2ehidden/a.js', '/%2egit/config']) {
+            const dotRes = await fetchMini(dotPath, { 'Accept-Encoding': 'br' });
+            assert.equal(dotRes.status, 404, `${dotPath} inside hidden directory must 404`);
+            assert.equal(dotRes.headers['cache-control'], 'no-store', `${dotPath} 404 must be no-store`);
+        }
         const file = path.join(dir, 'bundle.js');
         const v1 = Buffer.from(`console.log("version-1");\n${'/* pad */\n'.repeat(150)}`);
         const h1 = (0, static_assets_js_1.sha16Of)(v1);

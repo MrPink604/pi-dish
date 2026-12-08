@@ -132,6 +132,7 @@ export function ifNoneMatchMatches(header: string | string[] | undefined, etag: 
 
 export function createStaticAssetMiddleware(publicRoot: string, options: StaticAssetOptions = {}): {
   serve: TransportHandler;
+  fallbackErrorGuard: TransportHandler;
   fallbackSetHeaders(res: ServerResponse, filePath: string): void;
 } {
   const resolvedRoot = path.resolve(publicRoot);
@@ -260,15 +261,11 @@ export function createStaticAssetMiddleware(publicRoot: string, options: StaticA
     }, () => { if (!res.headersSent && !res.destroyed && !res.writableEnded) next(); });
   };
 
-  // Fallback for express.static (Range, If-Match, other conditionals/types): NEVER grants immutable,
-  // and strips asset ETag + forces no-store on any non-2xx/304 status (e.g. 412, 416).
-  function fallbackSetHeaders(res: ServerResponse, filePath: string): void {
-    const expressRes = res as express.Response;
-    const rawV = parseRawVersionParam(expressRes.req?.originalUrl || expressRes.req?.url);
-    if (/\.(?:html|css|js)$/i.test(filePath) || rawV.present) {
-      res.setHeader('Cache-Control', NO_STORE_CACHE_CONTROL);
-    }
-    if (COMPRESSIBLE_EXT_RE.test(filePath)) expressRes.vary('Accept-Encoding');
+  // Error-header guard mounted right before express.static for static (non-/api, non-/hosts)
+  // GET/HEAD requests: ensures 404 misses, 412, and 416 never cache or leak an asset ETag.
+  const fallbackErrorGuard: TransportHandler = (req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (req.path === '/api' || req.path.startsWith('/api/') || req.path === '/hosts' || req.path.startsWith('/hosts/')) return next();
     const origWriteHead = res.writeHead.bind(res);
     res.writeHead = ((statusCode: number, ...args: unknown[]) => {
       res.writeHead = origWriteHead;
@@ -276,9 +273,20 @@ export function createStaticAssetMiddleware(publicRoot: string, options: StaticA
         res.setHeader('Cache-Control', NO_STORE_CACHE_CONTROL);
         res.removeHeader('ETag');
       }
-      return (origWriteHead as (...a: unknown[]) => ServerResponse)(statusCode, ...args);
-    }) as ServerResponse['writeHead'];
+      return (origWriteHead as (...a: unknown[]) => typeof res)(statusCode, ...args);
+    }) as typeof res.writeHead;
+    next();
+  };
+
+  // Fallback for express.static (Range, If-Match, other conditionals/types): NEVER grants immutable.
+  function fallbackSetHeaders(res: ServerResponse, filePath: string): void {
+    const expressRes = res as express.Response;
+    const rawV = parseRawVersionParam(expressRes.req?.originalUrl || expressRes.req?.url);
+    if (/\.(?:html|css|js)$/i.test(filePath) || rawV.present) {
+      res.setHeader('Cache-Control', NO_STORE_CACHE_CONTROL);
+    }
+    if (COMPRESSIBLE_EXT_RE.test(filePath)) expressRes.vary('Accept-Encoding');
   }
 
-  return { serve, fallbackSetHeaders };
+  return { serve, fallbackErrorGuard, fallbackSetHeaders };
 }

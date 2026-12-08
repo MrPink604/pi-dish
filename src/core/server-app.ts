@@ -170,7 +170,8 @@ export function startServer(rootDirectory: string): Server {
   app.use(staticAssets.serve);
   app.use(accessHandlers.compression);
   app.use(accessHandlers.jsonBody);
-  app.use(express.static(publicRoot, { setHeaders: staticAssets.fallbackSetHeaders }));
+  app.use(staticAssets.fallbackErrorGuard);
+  app.use(express.static(publicRoot, { dotfiles: 'ignore', setHeaders: staticAssets.fallbackSetHeaders }));
 
   // The vault's loopback bridge carries its own token and must answer before
   // the bearer gate; the browser routes are ordinary gated /api routes.
