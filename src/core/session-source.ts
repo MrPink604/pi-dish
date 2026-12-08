@@ -48,6 +48,8 @@ export interface DiscoveryOptions {
   readonly singleWorkspace?: boolean;
   /** The walked root is a private root: every candidate from it is private. */
   readonly private?: boolean;
+  /** One operation's `privacySnapshot`, shared with its catalog projection. */
+  readonly mayBePrivate?: (file: unknown) => boolean;
 }
 export interface LiveSourceObservation {
   /** `prime-daemon`: a root agent read from Prime's resident daemon roster. */

@@ -11,16 +11,16 @@ declare function privateRootFor(descriptor: Pick<HarnessDescriptor, 'privateRoot
 /** Create the root (0700) before a spawn writes into it. */
 declare function ensurePrivateRoot(root: string): void;
 /**
- * Private when the path is inside the root lexically or canonically, so a
- * symlinked root or ancestor cannot move a file out of it. `canonical` lets a
- * caller checking several roots realpath the file once.
+ * The one privacy rule for a transcript path, fixed for one operation (a
+ * catalog build or an authorization): a bridge may name any harness's private
+ * root, so every root counts; a path that cannot be placed (not an absolute
+ * string) is private, and no path at all proves nothing. A path is private
+ * inside a root lexically or physically, so a symlinked root, ancestor or `..`
+ * cannot move it out. Only existing roots are resolved, once per snapshot: nothing
+ * is physically under an absent root, and a retargeted link is seen by the next one.
  */
-declare function isPrivateSessionFile(descriptor: Pick<HarnessDescriptor, 'privateRootPath'> | null | undefined, file: string | null | undefined, canonical?: string): boolean;
-/**
- * The one privacy rule for a transcript path: a bridge may name any harness's
- * private root, so every root counts, and a path that cannot be placed (not an
- * absolute string) is private. No path at all proves nothing.
- */
+declare function privacySnapshot(descriptors: Iterable<Pick<HarnessDescriptor, 'privateRootPath'>>): (file: unknown) => boolean;
+/** One-off check; an operation classifying several paths shares a `privacySnapshot`. */
 declare function pathMayBePrivate(file: unknown, descriptors: Iterable<Pick<HarnessDescriptor, 'privateRootPath'>>): boolean;
 interface SessionRoot {
     readonly root: string;
@@ -41,7 +41,7 @@ declare const _default: {
     privateRootPath: typeof privateRootPath;
     privateRootFor: typeof privateRootFor;
     ensurePrivateRoot: typeof ensurePrivateRoot;
-    isPrivateSessionFile: typeof isPrivateSessionFile;
+    privacySnapshot: typeof privacySnapshot;
     pathMayBePrivate: typeof pathMayBePrivate;
     sessionRootsFor: typeof sessionRootsFor;
 };

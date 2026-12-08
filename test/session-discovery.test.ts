@@ -12,6 +12,7 @@ const {
 }: typeof import('../lib/session-discovery') = require('../lib/session-discovery')
 const { registry }: typeof import('../lib/harnesses') = require('../lib/harnesses')
 const { encodeSessionKey }: typeof import('../lib/session-key') = require('../lib/session-key')
+const { pathMayBePrivate }: typeof import('../lib/private-sessions') = require('../lib/private-sessions')
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-discovery-'));
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -115,6 +116,41 @@ test('a nested candidate inside another harness private root is flagged private'
     write(path.join(parent.slice(0, -'.jsonl'.length), 'Worker.jsonl'), { type: 'session', id: 'cross-child', cwd: '/workspace' });
     const children = discoverSubsessionCandidates(parent, { descriptor: registry.omp });
     assert.deepEqual(children.map(child => [child.nativeSessionId, child.private]), [['cross-child', true]]);
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  }
+});
+
+test('privacy follows a symlink before `..`, as the open does, and re-resolves a retargeted root', () => {
+  const previous = process.env.XDG_STATE_HOME;
+  const state = path.join(root, 'dotdot-state'), first = path.join(root, 'dotdot-first'), second = path.join(root, 'dotdot-second');
+  const outside = path.join(root, 'dotdot-outside');
+  process.env.XDG_STATE_HOME = state;
+  try {
+    const piRoot = path.join(state, 'pi-dish', 'private-sessions', 'pi');
+    fs.mkdirSync(path.join(piRoot, 'deep'), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.symlinkSync(path.join(piRoot, 'deep'), path.join(outside, 'link'));
+    fs.writeFileSync(path.join(piRoot, 'held.jsonl'), '');
+    // Lexically `outside/held.jsonl`; the kernel enters the root through the link first.
+    const viaLink = `${path.join(outside, 'link')}${path.sep}..${path.sep}`;
+    assert.equal(pathMayBePrivate(`${viaLink}held.jsonl`, [registry.pi]), true);
+    assert.equal(pathMayBePrivate(`${viaLink}fresh.jsonl`, [registry.pi]), true, 'a file not written yet');
+    assert.equal(pathMayBePrivate(`${path.join(outside, 'gone')}${path.sep}..${path.sep}x.jsonl`, [registry.pi]), true,
+      'a `..` past a missing directory cannot be placed');
+    assert.equal(pathMayBePrivate(path.join(outside, 'plain.jsonl'), [registry.pi]), false);
+
+    // The root is a link: each check resolves it again, so a retarget is seen at once.
+    process.env.XDG_STATE_HOME = path.join(root, 'dotdot-linked-state');
+    for (const target of [first, second]) fs.mkdirSync(path.join(target, 'pi-dish', 'private-sessions', 'pi'), { recursive: true });
+    fs.symlinkSync(first, process.env.XDG_STATE_HOME);
+    const inFirst = path.join(first, 'pi-dish', 'private-sessions', 'pi', 'a.jsonl');
+    const inSecond = path.join(second, 'pi-dish', 'private-sessions', 'pi', 'a.jsonl');
+    assert.deepEqual([pathMayBePrivate(inFirst, [registry.pi]), pathMayBePrivate(inSecond, [registry.pi])], [true, false]);
+    fs.rmSync(process.env.XDG_STATE_HOME);
+    fs.symlinkSync(second, process.env.XDG_STATE_HOME);
+    assert.deepEqual([pathMayBePrivate(inFirst, [registry.pi]), pathMayBePrivate(inSecond, [registry.pi])], [false, true]);
   } finally {
     if (previous === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previous;

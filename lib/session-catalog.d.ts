@@ -52,6 +52,8 @@ export interface SessionCatalogInput {
     readonly activeOnly: boolean;
     /** Omit `private` rows; set for every browse surface not unlocked by the private-session PIN. */
     readonly hidePrivate?: boolean;
+    /** The build's `privacySnapshot`, shared with its discovery. */
+    readonly mayBePrivate?: (file: unknown) => boolean;
 }
 export interface SessionCatalogOptions {
     readonly harnesses: ReadonlyMap<SessionIdentity['harnessId'], Readonly<Pick<HarnessDescriptor, 'id' | 'label' | 'layout' | 'privateRootPath'>>>;
@@ -62,6 +64,8 @@ export interface SessionCatalogOptions {
     readonly directoryExists: (directory: string) => boolean;
     /** One settings snapshot per catalog; individual projections may load on demand. */
     readonly cacheRetention?: CacheRetentionConfig;
+    /** One privacy snapshot per catalog; individual projections classify on demand. */
+    readonly mayBePrivate?: (file: unknown) => boolean;
 }
 /** Before JSON serialization; default API fields omitted by view=client remain explicit. */
 export interface CatalogSession extends SessionFields<Date | string | number> {

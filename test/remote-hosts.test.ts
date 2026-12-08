@@ -727,7 +727,7 @@ test('a proxied terminal handshake carries only the WebSocket headers, the peer 
   });
 });
 
-test('a gated hub strips its own tickets from session SSE, CU SSE and terminal URLs, keeping the peer\'s', async () => {
+test('a gated hub strips every ticket it minted, whatever its purpose, from session SSE, CU SSE and terminal URLs, keeping the peer\'s', async () => {
   const home = makeHome();
   writeSettings(home, { remotes: [{ name: 'echo', url: `http://127.0.0.1:${echoPort}`, token: ECHO_TOKEN }] });
   fs.writeFileSync(path.join(home, '.pi', 'dish', 'token'), `${HUB_TOKEN}\n`);
@@ -742,10 +742,14 @@ test('a gated hub strips its own tickets from session SSE, CU SSE and terminal U
   echoUrls.length = 0;
   await (await fetch(`${gated.base}/hosts/echo/api/sessions/abc/stream?privateUnlock=U&ticket=${stream}&delta=1`)).arrayBuffer();
   await (await fetch(`${gated.base}/hosts/echo/api/cu/stream?ticket=${stream}&privateUnlock=U`)).arrayBuffer();
-  assert.deepEqual(echoUrls, ['/api/sessions/abc/stream?privateUnlock=U&delta=1', '/api/cu/stream?privateUnlock=U']);
+  // A live ticket minted for the other purpose is still the hub's own credential.
+  await (await fetch(`${gated.base}/hosts/echo/api/sessions/abc/stream?ticket=${terminal}&delta=1`, {
+    headers: { Authorization: `Bearer ${HUB_TOKEN}` },
+  })).arrayBuffer();
+  assert.deepEqual(echoUrls, ['/api/sessions/abc/stream?privateUnlock=U&delta=1', '/api/cu/stream?privateUnlock=U', '/api/sessions/abc/stream?delta=1']);
 
   echoUpgrade = null;
-  assert.equal(await upgradeThrough(gated.base, `/hosts/echo/api/sessions/abc/terminal?ticket=${terminal}&privateUnlock=U&ticket=peer-ticket`), 418);
+  assert.equal(await upgradeThrough(gated.base, `/hosts/echo/api/sessions/abc/terminal?ticket=${terminal}&privateUnlock=U&ticket=${stream}&ticket=peer-ticket`), 418);
   assert.equal(present(echoUpgrade as EchoUpgrade | null).url, '/api/sessions/abc/terminal?privateUnlock=U&ticket=peer-ticket');
 });
 

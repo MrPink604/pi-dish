@@ -9,6 +9,7 @@ import tmux = require('./tmux');
 import sessionIndex = require('./session-index');
 import { sourceForIdentity } from './session-source';
 import { discoverHarnessSessions, readSessionHeader } from './session-discovery';
+import { privacySnapshot } from './private-sessions';
 import {
   buildSnippet, evaluateSessionQuery, parseSessionQuery, positiveQueryTokens, scoreSessionMatch,
 } from './helper-query.js';
@@ -338,6 +339,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
 
   function buildSessionCatalog({ activeOnly = false, includePrivate = false }: { activeOnly?: boolean; includePrivate?: boolean } = {}): SessionCatalog {
     const registered = listRegisteredSessions();
+    const mayBePrivate = privacySnapshot(options.harnesses.values());
     const active = collectActiveObservations(registered);
     const liveChildren = liveSubsessionCandidates(active.map(observation => ({
       id: observation.id, harnessId: observation.harnessId, sessionFile: observation.claimedFile,
@@ -392,7 +394,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
         let scannedBridgeIndex = false;
         if ((!bridgeIndex || hasUnseen) && (lastBridgeScanAt === 0 || now - lastBridgeScanAt >= BRIDGE_INDEX_TTL_MS)) {
           try {
-            const discovery = discoverHarnessSessions();
+            const discovery = discoverHarnessSessions(undefined, { mayBePrivate });
             sessionSources.refresh(discovery);
             bridgeIndex = { builtAt: now, byId: new Map(discovery.candidates.map(candidate => [candidate.routeId, candidate])) };
             bridgeMisses.clear();
@@ -423,7 +425,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
       }
     } else {
       try {
-        const discovery = discoverHarnessSessions();
+        const discovery = discoverHarnessSessions(undefined, { mayBePrivate });
         sessionSources.refresh(discovery);
         const now = Date.now();
         bridgeIndex = { builtAt: now, byId: new Map(discovery.candidates.map(candidate => [candidate.routeId, candidate])) };
@@ -452,7 +454,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
       } catch (error) { console.error('Error scanning sessions:', error); }
     }
     return composeSessionCatalog({
-      active, history, deferred, activeOnly, indexing, discoveryTruncated, discoverySkipped, hidePrivate: !includePrivate,
+      active, history, deferred, activeOnly, indexing, discoveryTruncated, discoverySkipped, hidePrivate: !includePrivate, mayBePrivate,
       launchParents,
       launchSourceBases,
       routines: decodeRoutineAnnotations(routinesStore.invocationsBySessionId()),

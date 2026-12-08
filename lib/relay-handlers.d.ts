@@ -70,8 +70,8 @@ export interface RelayPorts {
     publicBaseUrl(): string | undefined;
     hostDescriptor(): HostDescriptor;
     upgradeAuthorized(req: IncomingMessage, url: URL): boolean;
-    /** Whether `ticket` is one this hub minted for `purpose` (its gate consumed it). */
-    ownTicket?(ticket: string, purpose: 'stream' | 'terminal'): boolean;
+    /** Whether this hub minted `ticket`, for any purpose: none of them is the peer's. */
+    ownTicket?(ticket: string): boolean;
     checkCuMutationIngress?(req: TransportRequest, res: TransportResponse): boolean;
     proxyResponseTimeoutMs?: number;
     cuProxyResponseTimeoutMs?: number;

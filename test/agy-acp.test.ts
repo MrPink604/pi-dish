@@ -869,13 +869,19 @@ test('agy relay accepts image-only prompt and steer while still rejecting empty 
   }
 });
 
-test('agy-relay resumes a relative mirror path as an absolute one, against its own cwd', () => {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-agy-relay-args-'));
+test('agy-relay resumes a relative mirror path as the file its open reaches, against its own cwd', () => {
+  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-agy-relay-args-')));
+  const parse = (file: string) => JSON.parse(execFileSync(process.execPath, ['-e',
+    `process.stdout.write(JSON.stringify(require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'agy-relay.js'))}).parseRelayArgs(['resume', ${JSON.stringify(file)}])))`,
+  ], { cwd, encoding: 'utf8' }));
   try {
-    const parsed = execFileSync(process.execPath, ['-e',
-      `process.stdout.write(JSON.stringify(require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'agy-relay.js'))}).parseRelayArgs(['resume', 'mirrors/s.jsonl'])))`,
-    ], { cwd, encoding: 'utf8' });
-    assert.deepEqual(JSON.parse(parsed), { mode: 'resume', file: path.join(fs.realpathSync(cwd), 'mirrors', 's.jsonl') });
+    fs.mkdirSync(path.join(cwd, 'real', 'deep'), { recursive: true });
+    fs.symlinkSync(path.join(cwd, 'real', 'deep'), path.join(cwd, 'link'));
+    for (const decoy of ['s.jsonl', path.join('real', 's.jsonl')]) fs.writeFileSync(path.join(cwd, decoy), '');
+    // `link/..` is `real`, not `cwd`: the symlink is followed before the `..`.
+    assert.deepEqual(parse('link/../s.jsonl'), { mode: 'resume', file: path.join(cwd, 'real', 's.jsonl') });
+    assert.deepEqual(parse('link/../missing.jsonl'), { mode: 'resume', file: `${cwd}${path.sep}link/../missing.jsonl` });
+    assert.deepEqual(parse('mirrors/s.jsonl'), { mode: 'resume', file: `${cwd}${path.sep}mirrors/s.jsonl` });
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }

@@ -2,7 +2,7 @@ import fs = require('fs');
 import path = require('path');
 import { encodeSessionKey, canonicalSessionId, validSessionId } from './session-key';
 import { getHarness, listHarnesses } from './harnesses';
-import { pathMayBePrivate, sessionRootsFor } from './private-sessions';
+import { privacySnapshot, sessionRootsFor } from './private-sessions';
 import { record as isRecord } from './helper-values';
 import type { HarnessDescriptor, HarnessId, NativeSessionId, SessionId } from './contracts';
 import type { DiscoveryCandidate, DiscoveryOptions, DiscoveryResult, LiveSourceObservation } from './session-source';
@@ -128,7 +128,7 @@ function decorateCandidate(candidate: CandidateHint, descriptor: HarnessDescript
     sessionKey,
     routeId: canonicalSessionId(sessionKey),
     parentSession: candidate.parentSession ?? null,
-    ...(options.private || pathMayBePrivate(candidate.file, listHarnesses()) ? { private: true } : {}),
+    ...(options.private || options.mayBePrivate!(candidate.file) ? { private: true } : {}),
   };
 }
 
@@ -189,6 +189,7 @@ function artifactParentFallback(walkRoot: string, dirPath: string, rootParent: (
 function discoverSessionCandidates(rootDir: string, options: DiscoveryOptions = {}): DiscoveryResult {
   const descriptor = options.descriptor || getHarness(options.harnessId || 'pi');
   if (!descriptor) throw new TypeError('Unknown harness descriptor');
+  options = { ...options, mayBePrivate: options.mayBePrivate ?? privacySnapshot(listHarnesses()) };
   const maxDepth = positiveInt(options.maxDepth ?? process.env.PI_DISH_SESSION_DISCOVERY_DEPTH, DEFAULT_MAX_DEPTH);
   const maxFiles = positiveInt(options.maxFiles ?? process.env.PI_DISH_SESSION_DISCOVERY_MAX_FILES, DEFAULT_MAX_FILES);
   const maxEntries = positiveInt(options.maxEntries ?? process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES, DEFAULT_MAX_ENTRIES);
@@ -367,6 +368,7 @@ function discoverSessionCandidates(rootDir: string, options: DiscoveryOptions = 
  */
 function discoverHarnessSessions(descriptors: readonly HarnessDescriptor[] = listHarnesses(), options: HarnessDiscoveryOptions = {}): DiscoveryResult {
   const byKey = new Map<string, Candidate>();
+  options = { ...options, mayBePrivate: options.mayBePrivate ?? privacySnapshot(listHarnesses()) };
   let truncated = false;
   let skipped = 0;
   for (const descriptor of descriptors) {
@@ -398,6 +400,7 @@ function findSessionCandidate(rootDir: string, sessionId: string, options: FindO
 /** Two files claiming one header id are both omitted; neither is safe to route. */
 function subsessionCollector(descriptor: HarnessDescriptor, options: DiscoveryOptions) {
   const byId = new Map<string, Candidate>();
+  options = { ...options, mayBePrivate: options.mayBePrivate ?? privacySnapshot(listHarnesses()) };
   const ambiguous = new Set<string>();
   return {
     add(hint: CandidateHint) {

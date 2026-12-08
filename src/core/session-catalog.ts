@@ -4,7 +4,7 @@ import type { ServedCacheExpiry } from './cache-lifetime';
 import { loadCacheRetentionConfig } from './cache-retention';
 import { hasPendingAskDialog } from './extension-ui-state';
 import { canonicalCallerId, canonicalSessionId, encodeSessionKey, parseHostQualifiedCaller } from './session-key';
-import { pathMayBePrivate } from './private-sessions';
+import { pathMayBePrivate, privacySnapshot } from './private-sessions';
 import { record as isRecord } from './helper-values';
 import { asRecord } from './wire-protocol';
 import type { HarnessDescriptor, HarnessId, NativeSessionId, SessionCapabilities, SessionId, SessionIdentity } from './contracts';
@@ -63,6 +63,8 @@ export interface SessionCatalogInput {
   readonly activeOnly: boolean;
   /** Omit `private` rows; set for every browse surface not unlocked by the private-session PIN. */
   readonly hidePrivate?: boolean;
+  /** The build's `privacySnapshot`, shared with its discovery. */
+  readonly mayBePrivate?: (file: unknown) => boolean;
 }
 export interface SessionCatalogOptions {
   readonly harnesses: ReadonlyMap<SessionIdentity['harnessId'],
@@ -74,6 +76,8 @@ export interface SessionCatalogOptions {
   readonly directoryExists: (directory: string) => boolean;
   /** One settings snapshot per catalog; individual projections may load on demand. */
   readonly cacheRetention?: CacheRetentionConfig;
+  /** One privacy snapshot per catalog; individual projections classify on demand. */
+  readonly mayBePrivate?: (file: unknown) => boolean;
 }
 /** Before JSON serialization; default API fields omitted by view=client remain explicit. */
 export interface CatalogSession extends SessionFields<Date | string | number> {
@@ -257,7 +261,7 @@ function buildActiveSession(live: CatalogLiveObservation, options: SessionCatalo
   const percent = registered ? fields.contextPercent ?? info?.contextPercent : fields.contextPercent;
   const parentSession = live.info?.parentSession || (registered ? live.source?.parentSession : null) || null;
   // A bridge may claim a transcript in another harness's private root, or one that cannot be placed.
-  const isPrivate = pathMayBePrivate(live.claimedFile || live.source?.file, options.harnesses.values());
+  const isPrivate = mayBePrivate(options, live.claimedFile || live.source?.file);
   return {
     ...identityFields(live.harnessId, live.nativeSessionId, options),
     capabilities: { ...live.advice.capabilities }, closeMode: live.advice.closeMode,
@@ -313,7 +317,7 @@ function projectHistory(source: SessionSource, raw: Readonly<SessionInfo>, advic
     parentSessionSource: isAgyBrain && parentSession
       ? 'agy-brain-subagent'
       : (!info.parentSession && source.parentSession ? 'omp-subsession-layout' : null),
-    ...(pathMayBePrivate(source.file, options.harnesses.values()) ? { private: true } : {}),
+    ...(mayBePrivate(options, source.file) ? { private: true } : {}),
   };
 }
 function buildSourceSession(source: SessionSource, info: Readonly<SessionInfo>, advice: CatalogAdvice,
@@ -331,8 +335,12 @@ function activityTime(session: CatalogSession): number {
   return value instanceof Date ? value.getTime() : value === undefined ? NaN : new Date(value ?? 0).getTime();
 }
 
+const mayBePrivate = (options: SessionCatalogOptions, file: unknown) =>
+  options.mayBePrivate ? options.mayBePrivate(file) : pathMayBePrivate(file, options.harnesses.values());
+
 function composeSessionCatalog(input: SessionCatalogInput, options: SessionCatalogOptions): SessionCatalog {
-  options = { ...options, cacheRetention: options.cacheRetention ?? loadCacheRetentionConfig() };
+  options = { ...options, cacheRetention: options.cacheRetention ?? loadCacheRetentionConfig(),
+    mayBePrivate: input.mayBePrivate ?? privacySnapshot(options.harnesses.values()) };
   const active: CatalogSession[] = [], previous: CatalogSession[] = [], children: CatalogSession[] = [];
   const seen = new Set<SessionId>();
   // A registered row owns the logical session even when the RPC snapshot was
@@ -390,7 +398,7 @@ function composeSessionCatalog(input: SessionCatalogInput, options: SessionCatal
     }
   }
   const deferred = (input.deferred || []).filter(candidate => !seen.has(candidate.routeId)
-    && (!input.hidePrivate || !(candidate.private || pathMayBePrivate(candidate.file, options.harnesses.values()))));
+    && (!input.hidePrivate || !(candidate.private || mayBePrivate(options, candidate.file))));
   return { list, active, previous, children, byId, byPath, deferred,
     indexing: input.indexing, discoveryTruncated: input.discoveryTruncated, discoverySkipped: input.discoverySkipped };
 }

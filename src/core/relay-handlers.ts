@@ -305,8 +305,8 @@ export interface RelayPorts {
   publicBaseUrl(): string | undefined;
   hostDescriptor(): HostDescriptor;
   upgradeAuthorized(req: IncomingMessage, url: URL): boolean;
-  /** Whether `ticket` is one this hub minted for `purpose` (its gate consumed it). */
-  ownTicket?(ticket: string, purpose: 'stream' | 'terminal'): boolean;
+  /** Whether this hub minted `ticket`, for any purpose: none of them is the peer's. */
+  ownTicket?(ticket: string): boolean;
   checkCuMutationIngress?(req: TransportRequest, res: TransportResponse): boolean;
   proxyResponseTimeoutMs?: number;
   cuProxyResponseTimeoutMs?: number;
@@ -484,15 +484,15 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
   const cuProxyResponseTimeoutMs = ports.cuProxyResponseTimeoutMs ?? CU_PROXY_RESPONSE_TIMEOUT_MS;
   const checkCuMutationIngress = ports.checkCuMutationIngress
     ?? ((req: TransportRequest, res: TransportResponse) => checkCuMutationIngressRequest(req, res));
-  // This hub's gate consumed its own ticket; a peer must not receive a credential
-  // it could replay here. Peer and CU media tickets (unknown to this hub) and every
-  // other parameter pass unchanged.
-  function withoutHubTickets(pathAndQuery: string, purpose: 'stream' | 'terminal'): string {
+  // A ticket this hub minted (for any purpose) is its own credential; a peer must
+  // not receive one it could replay here. Peer and CU media tickets (unknown to
+  // this hub) and every other parameter pass unchanged.
+  function withoutHubTickets(pathAndQuery: string): string {
     const at = pathAndQuery.indexOf('?');
     if (at < 0 || !ports.ownTicket) return pathAndQuery;
     const params = new URLSearchParams(pathAndQuery.slice(at + 1));
     const tickets = params.getAll('ticket');
-    const kept = tickets.filter(ticket => !ports.ownTicket!(ticket, purpose));
+    const kept = tickets.filter(ticket => !ports.ownTicket!(ticket));
     if (kept.length === tickets.length) return pathAndQuery;
     params.delete('ticket');
     for (const ticket of kept) params.append('ticket', ticket);
@@ -584,7 +584,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
       }
       const headers = buildHubCuReadHeaders(req.headers);
       proxyToRemote(remote, req, res, null, {
-        path: withoutHubTickets(`/api${rawPath}${search}`, 'stream'),
+        path: withoutHubTickets(`/api${rawPath}${search}`),
         headers,
         timeoutMs: cuProxyResponseTimeoutMs,
         cuResponseKind: rawPath === '/cu/stream' ? 'sse' : 'json',
@@ -686,7 +686,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     // A hooked response is parsed, not relayed byte for byte, so it must be uncompressed.
     const baseHeaders = override.headers ?? allowlistHeaders(req.headers, HUB_API_RELAY_HEADERS);
     const headers = hook ? { ...baseHeaders, 'accept-encoding': 'identity' } : baseHeaders;
-    const targetPath = override.path ?? withoutHubTickets(`/api${req.url}`, 'stream');
+    const targetPath = override.path ?? withoutHubTickets(`/api${req.url}`);
     const timeoutMs = override.timeoutMs ?? proxyResponseTimeoutMs;
     relayFirstResponse(
       remoteHosts.request(remote, { method: req.method, path: targetPath, headers }),
@@ -1242,7 +1242,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
       // identity headers never reach the sandbox; remoteHosts attaches peer bearer.
       cuUpgradeOverride = {
         headers: buildHubCuWsHeaders(req.headers),
-        peerPath: withoutHubTickets(`/api/cu/spaces${safe.pathname}${safe.search}`, 'terminal'),
+        peerPath: withoutHubTickets(`/api/cu/spaces${safe.pathname}${safe.search}`),
         cuWs: true,
       };
     }
@@ -1267,7 +1267,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
   ) {
     const teardown = () => { try { socket.destroy(); } catch {} };
     const peerPath = override?.peerPath
-      ?? withoutHubTickets(url.pathname.slice(`/hosts/${remote.name}`.length) + url.search, 'terminal');
+      ?? withoutHubTickets(url.pathname.slice(`/hosts/${remote.name}`.length) + url.search);
     const headers = override?.headers ?? allowlistHeaders(req.headers, HUB_TERMINAL_WS_HEADERS, { keepUpgradeToken: true });
 
     remoteHosts.request(remote, { method: 'GET', path: peerPath, headers, upgrade: true })

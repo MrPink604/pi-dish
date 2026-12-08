@@ -75,14 +75,20 @@ function optionValue(args: string[], index: number, flag: string): string {
   return value;
 }
 
+function resolveRelative(file: string): string {
+  try { return fs.realpathSync.native(file); } catch { return process.cwd() + path.sep + file; }
+}
+
 function parseRelayArgs(argv: readonly string[]): RelayOptions {
   const [mode, ...rest] = argv;
   let options: RelayOptions;
   if (mode === 'new') options = { mode };
   else if (mode === 'resume') {
     if (!rest[0] || rest[0].startsWith('--')) throw new Error('resume requires a mirror path');
-    // Absolute against this process's cwd: the claim must name a placeable transcript.
-    options = { mode, file: path.resolve(rest[0]) };
+    // The claim must name a placeable transcript: a relative path resolves here,
+    // following symlinks before `..` as the open will; a missing file stays
+    // anchored at this cwd without folding `..` lexically.
+    options = { mode, file: path.isAbsolute(rest[0]) ? rest[0] : resolveRelative(rest[0]) };
     rest.shift();
   } else {
     throw new Error('usage: agy-relay new --cwd <dir> | agy-relay resume <mirror.jsonl>');

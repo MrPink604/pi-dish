@@ -60,8 +60,8 @@ export interface AccessHandlers {
   hostDescriptor(): HostDescriptor;
   hasAuthToken(): boolean;
   upgradeAuthorized(req: IncomingMessage, url: URL): boolean;
-  /** A live ticket this host minted for `purpose`. */
-  ownTicket(ticket: string, purpose: TicketPurpose): boolean;
+  /** A ticket this host minted, whatever its purpose, still in its ticket map. */
+  ownTicket(ticket: string): boolean;
   bearerUpgradeAuthorized(req: IncomingMessage): boolean;
 }
 
@@ -196,6 +196,7 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
     if (entry.expiresAt <= Date.now()) { tickets.delete(ticket); return false; }
     return entry.purpose === purpose;
   }
+  const ownTicket = (ticket: string) => tickets.has(ticket);
 
   // Tickets are deliberately multi-use for EventSource reconnects within the TTL.
   const ticketSweeper = setInterval(() => {
@@ -408,5 +409,5 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
     if (!authToken) { res.json({ ticket: null }); return; }
     res.json(mintTicket(purpose));
   };
-  return { compression: compressed, jsonBody, cors, pageCommentTransport, sameOriginOnly, checkCuMutationIngress, cuMutationGuard, ompModelsMutationGuard, requireBearer, apiGate, hostsGate, host, ticket, hostDescriptor, hasAuthToken: () => authToken !== null, upgradeAuthorized, ownTicket: ticketValid, bearerUpgradeAuthorized };
+  return { compression: compressed, jsonBody, cors, pageCommentTransport, sameOriginOnly, checkCuMutationIngress, cuMutationGuard, ompModelsMutationGuard, requireBearer, apiGate, hostsGate, host, ticket, hostDescriptor, hasAuthToken: () => authToken !== null, upgradeAuthorized, ownTicket, bearerUpgradeAuthorized };
 }

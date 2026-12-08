@@ -80,7 +80,7 @@ import { record as isRecord } from './helper-values';
 import { listRegisteredSessions, invalidateRegistryCache, BridgeSession } from './bridge-session';
 import { createPrivateAccess } from './private-access';
 import { createPrivateSessionHandlers } from './private-session-handlers';
-import { pathMayBePrivate as pathInAnyPrivateRoot } from './private-sessions';
+import { pathMayBePrivate as pathInAnyPrivateRoot, privacySnapshot } from './private-sessions';
 import { createSessionDelete } from './session-delete';
 import { createUploadHandlers, uploadMaxBytes } from './upload-handlers';
 import { createOmpModelsHandlers } from './omp-models';
@@ -512,7 +512,8 @@ export function startServer(rootDirectory: string): Server {
   // or recovery record may name another harness's root.
   const pathMayBePrivate = (file: unknown) => pathInAnyPrivateRoot(file, listHarnesses());
   function isPrivateSession(routeId: string | null, saved: recoveryStore.RecoveryRecord | null = null): boolean {
-    if (saved && pathMayBePrivate(saved.sessionFile)) return true;
+    const mayBePrivate = privacySnapshot(listHarnesses());
+    if (saved && mayBePrivate(saved.sessionFile)) return true;
     const identity = routeId ? routeIdentity(routeId) : null;
     const canonical = identity && getHarness(identity.harnessId)
       ? routeSessionId(identity.harnessId, identity.nativeSessionId)
@@ -532,10 +533,10 @@ export function startServer(rootDirectory: string): Server {
         const partial = findSessionSource(route);
         sources.push(partial, partial && !route.startsWith(VERSION) ? findSessionSource(route, { exact: true }) : null);
       }
-      if (sources.some(entry => !!entry && pathMayBePrivate(entry.file))) return true;
+      if (sources.some(entry => !!entry && mayBePrivate(entry.file))) return true;
       if (!saved) {
         const stored = recoveryStore.readRecord(identity!.harnessId, identity!.nativeSessionId);
-        if (stored && pathMayBePrivate(stored.sessionFile)) return true;
+        if (stored && mayBePrivate(stored.sessionFile)) return true;
       }
     }
     return false;
