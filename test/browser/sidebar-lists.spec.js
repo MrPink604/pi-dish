@@ -126,7 +126,7 @@ async function setup(page) {
 (0, fixtures_js_1.test)('All-tab background 10s polls send the full view=client fetch as on main and pick up history-only changes', async ({ page, fleet }) => {
     await page.clock.install();
     await setup(page);
-    await page.clock.pauseAt(Date.now());
+    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 200);
     const initial = await page.evaluate(async () => {
         const state = PiDishBrowser.createSessionState({ getSelfHostId: () => 'self', getHostLabel: id => id, onListsChanged() { }, onCurrentChanged() { } });
         const activity = PiDishBrowser.createSidebarActivity({ document, storage: { getItem: () => null, setItem() { } }, sessionState: state });
