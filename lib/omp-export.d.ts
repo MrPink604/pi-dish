@@ -14,8 +14,10 @@ export interface OmpExportData {
 }
 export interface OmpExportOptions {
     snapshot?: unknown;
+    /** Transcript bytes already read; exported from a temporary view instead of sessionPath. */
+    content?: string;
 }
 /** Imports retain Buffer's permissive base64 decoding; exports enforce the alphabet. */
 export declare function readOmpExportData(html: string, policy?: 'export' | 'import'): OmpExportData;
 export declare function injectOmpExportSnapshot(html: string, snapshot: unknown): string;
-export declare function exportOmpSessionHtml(sessionPath: string, outputPath: string, { snapshot }?: OmpExportOptions): Promise<string>;
+export declare function exportOmpSessionHtml(sessionPath: string, outputPath: string, { snapshot, content }?: OmpExportOptions): Promise<string>;

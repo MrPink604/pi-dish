@@ -1506,18 +1506,22 @@ asked for (see the sidebar section). Agent-facing contract:
 ## Share links (lib/shares.js, /share/:token)
 
 Public read-only session traces. `lib/shares.js` persists
-`{ token: { sessionId, createdAt, harnessId, file } }` in `~/.pi/dish/shares.json` (base64url
+`{ token: { sessionId, createdAt, binding } }` in `~/.pi/dish/shares.json` (base64url
 tokens, temp-file + rename write, HOME resolved per call so tests' temp HOME
 works). Authed management API on the main app: `POST/GET/DELETE
-/api/sessions/:id/share` (POST is idempotent per session; GET 404s when none).
-Creation stores the *resolved* full id and source file, never the typed id:
-`serveSharedSession` resolves exactly and serves only while that is still the
-bound file, else 404 — a partial re-resolve once let a token export a
-different (private) session (pd-7hi7). A legacy record without `file` serves
-only while its id resolves exactly and the partial lookup agrees, then is bound.
+/api/sessions/:id/share` (POST is idempotent per transcript; GET 404s when none).
+A token is bound to a *transcript*, not an id or path (pd-7hi7): creation
+stores the resolved full id plus `binding` = harness, dev+ino and header
+session id read from one descriptor. `serveSharedSession` resolves exactly,
+opens the file, requires the same binding from that fd and exports the bytes
+read from it, never the live OMP snapshot (it names no session). A
+replacement or rewrite to a new inode 404s; appends keep serving. Unbound
+legacy rows always 404 and the public listener never writes the store.
+Re-sharing retires every other row for the id. GET/DELETE resolve the route
+once, apply the private gate to that source and touch only the matching row.
 Public `GET /share/:token` → `piSDK.exportSessionHtml` served **inline**
 (not a download); one shared handler (`serveSharedSession`), export cached per
-token on the bound JSONL's path, (mtimeMs, size). An unknown token is a bare 404 — never
+token on the bound transcript's (ino, mtimeMs, size). An unknown token is a bare 404 — never
 reveal whether a session exists. The route is always on the main app;
 `PI_DISH_SHARE_PORT` additionally mounts a second app that serves *only*
 `/share/:token` (host `PI_DISH_SHARE_HOST`, else the main HOST default), closed

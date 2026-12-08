@@ -15,6 +15,8 @@ export interface SessionExportOptions {
     /** External native snapshot; the OMP exporter narrows consumed members. */
     shareSnapshot?: unknown;
     snapshotResolved?: boolean;
+    /** Transcript bytes to export instead of re-reading source.file. */
+    content?: string;
 }
 type ReadHandler = RequestHandler<Record<string, string>, unknown, unknown, Record<string, unknown>, Record<string, unknown>>;
 export interface SessionReadHandlers {

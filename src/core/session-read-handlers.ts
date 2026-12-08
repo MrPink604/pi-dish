@@ -42,6 +42,8 @@ export interface SessionExportOptions {
   /** External native snapshot; the OMP exporter narrows consumed members. */
   shareSnapshot?: unknown;
   snapshotResolved?: boolean;
+  /** Transcript bytes to export instead of re-reading source.file. */
+  content?: string;
 }
 
 type ReadHandler = RequestHandler<Record<string, string>, unknown, unknown,
@@ -405,9 +407,9 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
   }
 
   async function exportSessionHtml(session: SessionSource, outputPath: string,
-    { shareSnapshot, snapshotResolved = false }: SessionExportOptions = {}): Promise<string> {
+    { shareSnapshot, snapshotResolved = false, content }: SessionExportOptions = {}): Promise<string> {
     if (!snapshotResolved) shareSnapshot = await getOmpShareSnapshot(session);
-    return piSDK.exportSessionHtml(session.file, outputPath, session.profileId, { shareSnapshot });
+    return piSDK.exportSessionHtml(session.file, outputPath, session.profileId, { shareSnapshot, content });
   }
 
   function serveMessageMediaBlock(req: Parameters<ReadHandler>[0], res: Parameters<ReadHandler>[1], allowVideo: boolean) {

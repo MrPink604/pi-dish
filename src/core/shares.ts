@@ -13,9 +13,8 @@ import type { SessionId } from './contracts';
 export interface SessionShareRecord {
   sessionId: SessionId;
   createdAt: number;
-  /** The source resolved at creation; a legacy record carries neither (pd-7hi7). */
-  harnessId?: string;
-  file?: string;
+  /** Absent on rows from before pd-7hi7; those never serve. */
+  binding: SessionShareBinding;
   kind?: never;
 }
 
@@ -25,19 +24,23 @@ export interface HtmlShareRecord {
   sessionId?: never;
 }
 
-/** The transcript a session token was created for. */
+/**
+ * The transcript a token was created for: its inode and header id, never its
+ * pathname. Appending keeps both; a file replaced under the same name, or a
+ * rewrite to a new inode (e.g. an Antigravity re-import), changes them (pd-7hi7).
+ */
 export interface SessionShareBinding {
   harnessId: string;
-  file: string;
+  dev: string;
+  ino: string;
+  headerId: string | null;
 }
 
 export interface SessionShareDto {
   kind: 'session';
-  // Invalid legacy identities are returned unchanged, not silently discarded.
+  // Stored rows are external; the route compares binding to the open transcript.
   sessionId: unknown;
-  harnessId: unknown;
-  file: unknown;
-  legacy: boolean;
+  binding: unknown;
 }
 
 export interface HtmlShareDto {
@@ -46,9 +49,7 @@ export interface HtmlShareDto {
 
 export type ShareDto = SessionShareDto | HtmlShareDto;
 
-export interface SessionShareToken {
-  token: string;
-}
+const HEAD_BYTES = 64 * 1024;
 
 // Stored rows are external; members stay unknown until the route validates them.
 function readShares(): Record<string, unknown> {
@@ -71,43 +72,50 @@ function removeShareHtml(token: string): void {
   try { fs.unlinkSync(htmlPath(token)); } catch {}
 }
 
-/** A live claim and discovery may spell one file differently. */
-export function sameShareFile(a: string, b: string): boolean {
-  if (a === b) return true;
-  try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; }
+/** Identify the transcript open on fd (positional reads leave its offset at 0). */
+export function transcriptBinding(fd: number, harnessId: string): SessionShareBinding {
+  const st = fs.fstatSync(fd, { bigint: true });
+  const head = Buffer.alloc(HEAD_BYTES);
+  const lines = head.toString('utf8', 0, fs.readSync(fd, head, 0, HEAD_BYTES, 0)).split('\n');
+  let headerId: string | null = null;
+  for (const line of lines) {
+    let entry; try { entry = asRecord(JSON.parse(line)); } catch { continue; }
+    if (entry.type === 'session') { headerId = typeof entry.id === 'string' ? entry.id : null; break; }
+  }
+  return { harnessId, dev: String(st.dev), ino: String(st.ino), headerId };
 }
 
-// Idempotent: an existing share for the session reuses its token. A token
-// bound to another transcript of that id is retired, never rebound.
+export function sameBinding(current: SessionShareBinding, stored: unknown): boolean {
+  const row = asRecord(stored);
+  return row.harnessId === current.harnessId && row.dev === current.dev
+    && row.ino === current.ino && row.headerId === current.headerId;
+}
+
+// Idempotent per transcript. Any other row for the id, legacy (unbound) or
+// bound to another transcript, is retired: its bearer is never handed back.
 export function createShare(sessionId: unknown, binding: SessionShareBinding): string {
   const canonicalId = canonicalSessionId(sessionId);
   const shares = readShares();
+  let reused: string | null = null;
+  let changed = false;
   for (const [token, entry] of Object.entries(shares)) {
     const row = asRecord(entry);
-    if (!entry || canonical(row.sessionId) !== canonicalId) continue;
-    if ((row.harnessId !== undefined || row.file !== undefined) && (row.harnessId !== binding.harnessId
-      || typeof row.file !== 'string' || !sameShareFile(row.file, binding.file))) {
+    if (canonical(row.sessionId) !== canonicalId) continue;
+    if (!reused && sameBinding(binding, row.binding)) {
+      reused = token;
+    } else {
       delete shares[token];
-      continue;
+      changed = true;
     }
-    shares[token] = { ...row, sessionId: canonicalId, ...binding };
-    writeShares(shares);
-    return token;
   }
-  const token = crypto.randomBytes(16).toString('base64url');
-  const entry: SessionShareRecord = { sessionId: canonicalId, createdAt: Date.now(), ...binding };
-  shares[token] = entry;
-  writeShares(shares);
-  return token;
-}
-
-/** Bind a legacy record to the source it was just served from. */
-export function bindShare(token: string, binding: SessionShareBinding): void {
-  const shares = readShares();
-  const row = asRecord(shares[token]);
-  if (!row.sessionId || row.harnessId !== undefined || row.file !== undefined) return;
-  shares[token] = { ...row, ...binding };
-  writeShares(shares);
+  if (!reused) {
+    reused = crypto.randomBytes(16).toString('base64url');
+    const entry: SessionShareRecord = { sessionId: canonicalId, createdAt: Date.now(), binding };
+    shares[reused] = entry;
+    changed = true;
+  }
+  if (changed) writeShares(shares);
+  return reused;
 }
 
 export function createHtmlShare(html: string | NodeJS.ArrayBufferView): string {
@@ -128,38 +136,30 @@ export function createHtmlShare(html: string | NodeJS.ArrayBufferView): string {
   return token;
 }
 
-// Returns whether a share existed (and was removed).
-export function revokeShare(sessionId: unknown): boolean {
-  sessionId = canonical(sessionId);
-  const shares = readShares();
-  let existed = false;
-  for (const [token, entry] of Object.entries(shares)) {
-    if (entry && canonical(asRecord(entry).sessionId) === sessionId) {
-      delete shares[token];
-      removeShareHtml(token);
-      existed = true;
-    }
+// The token bound to this transcript of the session, if any.
+export function findShare(sessionId: unknown, binding: SessionShareBinding): string | null {
+  const canonicalId = canonical(sessionId);
+  for (const [token, entry] of Object.entries(readShares())) {
+    const row = asRecord(entry);
+    if (canonical(row.sessionId) === canonicalId && sameBinding(binding, row.binding)) return token;
   }
-  if (existed) writeShares(shares);
-  return existed;
+  return null;
+}
+
+// Removes only the token bound to this transcript; returns it.
+export function revokeShare(sessionId: unknown, binding: SessionShareBinding): string | null {
+  const token = findShare(sessionId, binding);
+  if (!token) return null;
+  const shares = readShares();
+  delete shares[token];
+  writeShares(shares);
+  return token;
 }
 
 export function getShare(token: string): ShareDto | null {
   const entry = asRecord(readShares()[token]);
   if (entry.kind === 'html') return { kind: 'html' };
-  return entry.sessionId ? {
-    kind: 'session', sessionId: canonical(entry.sessionId), harnessId: entry.harnessId, file: entry.file,
-    legacy: entry.harnessId === undefined && entry.file === undefined,
-  } : null;
-}
-
-export function getShareForSession(sessionId: unknown): SessionShareToken | null {
-  sessionId = canonical(sessionId);
-  const shares = readShares();
-  for (const [token, entry] of Object.entries(shares)) {
-    if (entry && canonical(asRecord(entry).sessionId) === sessionId) return { token };
-  }
-  return null;
+  return entry.sessionId ? { kind: 'session', sessionId: canonical(entry.sessionId), binding: entry.binding } : null;
 }
 
 // Token-derived filenames are private. Callers create/validate the token first;

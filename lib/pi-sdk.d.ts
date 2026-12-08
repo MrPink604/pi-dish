@@ -61,6 +61,8 @@ export interface SessionTree {
 }
 export interface SessionHtmlExportOptions {
     shareSnapshot?: unknown;
+    /** Transcript bytes already read (a public share's verified descriptor); else read from sessionPath. */
+    content?: string;
 }
 export interface BranchSessionOptions {
     summarize?: boolean;
@@ -80,7 +82,7 @@ export declare function renameSession(sessionPath: string, newName: string): Pro
 export declare function switchModel(sessionPath: string, provider: string, modelId: string): Promise<boolean>;
 export declare function getCommands(): Promise<SessionCommand[]>;
 export declare function getSessionTree(sessionPath: string): Promise<SessionTree>;
-export declare function exportSessionHtml(sessionPath: string, outputPath: string, profileId?: string, { shareSnapshot }?: SessionHtmlExportOptions): Promise<string>;
+export declare function exportSessionHtml(sessionPath: string, outputPath: string, profileId?: string, { shareSnapshot, content }?: SessionHtmlExportOptions): Promise<string>;
 /**
  * The TUI's /tree for an *inactive* session (live ones use the bridge's
  * navigate_tree), mirroring AgentSession.navigateTree semantics.

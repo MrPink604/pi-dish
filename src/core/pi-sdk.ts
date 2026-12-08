@@ -76,6 +76,8 @@ export interface SessionTree {
 
 export interface SessionHtmlExportOptions {
   shareSnapshot?: unknown;
+  /** Transcript bytes already read (a public share's verified descriptor); else read from sessionPath. */
+  content?: string;
 }
 
 export interface BranchSessionOptions {
@@ -384,31 +386,33 @@ export async function getSessionTree(sessionPath: string): Promise<SessionTree> 
 }
 
 // Uses the owning harness's renderer: pi's exporter drops OMP-only entry types and metadata.
-export async function exportSessionHtml(sessionPath: string, outputPath: string, profileId = 'pi-v3', { shareSnapshot }: SessionHtmlExportOptions = {}): Promise<string> {
+export async function exportSessionHtml(sessionPath: string, outputPath: string, profileId = 'pi-v3', { shareSnapshot, content }: SessionHtmlExportOptions = {}): Promise<string> {
   if (profileId === 'omp-v1') {
-    return exportOmpSessionHtml(sessionPath, outputPath, { snapshot: shareSnapshot });
+    return exportOmpSessionHtml(sessionPath, outputPath, { snapshot: shareSnapshot, content });
   }
 
   const sdk = await getSDK();
   const mod = await import(
     pathToFileURL(path.join(PKG_ROOT, 'dist', 'core', 'export-html', 'index.js')).href
   ) as typeof PiHtmlExport;
-  if (profileId === AGY_BRAIN_PROFILE_ID) {
-    // Antigravity subagent/worker logs are brain step JSONL, not Pi-v3 JSONL on
-    // disk; project them to a temporary Pi-v3 file so Pi's exporter can render them.
-    const raw = fs.readFileSync(sessionPath, 'utf8');
-    const projected = parseAgyBrainEntries(raw, sessionPath);
-    const tempPath = path.join(os.tmpdir(), `pi-dish-agy-export-${crypto.randomUUID()}.jsonl`);
-    fs.writeFileSync(tempPath, projected.map(entry => JSON.stringify(entry)).join('\n') + '\n', { mode: 0o600 });
-    try {
-      const sm = sdk.SessionManager.open(tempPath);
-      return await mod.exportSessionToHtml(sm, undefined, { outputPath });
-    } finally {
-      try { fs.unlinkSync(tempPath); } catch {}
-    }
+  if (profileId !== AGY_BRAIN_PROFILE_ID && content === undefined) {
+    return mod.exportSessionToHtml(sdk.SessionManager.open(sessionPath), undefined, { outputPath });
   }
-  const sm = sdk.SessionManager.open(sessionPath);
-  return mod.exportSessionToHtml(sm, undefined, { outputPath });
+  // Antigravity subagent/worker logs are brain step JSONL, not Pi-v3 JSONL on
+  // disk; project them to a temporary Pi-v3 file so Pi's exporter can render them.
+  // Supplied content is exported from a private copy of exactly those bytes.
+  const raw = content ?? fs.readFileSync(sessionPath, 'utf8');
+  const projected = profileId === AGY_BRAIN_PROFILE_ID
+    ? parseAgyBrainEntries(raw, sessionPath).map(entry => JSON.stringify(entry)).join('\n') + '\n'
+    : raw;
+  const tempPath = path.join(os.tmpdir(), `pi-dish-export-${crypto.randomUUID()}.jsonl`);
+  fs.writeFileSync(tempPath, projected, { mode: 0o600 });
+  try {
+    const sm = sdk.SessionManager.open(tempPath);
+    return await mod.exportSessionToHtml(sm, undefined, { outputPath });
+  } finally {
+    try { fs.unlinkSync(tempPath); } catch {}
+  }
 }
 
 // The model that bills an inactive session's branch summary: last model_change,

@@ -4457,6 +4457,7 @@ test('GET /share/:token renders the exported HTML inline; unknown token 404s', a
     const unknown = await fetch(`${base}/share/nonexistent-token`);
     assert.equal(unknown.status, 404);
 });
+const sharePayloadText = async (res) => Buffer.from((0, test_types_js_1.present)((0, test_types_js_1.present)((await res.text()).match(/id="session-data"[^>]*>([^<]+)</))[1]), 'base64').toString('utf8');
 test('OMP sessions can create and render public share links', async () => {
     const created = await post(`/api/sessions/${encodeURIComponent(OMP_ROUTE_ID)}/share`, {});
     assert.equal(created.status, 200, JSON.stringify(created.body));
@@ -4471,7 +4472,7 @@ test('OMP sessions can create and render public share links', async () => {
     assert.ok((0, test_types_js_1.records)(payload.entries).some(entry => entry.type === 'title'), 'OMP pre-header records are preserved');
     assert.equal(fs.readFileSync(ompSessionFile, 'utf8').split('\n')[0], JSON.stringify({ type: 'title', title: 'Exact OMP fixture' }), 'sharing does not rewrite the OMP session');
 });
-test('live OMP shares include the effective system prompt and active tools', async () => {
+test('public OMP shares omit the live system prompt and tools; the authed export keeps them (pd-7hi7)', async () => {
     const socketPath = path.join(tmpHome, 'omp-share-snapshot.sock');
     const identity = (0, test_types_js_1.present)(processIdentity(process.pid));
     const instanceId = 'omp-share-snapshot';
@@ -4517,14 +4518,19 @@ test('live OMP shares include the effective system prompt and active tools', asy
     fs.writeFileSync(registryPath, JSON.stringify(claim));
     invalidateRegistryCache();
     try {
+        // A fresh token: an earlier test's cached export must not stand in for this one.
+        await del(`/api/sessions/${encodeURIComponent(OMP_ROUTE_ID)}/share`);
         const created = await post(`/api/sessions/${encodeURIComponent(OMP_ROUTE_ID)}/share`, {});
         const shared = await fetch(`${base}${text(created.body.path)}`);
         assert.equal(shared.status, 200);
-        const html = await shared.text();
-        const dataMatch = (0, test_types_js_1.present)(html.match(/id="session-data"[^>]*>([^<]+)</));
-        const payload = (0, test_types_js_1.record)(JSON.parse(Buffer.from((0, test_types_js_1.present)(dataMatch[1]), 'base64').toString('utf8')));
-        assert.equal(payload.systemPrompt, 'effective OMP system prompt');
-        assert.deepEqual(payload.tools, [{ name: 'read', description: 'Read a file' }]);
+        const payload = (0, test_types_js_1.record)(JSON.parse(await sharePayloadText(shared)));
+        assert.equal(payload.systemPrompt, undefined, 'the bridge context names no session, so it stays out of public links');
+        assert.equal(payload.tools, undefined);
+        const exported = await fetch(`${base}/api/sessions/${encodeURIComponent(OMP_ROUTE_ID)}/export`);
+        assert.equal(exported.status, 200);
+        const full = (0, test_types_js_1.record)(JSON.parse(await sharePayloadText(exported)));
+        assert.equal(full.systemPrompt, 'effective OMP system prompt');
+        assert.deepEqual(full.tools, [{ name: 'read', description: 'Read a file' }]);
     }
     finally {
         fs.rmSync(registryPath, { force: true });
@@ -5665,34 +5671,32 @@ test('a share token never retargets to another (private) session once its own tr
         await get('/api/sessions');
     }
 });
-test('legacy share records serve only an exact, unambiguous id and are then bound (pd-7hi7)', async () => {
-    const privateId = '2026-07-07T10-00-00-legc0001';
-    const publicId = `${privateId}-pub`;
+test('unbound legacy share rows never serve and re-sharing retires them (pd-7hi7)', async () => {
+    const publicId = '2026-07-07T10-00-00-legc0001';
+    const replacedId = '2026-07-07T10-00-00-legc0002';
     const publicFile = path.join(sessionDir, `${publicId}.jsonl`);
-    const privateFile = privatePiFile(privateId);
+    const privateFile = privatePiFile(replacedId);
     fs.writeFileSync(publicFile, shareableTranscript('legc-public', 'legacy public'));
+    // The shared original of replacedId is gone; a private session took its id.
     fs.mkdirSync(path.dirname(privateFile), { recursive: true });
     fs.writeFileSync(privateFile, shareableTranscript('legc-private', 'legacy private'));
     const saved = fs.existsSync(sharesFile()) ? fs.readFileSync(sharesFile(), 'utf8') : null;
-    const legacy = { createdAt: 1 };
     fs.writeFileSync(sharesFile(), JSON.stringify({
         ...(saved ? JSON.parse(saved) : {}),
-        exactLegacyToken: { ...legacy, sessionId: publicId },
-        partialLegacyToken: { ...legacy, sessionId: 'legc0001-pu' },
-        // Exact in the private root, but the partial lookup finds the public one.
-        ambiguousLegacyToken: { ...legacy, sessionId: privateId },
-        // Bound to a transcript that is gone; the id now resolves to another file.
-        reboundToken: { ...legacy, sessionId: publicId, harnessId: 'pi', file: path.join(sessionDir, 'gone.jsonl') },
+        legacyPublicToken: { createdAt: 1, sessionId: publicId },
+        legacyReplacedToken: { createdAt: 1, sessionId: replacedId },
     }));
     try {
-        assert.equal((await fetch(`${base}/share/exactLegacyToken`)).status, 200, 'an exact legacy id keeps working');
-        const upgraded = (0, test_types_js_1.record)((0, test_types_js_1.record)(JSON.parse(fs.readFileSync(sharesFile(), 'utf8'))).exactLegacyToken);
-        assert.equal(upgraded.harnessId, 'pi');
-        assert.equal(upgraded.file, publicFile, 'the first successful serve binds the record to its source');
-        assert.equal((await fetch(`${base}/share/partialLegacyToken`)).status, 404, 'a legacy prefix is never matched partially');
-        assert.equal((await fetch(`${base}/share/ambiguousLegacyToken`)).status, 404, 'an ambiguous legacy id fails closed');
-        assert.equal((0, test_types_js_1.record)((0, test_types_js_1.record)(JSON.parse(fs.readFileSync(sharesFile(), 'utf8'))).ambiguousLegacyToken).file, undefined);
-        assert.equal((await fetch(`${base}/share/reboundToken`)).status, 404, 'a bound token never follows its id to another file');
+        const before = fs.readFileSync(sharesFile(), 'utf8');
+        assert.equal((await fetch(`${base}/share/legacyPublicToken`)).status, 404, 'an unbound row fails closed');
+        assert.equal((await fetch(`${base}/share/legacyReplacedToken`)).status, 404, 'never the private replacement');
+        assert.equal(fs.readFileSync(sharesFile(), 'utf8'), before, 'the public listener never writes the store');
+        assert.equal((await get(`/api/sessions/${publicId}/share`)).status, 404, 'an unbound row is not advertised');
+        const created = await post(`/api/sessions/${publicId}/share`, {});
+        const token = text(created.body.token);
+        assert.notEqual(token, 'legacyPublicToken', 'the legacy bearer is never handed back');
+        assert.equal((0, test_types_js_1.record)(JSON.parse(fs.readFileSync(sharesFile(), 'utf8'))).legacyPublicToken, undefined, 'and is retired');
+        assert.equal((await fetch(`${base}/share/${token}`)).status, 200);
     }
     finally {
         if (saved === null)
@@ -5704,26 +5708,77 @@ test('legacy share records serve only an exact, unambiguous id and are then boun
         await get('/api/sessions');
     }
 });
-test('an unlocked private session can still be shared on purpose (pd-7hi7)', async () => {
+test('a share is bound to its transcript: appends serve, replacements 404 and re-sharing rotates (pd-7hi7)', async () => {
+    const id = '2026-07-07T12-00-00-bindino1';
+    const file = path.join(sessionDir, `${id}.jsonl`);
+    fs.writeFileSync(file, shareableTranscript('bind-header', 'first words'));
+    const appended = JSON.stringify({ type: 'message', id: 's2', parentId: 's1', timestamp: '2026-07-07T12:00:02.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'wallabyappended' }], timestamp: '2026-07-07T12:00:02.000Z' } }) + '\n';
+    try {
+        const first = text((await post(`/api/sessions/${id}/share`, {})).body.token);
+        assert.equal((await fetch(`${base}/share/${first}`)).status, 200);
+        fs.appendFileSync(file, appended);
+        const grown = await fetch(`${base}/share/${first}`);
+        assert.equal(grown.status, 200, 'appending in place keeps the link');
+        assert.ok((await sharePayloadText(grown)).includes('wallabyappended'), 'the export follows the append');
+        // Same name, same bytes, new inode: an unrelated replacement.
+        fs.writeFileSync(`${file}.tmp`, fs.readFileSync(file));
+        fs.renameSync(`${file}.tmp`, file);
+        assert.equal((await fetch(`${base}/share/${first}`)).status, 404, 'a replaced file fails closed');
+        assert.equal((await get(`/api/sessions/${id}/share`)).status, 404, 'GET advertises no dead link');
+        assert.deepEqual((await del(`/api/sessions/${id}/share`)).body, { revoked: false, token: null });
+        const second = text((await post(`/api/sessions/${id}/share`, {})).body.token);
+        assert.notEqual(second, first, 're-sharing a changed source mints a new token');
+        assert.equal((await fetch(`${base}/share/${second}`)).status, 200);
+        assert.equal((await fetch(`${base}/share/${first}`)).status, 404, 'the old bearer stays dead');
+        assert.equal((0, test_types_js_1.record)(JSON.parse(fs.readFileSync(sharesFile(), 'utf8')))[first], undefined, 'and is retired');
+        assert.equal(text((await get(`/api/sessions/${id}/share`)).body.token), second);
+        // Same inode, rewritten with another transcript's header.
+        fs.writeFileSync(file, shareableTranscript('other-header', 'first words'));
+        assert.equal((await fetch(`${base}/share/${second}`)).status, 404, 'a different header id fails closed');
+    }
+    finally {
+        fs.rmSync(file, { force: true });
+        await get('/api/sessions');
+    }
+});
+test('an unlocked private session can be shared on purpose; management touches only its own transcript (pd-7hi7)', async () => {
     const privateId = '2026-07-07T11-00-00-shrpriv1';
     const privateFile = privatePiFile(privateId);
+    const publicTwin = path.join(sessionDir, `${privateId}.jsonl`);
     fs.mkdirSync(path.dirname(privateFile), { recursive: true });
     fs.writeFileSync(privateFile, shareableTranscript('shrpriv-header', 'intentional private share'));
-    const route = `${base}/api/sessions/${encodeURIComponent(privateId)}/share`;
+    const route = `/api/sessions/${encodeURIComponent(privateId)}/share`;
+    const unlockToken = async () => text((await post('/api/private-sessions/unlock', { pin: '2468' })).body.token);
     try {
         await put('/api/private-sessions/pin', { pin: '2468' });
-        assert.equal((await fetch(route, { method: 'POST' })).status, 404, 'a locked private session cannot be shared');
-        const unlock = { 'X-Pi-Dish-Private-Unlock': text((await post('/api/private-sessions/unlock', { pin: '2468' })).body.token) };
-        const created = await fetch(route, { method: 'POST', headers: { ...unlock, 'Content-Type': 'application/json' }, body: '{}' });
+        assert.equal((await fetch(base + route, { method: 'POST' })).status, 404, 'a locked private session cannot be shared');
+        const unlock = await unlockToken();
+        const created = await fetch(base + route, { method: 'POST', headers: { 'X-Pi-Dish-Private-Unlock': unlock, 'Content-Type': 'application/json' }, body: '{}' });
         assert.equal(created.status, 200);
         const token = text((0, test_types_js_1.record)(await created.json()).token);
-        const served = await fetch(`${base}/share/${token}`);
-        assert.equal(served.status, 200, 'the public token serves the private session it was created for');
-        assert.match(await served.text(), /<html/);
-        assert.equal((0, test_types_js_1.record)((0, test_types_js_1.record)(JSON.parse(fs.readFileSync(sharesFile(), 'utf8')))[token]).file, privateFile);
+        assert.equal((await fetch(`${base}/share/${token}`)).status, 200, 'the public token serves the private session it was created for');
+        await fetch(`${base}/api/private-sessions/lock`, { method: 'POST', headers: { 'X-Pi-Dish-Private-Unlock': unlock } });
+        assert.equal((await fetch(`${base}/share/${token}`)).status, 200, 'locking the UI does not revoke the link');
+        assert.equal((await get(route)).status, 404, 'a locked GET looks unknown');
+        assert.equal((await del(route)).status, 404, 'a locked DELETE looks unknown');
+        // A public session with the same id now answers the route: its management
+        // must neither reveal nor revoke the private transcript's token.
+        fs.writeFileSync(publicTwin, shareableTranscript('public-twin', 'public twin'));
+        await get('/api/sessions');
+        assert.equal((await get(route)).status, 404, 'GET does not hand out the private bearer');
+        assert.deepEqual((await del(route)).body, { revoked: false, token: null }, 'DELETE does not revoke it');
+        assert.ok((0, test_types_js_1.record)(JSON.parse(fs.readFileSync(sharesFile(), 'utf8')))[token], 'the private share is intact');
+        fs.rmSync(publicTwin);
+        await get('/api/sessions');
+        assert.equal((await fetch(`${base}/share/${token}`)).status, 200);
+        const revoked = await fetch(base + route, { method: 'DELETE', headers: { 'X-Pi-Dish-Private-Unlock': await unlockToken() } });
+        assert.deepEqual(await revoked.json(), { revoked: true, token });
+        assert.equal((await fetch(`${base}/share/${token}`)).status, 404, 'only revoking stops it');
     }
     finally {
         fs.rmSync(privateFile, { force: true });
+        fs.rmSync(publicTwin, { force: true });
         fs.rmSync(path.join(tmpHome, '.pi', 'dish', 'private-pin.json'), { force: true });
         await get('/api/sessions');
     }

@@ -1075,9 +1075,11 @@ exposes nothing else: no API, no other sessions, no way to drive the agent.
 Handy for handing a specific trace to someone without opening the whole
 (unauthenticated) UI to them. **Revoke** in the same modal invalidates the
 token immediately. A token stays bound to the transcript it was created for:
-if that file goes away the link answers 404 rather than showing another
-session. Links from older releases keep working only while their stored id
-names exactly one session.
+if that file goes away, is replaced, or is rewritten as a new file, the link
+answers 404 rather than showing another session; share again for a new link.
+Appending to the session keeps it working. Links created before this binding
+existed no longer work; share again to replace them. A link to a private
+session stays valid after the UI is locked again; only **Revoke** stops it.
 
 The share route (`GET /share/<token>`) is always served by the main server.
 Three env vars tune how links are exposed:

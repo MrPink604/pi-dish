@@ -28,6 +28,8 @@ export interface OmpExportData {
 
 export interface OmpExportOptions {
   snapshot?: unknown;
+  /** Transcript bytes already read; exported from a temporary view instead of sessionPath. */
+  content?: string;
 }
 
 const SESSION_DATA_RE = /(<script\b(?=[^>]*\bid=["']session-data["'])[^>]*>)([\s\S]*?)(<\/script>)/i;
@@ -82,8 +84,8 @@ export function injectOmpExportSnapshot(html: string, snapshot: unknown): string
     + html.slice(match.index + match[0].length);
 }
 
-function headerFirstSession(sessionPath: string): { sessionPath: string; tempDir: string | null } {
-  const lines = fs.readFileSync(sessionPath, 'utf8').split('\n');
+function headerFirstSession(sessionPath: string, content?: string): { sessionPath: string; tempDir: string | null } {
+  const lines = (content ?? fs.readFileSync(sessionPath, 'utf8')).split('\n');
   const headerIndex = lines.findIndex((line) => {
     try {
       const entry: unknown = JSON.parse(line);
@@ -91,7 +93,7 @@ function headerFirstSession(sessionPath: string): { sessionPath: string; tempDir
     } catch { return false; }
   });
   if (headerIndex < 0) throw new Error('OMP session has no session header');
-  if (headerIndex === 0) return { sessionPath, tempDir: null };
+  if (headerIndex === 0 && content === undefined) return { sessionPath, tempDir: null };
 
   // OMP's offline exporter requires the header first. Move (never drop) the
   // title/init preamble in a temporary view, leaving the original bytes intact.
@@ -117,13 +119,13 @@ function headerFirstSession(sessionPath: string): { sessionPath: string; tempDir
   return { sessionPath: normalizedPath, tempDir };
 }
 
-export function exportOmpSessionHtml(sessionPath: string, outputPath: string, { snapshot }: OmpExportOptions = {}): Promise<string> {
+export function exportOmpSessionHtml(sessionPath: string, outputPath: string, { snapshot, content }: OmpExportOptions = {}): Promise<string> {
   const descriptor = getHarness('omp');
   if (!descriptor?.argv.export) throw new Error('OMP HTML export is not supported');
   const spec = resolveLaunchSpec(descriptor);
   let normalized;
   try {
-    normalized = headerFirstSession(sessionPath);
+    normalized = headerFirstSession(sessionPath, content);
   } catch (error) {
     return Promise.reject(error);
   }
