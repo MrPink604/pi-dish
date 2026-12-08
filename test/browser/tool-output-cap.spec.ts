@@ -8,15 +8,17 @@ const numbered = (count: number, label: string) => Array.from({ length: count },
 const FULL = numbered(120, 'cap-line');
 const JSON_PREFIX = `{"a":1}${' '.repeat(2100)}tail is plain text`;
 const PREVIEW = `${FULL.slice(0, 2000)} … (truncated)`;
+/** The full read names a legacy Pi id by its exact `~sk1_` key. */
+const exact = (id: string) => `~sk1_${Buffer.from(JSON.stringify(['pi', id])).toString('base64url')}`;
 
-function writeSession(host: BrowserHost, id: string) {
+function writeSession(host: BrowserHost, id: string, text = FULL) {
   const dir = join(host.home, '.pi/agent/sessions/cap-project');
   mkdirSync(dir, { recursive: true });
   const result = (entry: string, text: string) => ({ type: 'message', id: entry, timestamp: '2026-12-08T03:00:01.000Z',
     message: { role: 'toolResult', toolCallId: `call-${entry}`, toolName: 'bash', content: [{ type: 'text', text }] } });
   writeFileSync(join(dir, `${id}.jsonl`), [
     { type: 'session', version: 3, id, cwd: '/fixture/cap-project', timestamp: '2026-12-08T03:00:00.000Z' },
-    result('r-cap', FULL), result('r-json', JSON_PREFIX),
+    result('r-cap', text), result('r-json', JSON_PREFIX),
   ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
 }
 async function open(page: Page, fleet: FleetFixture, host: BrowserHost, id: string) {
@@ -50,8 +52,11 @@ test('a capped result renders as the uncapped one, then shows and copies the bou
   const uncapped = await html();
 
   oldServer = false;
-  const requests: string[] = [];
-  page.on('request', request => { if (request.url().includes(`/api/sessions/${id}/messages`)) requests.push(new URL(request.url()).search); });
+  const requests: string[] = [], fullPaths: string[] = [];
+  page.on('request', request => {
+    if (request.url().includes(`/api/sessions/${id}/messages`)) requests.push(new URL(request.url()).search);
+    if (isFullRead(request)) fullPaths.push(new URL(request.url()).pathname);
+  });
   await open(page, fleet, fleet.self, id);
   await expect(page.locator('#messages .tool-output-btn')).toHaveCount(2);
   expect(await html()).toEqual(uncapped);
@@ -70,7 +75,7 @@ test('a capped result renders as the uncapped one, then shows and copies the bou
   await row.locator('.tool-output-btn').click();
   await expect(row.locator('.tool-output-btn')).toHaveText('Copy full output');
   expect(await row.locator('.tool-result-content > pre').textContent()).toBe(FULL);
-  expect(requests.at(-1)).toBe('?limit=1&before=1&view=client');
+  expect(fullPaths).toEqual([`/api/sessions/${exact(id)}/messages`]);
 
   await page.evaluate(() => {
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { document.body.dataset.copied = text; } } });
@@ -78,7 +83,7 @@ test('a capped result renders as the uncapped one, then shows and copies the bou
   await row.locator('.tool-output-btn').click();
   await expect(row.locator('.tool-output-btn')).toHaveText('Copied');
   expect(await page.evaluate(() => document.body.dataset.copied)).toBe(FULL);
-  expect(requests.filter(search => search.startsWith('?limit=1&'))).toHaveLength(1);
+  expect(fullPaths).toHaveLength(1);
 });
 
 test('the full read goes to the owning peer with its credential', async ({ page, fleet }) => {
@@ -92,21 +97,24 @@ test('the full read goes to the owning peer with its credential', async ({ page,
   await row.locator('.tool-output-btn').click();
   await expect(row.locator('.tool-output-btn')).toHaveText('Copy full output');
   expect(await row.locator('.tool-result-content > pre').textContent()).toBe(FULL);
-  expect(reads.map(request => request.url().startsWith(`${fleet.peer.base}/api/sessions/${id}/messages?`))).toEqual([true]);
+  expect(reads.map(request => request.url().startsWith(`${fleet.peer.base}/api/sessions/${exact(id)}/messages?`))).toEqual([true]);
   expect(await reads[0]!.headerValue('authorization')).toBe(`Bearer ${fleet.peer.token}`);
 });
 
-test('a failed or retargeted full read never replaces the preview, and a retry still works', async ({ page, fleet }) => {
+test('a failed, retargeted or same-id replaced full read never replaces the preview, and a retry still works', async ({ page, fleet }) => {
   const id = '2026-12-08T03-00-00-capfail1';
   writeSession(fleet.self, id);
-  const replies: ('error' | 'other' | 'real')[] = ['error', 'other', 'real'];
-  await page.route(`${fleet.self.base}/api/sessions/${id}/messages?limit=1&**`, async route => {
+  const at = (index: number, c: string) => FULL.slice(0, index) + c + FULL.slice(index + 1);
+  // Same entry id each time: a changed preview, capped-prefix tail, line count or length.
+  const replaced = { preview: at(100, 'Z'), tail: at(2010, 'Z'), lines: at(FULL.length - 5, '\n'), chars: `${FULL}x` };
+  const replies: string[] = ['error', 'other', 'preview', 'tail', 'lines', 'chars', 'real'];
+  const row0 = (id: string, content: string) => ({ json: { view: 'client', messages: [{ index: 0, id, role: 'toolResult', toolName: 'bash', content }],
+    firstIndex: 0, lastIndex: 0, totalMessages: 2, hasMore: false, session: {} } });
+  await page.route(`${fleet.self.base}/api/sessions/${exact(id)}/messages?limit=1&**`, async route => {
     const reply = replies.shift();
     if (reply === 'error') return route.fulfill({ status: 500, json: { error: 'disk unavailable' } });
-    if (reply === 'other') {
-      return route.fulfill({ json: { view: 'client', messages: [{ index: 0, id: 'r-other', role: 'toolResult', toolName: 'bash', content: 'someone else' }],
-        firstIndex: 0, lastIndex: 0, totalMessages: 2, hasMore: false, session: {} } });
-    }
+    if (reply === 'other') return route.fulfill(row0('r-other', 'someone else'));
+    if (reply && reply in replaced) return route.fulfill(row0('r-cap', replaced[reply as keyof typeof replaced]));
     return route.continue();
   });
   await open(page, fleet, fleet.self, id);
@@ -115,12 +123,63 @@ test('a failed or retargeted full read never replaces the preview, and a retry s
   await button.click();
   await expect(button).toHaveText(/^Failed: .*disk unavailable.* — retry$/);
   expect(await pre.textContent()).toBe(PREVIEW);
-  await button.click();
-  await expect(button).toHaveText('Failed: this output has changed; reload the session — retry');
-  expect(await pre.textContent()).toBe(PREVIEW);
+  for (const reply of ['other', 'preview', 'tail', 'lines', 'chars']) {
+    await button.click();
+    await expect(button, reply).toHaveText('Failed: this output has changed; reload the session — retry');
+    expect(await pre.textContent(), reply).toBe(PREVIEW);
+    await expect.poll(() => replies[0], reply).not.toBe(reply);
+  }
   await button.click();
   await expect(button).toHaveText('Copy full output');
   expect(await pre.textContent()).toBe(FULL);
+});
+
+test('a host endpoint replaced after render reloads the transcript before any full read', async ({ page, fleet }) => {
+  const id = '2026-12-08T03-00-00-capmove1';
+  writeSession(fleet.peer, id);
+  const moved = 'http://cap-moved.test:9';
+  await page.route(`${moved}/**`, async route => {
+    const response = await route.fetch({ url: route.request().url().replace(moved, fleet.peer.base) });
+    return route.fulfill({ response });
+  });
+  const reads: string[] = [], tails: string[] = [];
+  page.on('request', request => {
+    if (isFullRead(request)) reads.push(request.url());
+    else if (request.url().includes('/messages?limit=50&')) tails.push(request.url());
+  });
+  await open(page, fleet, fleet.peer, id);
+  const row = result(page, 0);
+  await row.locator('summary.tool-result-header').click();
+  await page.evaluate(({ hostId, moved }) => {
+    const directory = fixtureApp.features.hostDirectory;
+    directory.replaceCatalog(directory.catalog.map(entry => entry.hostId === hostId ? { ...entry, base: moved } : entry));
+  }, { hostId: fleet.peer.hostId, moved });
+  tails.length = 0;
+  await row.locator('.tool-output-btn').click();
+  await expect.poll(() => tails).toEqual([expect.stringMatching(new RegExp(`^${moved}/api/sessions/${id}/messages\\?limit=50&`))]);
+  expect(reads).toEqual([]);
+  // The reloaded rows belong to the new endpoint, which serves the full read.
+  await page.locator('#messages details.tool-group > summary').click();
+  await row.locator('summary.tool-result-header').click();
+  await row.locator('.tool-output-btn').click();
+  await expect(row.locator('.tool-output-btn')).toHaveText('Copy full output');
+  expect(reads.map(url => url.startsWith(`${moved}/api/sessions/${exact(id)}/messages?`))).toEqual([true]);
+});
+
+test('expanding finds video paths past the preview and keeps the players it already had', async ({ page, fleet }) => {
+  const id = '2026-12-08T03-00-00-capvid01';
+  const lines = FULL.split('\n');
+  writeSession(fleet.self, id, [`see clips/early.mp4`, ...lines.slice(1, -1), `then clips/late.mp4`].join('\n'));
+  await page.route('**/file/content?**', route => route.fulfill({ status: 200, contentType: 'video/mp4', body: '' }));
+  await open(page, fleet, fleet.self, id);
+  const row = result(page, 0), players = row.locator('.msg-videos > .video-player[data-video-inferred]');
+  await row.locator('summary.tool-result-header').click();
+  await expect(players).toHaveCount(1);
+  await players.first().evaluate(node => { node.dataset.kept = '1'; });
+  await row.locator('.tool-output-btn').click();
+  await expect(row.locator('.tool-output-btn')).toHaveText('Copy full output');
+  await expect(players).toHaveCount(2);
+  expect(await players.evaluateAll(nodes => nodes.map(node => [node.dataset.kept ?? '', node.dataset.videoName]))).toEqual([['1', 'early.mp4'], ['', 'late.mp4']]);
 });
 
 test('leaving the session mid-read retires it; the retained preview is restored ready to retry', async ({ page, fleet }) => {
@@ -129,7 +188,7 @@ test('leaving the session mid-read retires it; the retained preview is restored 
   let release = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
   let held = 0;
-  await page.route(`${fleet.self.base}/api/sessions/${id}/messages?limit=1&**`, async route => {
+  await page.route(`${fleet.self.base}/api/sessions/${exact(id)}/messages?limit=1&**`, async route => {
     if (held++ === 0) {
       await gate;
       return route.fulfill({ json: { view: 'client', messages: [{ index: 0, id: 'r-cap', role: 'toolResult', toolName: 'bash', content: 'STALE FULL TEXT' }],

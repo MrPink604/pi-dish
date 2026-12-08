@@ -6308,6 +6308,9 @@ test('GET /api/agent-docs/:topic serves markdown and gates the topic name', asyn
   }
 });
 
+/** The browser's full-output read names a legacy Pi id by its exact `~sk1_` alias. */
+const exactRoute = (id: string) => `~sk1_${Buffer.from(JSON.stringify(['pi', id])).toString('base64url')}`;
+
 test('private sessions stay hidden from lists, search and session routes until the PIN unlocks them', async () => {
   const privateId = '2026-07-05T10-00-00-privat01';
   const privateFile = path.join(tmpHome, '.local', 'state', 'pi-dish', 'private-sessions', 'pi', `${privateId}.jsonl`);
@@ -6319,7 +6322,7 @@ test('private sessions stay hidden from lists, search and session routes until t
     { type: 'message', id: 'priv-out', message: { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: privateOutput }], timestamp: '2026-07-05T10:00:02.000Z' } },
   ].map(e => JSON.stringify(e)).join('\n') + '\n');
   const capRead = '/messages?limit=50&view=client&outputCap=1', fullRead = '/messages?limit=1&before=2&view=client';
-  const route = `/api/sessions/${encodeURIComponent(privateId)}`;
+  const route = `/api/sessions/${encodeURIComponent(privateId)}`, fullRoute = `/api/sessions/${exactRoute(privateId)}`;
   const unlocked = (token: string) => ({ 'X-Pi-Dish-Private-Unlock': token });
   const listed = async (headers: Record<string, string> = {}) => {
     const response = await fetch(`${base}/api/sessions`, { headers });
@@ -6333,7 +6336,7 @@ test('private sessions stay hidden from lists, search and session routes until t
     assert.equal(await listed(), undefined, 'a locked list omits the row');
     assert.deepEqual(await searched(), [], 'a locked search omits its content');
     assert.equal((await get(`${route}/messages`)).status, 404, 'a locked route looks unknown');
-    for (const read of [capRead, fullRead]) assert.equal((await get(`${route}${read}`)).status, 404, `a locked ${read} looks unknown`);
+    for (const read of [`${route}${capRead}`, `${fullRoute}${fullRead}`]) assert.equal((await get(read)).status, 404, `a locked ${read} looks unknown`);
     assert.equal((await get(`/api/sessions/resolve?id=${privateId.slice(0, 12)}`)).status, 404);
     assert.equal((await post('/api/private-sessions/unlock', { pin: '1234' })).status, 409, 'no PIN set yet');
 
@@ -6353,13 +6356,13 @@ test('private sessions stay hidden from lists, search and session routes until t
       'EventSource-style query tokens unlock too');
     const cappedRow = present(records(record(await (await fetch(`${base}${route}${capRead}`, { headers: unlocked(token) })).json()).messages).find(m => m.id === 'priv-out'));
     assert.deepEqual(cappedRow.outputCap, { lines: 1, chars: privateOutput.length });
-    const fullRows = records(record(await (await fetch(`${base}${route}${fullRead}`, { headers: unlocked(token) })).json()).messages);
+    const fullRows = records(record(await (await fetch(`${base}${fullRoute}${fullRead}`, { headers: unlocked(token) })).json()).messages);
     assert.deepEqual(fullRows.map(m => [m.id, records(m.content)[0]?.text]), [['priv-out', privateOutput]]);
     assert.deepEqual(await (await fetch(`${base}/api/private-sessions`, { headers: unlocked(token) })).json(), { pinSet: true, unlocked: true });
 
     await fetch(`${base}/api/private-sessions/lock`, { method: 'POST', headers: unlocked(token) });
     assert.equal((await fetch(`${base}${route}/messages`, { headers: unlocked(token) })).status, 404, 'locking revokes the token');
-    assert.equal((await fetch(`${base}${route}${fullRead}`, { headers: unlocked(token) })).status, 404, 'locking revokes the full read');
+    assert.equal((await fetch(`${base}${fullRoute}${fullRead}`, { headers: unlocked(token) })).status, 404, 'locking revokes the full read');
     assert.equal(await listed(unlocked(token)), undefined);
   } finally {
     fs.rmSync(privateFile, { force: true });
@@ -6973,6 +6976,7 @@ test('GET /api/sessions/:id/messages?view=client&outputCap=1 caps only plain pre
     tool('r-ipy', 'ipython', [{ type: 'text', text: ipython }]),
     tool('r-image', 'read', [{ type: 'text', text: plain }, { type: 'image', data: Buffer.from('png').toString('base64'), mimeType: 'image/png' }]),
     tool('r-video-file', 'read', [{ type: 'text', text: plain }, { type: 'file', path: '/tmp/clip.mp4' }]),
+    tool('r-bad-block', 'bash', [{ type: 'text', text: plain }, 42, { kind: 'untyped' }]),
     ...['spawn_worker', 'codemode', 'wait', 'eval'].map(name => tool(`r-${name}`, name, [{ type: 'text', text: plain }])),
   ].map(e => JSON.stringify(e)).join('\n') + '\n');
   const textOf = (message: Record<string, unknown>) => typeof message.content === 'string' ? message.content : String(records(message.content)[0]?.text);
@@ -6985,7 +6989,7 @@ test('GET /api/sessions/:id/messages?view=client&outputCap=1 caps only plain pre
     assert.equal(byId('r-string').content, plain.slice(0, 2048), 'string content stays a string');
     assert.deepEqual(byId('r-json-prefix').outputCap, { lines: 1, chars: jsonPrefix.length }, 'a JSON-looking prefix of plain text is still capped');
     assert.equal(textOf(byId('r-surrogate')), 'a'.repeat(2047), 'the cut never splits a surrogate pair');
-    const uncapped = ['r-edge', 'r-json', 'r-ipy', 'r-image', 'r-video-file', 'r-spawn_worker', 'r-codemode', 'r-wait', 'r-eval'];
+    const uncapped = ['r-edge', 'r-json', 'r-ipy', 'r-image', 'r-video-file', 'r-bad-block', 'r-spawn_worker', 'r-codemode', 'r-wait', 'r-eval'];
     for (const id of uncapped) assert.equal(byId(id).outputCap, undefined, `${id} is not capped`);
     assert.equal(textOf(byId('r-json')), longJson);
     assert.equal(textOf(byId('r-ipy')), ipython);
@@ -7001,14 +7005,18 @@ test('GET /api/sessions/:id/messages?view=client&outputCap=1 caps only plain pre
       assert.equal(textOf(old), plain, query);
     }
 
-    // The browser's full read: the same route, one message, no outputCap.
+    // The browser's full read: the same route by its exact key, one message, no outputCap.
     const index = Number(read.index);
-    const full = (await get(`/api/sessions/${capId}/messages?limit=1&before=${index + 1}&view=client`)).body;
+    const full = (await get(`/api/sessions/${exactRoute(capId)}/messages?limit=1&before=${index + 1}&view=client`)).body;
     const only = records(full.messages);
     assert.equal(only.length, 1);
     assert.equal(only[0]?.id, 'r-plain');
     assert.equal(only[0]?.index, index);
     assert.equal(textOf(present(only[0])), plain);
+    // A bare Pi id may prefix-match another file; its exact key never does.
+    const prefix = capId.slice(0, -2);
+    assert.equal(records((await get(`/api/sessions/${prefix}/messages?limit=1&before=${index + 1}&view=client`)).body.messages)[0]?.id, 'r-plain');
+    assert.deepEqual((await get(`/api/sessions/${exactRoute(prefix)}/messages?limit=1&before=${index + 1}&view=client`)).body.messages, []);
   } finally {
     fs.rmSync(capFile, { force: true });
   }

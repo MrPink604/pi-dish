@@ -237,15 +237,17 @@ export function createVideoControls(options: {
     if (!/\.(?:mp4|m4v|webm|mov|ogv|mkv)\b/i.test(text)) return;
     const parent = pre.parentElement;
     if (!parent) return;
-    const seen = new Set<string>();
+    // A re-scan (a capped preview expanded to its full text) keeps the players it already inferred.
+    const kept = parent.querySelectorAll<HTMLElement>(':scope > .msg-videos > .video-player[data-video-inferred]');
+    const seen = new Set<string>(Array.from(kept, player => player.dataset.videoSrc || ''));
     const cards: HTMLElement[] = [];
     for (const token of findPathTokens(text)) {
-      if (token.artifact || cards.length >= MAX_TOOL_OUTPUT_VIDEOS) continue;
+      if (token.artifact || kept.length + cards.length >= MAX_TOOL_OUTPUT_VIDEOS) continue;
       const mimeType = videoMimeForPath(token.token);
       if (!mimeType) continue;
       const resolved = resolveSource(token.token, context);
-      if (!resolved || seen.has(resolved.src)) continue;
-      seen.add(resolved.src);
+      if (!resolved || seen.has(sanitizeMediaSrc(resolved.src))) continue;
+      seen.add(sanitizeMediaSrc(resolved.src));
       cards.push(buildPlayer({
         src: resolved.src,
         name: mediaFileName(token.token),

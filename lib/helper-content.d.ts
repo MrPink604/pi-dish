@@ -9,6 +9,10 @@ export declare function getToolSummary(toolName: string, args: unknown): string;
 /**
  * Unwrap Prime's `BashResult(exit_code=0, output='...', duration=0.017)` repr to
  * its output. Null for anything else, including a partial streaming prefix.
+ * Linear time (the server classifies with it on the request path): the quoted
+ * output is any run without line terminators whose quote characters are each
+ * escaped, ending at the latest quote the closing tail accepts — the language
+ * and capture of `output=(['"])((?:\\.|(?!\2).)*)\2`, without its backtracking.
  */
 export declare function parseIpythonResult(text: unknown): {
     exitCode: number;

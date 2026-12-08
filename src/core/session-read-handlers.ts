@@ -80,6 +80,8 @@ function capToolOutput(message: SessionMessage): { content: unknown; outputCap: 
   if (message.role !== 'toolResult' || typeof message.id !== 'string' || !message.id) return null;
   if (typeof message.toolName === 'string' && Object.hasOwn(UNCAPPED_TOOL_NAMES, message.toolName)) return null;
   if (extractImageBlocks(message.content).length || extractVideoBlocks(message.content).length) return null;
+  // The browser drops blocks that are neither strings nor typed records; counting them as empty lines would skew outputCap.
+  if (Array.isArray(message.content) && message.content.some(block => typeof block !== 'string' && !(isRecord(block) && typeof block.type === 'string'))) return null;
   const full = extractTextContent(message.content);
   if (full.length <= TOOL_OUTPUT_CAP || parseIpythonResult(full) || parseJsonToolOutput(full)) return null;
   const high = full.charCodeAt(TOOL_OUTPUT_CAP - 1);

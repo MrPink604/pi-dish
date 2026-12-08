@@ -271,8 +271,10 @@ It also covers loaded empty assistant rows across paging, live catch-up and cach
 restoration: no false unloaded gaps, stray assistant headers or thinking-only groups.
 
 `tool-output-cap.spec.js` covers capped tool output against real self and peer
-servers: render parity with an uncapped (older-server) page, the bound full read,
-failure and retarget refusal, retirement on session switch, and the 390×844 tap target.
+servers: render parity with an uncapped (older-server) page, the bound full read
+on the exact key, refusal of failed, retargeted and same-id replaced rows, an
+endpoint replaced after render, video paths past the preview, retirement on
+session switch, and the 390×844 tap target.
 
 `rich-text.spec.js` covers on-demand math loading and delayed hydration of live
 and retained transcripts. The desktop/mobile smoke waits for the visible rendered

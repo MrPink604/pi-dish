@@ -224,12 +224,31 @@ export function getToolSummary(toolName: string, args: unknown) {
 /**
  * Unwrap Prime's `BashResult(exit_code=0, output='...', duration=0.017)` repr to
  * its output. Null for anything else, including a partial streaming prefix.
+ * Linear time (the server classifies with it on the request path): the quoted
+ * output is any run without line terminators whose quote characters are each
+ * escaped, ending at the latest quote the closing tail accepts — the language
+ * and capture of `output=(['"])((?:\\.|(?!\2).)*)\2`, without its backtracking.
  */
 export function parseIpythonResult(text: unknown) {
   if (typeof text !== 'string') return null;
-  const m = /^BashResult\(exit_code=(-?\d+), output=(['"])((?:\\.|(?!\2).)*)\2(?:, duration=([0-9.eE+-]+))?\)\s*$/.exec(text);
-  if (!m) return null;
-  return { exitCode: Number(m[1]), output: pythonReprUnescape(m[3]), durationMs: m[4] != null ? Math.round(Number(m[4]) * 1000) : null };
+  const head = /^BashResult\(exit_code=(-?\d+), output=(['"])/.exec(text);
+  if (!head) return null;
+  const body = text.trimEnd(), start = head[0].length, quote = head[2];
+  if (body[body.length - 1] !== ')') return null;
+  const tail = /, duration=([0-9.eE+-]+)\)$/.exec(body);
+  // The longer body wins, as the greedy regex's did: the bare `)` close first.
+  const closes: [number, string | null][] = [[body.length - 2, null]];
+  if (tail) closes.push([tail.index - 1, tail[1]]);
+  for (const [close, duration] of closes) {
+    if (close < start || body[close] !== quote) continue;
+    let valid = true;
+    for (let i = start; i < close && valid; i++) {
+      const c = body[i];
+      valid = c !== '\n' && c !== '\r' && c !== '\u2028' && c !== '\u2029' && (c !== quote || body[i - 1] === '\\');
+    }
+    if (valid) return { exitCode: Number(head[1]), output: pythonReprUnescape(body.slice(start, close)), durationMs: duration != null ? Math.round(Number(duration) * 1000) : null };
+  }
+  return null;
 }
 
 /** The object or array formatJsonToolOutput pretty-prints, else null; the server shares it so it never caps output the browser would format. */

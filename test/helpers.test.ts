@@ -15,6 +15,7 @@ import katex = require('katex');
 import { assertBrowserApiContext } from './browser-vm.js';
 import { present, record } from './test-types.js';
 import assert = require('node:assert');
+import { pythonReprUnescape } from '../lib/helper-content';
 const H: typeof import('../src/browser/shared-helpers.js') = require('../public/helpers.js');
 import fs = require('node:fs');
 import path = require('node:path');
@@ -282,6 +283,32 @@ test('parseIpythonResult unwraps BashResult reprs only when complete', () => {
   assert.equal(H.parseIpythonResult("BashResult(exit_code=0, output='partial"), null);
   assert.equal(H.parseIpythonResult('plain kernel text'), null);
   assert.equal(H.parseIpythonResult(null), null);
+});
+
+test('parseIpythonResult matches the reference BashResult regex on every short shape', () => {
+  const reference = (text: string) => {
+    const m = /^BashResult\(exit_code=(-?\d+), output=(['"])((?:\\.|(?!\2).)*)\2(?:, duration=([0-9.eE+-]+))?\)\s*$/.exec(text);
+    return m ? { exitCode: Number(m[1]), output: pythonReprUnescape(m[3]!), durationMs: m[4] != null ? Math.round(Number(m[4]) * 1000) : null } : null;
+  };
+  const alphabet = ['a', '\\', "'", '"', '\n', ')', ','];
+  const bodies = [''];
+  for (let length = 1; length <= 4; length++) for (const body of bodies.filter(b => b.length === length - 1)) for (const c of alphabet) bodies.push(body + c);
+  const tails = [')', ', duration=1.5)', ' , duration=1)', ')  \n', '', ', duration=1)\')', ', duration=2e-3) \u2028'];
+  let checked = 0;
+  for (const quote of ["'", '"']) for (const body of bodies) for (const tail of tails) {
+    const text = `BashResult(exit_code=-2, output=${quote}${body}${quote}${tail}`;
+    assert.deepEqual(H.parseIpythonResult(text), reference(text), JSON.stringify(text));
+    checked++;
+  }
+  assert.ok(checked > 30000);
+});
+
+test('parseIpythonResult classifies pathological escaped output in linear time', () => {
+  for (const output of ['\\'.repeat(50000) + '\n\')', '\\'.repeat(50000) + 'x', '\\\''.repeat(25000) + '\n\')', '\\'.repeat(50000) + '\', duration=\n)']) {
+    const started = performance.now();
+    assert.equal(H.parseIpythonResult(`BashResult(exit_code=0, output='${output}`), null);
+    assert.ok(performance.now() - started < 50, `${output.length} chars took ${performance.now() - started}ms`);
+  }
 });
 
 test('getToolOutputText concatenates text blocks only', () => {

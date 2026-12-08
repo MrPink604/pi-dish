@@ -3191,16 +3191,22 @@ recognition errors are the user's to fix before the agent sees them.
   `src/core/session-read-handlers.ts`), so the 2,000-character preview,
   "(truncated)" note, header counts and preview line render as before. It
   caps only results the browser renders as that preview: an entry id is
-  required, `spawn_worker`/`codemode`/`wait`/`eval` and results carrying
-  image or video blocks are excluded, and so is text that
-  `parseIpythonResult` or `parseJsonToolOutput` (shared with
-  `formatJsonToolOutput`) accepts; the renderer never runs a parser on a
-  capped prefix. "Show full output" re-reads that one message through the
-  same `/messages` route (`limit=1&before=index+1`, no `outputCap`), so the
-  private gate, source lookup and fleet relay are the transcript's own, and
-  accepts it only if the returned row carries the rendered entry id. The
-  full text then lives in the transcript DOM; the same button copies it
-  synchronously. Subagent peeks do not request the cap.
+  required, `spawn_worker`/`codemode`/`wait`/`eval`, results carrying image
+  or video blocks or blocks the browser's decoder drops are excluded, and so
+  is text that `parseIpythonResult` (a linear-time scanner: it runs on the
+  request path) or `parseJsonToolOutput` (shared with `formatJsonToolOutput`)
+  accepts; the renderer never runs a parser on a capped prefix. "Show full
+  output" re-reads that one message through the same `/messages` route
+  (`limit=1&before=index+1`, no `outputCap`) under the session's exact
+  `~sk1_` key (a bare Pi id may prefix-match another file), so the private
+  gate, source lookup and fleet relay are the transcript's own. It reads
+  only from the endpoint that rendered the transcript (a replaced endpoint
+  reloads first) and accepts the row only if it carries the rendered entry
+  id, preview, capped-prefix tail and `outputCap` counts; a body changed past
+  the prefix with equal counts is not detectable without a server revision
+  token (pd-iif1). The full text then lives in the transcript DOM, video
+  paths past the preview gain players beside the ones it already had, and the
+  same button copies it synchronously. Subagent peeks do not request the cap.
 - **Focus mode** hides tool results, tool-call details, live tool panels, and
   `.message.assistant.no-text` (tool-only turns — without that class their
   empty header rows linger as stray markers). Both the static renderer and the

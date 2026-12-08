@@ -445,9 +445,10 @@ function renderToolResult(msg: RenderMessage, attrs = '') {
   const videos = extractVideoBlocks(msg.content);
   const videoCount = videos.length;
   const videosHtml = videoBlocksHtml(msg.content);
+  // The full read must reproduce this preview, the rest of the capped prefix and the counts before it replaces anything.
+  const capBar = cap && msg.id ? `<div class="tool-output-cap"><button type="button" class="tool-output-btn" data-entry-id="${escapeHtml(msg.id)}" data-cap-lines="${cap.lines}" data-cap-chars="${cap.chars}" data-cap-tail="${escapeHtml(content.slice(2000))}">Show full output (${lineCount.toLocaleString()} lines)</button></div>` : '';
   // A wait snapshot reads as job rows (status, run time, output) instead of
   // the model-facing markdown dump of the same data.
-  const capBar = cap && msg.id ? `<div class="tool-output-cap"><button type="button" class="tool-output-btn" data-entry-id="${escapeHtml(msg.id)}">Show full output (${lineCount.toLocaleString()} lines)</button></div>` : '';
   const outputHtml = formatted ? formatted.html : `<pre>${escapeHtml(truncate(content, 2000))}</pre>${capBar}`;
   const bodyHtml = waitJobs ? waitJobsHtml(waitJobs)
     : evalDetails ? evalBodyHtml(evalDetails, outputHtml, true)
