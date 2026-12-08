@@ -6,6 +6,7 @@ export function createSessionActivity(options: {
   sideChatActive: () => boolean;
 }) {
 const { document, sessionState } = options;
+const lifetime = new AbortController();
 let turnInProgress = false, disposed = false;
 let owner: SelectionOwner | null = null;
 
@@ -47,14 +48,19 @@ function updateWorkingIndicator() {
   if (mobile) mobile.textContent = elapsed + (tool ? ` · ${tool}` : '');
 }
 
+function stopWorkingTicker() {
+  if (!workingTicker) return;
+  clearInterval(workingTicker);
+  workingTicker = null;
+}
+
 // A running turn or compaction keeps the badge, ticker and Stop button alive.
 function syncActivityIndicator() {
   const active = turnInProgress || compactingNow;
-  if (active) {
-    if (!workingTicker) workingTicker = setInterval(updateWorkingIndicator, 1000);
-  } else if (workingTicker) {
-    clearInterval(workingTicker);
-    workingTicker = null;
+  if (active && !document.hidden) {
+    if (!workingTicker) workingTicker = setInterval(() => { if (!document.hidden) updateWorkingIndicator(); }, 1000);
+  } else {
+    stopWorkingTicker();
   }
   var workingDesktop = document.getElementById('sessionWorking');
   var workingMobile = document.getElementById('sessionWorkingMobile');
@@ -122,7 +128,15 @@ function toolFinished(id: string) { if (disposed) return; runningTools.delete(id
 const aborts = new Map<string, symbol>();
 function beginAbort(key: string) { if (disposed || aborts.has(key)) return null; const token = Symbol(); aborts.set(key, token); return token; }
 function endAbort(key: string, token?: symbol) { if (token === undefined || aborts.get(key) === token) aborts.delete(key); }
-function dispose() { if (disposed) return; disposed = true; if (workingTicker) clearInterval(workingTicker); workingTicker = null; runningTools.clear(); aborts.clear(); }
+document.addEventListener('visibilitychange', () => {
+  if (disposed) return;
+  if (document.hidden) { stopWorkingTicker(); return; }
+  if (turnInProgress || compactingNow) {
+    updateWorkingIndicator();
+    if (!workingTicker) workingTicker = setInterval(() => { if (!document.hidden) updateWorkingIndicator(); }, 1000);
+  }
+}, { signal: lifetime.signal });
+function dispose() { if (disposed) return; disposed = true; lifetime.abort(); stopWorkingTicker(); runningTools.clear(); aborts.clear(); }
 return { setTurn: setTurnInProgress, setCompacting, update: updateWorkingIndicator, toolStarted, toolFinished, beginAbort, endAbort, isAborting: (key: string) => aborts.has(key), syncComposerButtons, dispose,
   get turn() { return turnInProgress; }, get compacting() { return compactingNow; } };
 }

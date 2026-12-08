@@ -161,4 +161,122 @@ test('background polling stops while the document is hidden and resumes on retur
   await expect.poll(() => polls.length).toBeGreaterThan(paused);
 });
 
+test.describe('hidden-tab pause and boot dedup', () => {
+  test.use({ liveSessions: true });
+
+  test('hidden live session makes zero lineage/poll requests and refreshes once on becoming visible', async ({ page, fleet }) => {
+    await page.clock.install();
+    const lineagePath = `/api/sessions/${ROOT}/lineage`;
+    const initialLineage = page.waitForResponse(r => r.url().startsWith(`${fleet.self.base}${lineagePath}`));
+    const initialStream = page.waitForResponse(r => r.url().startsWith(`${fleet.self.base}/api/sessions/${ROOT}/stream`));
+    await fleet.select(fleet.self);
+    await Promise.all([initialLineage, initialStream]);
+    await page.clock.runFor(50);
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => document.documentElement.hasAttribute('data-fixture-hidden') });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => document.documentElement.hasAttribute('data-fixture-hidden') ? 'hidden' : 'visible' });
+    });
+    const setHidden = (hidden: boolean) => page.evaluate(value => {
+      document.documentElement.toggleAttribute('data-fixture-hidden', value);
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+
+    const hiddenRequests: string[] = [];
+    const onHiddenReq = (req: { url(): string }) => {
+      if (req.url().startsWith(`${fleet.self.base}/api/`)) hiddenRequests.push(new URL(req.url()).pathname + new URL(req.url()).search);
+    };
+    await setHidden(true);
+    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 200);
+    page.on('request', onHiddenReq);
+    // Advance across multiple 3s vault, 4s lineage, and 10s sidebar/review poll intervals,
+    // yielding real Node I/O ticks so any leaked fetch flushes to Playwright's request listener.
+    for (let i = 0; i < 6; i++) {
+      await page.clock.runFor(4_200);
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    page.off('request', onHiddenReq);
+    expect(hiddenRequests).toEqual([]);
+
+    const visibleRequests: string[] = [];
+    const onVisibleReq = (req: { url(): string }) => {
+      if (req.url().startsWith(`${fleet.self.base}/api/`)) visibleRequests.push(new URL(req.url()).pathname + new URL(req.url()).search);
+    };
+    page.on('request', onVisibleReq);
+    const resumeLineage = page.waitForResponse(r => r.url().startsWith(`${fleet.self.base}${lineagePath}`), { timeout: 1500 });
+    await setHidden(false);
+    await resumeLineage;
+    // Short settle well below the 4s lineage cadence: exactly one immediate refresh.
+    await page.clock.runFor(500);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(visibleRequests.filter(p => p === lineagePath)).toHaveLength(1);
+    expect(visibleRequests.filter(p => p.startsWith('/api/sessions?'))).toHaveLength(1);
+    expect(visibleRequests.filter(p => p === '/api/reviews')).toHaveLength(1);
+
+    // Normal 4s cadence resumes after becoming visible.
+    const nextLineage = page.waitForResponse(r => r.url().startsWith(`${fleet.self.base}${lineagePath}`), { timeout: 1500 });
+    await page.clock.runFor(4_100);
+    await nextLineage;
+    page.off('request', onVisibleReq);
+    expect(visibleRequests.filter(p => p === lineagePath)).toHaveLength(2);
+  });
+
+  test('boot and saved live-session restore make no duplicate requests and parallelize bootstrap', async ({ page, fleet }) => {
+    await page.evaluate(({ id, host }) => { localStorage.setItem('pi-dish-session', `${host} ${id}`); }, { id: ROOT, host: fleet.self.hostId });
+    const selfCounts = new Map<string, number>();
+    let peerIdentityCalls = 0;
+    const onReq = (req: { url(): string }) => {
+      const url = new URL(req.url());
+      if (url.origin === fleet.self.base && url.pathname.startsWith('/api/')) {
+        const key = url.pathname + url.search;
+        selfCounts.set(key, (selfCounts.get(key) ?? 0) + 1);
+      } else if (url.origin === fleet.peer.base && url.pathname === '/api/host') {
+        peerIdentityCalls += 1;
+      }
+    };
+    page.on('request', onReq);
+    const streamOpen = page.waitForResponse(r => r.url().startsWith(`${fleet.self.base}/api/sessions/${ROOT}/stream`));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('#messages')).toContainText('self root transcript');
+    await streamOpen;
+    // Wait past the SSE init event so any duplicate /reviews or /messages?after= would have fired.
+    await page.waitForTimeout(500);
+    page.off('request', onReq);
+
+    expect(selfCounts.get('/api/host')).toBe(1);
+    expect(selfCounts.get('/api/hosts')).toBe(1);
+    expect(selfCounts.get('/api/config')).toBe(1);
+    expect(selfCounts.get('/api/themes')).toBe(1);
+    expect(selfCounts.get('/api/settings')).toBe(1);
+    expect(selfCounts.get('/api/vault')).toBe(1);
+    expect(selfCounts.get('/api/reviews')).toBe(1);
+    expect(selfCounts.get(`/api/sessions/${ROOT}/reviews?modes=full`)).toBe(1);
+    expect(selfCounts.get(`/api/sessions/${ROOT}/messages?limit=50`)).toBe(1);
+    expect([...selfCounts.keys()].filter(k => k.startsWith(`/api/sessions/${ROOT}/messages?after=`))).toEqual([]);
+    expect(peerIdentityCalls).toBe(1);
+
+    // Parallel bootstrap: /api/hosts, /config, /themes, /settings, /vault start while /api/host is held,
+    // while /api/sessions waits for self identity before publishing.
+    let heldIdentity: Route | null = null;
+    const beforeIdentity: string[] = [];
+    await page.route(`${fleet.self.base}/api/host`, route => { heldIdentity = route; });
+    const recordEarly = (req: { url(): string }) => {
+      const url = new URL(req.url());
+      if (url.origin === fleet.self.base && url.pathname.startsWith('/api/')) beforeIdentity.push(url.pathname);
+    };
+    page.on('request', recordEarly);
+    try {
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      for (const path of ['/api/hosts', '/api/config', '/api/themes', '/api/settings', '/api/vault']) {
+        await expect.poll(() => beforeIdentity.includes(path)).toBe(true);
+      }
+      expect(beforeIdentity.includes('/api/sessions')).toBe(false);
+    } finally {
+      page.off('request', recordEarly);
+      await page.unroute(`${fleet.self.base}/api/host`);
+      await (heldIdentity as Route | null)?.continue().catch(() => {});
+    }
+  });
+});
+
 export {};

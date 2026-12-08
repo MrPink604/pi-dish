@@ -289,3 +289,22 @@ test('saving a catalog preserves unrelated source owners while removing changed 
     await current;
     assert.equal(events[0][0], 'identified');
 });
+test('beforeFleetPublish holds fleet publication until self identity settles and drops superseded loads', async () => {
+    let releaseIdentity;
+    const gate = new Promise(resolve => { releaseIdentity = resolve; });
+    const { discovery, calls, events, setHosts } = fixture({ beforeFleetPublish: () => gate });
+    setHosts([]);
+    const first = discovery.loadFleet();
+    (0, test_types_js_1.present)(calls[0]).resolve(response({ hosts: [{ base: '/hosts/early' }] }));
+    await (0, promises_1.setImmediate)();
+    assert.equal(events.length, 0);
+    const second = discovery.loadFleet();
+    (0, test_types_js_1.present)(calls[1]).resolve(response({ hosts: [{ base: '/hosts/latest' }] }));
+    await (0, promises_1.setImmediate)();
+    assert.equal(events.length, 0);
+    releaseIdentity();
+    await Promise.all([first, second]);
+    assert.deepEqual(events.map(event => event[0]), ['fleet', 'afterFleet']);
+    const published = (0, test_types_js_1.record)(events[0]?.[1]), publishedHosts = Array.isArray(published.hosts) ? published.hosts : [];
+    assert.equal((0, test_types_js_1.record)(publishedHosts[0]).base, '/hosts/latest');
+});

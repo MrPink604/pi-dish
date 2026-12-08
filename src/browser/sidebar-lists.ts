@@ -22,7 +22,7 @@ export function createSidebarLists(options: {
   const { document, sessionState } = options, api = createSessionApi(options.request);
   const originApi = options.origin && createSessionApi(options.origin.request);
   let loadedSelf = false, selfFailures = 0, retrySelfAt = 0;
-  let disposed = false, sequence = 0, indexing = false, queriedFor = '';
+  let disposed = false, mounted = false, sequence = 0, indexing = false, queriedFor = '';
   let indexingTimer: ReturnType<typeof setTimeout> | null = null, pollTimer: ReturnType<typeof setInterval> | null = null;
   let progress: HTMLElement | null = null;
   const pendingHosts = new Map<string, SidebarListHost>();
@@ -138,9 +138,25 @@ export function createSidebarLists(options: {
   }
   function invalidate() { sequence++; loader.retireRequests(); pendingHosts.clear(); renderProgress(); }
   function refresh(respectBackoff = false) { if (disposed) return Promise.resolve(); options.refreshFleet(); return load(options.query() || undefined, { background: true, respectBackoff }); }
-  // Hidden documents skip background polls; a slept laptop shouldn't wake to a request burst.
-  function mount() { if (!disposed && !pollTimer) pollTimer = setInterval(() => { if (document.hidden) return; void refresh(true); }, 10000); }
-  function dispose() { if (disposed) return; busy(false); disposed = true; sequence++; clearInterval(pollTimer ?? undefined); clearTimeout(indexingTimer ?? undefined); pollTimer = indexingTimer = null; loader.prune(new Set()); pendingHosts.clear(); progress?.remove(); progress = null; }
+  function startPoll() {
+    clearInterval(pollTimer ?? undefined);
+    pollTimer = null;
+    if (disposed || document.hidden) return;
+    pollTimer = setInterval(() => { if (document.hidden) return; void refresh(true); }, 10000);
+  }
+  function onVisibilityChange() {
+    if (disposed) return;
+    if (document.hidden) { clearInterval(pollTimer ?? undefined); clearTimeout(indexingTimer ?? undefined); pollTimer = indexingTimer = null; return; }
+    startPoll();
+  }
+  // Hidden documents pause background polls; visibility resume triggers one refresh in app.ts and re-arms the interval.
+  function mount() {
+    if (disposed || mounted) return;
+    mounted = true;
+    startPoll();
+    document.addEventListener?.('visibilitychange', onVisibilityChange);
+  }
+  function dispose() { if (disposed) return; busy(false); disposed = true; document.removeEventListener?.('visibilitychange', onVisibilityChange); sequence++; clearInterval(pollTimer ?? undefined); clearTimeout(indexingTimer ?? undefined); pollTimer = indexingTimer = null; loader.prune(new Set()); pendingHosts.clear(); progress?.remove(); progress = null; }
   renderProgress();
   return { loader, load, loadHost, refresh: () => refresh(), publish, busy, invalidate, mount, dispose, get indexing() { return indexing; }, get queriedFor() { return queriedFor; } };
 }

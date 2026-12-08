@@ -32,6 +32,7 @@ export interface HostDiscoveryOptions {
   onFleet: (fleet: HostFleet) => void;
   onIdentified: (host: EffectiveHost, source: HostDiscoverySource, descriptor: HostDescriptor) => void;
   onConnection: (host: Readonly<EffectiveHost>, event: HostConnectionEvent) => void;
+  beforeFleetPublish?: () => Promise<void>;
   afterFleet: () => void;
   now?: () => number;
 }
@@ -45,7 +46,7 @@ export function decodeHostDescriptor(value: unknown): HostDescriptor | null {
 /** Descriptor requests capture both a routing endpoint and its catalog source. */
 export function createHostDiscovery(options: HostDiscoveryOptions) {
   const descriptors = new Map<string, HostDescriptor>();
-  const requests = new Map<HostDiscoverySource, object>();
+  const requests = new Map<HostDiscoverySource, { owner: object; done: Promise<void> }>();
   const now = options.now || Date.now;
   let selfSequence = 0;
   let selfFailures = 0, retrySelfAt: number | null = null;
@@ -90,10 +91,14 @@ export function createHostDiscovery(options: HostDiscoveryOptions) {
       const captured = Object.freeze({ ...host });
       const source = options.sourceFor(captured);
       if (!source) return;
+      const active = requests.get(source);
+      if (!refresh && active) { await active.done; return; }
       const sourceFields = { base: source.base, hostId: source.hostId, token: source.token };
       const owner = {};
-      requests.set(source, owner);
-      const ownsSource = () => requests.get(source) === owner && options.sourceFor(captured) === source &&
+      let finish!: () => void;
+      const done = new Promise<void>(resolve => { finish = resolve; });
+      requests.set(source, { owner, done });
+      const ownsSource = () => requests.get(source)?.owner === owner && options.sourceFor(captured) === source &&
         source.base === sourceFields.base && source.token === sourceFields.token;
       const owns = () => ownsSource() && source.hostId === sourceFields.hostId && options.hosts().some(current => current.base === captured.base && current.hostId === captured.hostId &&
           current.source === captured.source && current.token === captured.token);
@@ -114,7 +119,8 @@ export function createHostDiscovery(options: HostDiscoveryOptions) {
         // identity update must not hide that failure, while replacement still retires it.
         if (applying ? ownsSource() : owns()) options.onConnection(captured, { type: 'failure', error });
       } finally {
-        if (requests.get(source) === owner) requests.delete(source);
+        if (requests.get(source)?.owner === owner) requests.delete(source);
+        finish();
       }
     }));
   }
@@ -125,11 +131,13 @@ export function createHostDiscovery(options: HostDiscoveryOptions) {
       if (!response.ok) return;
       const data: unknown = await response.json();
       if (sequence !== fleetSequence || !record(data) || !Array.isArray(data.hosts)) return;
+      await options.beforeFleetPublish?.();
+      if (sequence !== fleetSequence) return;
       const rows: unknown[] = data.hosts;
       const hosts = rows.filter(record);
       fleetPublication = sequence;
       options.onFleet({ hosts: hosts.filter(host => !host.self), selfLabel: hosts.find(host => host.self)?.label });
-      await identify(true);
+      await identify(fleetPublication > 1);
       // A later failed refresh does not replace this published list, so it must
       // not suppress the UI notification owed by this successful publication.
       if (sequence === fleetPublication) options.afterFleet();

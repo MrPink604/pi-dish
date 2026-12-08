@@ -250,6 +250,8 @@ function pollableHosts() { return hostConnections.pollable(effectiveHosts()); }
 // The controls are usable before async initialization finishes. Fan-out
 // views wait on this first catalog load so an early click cannot capture
 // self as the whole fleet and then remain permanently under-counted.
+let resolveIdentityReady: () => void;
+const identityReady = new Promise<void>(resolve => { resolveIdentityReady = resolve; });
 let resolveHostFleetReady: () => void;
 const hostFleetReady = new Promise<void>(resolve => { resolveHostFleetReady = resolve; });
 let startDiscoveredHosts: (() => void) | null = null;
@@ -259,6 +261,7 @@ const hostDiscovery: ReturnType<typeof createHostDiscovery> = createHostDiscover
   hosts: effectiveHosts,
   pollableHosts,
   sourceFor: hostDirectory.sourceFor,
+  beforeFleetPublish: () => identityReady,
   onSelf: data => {
     hostDirectory.setSelf(data);
     migrateClientKeys();
@@ -621,10 +624,10 @@ async function startApp(): Promise<void> {
   });
   window.addEventListener('online', () => { if (!document.hidden) messageStreamController.resume(); });
 
-  // Only self identity must precede list publication and client-key migration.
-  // Peer identification publishes independently; it is not a startup barrier.
-  await hostDiscovery.loadIdentity();
-  void hostDiscovery.loadFleet().finally(() => {
+  // Launch identity-independent boot requests alongside self identity;
+  // fleet publication, list publication and client-key migration wait on identity.
+  const identity = hostDiscovery.loadIdentity().finally(resolveIdentityReady);
+  void Promise.allSettled([identity, hostDiscovery.loadFleet()]).then(() => {
     resolveHostFleetReady();
     routinesController.updateButton();
     composerSpeech.updateButton();
@@ -635,13 +638,14 @@ async function startApp(): Promise<void> {
   sidebarQuery.renderChips(); // cached definitions paint immediately…
   sidebarQuery.loadFilters(); // …then the server copy replaces them
   composerSpeech.mount();
-  pushNotifications.mount();
   vaultApprovals.mount();
   reviewInbox.mount();
   terminalController.mountKeybar();
   panelResize.terminal();
   panelResize.sidebar();
   anchoredCommentController.mount();
+  await identity;
+  pushNotifications.mount();
   // The default Active view needs only live rows. Fetch history only when a
   // saved inactive session must be restored; opening All fetches it on demand.
   // A notification opening a new window names its session the same way.

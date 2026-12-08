@@ -228,9 +228,14 @@ export function createFleetView(options: FleetViewOptions) {
   function schedule(): void {
     if (timer) clearTimeout(timer);
     timer = null;
-    if (!isOpen()) return;
-    timer = setTimeout(() => { timer = null; if (isOpen() && !doc.hidden) void load(); else schedule(); }, pollMs);
+    if (!isOpen() || doc.hidden) return;
+    timer = setTimeout(() => { timer = null; if (isOpen() && !doc.hidden) void load(); }, pollMs);
   }
+  doc.addEventListener('visibilitychange', () => {
+    if (!isOpen()) return;
+    if (doc.hidden) { if (timer) clearTimeout(timer); timer = null; return; }
+    void load();
+  }, { signal: lifetime.signal });
 
   function hostHtml(host: FleetHost): string {
     const state = states.get(keyOf(host));

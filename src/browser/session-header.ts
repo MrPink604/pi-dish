@@ -159,8 +159,22 @@ function updateFastMode() {
   fastEl.setAttribute('aria-label', fastEl.title);
 }
 
-const cacheExpiryTimer = setInterval(updateCacheExpiry, 15_000);
+const lifetime = new AbortController();
+let cacheExpiryTimer: ReturnType<typeof setInterval> | undefined;
+function syncCacheExpiryTimer() {
+  clearInterval(cacheExpiryTimer);
+  cacheExpiryTimer = undefined;
+  if (disposed || document.hidden) return;
+  cacheExpiryTimer = setInterval(() => { if (!disposed && !document.hidden) updateCacheExpiry(); }, 15_000);
+}
+document.addEventListener('visibilitychange', () => {
+  if (disposed) return;
+  if (document.hidden) { clearInterval(cacheExpiryTimer); cacheExpiryTimer = undefined; return; }
+  updateCacheExpiry();
+  syncCacheExpiryTimer();
+}, { signal: lifetime.signal });
+syncCacheExpiryTimer();
 return { update: updateSessionHeader, label: setModelChipLabel,
   notice(text: string) { if (text === versionNotice) return; versionNotice = text; updateSessionHeader(); },
-  dispose() { disposed = true; clearInterval(cacheExpiryTimer); } };
+  dispose() { disposed = true; lifetime.abort(); clearInterval(cacheExpiryTimer); cacheExpiryTimer = undefined; } };
 }

@@ -108,6 +108,7 @@ export function createCuSessionPanel(options: CuSessionPanelOptions) {
   const lastCueFingerprints = new Map<string, string>();
 
   let disposed = false;
+  const lifetime = new AbortController();
   let panelMounted = false;
   let panelOpen = false;
   let panelGeneration = 0;
@@ -192,11 +193,19 @@ export function createCuSessionPanel(options: CuSessionPanelOptions) {
 
   function startCountdown(): void {
     clearCountdown();
+    if (doc.hidden) return;
     countdownTimer = setInterval(() => {
       if (!isPanelOpen()) { clearCountdown(); return; }
+      if (doc.hidden) return;
       renderCountdownOnly();
     }, 1000);
   }
+  doc.addEventListener('visibilitychange', () => {
+    if (disposed || !isPanelOpen()) return;
+    if (doc.hidden) { clearCountdown(); return; }
+    renderCountdownOnly();
+    startCountdown();
+  }, { signal: lifetime.signal });
 
   function clearPanelIframe(): void {
     panelIframeUrl = null;
@@ -892,6 +901,7 @@ export function createCuSessionPanel(options: CuSessionPanelOptions) {
   }
 
   function dispose(): void {
+    lifetime.abort();
     teardownPanel();
     for (const entry of [...displayHosts.values()]) {
       entry.generation += 1;

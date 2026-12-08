@@ -43,6 +43,7 @@ export function createRoutinesView(options: {
   const modelSelectOptionsHtml = (models: readonly CatalogModel[]) => selectOptions(models, escapeHtml);
   const field = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
   let disposed = false;
+  const lifetime = new AbortController();
   let viewGeneration = 0, formGeneration = 0, harnessRequest = 0, modelRequest = 0;
   let listEvents = new AbortController(), formEvents = new AbortController(), versionEvents = new AbortController(), invocationEvents = new AbortController();
   let listQueue: ReturnType<typeof createFanoutRenderQueue> | null = null;
@@ -847,13 +848,21 @@ ${sessionFields}
   }
 
   function startRoutineInvocationPoll() {
-    if (!isRoutinesViewOpen()) return;
     stopRoutineInvocationPoll();
+    if (!isRoutinesViewOpen() || document.hidden) return;
     routineInvocationsTimer = setInterval(() => {
       if (!isRoutinesViewOpen() || !routineSelected || !options.host(routineSelected.host)) { stopRoutineInvocationPoll(); return; }
+      if (document.hidden) return;
       loadRoutineInvocations({ reset: true, quiet: true });
     }, 10000);
   }
+  document.addEventListener('visibilitychange', () => {
+    if (disposed || !isRoutinesViewOpen() || !routineSelected) return;
+    if (document.hidden) { stopRoutineInvocationPoll(); return; }
+    if (!options.host(routineSelected.host)) return;
+    void loadRoutineInvocations({ reset: true, quiet: true });
+    startRoutineInvocationPoll();
+  }, { signal: lifetime.signal });
 
   async function loadRoutineInvocations({ reset = false, quiet = false } = {}) {
     if (!isRoutinesViewOpen() || !routineSelected || invocationToken) return;
@@ -1151,6 +1160,6 @@ ${sessionFields}
   return { open: openRoutinesView, close: closeRoutinesView, isOpen: isRoutinesViewOpen, refresh: refreshRoutinesView, escape: routinesViewEscape,
     back: backToRoutinesList, select: selectRoutine, create: startRoutineCreate, updateButton: updateRoutinesButton,
     save: saveRoutine, run: runRoutineNow, delete: deleteRoutine, get invocations() { return routineInvocations as readonly RoutineInvocation[]; },
-    dispose() { closeRoutinesView(); disposed = true; routineModelCatalogs.clear(); routineHarnessCatalogs.clear(); },
+    dispose() { lifetime.abort(); closeRoutinesView(); disposed = true; routineModelCatalogs.clear(); routineHarnessCatalogs.clear(); },
   };
 }

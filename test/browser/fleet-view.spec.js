@@ -114,6 +114,38 @@ const peerCard = (page) => page.locator('.fleet-host').filter({ hasText: 'peer' 
     await page.clock.runFor(35_000);
     (0, fixtures_js_1.expect)([peerReads, selfReads]).toEqual([2, 2]);
 });
+(0, fixtures_js_1.test)('an open Fleet view pauses polling while hidden and refreshes once immediately on visible', async ({ page, fleet }) => {
+    await page.clock.install();
+    let peerReads = 0, selfReads = 0;
+    await page.route(`${fleet.peer.base}/api/host/health`, route => { peerReads++; return route.fulfill({ json: health(`peer-os-${peerReads}`) }); });
+    await page.route(`${fleet.self.base}/api/host/health`, route => { selfReads++; return route.fulfill({ json: health(`self-os-${selfReads}`) }); });
+    await page.evaluate(() => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => document.documentElement.hasAttribute('data-fixture-hidden') });
+    });
+    await openFleet(page);
+    await (0, fixtures_js_1.expect)(peerCard(page)).toContainText('peer-os-1');
+    (0, fixtures_js_1.expect)([peerReads, selfReads]).toEqual([1, 1]);
+    await page.evaluate(() => {
+        document.documentElement.setAttribute('data-fixture-hidden', '1');
+        document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 200);
+    for (let i = 0; i < 3; i++) {
+        await page.clock.runFor(10_500);
+        await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    (0, fixtures_js_1.expect)([peerReads, selfReads]).toEqual([1, 1]);
+    await page.evaluate(() => {
+        document.documentElement.removeAttribute('data-fixture-hidden');
+        document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await (0, fixtures_js_1.expect)(peerCard(page)).toContainText('peer-os-2');
+    await page.clock.runFor(500);
+    (0, fixtures_js_1.expect)([peerReads, selfReads]).toEqual([2, 2]);
+    await page.clock.runFor(10_500);
+    await (0, fixtures_js_1.expect)(peerCard(page)).toContainText('peer-os-3');
+    (0, fixtures_js_1.expect)([peerReads, selfReads]).toEqual([3, 3]);
+});
 (0, fixtures_js_1.test)('Settings links to Fleet, which replaces the modal, and Escape closes Fleet', async ({ page, fleet }) => {
     await page.evaluate(() => fixtureApp.features.displayPreferences.open());
     await (0, fixtures_js_1.expect)(page.locator('#settingsModal')).toBeVisible();

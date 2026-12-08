@@ -69,6 +69,7 @@ export function createCuViewer(options: CuViewerOptions) {
   const localLeases = new Map<string, CuLocalHumanLease>();
 
   let disposed = false;
+  const lifetime = new AbortController();
   let generation = 0;
   let ticketSequence = 0;
   let latestEpoch = -1;
@@ -353,11 +354,19 @@ export function createCuViewer(options: CuViewerOptions) {
 
   function startCountdown(): void {
     clearCountdown();
+    if (doc.hidden) return;
     countdownTimer = setInterval(() => {
       if (!isOpen()) { clearCountdown(); return; }
+      if (doc.hidden) return;
       renderCountdownOnly();
     }, 1000);
   }
+  doc.addEventListener('visibilitychange', () => {
+    if (disposed || !isOpen()) return;
+    if (doc.hidden) { clearCountdown(); return; }
+    renderCountdownOnly();
+    startCountdown();
+  }, { signal: lifetime.signal });
 
   function owns(ownerGen: number, ownerHostKey: string): boolean {
     return !disposed && isOpen() && ownerGen === generation && activeHostKey === ownerHostKey;
@@ -890,6 +899,7 @@ export function createCuViewer(options: CuViewerOptions) {
   }
 
   function dispose(): void {
+    lifetime.abort();
     sessionPanel.dispose();
     close();
     disposed = true;

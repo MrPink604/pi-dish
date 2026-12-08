@@ -279,8 +279,14 @@ export function createSubagentsView(options: {
     if (selection?.kind === 'task') void loadTaskLog(selection.taskId, true);
     void reloadAll(true);
     focusPendingAgent();
+    syncPollTimer();
+  }
+
+  function syncPollTimer() {
+    clearInterval(pollTimer); pollTimer = undefined;
+    if (!isOpen() || !owns() || document.hidden) return;
     pollTimer = setInterval(() => {
-      if (!owns() || loadInFlight) return;
+      if (document.hidden || !owns() || loadInFlight) return;
       if (!sessionState.currentSession?.isActive && !lastIndexing && !tasksData.isActive && !swarmData.isActive) return;
       void reloadAll(false);
     }, isAgy() ? 2500 : 4000);
@@ -355,7 +361,7 @@ export function createSubagentsView(options: {
       }
       renderAll();
       if (selection?.kind === 'session') syncPeekTimer();
-      if (lastIndexing) indexingTimer = setTimeout(() => { if (current()) void loadLineage(); }, 1000);
+      if (lastIndexing && !document.hidden) indexingTimer = setTimeout(() => { if (current() && !document.hidden) void loadLineage(); }, 1000);
     } catch (error) {
       if (current()) console.error('Failed to load session lineage:', error);
     } finally {
@@ -1608,9 +1614,9 @@ export function createSubagentsView(options: {
   function syncLogTimer() {
     clearInterval(logTimer); logTimer = undefined;
     const task = selectedTask();
-    if (!task || !task.hasLog || task.status !== 'running') return;
+    if (!isOpen() || document.hidden || !task || !task.hasLog || task.status !== 'running') return;
     logTimer = setInterval(() => {
-      if (owns() && selection?.kind === 'task' && selection.taskId === task.id) void loadTaskLog(task.id, false);
+      if (!document.hidden && owns() && selection?.kind === 'task' && selection.taskId === task.id) void loadTaskLog(task.id, false);
     }, 2000);
   }
 
@@ -1818,8 +1824,8 @@ export function createSubagentsView(options: {
 
   function syncPeekTimer() {
     clearInterval(peekTimer); peekTimer = undefined;
-    if (!peekTarget || (!peekTarget.isActive && !peekTarget.subagentLive)) return;
-    peekTimer = setInterval(() => { if (owns() && peekTarget) void loadPeek(false); }, 3000);
+    if (!isOpen() || document.hidden || !peekTarget || (!peekTarget.isActive && !peekTarget.subagentLive)) return;
+    peekTimer = setInterval(() => { if (!document.hidden && owns() && peekTarget) void loadPeek(false); }, 3000);
   }
 
   async function loadPeek(reset: boolean) {
@@ -1918,6 +1924,24 @@ export function createSubagentsView(options: {
     if (!sessionState.findSession(id, owner.host)) { options.status('Related session is not available yet', 'error'); return; }
     await options.selectSession(id, { host: owner.host });
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!isOpen() || !owns()) return;
+    if (document.hidden) {
+      clearInterval(pollTimer); pollTimer = undefined;
+      clearInterval(peekTimer); peekTimer = undefined;
+      clearInterval(logTimer); logTimer = undefined;
+      clearTimeout(indexingTimer); indexingTimer = undefined;
+      return;
+    }
+    syncPollTimer();
+    syncPeekTimer();
+    syncLogTimer();
+    if (!loadInFlight && (sessionState.currentSession?.isActive || lastIndexing || tasksData.isActive || swarmData.isActive)) void reloadAll(false);
+    if (peekTarget && (peekTarget.isActive || peekTarget.subagentLive)) void loadPeek(false);
+    const task = selectedTask();
+    if (task && task.hasLog && task.status === 'running') void loadTaskLog(task.id, false);
+  }, { signal: events.signal });
 
   // Static control listeners live for the module's lifetime.
   element('subagentsOpenBtn').addEventListener('click', () => { void openTarget(); }, { signal: events.signal });

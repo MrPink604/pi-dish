@@ -25,7 +25,7 @@ export interface SessionViewTranscript {
 }
 export interface SessionViewStream {
   stop(): void;
-  start(owner?: SelectionOwner | null): Promise<void>;
+  start(owner?: SelectionOwner | null, resync?: boolean, options?: { freshLoad?: boolean }): Promise<void>;
 }
 export interface SessionViewResume {
   reset(): void;
@@ -230,7 +230,7 @@ async function selectSession(id: string, { forceTranscriptReload = false, host =
   options.reviews?.load(owner);
   
   if (sessionState.currentSession?.isActive) {
-    options.stream.start(owner);
+    options.stream.start(owner, false, { freshLoad: true });
   } else {
     options.stream.stop();
   }

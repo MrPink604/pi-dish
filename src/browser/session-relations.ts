@@ -96,10 +96,13 @@ export function createSessionRelations(options: {
 }) {
   const { document, sessionState } = options;
   const element = (id: string) => document.getElementById(id);
+  const lifetime = new AbortController();
   let sessionRelationsSeq = 0;
   let disposed = false;
   let renderOwner: SelectionOwner | null = null;
   let renderEndpoint: HostEndpoint | null = null;
+  let pollOwner: SelectionOwner | null = null;
+  let pollEndpoint: HostEndpoint | null = null;
   let headerEvents = new AbortController();
   let indexingTimer: ReturnType<typeof setTimeout> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -116,10 +119,11 @@ export function createSessionRelations(options: {
 
   function clearSessionRelations() {
     sessionRelationsSeq += 1;
-    clearTimeout(indexingTimer);
+    clearTimeout(indexingTimer); indexingTimer = undefined;
     clearInterval(pollTimer); pollTimer = undefined;
     headerEvents.abort();
     renderOwner = null; renderEndpoint = null;
+    pollOwner = null; pollEndpoint = null;
     lineage = EMPTY_LINEAGE;
     tasksData = EMPTY_TASKS;
     const el = element('sessionRelations');
@@ -240,17 +244,33 @@ export function createSessionRelations(options: {
     }
   }
 
+  const shouldPoll = () => !options.takeoverActive?.() && (!!sessionState.currentSession?.isActive || lastIndexing || !!tasksData.swarm?.active);
+
   // Repoll so spawned subagents/tasks/swarms appear without a reselect; stands down once the session
-  // can't gain relatives and while a takeover polls its own copy.
+  // can't gain relatives, while hidden, and while a takeover polls its own copy.
   function startPoll(owner: SelectionOwner, endpoint: HostEndpoint) {
+    pollOwner = owner;
+    pollEndpoint = endpoint;
     clearInterval(pollTimer);
+    pollTimer = undefined;
+    if (document.hidden) return;
     pollTimer = setInterval(() => {
-      if (disposed || !owns(owner, endpoint) || loadInFlight) return;
-      if (options.takeoverActive?.()) return;
-      if (!sessionState.currentSession?.isActive && !lastIndexing && !tasksData.swarm?.active) return;
+      if (disposed || document.hidden || !owns(owner, endpoint) || loadInFlight) return;
+      if (!shouldPoll()) return;
       void loadSessionRelations(owner);
     }, 4000);
   }
+  document.addEventListener('visibilitychange', () => {
+    if (disposed) return;
+    if (document.hidden) {
+      clearInterval(pollTimer); pollTimer = undefined;
+      clearTimeout(indexingTimer); indexingTimer = undefined;
+      return;
+    }
+    if (!pollOwner || !pollEndpoint || !owns(pollOwner, pollEndpoint)) return;
+    if (!loadInFlight && shouldPoll()) void loadSessionRelations(pollOwner);
+    else startPoll(pollOwner, pollEndpoint);
+  }, { signal: lifetime.signal });
 
   async function fetchAgyTasks(owner: SelectionOwner, endpoint: HostEndpoint): Promise<SessionTasksPayload> {
     try {
@@ -287,8 +307,8 @@ export function createSessionRelations(options: {
       tasksData = loadedTasks;
       options.onLineage?.(owner, lineage);
       renderRelationsLink(owner, endpoint);
-      if (indexing) indexingTimer = setTimeout(() => {
-        if (current()) void loadSessionRelations(owner);
+      if (indexing && !document.hidden) indexingTimer = setTimeout(() => {
+        if (current() && !document.hidden) void loadSessionRelations(owner);
       }, 1000);
     } catch (error) {
       if (current()) {
@@ -314,6 +334,6 @@ export function createSessionRelations(options: {
     get data() { return lineage; },
     get tasks() { return tasksData; },
     get hasSwarm() { return !!tasksData.swarm; },
-    dispose() { clearSessionRelations(); disposed = true; },
+    dispose() { lifetime.abort(); clearSessionRelations(); disposed = true; },
   };
 }

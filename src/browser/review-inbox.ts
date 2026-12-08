@@ -77,6 +77,7 @@ export function createReviewInbox(options: {
   let flight: Promise<void> | null = null;
   let again = false;
   let started = false;
+  let awaitingFleet = false;
   // Bumped when this tab's unlock credentials change: answers to earlier requests are discarded.
   let credentials = 0;
   let launcherCount = -1;
@@ -108,7 +109,11 @@ export function createReviewInbox(options: {
   }
 
   async function pollAll(): Promise<void> {
-    if (!started) { started = true; await options.fleetReady(); }
+    if (!started) {
+      started = true;
+      awaitingFleet = true;
+      try { await options.fleetReady(); } finally { awaitingFleet = false; }
+    }
     const generation = credentials;
     const hosts = options.hosts().filter(host => (host.self || host.hostId) && options.supports(host));
     const live = new Set(hosts.map(identityOf));
@@ -122,7 +127,7 @@ export function createReviewInbox(options: {
 
   /** Polls every host now (coalesced); the ETag keeps an unchanged host to a 304. */
   function refresh(): Promise<void> {
-    if (flight) { again = true; return flight; }
+    if (flight) { if (!awaitingFleet) again = true; return flight; }
     clearTimeout(timer);
     flight = pollAll().finally(() => {
       flight = null;

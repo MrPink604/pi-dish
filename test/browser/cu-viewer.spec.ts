@@ -289,6 +289,7 @@ test.describe('computer-use desktop viewer at phone width (390x844)', () => {
     await page.reload();
     await page.getByRole('button', { name: 'Open session list' }).filter({ visible: true }).click();
     await page.locator('#tabAll').click();
+    await expect(fleet.row(fleet.self)).toBeVisible();
 
     let statusCount = 0;
     let releaseDelayedViewTicket!: () => void;

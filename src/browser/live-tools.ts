@@ -85,6 +85,7 @@ export function createLiveTools(options: {
   lineage?: () => SessionLineage;
 }) {
   const { document, sessionState } = options; let disposed = false;
+  const lifetime = new AbortController();
   const liveToolPanels = new Map<string, ToolPanel>(), retained = new WeakMap<HTMLDetailsElement, ToolPanel>();
   const owns = (owner: SelectionOwner) => !disposed && sessionState.ownsSelection(owner);
   let waitTicker: ReturnType<typeof setInterval> | undefined;
@@ -173,15 +174,25 @@ function runningWaits() {
   return [...liveToolPanels.values()].filter(entry => entry.toolName === 'wait' && owns(entry.owner) && entry.el.isConnected && entry.el.classList.contains('running'));
 }
 function tickWaits() {
+  if (document.hidden) return;
   const waits = runningWaits();
   if (!waits.length || disposed) { clearInterval(waitTicker); waitTicker = undefined; return; }
   for (const entry of waits) renderWait(entry);
 }
 function syncWait(entry: ToolPanel) {
   if (entry.toolName !== 'wait' || !entry.el.classList.contains('running')) return;
+  if (document.hidden) return;
   renderWait(entry);
   waitTicker ??= setInterval(tickWaits, 1000);
 }
+document.addEventListener('visibilitychange', () => {
+  if (disposed) return;
+  if (document.hidden) { clearInterval(waitTicker); waitTicker = undefined; return; }
+  const waits = runningWaits();
+  if (!waits.length) return;
+  for (const entry of waits) renderWait(entry);
+  waitTicker ??= setInterval(tickWaits, 1000);
+}, { signal: lifetime.signal });
 
 function syncTaskSubagentsDom(entry: ToolPanel, running: boolean) {
   const hostId = entry.owner.host;
@@ -478,5 +489,5 @@ function finalizeLiveToolPanel(data: ToolEvent) {
   return { append(value: unknown, options?: { completionOnly?: boolean }) { const data = decode(value); return data ? appendLiveToolPanel(data, options) : null; },
     update(value: unknown) { const data = decode(value); if (data) updateLiveToolPanel(data); }, finish(value: unknown) { const data = decode(value); if (data) finalizeLiveToolPanel(data); },
     clear, syncLineage, finishRunning, get count() { return liveToolPanels.size; },
-    dispose() { if (disposed) return; disposed = true; liveToolPanels.clear(); clearInterval(waitTicker); waitTicker = undefined; } };
+    dispose() { if (disposed) return; disposed = true; lifetime.abort(); liveToolPanels.clear(); clearInterval(waitTicker); waitTicker = undefined; } };
 }
