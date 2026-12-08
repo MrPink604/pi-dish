@@ -5061,15 +5061,44 @@ test('verified-hash static assets get immutable caching, HTML/SW never immutable
     assert.equal(headBr.headers['cache-control'], 'public, max-age=31536000, immutable');
     assert.match(headBr.headers.vary || '', /Accept-Encoding/i);
     assert.equal(headBr.body.length, 0);
-    // Range bypasses compression and serves exact uncompressed byte slice (206).
+    // Range falls back to express.static (never immutable) and serves exact uncompressed byte slice (206).
     const ranged = await rawReq('GET', appUrl, { 'Accept-Encoding': 'br, gzip', Range: 'bytes=0-63' });
     assert.equal(ranged.status, 206);
     assert.equal(ranged.headers['content-encoding'], undefined);
     assert.equal(ranged.headers['content-range'], `bytes 0-63/${identity.body.length}`);
     assert.equal(Number(ranged.headers['content-length']), 64);
-    assert.equal(ranged.headers['cache-control'], 'public, max-age=31536000, immutable');
+    assert.equal(ranged.headers['cache-control'], 'no-store', 'Range fallback must never grant immutable');
     assert.match(ranged.headers.vary || '', /Accept-Encoding/i);
     assert.deepEqual(ranged.body, identity.body.subarray(0, 64));
+    // Unsatisfiable Range (416) and failed If-Match (412, for both br and identity) must return no-store and no asset ETag.
+    for (const errUrl of [appUrl, '/vendor/nerd-symbols.woff2']) {
+        const r416 = await rawReq('GET', errUrl, { 'Accept-Encoding': 'br, gzip', Range: 'bytes=99999999-99999999' });
+        assert.equal(r416.status, 416, errUrl);
+        assert.equal(r416.headers['cache-control'], 'no-store', `416 error must be no-store for ${errUrl}`);
+        assert.equal(r416.headers.etag, undefined, `416 error must carry no asset ETag for ${errUrl}`);
+    }
+    for (const ae of ['br, gzip', 'identity']) {
+        const r412 = await rawReq('GET', appUrl, { 'Accept-Encoding': ae, 'If-Match': '"nonexistent-etag"' });
+        assert.equal(r412.status, 412, `If-Match failure must return 412 for Accept-Encoding: ${ae}`);
+        assert.equal(r412.headers['cache-control'], 'no-store', `412 error must be no-store for ${ae}`);
+        assert.equal(r412.headers.etag, undefined, `412 error must carry no asset ETag for ${ae}`);
+    }
+    // Deflate-only Accept-Encoding resolves identically to identity for both GET and HEAD.
+    const getDeflate = await rawReq('GET', appUrl, { 'Accept-Encoding': 'deflate' });
+    const headDeflate = await rawReq('HEAD', appUrl, { 'Accept-Encoding': 'deflate' });
+    assert.equal(getDeflate.status, 200);
+    assert.equal(headDeflate.status, 200);
+    assert.equal(getDeflate.headers['content-encoding'], undefined);
+    assert.equal(headDeflate.headers['content-encoding'], undefined);
+    assert.equal(Number(getDeflate.headers['content-length']), identity.body.length);
+    assert.equal(headDeflate.headers['content-length'], getDeflate.headers['content-length']);
+    assert.equal(headDeflate.headers.etag, getDeflate.headers.etag);
+    assert.deepEqual(getDeflate.body, identity.body);
+    // Duplicate ?v= past Express's 1000-param truncation limit still fails closed to no-store.
+    const junk = Array.from({ length: 1005 }, (_, i) => `k${i}=1`).join('&');
+    const dupPastLimit = await rawReq('GET', `/app.js?v=${appHash}&${junk}&v=0000000000000000`, { 'Accept-Encoding': 'identity' });
+    assert.equal(dupPastLimit.status, 200);
+    assert.equal(dupPastLimit.headers['cache-control'], 'no-store', 'duplicate v past 1000 params must fail closed');
     // Already-compressed types (woff2, png) are never compressed.
     const fontUrl = versionedUrls[versionedUrls.length - 1];
     const fontRes = await rawReq('GET', fontUrl, { 'Accept-Encoding': 'br, gzip' });
@@ -5079,19 +5108,27 @@ test('verified-hash static assets get immutable caching, HTML/SW never immutable
     assert.equal(pngRes.status, 200);
     assert.equal(pngRes.headers['content-encoding'], undefined, 'png must not be compressed');
 });
-test('static asset cache invalidates immediately on file rewrite, atomic replace, and deletion; encoding negotiation respects q-values', async () => {
+test('static asset cache invalidates immediately on file rewrite, atomic replace, mid-read swap, dotfiles, and concurrency cap', async () => {
     assert.equal((0, static_assets_js_1.negotiateStaticEncoding)('br, gzip'), 'br');
     assert.equal((0, static_assets_js_1.negotiateStaticEncoding)('br;q=0, gzip'), 'gzip');
     assert.equal((0, static_assets_js_1.negotiateStaticEncoding)('br;q=0.5, gzip;q=1'), 'gzip');
     assert.equal((0, static_assets_js_1.negotiateStaticEncoding)('identity;q=1, gzip;q=0.5'), null);
     assert.equal((0, static_assets_js_1.negotiateStaticEncoding)('br;q=0, gzip;q=0'), null);
+    assert.equal((0, static_assets_js_1.negotiateStaticEncoding)('deflate'), null);
     assert.equal((0, static_assets_js_1.negotiateStaticEncoding)('*'), 'br');
     assert.equal((0, static_assets_js_1.negotiateStaticEncoding)('*;q=0'), null);
+    assert.deepEqual((0, static_assets_js_1.parseRawVersionParam)('/app.js'), { present: false, value: null });
+    assert.deepEqual((0, static_assets_js_1.parseRawVersionParam)('/app.js?v=0123456789abcdef'), { present: true, value: '0123456789abcdef' });
+    assert.deepEqual((0, static_assets_js_1.parseRawVersionParam)('/app.js?v=0123456789abcdef&%76=other'), { present: true, value: null });
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-static-mut-'));
+    let beforeReadHook = null;
     const miniApp = express();
-    const staticAssets = (0, static_assets_js_1.createStaticAssetMiddleware)(dir);
-    miniApp.use(staticAssets.compressed);
-    miniApp.use(express.static(dir, { setHeaders: staticAssets.setHeaders }));
+    const staticAssets = (0, static_assets_js_1.createStaticAssetMiddleware)(dir, {
+        maxConcurrentCompressions: 2,
+        beforeRead(filePath) { beforeReadHook?.(filePath); },
+    });
+    miniApp.use(staticAssets.serve);
+    miniApp.use(express.static(dir, { setHeaders: staticAssets.fallbackSetHeaders }));
     const miniServer = await new Promise(resolve => {
         const srv = miniApp.listen(0, '127.0.0.1', () => resolve(srv));
     });
@@ -5106,6 +5143,12 @@ test('static asset cache invalidates immediately on file rewrite, atomic replace
         req.on('error', reject);
     });
     try {
+        // Dotfiles must never be served by staticAssets.serve (falls through to Express dotfile ignore -> 404).
+        const hiddenFile = path.join(dir, '.secret.js');
+        const hiddenContent = Buffer.from('export const secret = 1;\n'.repeat(80));
+        fs.writeFileSync(hiddenFile, hiddenContent);
+        const hiddenRes = await fetchMini(`/.secret.js?v=${(0, static_assets_js_1.sha16Of)(hiddenContent)}`, { 'Accept-Encoding': 'br' });
+        assert.equal(hiddenRes.status, 404, 'dotfiles must not be served');
         const file = path.join(dir, 'bundle.js');
         const v1 = Buffer.from(`console.log("version-1");\n${'/* pad */\n'.repeat(150)}`);
         const h1 = (0, static_assets_js_1.sha16Of)(v1);
@@ -5115,6 +5158,41 @@ test('static asset cache invalidates immediately on file rewrite, atomic replace
         assert.equal(r1.headers['cache-control'], 'public, max-age=31536000, immutable');
         assert.equal(r1.headers['content-encoding'], 'br');
         assert.deepEqual(zlib.brotliDecompressSync(r1.body), v1);
+        // Same-size file swapped AFTER statPublicFile cache hit, right before async snapshot read:
+        // must hash the ACTUAL bytes read and NEVER grant immutable on mismatching bytes (for both identity and br/gzip).
+        const swapped = Buffer.from(`console.log("swapped-x");\n${'/* pad */\n'.repeat(150)}`);
+        assert.equal(swapped.length, v1.length);
+        const hSwapped = (0, static_assets_js_1.sha16Of)(swapped);
+        beforeReadHook = (fp) => {
+            if (fp === file) {
+                beforeReadHook = null;
+                fs.writeFileSync(file, swapped);
+            }
+        };
+        const rMidSwap = await fetchMini(`/bundle.js?v=${h1}`, { 'Accept-Encoding': 'identity' });
+        assert.equal(rMidSwap.status, 200);
+        assert.deepEqual(rMidSwap.body, swapped, 'must serve the bytes actually read');
+        assert.equal(rMidSwap.headers['cache-control'], 'no-store', 'file swapped before read must NEVER receive immutable under old hash');
+        assert.equal(rMidSwap.headers.etag, `W/"${hSwapped}-id"`, 'ETag must match the bytes actually served');
+        // Same mid-read swap guard for .woff2 (non-compressed hashable font).
+        const fontFile = path.join(dir, 'glyphs.woff2');
+        const fontV1 = Buffer.from('wOF2-glyphs-v1-' + 'a'.repeat(2000));
+        const fontV2 = Buffer.from('wOF2-glyphs-v2-' + 'b'.repeat(2000));
+        const fontH1 = (0, static_assets_js_1.sha16Of)(fontV1);
+        fs.writeFileSync(fontFile, fontV1);
+        const fontFirst = await fetchMini(`/glyphs.woff2?v=${fontH1}`, { 'Accept-Encoding': 'br' });
+        assert.equal(fontFirst.headers['cache-control'], 'public, max-age=31536000, immutable');
+        assert.equal(fontFirst.headers['content-encoding'], undefined);
+        beforeReadHook = (fp) => {
+            if (fp === fontFile) {
+                beforeReadHook = null;
+                fs.writeFileSync(fontFile, fontV2);
+            }
+        };
+        const fontSwap = await fetchMini(`/glyphs.woff2?v=${fontH1}`, { 'Accept-Encoding': 'br' });
+        assert.equal(fontSwap.status, 200);
+        assert.deepEqual(fontSwap.body, fontV2);
+        assert.equal(fontSwap.headers['cache-control'], 'no-store', 'swapped woff2 must NEVER receive immutable under old hash');
         // 1. In-place rewrite (different content + size): old hash -> no-store + new bytes; new hash -> immutable + new bytes.
         const v2 = Buffer.from(`console.log("version-2-rewritten");\n${'/* updated */\n'.repeat(160)}`);
         const h2 = (0, static_assets_js_1.sha16Of)(v2);
@@ -5143,7 +5221,21 @@ test('static asset cache invalidates immediately on file rewrite, atomic replace
         assert.equal(r3.status, 200);
         assert.equal(r3.headers['cache-control'], 'public, max-age=31536000, immutable');
         assert.deepEqual(zlib.brotliDecompressSync(r3.body), v3);
-        // 3. Deleted file must return 404, never stale cached buffer.
+        // 3. Concurrency cap (maxConcurrentCompressions=2) queues 4 distinct cold files cleanly.
+        const coldFiles = [0, 1, 2, 3].map(i => {
+            const content = Buffer.from(`export const chunk${i} = "${`seg${i}-`.repeat(500)}";\n`);
+            const name = `cold-${i}.js`;
+            fs.writeFileSync(path.join(dir, name), content);
+            return { name, content, hash: (0, static_assets_js_1.sha16Of)(content) };
+        });
+        const coldReplies = await Promise.all(coldFiles.map(f => fetchMini(`/${f.name}?v=${f.hash}`, { 'Accept-Encoding': 'br' })));
+        coldReplies.forEach((reply, i) => {
+            assert.equal(reply.status, 200);
+            assert.equal(reply.headers['content-encoding'], 'br');
+            assert.equal(reply.headers['cache-control'], 'public, max-age=31536000, immutable');
+            assert.deepEqual(zlib.brotliDecompressSync(reply.body), coldFiles[i].content);
+        });
+        // 4. Deleted file must return 404, never stale cached buffer.
         fs.rmSync(file);
         const rGone = await fetchMini(`/bundle.js?v=${h3}`, { 'Accept-Encoding': 'br' });
         assert.equal(rGone.status, 404);

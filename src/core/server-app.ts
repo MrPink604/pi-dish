@@ -164,13 +164,13 @@ export function startServer(rootDirectory: string): Server {
     }
     alertIntake.middleware(req, res, next);
   });
-  app.use(accessHandlers.compression);
-  app.use(accessHandlers.jsonBody);
   app.use(accessHandlers.cors);
   const publicRoot = path.join(rootDirectory, 'public');
   const staticAssets = createStaticAssetMiddleware(publicRoot);
-  app.use(staticAssets.compressed);
-  app.use(express.static(publicRoot, { setHeaders: staticAssets.setHeaders }));
+  app.use(staticAssets.serve);
+  app.use(accessHandlers.compression);
+  app.use(accessHandlers.jsonBody);
+  app.use(express.static(publicRoot, { setHeaders: staticAssets.fallbackSetHeaders }));
 
   // The vault's loopback bridge carries its own token and must answer before
   // the bearer gate; the browser routes are ordinary gated /api routes.
