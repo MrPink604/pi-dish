@@ -8,9 +8,12 @@ const os = require("node:os");
 const path = require("node:path");
 const net = require("node:net");
 const node_child_process_1 = require("node:child_process");
+const node_events_1 = require("node:events");
 const node_stream_1 = require("node:stream");
 const wire_protocol_js_1 = require("../lib/wire-protocol.js");
 const helper_values_js_1 = require("../lib/helper-values.js");
+const session_stream_handler_js_1 = require("../lib/session-stream-handler.js");
+const stream_delta_js_1 = require("../lib/stream-delta.js");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-frames-'));
 process.env.HOME = tmp;
 const { BridgeSession } = require('../lib/bridge-session.js');
@@ -204,4 +207,193 @@ test('RPC recovery observation preserves coercible process proof and sticky brid
         fs.rmSync(file);
     }
     assert.equal(session._canObserveRecovery(), false, 'removing the bridge claim must not transfer recovery ownership');
+});
+function createMockSse(query = {}) {
+    const req = Object.assign(new node_events_1.EventEmitter(), {
+        params: { id: 'stream-delta-session' },
+        query,
+        destroyed: false,
+    });
+    const chunks = [];
+    const res = Object.assign(new node_events_1.EventEmitter(), {
+        destroyed: false,
+        writableEnded: false,
+        setHeader() { },
+        write(chunk) { chunks.push(chunk); return true; },
+        flush() { },
+        end() { this.writableEnded = true; return this; },
+    });
+    const frames = () => chunks.join('').split('\n\n').flatMap(raw => {
+        let event = '';
+        let dataText = '';
+        for (const line of raw.split('\n')) {
+            if (line.startsWith('event: '))
+                event = line.slice(7);
+            else if (line.startsWith('data: '))
+                dataText = line.slice(6);
+        }
+        if (!event)
+            return [];
+        return [{ event, data: dataText ? JSON.parse(dataText) : null }];
+    });
+    const close = () => { req.destroyed = true; req.emit('close'); };
+    return { req: req, res: res, frames, close };
+}
+function createFakeLiveSession() {
+    const emitter = new node_events_1.EventEmitter();
+    return Object.assign(emitter, {
+        turnInProgress: false,
+        compacting: false,
+        runningToolCalls: new Map(),
+        extUIState: null,
+    });
+}
+test('session stream handler sends byte-identical full frames to old clients without delta=1', async () => {
+    const live = createFakeLiveSession();
+    const handler = (0, session_stream_handler_js_1.createSessionStreamHandler)({
+        getLiveSession: async () => live,
+        viewers: new Map(),
+        heartbeatMs: 0,
+    });
+    const sse = createMockSse({});
+    await handler(sse.req, sse.res, () => { });
+    try {
+        const init = sse.frames().find(f => f.event === 'init');
+        assert.deepEqual(init?.data, { turnInProgress: false, compacting: false }, 'old client init carries no delta field');
+        const msg1 = { role: 'assistant', timestamp: 100, content: [{ type: 'text', text: 'Hello' }] };
+        const msg2 = { role: 'assistant', timestamp: 100, content: [{ type: 'text', text: 'Hello world' }] };
+        live.emit('message_update', { message: msg1 });
+        await new Promise(r => setTimeout(r, 65));
+        live.emit('message_update', { message: msg2 });
+        await new Promise(r => setTimeout(r, 65));
+        const updates = sse.frames().filter(f => f.event === 'message_update');
+        const deltas = sse.frames().filter(f => f.event === 'message_delta');
+        assert.equal(deltas.length, 0);
+        assert.deepEqual(updates.map(u => u.data), [{ message: msg1 }, { message: msg2 }]);
+    }
+    finally {
+        sse.close();
+    }
+});
+test('session stream handler ?delta=1 negotiates, reconstructs multi-block/unicode/emoji, and falls back on non-append/toolCall/envelope edits', async () => {
+    const live = createFakeLiveSession();
+    const handler = (0, session_stream_handler_js_1.createSessionStreamHandler)({
+        getLiveSession: async () => live,
+        viewers: new Map(),
+        heartbeatMs: 0,
+    });
+    const sse = createMockSse({ delta: '1' });
+    await handler(sse.req, sse.res, () => { });
+    try {
+        const init = sse.frames().find(f => f.event === 'init');
+        assert.deepEqual(init?.data, { turnInProgress: false, compacting: false, delta: 1 });
+        // Emit snapshots separated past the 50ms coalesce window; verify wire reconstruction matches exact source.
+        const steps = [
+            {
+                label: 'base with Devanagari + split high surrogate',
+                msg: { role: 'assistant', timestamp: 100, model: 'm1', content: [{ type: 'thinking', thinking: 'Plan नम' }, { type: 'text', text: 'Hi \uD83D' }] },
+                expectedEvent: 'message_update', expectDeltaMeta: true,
+            },
+            {
+                label: 'append low surrogate + ZWJ emoji + Devanagari completion',
+                msg: { role: 'assistant', timestamp: 100, model: 'm1', content: [{ type: 'thinking', thinking: 'Plan नमस्ते' }, { type: 'text', text: 'Hi \uD83D\uDE80 🚀 👨‍👩‍👧‍👦' }] },
+                expectedEvent: 'message_delta',
+            },
+            {
+                label: 'append new trailing text block',
+                msg: { role: 'assistant', timestamp: 100, model: 'm1', content: [{ type: 'thinking', thinking: 'Plan नमस्ते' }, { type: 'text', text: 'Hi \uD83D\uDE80 🚀 👨‍👩‍👧‍👦' }, { type: 'text', text: 'Block 2' }] },
+                expectedEvent: 'message_delta',
+            },
+            {
+                label: 'non-append mid-stream rewrite (same block count, longer text) forces full frame with new base',
+                msg: { role: 'assistant', timestamp: 100, model: 'm1', content: [{ type: 'thinking', thinking: 'Revised plan longer' }, { type: 'text', text: 'Hi \uD83D\uDE80 🚀 👨‍👩‍👧‍👦' }, { type: 'text', text: 'Block 2' }] },
+                expectedEvent: 'message_update', expectDeltaMeta: true,
+            },
+            {
+                label: 'block removal mid-stream forces full frame with new base',
+                msg: { role: 'assistant', timestamp: 100, model: 'm1', content: [{ type: 'thinking', thinking: 'Revised' }, { type: 'text', text: 'Hi \uD83D\uDE80 🚀 👨‍👩‍👧‍👦' }] },
+                expectedEvent: 'message_update', expectDeltaMeta: true,
+            },
+            {
+                label: 'append after rewrite resumes delta on new base',
+                msg: { role: 'assistant', timestamp: 100, model: 'm1', content: [{ type: 'thinking', thinking: 'Revised plan' }, { type: 'text', text: 'Hi \uD83D\uDE80 🚀 👨‍👩‍👧‍👦!' }] },
+                expectedEvent: 'message_delta',
+            },
+            {
+                label: 'toolCall block forces full frame without delta meta',
+                msg: { role: 'assistant', timestamp: 100, model: 'm1', content: [{ type: 'thinking', thinking: 'Revised plan' }, { type: 'toolCall', id: 'tc1', name: 'bash', arguments: { command: 'ls' } }] },
+                expectedEvent: 'message_update', expectDeltaMeta: false,
+            },
+            {
+                label: 'new envelope timestamp starts fresh base',
+                msg: { role: 'assistant', timestamp: 200, model: 'm1', content: [{ type: 'text', text: 'Second msg' }] },
+                expectedEvent: 'message_update', expectDeltaMeta: true,
+            },
+            {
+                label: 'envelope change on append-compatible text still forces full frame with new base',
+                msg: { role: 'assistant', timestamp: 201, model: 'm1', content: [{ type: 'text', text: 'Second msg extended' }] },
+                expectedEvent: 'message_update', expectDeltaMeta: true,
+            },
+        ];
+        let curBlocks = null;
+        let curBase = 0;
+        let curSeq = 0;
+        let seenCount = sse.frames().length;
+        for (const step of steps) {
+            live.emit('message_update', { message: step.msg });
+            await new Promise(r => setTimeout(r, 65));
+            const all = sse.frames();
+            const emitted = all.slice(seenCount);
+            seenCount = all.length;
+            assert.equal(emitted.length, 1, `${step.label}: expected 1 frame`);
+            const frame = emitted[0];
+            assert.equal(frame.event, step.expectedEvent, `${step.label}: event mismatch`);
+            assert.ok((0, helper_values_js_1.record)(frame.data));
+            if (frame.event === 'message_update') {
+                assert.deepEqual(frame.data.message, step.msg);
+                if (step.expectDeltaMeta) {
+                    const meta = (0, stream_delta_js_1.decodeDeltaBaseMeta)(frame.data.delta);
+                    assert.ok(meta, `${step.label}: expected valid delta base meta`);
+                    assert.ok(meta.base > curBase, `${step.label}: base id must advance`);
+                    curBase = meta.base;
+                    curSeq = 0;
+                    curBlocks = (0, stream_delta_js_1.extractDeltaBlocks)(frame.data.message);
+                    assert.ok(curBlocks);
+                    const integrity = (0, stream_delta_js_1.deltaBlocksIntegrity)(curBlocks);
+                    assert.equal(integrity.len, meta.len);
+                    assert.equal(integrity.hash, meta.hash);
+                }
+                else {
+                    assert.equal(frame.data.delta, undefined, `${step.label}: toolCall frame must not advertise delta meta`);
+                    curBlocks = null;
+                }
+            }
+            else {
+                const parsed = (0, stream_delta_js_1.decodeDeltaFrame)(frame.data);
+                assert.ok(parsed, `${step.label}: expected valid delta frame`);
+                assert.equal(parsed.base, curBase);
+                assert.equal(parsed.seq, curSeq + 1);
+                assert.ok(curBlocks);
+                const applied = (0, stream_delta_js_1.applyDeltaPatches)(curBlocks, parsed);
+                assert.ok(applied, `${step.label}: delta patch application failed`);
+                curBlocks = applied;
+                curSeq = parsed.seq;
+                assert.deepEqual(curBlocks, (0, stream_delta_js_1.extractDeltaBlocks)(step.msg), `${step.label}: reconstructed blocks must match exactly`);
+            }
+        }
+    }
+    finally {
+        sse.close();
+    }
+});
+test('applyDeltaPatches rejects corrupted checksum, length, block type, and out-of-bounds index without mutating base', () => {
+    const base = [{ type: 'text', text: 'hello' }];
+    const next = [{ type: 'text', text: 'hello world' }];
+    const good = (0, stream_delta_js_1.deltaBlocksIntegrity)(next);
+    assert.deepEqual((0, stream_delta_js_1.applyDeltaPatches)(base, { base: 1, seq: 1, len: good.len, hash: good.hash, blocks: [{ i: 0, type: 'text', append: ' world' }] }), next);
+    assert.equal((0, stream_delta_js_1.applyDeltaPatches)(base, { base: 1, seq: 1, len: good.len, hash: '00000000', blocks: [{ i: 0, type: 'text', append: ' world' }] }), null);
+    assert.equal((0, stream_delta_js_1.applyDeltaPatches)(base, { base: 1, seq: 1, len: good.len + 1, hash: good.hash, blocks: [{ i: 0, type: 'text', append: ' world' }] }), null);
+    assert.equal((0, stream_delta_js_1.applyDeltaPatches)(base, { base: 1, seq: 1, len: good.len, hash: good.hash, blocks: [{ i: 0, type: 'thinking', append: ' world' }] }), null);
+    assert.equal((0, stream_delta_js_1.applyDeltaPatches)(base, { base: 1, seq: 1, len: good.len, hash: good.hash, blocks: [{ i: 5, type: 'text', append: ' world' }] }), null);
+    assert.deepEqual(base, [{ type: 'text', text: 'hello' }], 'failed patches must never mutate the base blocks');
 });

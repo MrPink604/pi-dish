@@ -8,6 +8,7 @@ import { createNestedSubsessionResolver } from './session-discovery';
 import { sessionSwitchRouteData } from './session-ownership';
 import { createToolEventStream, sanitizeAssistantTaskBlocks } from './tool-event-stream';
 import { record as isRecord } from './helper-values';
+import { assistantEnvelopeSignature, computeDeltaPatches, deltaBlocksIntegrity, extractDeltaBlocks, type StreamDeltaBlock } from './stream-delta';
 import { requestsFullReviews } from './reviews';
 import type { LiveSession } from './session-ownership';
 import type { LiveSourceObservation, SessionSource } from './session-source';
@@ -128,7 +129,10 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     };
     const sideChatOf = (): unknown => 'sideChat' in session ? session.sideChat ?? null : null;
 
-    send('init', { turnInProgress: !!session.turnInProgress, compacting: !!session.compacting });
+    const clientSupportsDelta = req.query?.delta === '1';
+    send('init', clientSupportsDelta
+      ? { turnInProgress: !!session.turnInProgress, compacting: !!session.compacting, delta: 1 }
+      : { turnInProgress: !!session.turnInProgress, compacting: !!session.compacting });
 
     const offs: Array<() => unknown> = [];
     const sub = (event: string, fn: (data: unknown) => void): void => {
@@ -139,20 +143,55 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
       });
     };
 
-    sub('turn_start', () => send('turn_start', {}));
+    let deltaBaseId = 0, deltaSeq = 0;
+    let lastDeltaEnvelope: string | null = null, lastDeltaBlocks: StreamDeltaBlock[] | null = null;
+    const resetDeltaState = () => { deltaSeq = 0; lastDeltaEnvelope = null; lastDeltaBlocks = null; };
+
+    sub('turn_start', () => { resetDeltaState(); send('turn_start', {}); });
+    sub('message_start', () => resetDeltaState());
 
     let pendingUpdate: unknown = null;
     let updateTimer: NodeJS.Timeout | null = null;
     const flushUpdate = () => {
       updateTimer = null;
       if (!pendingUpdate) return;
-      send('message_update', { message: pendingUpdate });
+      const msg = pendingUpdate;
       pendingUpdate = null;
+      if (clientSupportsDelta) {
+        const nextBlocks = extractDeltaBlocks(msg);
+        const envelope = assistantEnvelopeSignature(msg);
+        if (nextBlocks && envelope !== null) {
+          const patches = lastDeltaBlocks && lastDeltaEnvelope === envelope
+            ? computeDeltaPatches(lastDeltaBlocks, nextBlocks)
+            : null;
+          if (patches) {
+            if (patches.length) {
+              const integrity = deltaBlocksIntegrity(nextBlocks);
+              deltaSeq += 1;
+              lastDeltaBlocks = nextBlocks;
+              send('message_delta', { base: deltaBaseId, seq: deltaSeq, len: integrity.len, hash: integrity.hash, blocks: patches });
+              updateTimer = setTimeout(flushUpdate, MESSAGE_UPDATE_COALESCE_MS);
+            }
+            return;
+          }
+          const integrity = deltaBlocksIntegrity(nextBlocks);
+          deltaBaseId += 1;
+          deltaSeq = 0;
+          lastDeltaEnvelope = envelope;
+          lastDeltaBlocks = nextBlocks;
+          send('message_update', { message: msg, delta: { base: deltaBaseId, seq: 0, len: integrity.len, hash: integrity.hash } });
+          updateTimer = setTimeout(flushUpdate, MESSAGE_UPDATE_COALESCE_MS);
+          return;
+        }
+        resetDeltaState();
+      }
+      send('message_update', { message: msg });
       updateTimer = setTimeout(flushUpdate, MESSAGE_UPDATE_COALESCE_MS);
     };
     // A delta flushed after turn_end/session_ended would leave a ghost streaming bubble.
     const clearPendingUpdate = () => {
       pendingUpdate = null;
+      resetDeltaState();
       if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
     };
     sub('message_update', (data) => {
@@ -183,6 +222,7 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     sub('session_switch', (data) => {
       const routed = sessionSwitchRouteData(session, data);
       if (routed && routed.sessionId !== routed.previousSessionId) {
+        clearPendingUpdate();
         toolEvents.clear();
         send('session_switch', routed);
       }

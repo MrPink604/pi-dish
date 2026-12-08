@@ -23,11 +23,14 @@ const test = require("node:test");
 const test_types_js_1 = require("./test-types.js");
 const assert = require("node:assert");
 const node_child_process_1 = require("node:child_process");
+const node_events_1 = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const sse_reader_js_1 = require("./sse-reader.js");
+const session_stream_handler_js_1 = require("../lib/session-stream-handler.js");
 const SERVER = path.join(__dirname, '..', 'server.js');
 const packageData = require('../package.json');
 const PKG_VERSION = (0, test_types_js_1.record)(packageData).version;
@@ -1125,4 +1128,80 @@ test('the proxy trips a breaker on a down peer and re-dials when the slot expire
     const recovered = await fetch(`${breakerHub.base}/hosts/flap/api/sessions`);
     assert.equal(recovered.status, 200);
     assert.deepEqual(await recovered.json(), { awake: true });
+});
+test('peer-proxied SSE streams forward ?delta=1 to new peers and degrade cleanly for old peers', async () => {
+    // 1. New peer running createSessionStreamHandler behind the hub proxy.
+    const live = Object.assign(new node_events_1.EventEmitter(), {
+        turnInProgress: true, compacting: false, runningToolCalls: new Map(), extUIState: null,
+    });
+    const streamHandler = (0, session_stream_handler_js_1.createSessionStreamHandler)({
+        getLiveSession: async () => live,
+        viewers: new Map(),
+        heartbeatMs: 0,
+    });
+    const seenUrls = [];
+    const newPeer = http.createServer((req, res) => {
+        seenUrls.push(req.url || '');
+        const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+        const routeReq = Object.assign(req, {
+            params: { id: 'proxied-sess' },
+            query: Object.fromEntries(parsed.searchParams.entries()),
+        });
+        const routeRes = Object.assign(res, {
+            flush() { },
+            status(code) { res.statusCode = code; return routeRes; },
+            json(body) { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); return routeRes; },
+        });
+        void streamHandler(routeReq, routeRes, () => { });
+    });
+    closables.push(newPeer);
+    const newPeerPort = await listenHttp(newPeer);
+    // 2. Simulated older peer that ignores ?delta=1 and only emits full message_update frames.
+    const oldPeerSeenUrls = [];
+    const oldPeer = http.createServer((req, res) => {
+        oldPeerSeenUrls.push(req.url || '');
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        res.write('event: init\ndata: {"turnInProgress":true,"compacting":false}\n\n');
+        res.write('event: message_update\ndata: {"message":{"role":"assistant","content":[{"type":"text","text":"legacy full frame"}]}}\n\n');
+        res.end();
+    });
+    closables.push(oldPeer);
+    const oldPeerPort = await listenHttp(oldPeer);
+    const home = makeHome();
+    writeSettings(home, {
+        remotes: [
+            { name: 'delta-peer', url: `http://127.0.0.1:${newPeerPort}` },
+            { name: 'legacy-peer', url: `http://127.0.0.1:${oldPeerPort}` },
+        ],
+    });
+    const proxyHub = await boot(home);
+    const reader = (0, sse_reader_js_1.sseReader)(`${proxyHub.base}/hosts/delta-peer/api/sessions/proxied-sess/stream?modes=full&delta=1`);
+    try {
+        const init = await reader.waitFor(e => e.event === 'init');
+        assert.deepEqual(init.data, { turnInProgress: true, compacting: false, delta: 1 });
+        assert.equal(seenUrls[0], '/api/sessions/proxied-sess/stream?modes=full&delta=1');
+        live.emit('message_update', { message: { role: 'assistant', timestamp: 1, content: [{ type: 'text', text: 'proxied ' }] } });
+        const baseEv = await reader.waitFor(e => e.event === 'message_update');
+        assert.equal((0, test_types_js_1.record)((0, test_types_js_1.record)(baseEv.data).delta).seq, 0);
+        await new Promise(r => setTimeout(r, 65));
+        live.emit('message_update', { message: { role: 'assistant', timestamp: 1, content: [{ type: 'text', text: 'proxied delta works!' }] } });
+        const deltaEv = await reader.waitFor(e => e.event === 'message_delta');
+        const deltaBody = (0, test_types_js_1.record)(deltaEv.data);
+        assert.equal(deltaBody.seq, 1);
+        assert.deepEqual(deltaBody.blocks, [{ i: 0, type: 'text', append: 'delta works!' }]);
+    }
+    finally {
+        reader.close();
+    }
+    const legacyReader = (0, sse_reader_js_1.sseReader)(`${proxyHub.base}/hosts/legacy-peer/api/sessions/proxied-sess/stream?modes=full&delta=1`);
+    try {
+        const legacyInit = await legacyReader.waitFor(e => e.event === 'init');
+        assert.equal((0, test_types_js_1.record)(legacyInit.data).delta, undefined);
+        const legacyUpdate = await legacyReader.waitFor(e => e.event === 'message_update');
+        assert.equal(oldPeerSeenUrls[0], '/api/sessions/proxied-sess/stream?modes=full&delta=1');
+        assert.deepEqual(legacyUpdate.data, { message: { role: 'assistant', content: [{ type: 'text', text: 'legacy full frame' }] } });
+    }
+    finally {
+        legacyReader.close();
+    }
 });

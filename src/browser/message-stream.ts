@@ -1,6 +1,7 @@
 import { decodeRenderMessage } from './message-data';
 import type { RenderMessage } from './message-data';
 import { record } from '../core/helper-values';
+import { applyDeltaPatches, decodeDeltaBaseMeta, decodeDeltaFrame, deltaBlocksIntegrity, extractDeltaBlocks, type StreamDeltaBlock } from '../core/stream-delta';
 import { formatTime, formatTokens } from './helper-format';
 import { sessionKey } from './helper-identity';
 import type { HostEndpoint } from './api-client';
@@ -67,6 +68,7 @@ export function createMessageStream(options: {
   let current: { owner: SelectionOwner; base: string } | null = null, failures = 0, opened = false;
   let activeErrorStatus: string | null = null, statusObservedInDom = false;
   let lastActivityAt = -Infinity, resyncOnInit = false;
+  let deltaDisabled = false, deltaMismatches = 0;
   function ownsConnection(owner: SelectionOwner, target: Readonly<HostEndpoint>, generation: number) {
     return !disposed && generation === connectionGeneration && sessionState.ownsSelection(owner) && options.endpoint(owner.host).base === target.base;
   }
@@ -96,6 +98,8 @@ export function createMessageStream(options: {
     current = null;
     failures = 0;
     opened = false;
+    deltaDisabled = false;
+    deltaMismatches = 0;
   }
   async function start(owner = sessionState.captureSelection(), resync = false) {
     if (disposed || !owner || !sessionState.ownsSelection(owner)) return;
@@ -155,7 +159,8 @@ export function createMessageStream(options: {
     }, delayMs);
   }
   async function connect(owner: SelectionOwner, target: Readonly<HostEndpoint>, generation: number) {
-    const path = withReviewModes(`${target.base}/api/sessions/${encodeURIComponent(owner.id)}/stream`);
+    const basePath = withReviewModes(`${target.base}/api/sessions/${encodeURIComponent(owner.id)}/stream`);
+    const path = deltaDisabled ? basePath : `${basePath}${basePath.includes('?') ? '&' : '?'}delta=1`;
     const url = options.withUnlock?.(path, target.base) ?? path;
     if (!target.token) { open(url, owner, target, generation); return; }
     try {
@@ -179,6 +184,16 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
     evtSource.addEventListener('keepalive', () => { if (ownsStream()) lastActivityAt = Date.now(); });
     let switchSequence = 0;
     let turnCleanupDone = false;
+    let serverConfirmedDelta = false, deltaResyncing = false, deltaBaseId = 0, deltaSeq = 0;
+    let deltaBase: RenderMessage | null = null, deltaBlocks: StreamDeltaBlock[] | null = null;
+    const resetDeltaState = () => { deltaBase = null; deltaBlocks = null; deltaBaseId = 0; deltaSeq = 0; };
+    const resyncFromDeltaMismatch = () => {
+      resetDeltaState();
+      if (deltaResyncing || !ownsStream()) return;
+      deltaResyncing = true;
+      if (++deltaMismatches >= 2) deltaDisabled = true;
+      void start(owner, true);
+    };
     // OMP can redeliver completed messages. Custom messages key on the full
     // payload (evolved details must reach upsertCustom); user/assistant key on
     // role/timestamp/content so metadata-only repeats still dedup.
@@ -199,6 +214,9 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
     addOwnedListener('init', (e) => {
       try {
         const data = parseRecord(e.data);
+        serverConfirmedDelta = data.delta === 1;
+        resetDeltaState();
+        deltaResyncing = false;
         turnCleanupDone = !data.turnInProgress;
         // Stale dialogs for this session are pruned by the extension_ui_state
         // event that follows the connect replay — no per-init sweep needed.
@@ -230,6 +248,7 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
 
     addOwnedListener('turn_start', () => {
       seenMessageEnds.clear();
+      resetDeltaState();
       turnCleanupDone = false;
       options.activity.setTurn(true);
     });
@@ -237,6 +256,7 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
     const handleTurnEnd = () => {
       if (turnCleanupDone || !ownsStream()) return;
       turnCleanupDone = true;
+      resetDeltaState();
       options.activity.endAbort(sessionKey(hostId, sessionId));
       options.activity.setTurn(false);
       options.streaming.cancel();
@@ -252,22 +272,54 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
     // avoids double catch-up.
     addOwnedListener('agent_end', handleTurnEnd);
 
+    const queueAssistantUpdate = (message: RenderMessage) => {
+      // A late update for an already-ended message must not resurrect a
+      // streaming bubble (it would never be stripped) or re-arm turn state.
+      if (seenMessageEnds.size && seenMessageEnds.has(messageEndKey(message))) return;
+      if (turnCleanupDone) seenMessageEnds.clear();
+      turnCleanupDone = false;
+      if (!options.activity.turn) options.activity.setTurn(true);
+      options.streaming.queue(message);
+    };
+
     addOwnedListener('message_update', (e) => {
       try {
-        const message = decodeRenderMessage(parseRecord(e.data).message, { allowTaskCallLinks: false });
+        const payload = parseRecord(e.data);
+        const message = decodeRenderMessage(payload.message, { allowTaskCallLinks: false });
         if (message.role === 'custom') {
           renderer.upsertCustom(message, { streaming: true });
           return;
         }
         if (message.role !== 'assistant') return;
-        // A late update for an already-ended message must not resurrect a
-        // streaming bubble (it would never be stripped) or re-arm turn state.
-        if (seenMessageEnds.size && seenMessageEnds.has(messageEndKey(message))) return;
-        if (turnCleanupDone) seenMessageEnds.clear();
-        turnCleanupDone = false;
-        if (!options.activity.turn) options.activity.setTurn(true);
-        options.streaming.queue(message);
+        if (seenMessageEnds.size && seenMessageEnds.has(messageEndKey(message))) {
+          resetDeltaState();
+          return;
+        }
+        const baseMeta = serverConfirmedDelta ? decodeDeltaBaseMeta(payload.delta) : null;
+        const blocks = baseMeta ? extractDeltaBlocks(message) : null;
+        const integrity = blocks ? deltaBlocksIntegrity(blocks) : null;
+        if (baseMeta && blocks && integrity && integrity.len === baseMeta.len && integrity.hash === baseMeta.hash) {
+          deltaBase = message; deltaBlocks = blocks; deltaBaseId = baseMeta.base; deltaSeq = 0;
+        } else {
+          resetDeltaState();
+        }
+        queueAssistantUpdate(message);
       } catch (err) {}
+    });
+
+    addOwnedListener('message_delta', (e) => {
+      try {
+        if (!serverConfirmedDelta || !deltaBase || !deltaBlocks || deltaBaseId <= 0) { resyncFromDeltaMismatch(); return; }
+        const frame = decodeDeltaFrame(parseRecord(e.data));
+        if (!frame || frame.base !== deltaBaseId || frame.seq !== deltaSeq + 1) { resyncFromDeltaMismatch(); return; }
+        const nextBlocks = applyDeltaPatches(deltaBlocks, frame);
+        if (!nextBlocks) { resyncFromDeltaMismatch(); return; }
+        deltaBlocks = nextBlocks; deltaSeq = frame.seq; deltaMismatches = 0;
+        queueAssistantUpdate({
+          ...deltaBase,
+          content: nextBlocks.map(b => b.type === 'text' ? { type: 'text', text: b.text } : { type: 'thinking', thinking: b.text }),
+        });
+      } catch { resyncFromDeltaMismatch(); }
     });
 
     addOwnedListener('message_end', (e) => {
@@ -301,6 +353,7 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
           return;
         }
         if (message.role !== 'assistant') return;
+        resetDeltaState();
         options.streaming.cancel();
         // Empty assistant shell before an interrupted-thinking marker: no ghost header.
         if (typeof message.content !== 'string' && message.content?.length === 0 && !message.errorMessage) {
@@ -416,6 +469,7 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
       const nextId = record(data) && typeof data.sessionId === 'string' ? data.sessionId : '';
       const switchOwner = ++switchSequence;
       if (!nextId || nextId === sessionId) return;
+      resetDeltaState();
       // A different transcript: never restore a stale DOM stash for that id.
       options.deleteCached(sessionKey(hostId, nextId));
       void options.loadSessions(undefined, { withPrevious: true }).then(() => {

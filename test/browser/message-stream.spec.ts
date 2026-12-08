@@ -48,7 +48,7 @@ test('only the newest ticket request may open a stream for the same selection', 
   await page.evaluate(() => { window.firstStreamStart = window.ownedStream.start(); window.secondStreamStart = window.ownedStream.start(); fixtureElement(window.streamTickets[1], 'second stream ticket').resolve('second'); });
   await page.evaluate(() => window.secondStreamStart);
   await page.evaluate(() => { fixtureElement(window.streamTickets[0], 'first stream ticket').resolve('first'); return window.firstStreamStart; });
-  expect(await page.evaluate(() => window.streamSources.map(source => source.url))).toEqual([`http://original/api/sessions/${ROOT}/stream?modes=full&ticket=second`]);
+  expect(await page.evaluate(() => window.streamSources.map(source => source.url))).toEqual([`http://original/api/sessions/${ROOT}/stream?modes=full&delta=1&ticket=second`]);
 });
 test('endpoint changes and disposal retire pending stream tickets', async ({ page, fleet }) => {
   await setup(page, fleet);
@@ -323,6 +323,193 @@ test('stop() preserves status written by other components and by terminal stream
   expect(statusLog).toContainEqual(['after-stream-error', 'Session not active']);
   expect(statusLog).toContainEqual(['after-session-ended', 'Session ended']);
   expect(statusLog.filter(entry => entry[0] === '')).toEqual([]);
+});
+
+test('new client handles old server without delta support and rejects unconfirmed message_delta', async ({ page, fleet }) => {
+  await setup(page, fleet);
+  await page.evaluate(() => {
+    window.streamEndpoint.token = null;
+    window.ownedStream.start();
+    // Old server ignores ?delta=1 and omits `delta` in init.
+    window.emitOwnedStream(0, 'init', { turnInProgress: true, compacting: false });
+    window.emitOwnedStream(0, 'message_update', {
+      message: {
+        role: 'assistant', timestamp: 10,
+        content: [{ type: 'thinking', thinking: 'old server thought' }, { type: 'text', text: 'old server full reply' }],
+      },
+    });
+  });
+  await expect(page.locator('#messages [data-streaming="true"] .thinking-text')).toHaveText('old server thought');
+  await expect(page.locator('#messages [data-streaming="true"] .markdown-body')).toContainText('old server full reply');
+  expect(await page.evaluate(() => window.streamSources.length)).toBe(1);
+
+  // Even if a proxy/server emits delta metadata + matching message_delta without confirming delta:1 in init,
+  // the client must reject the unconfirmed delta, render no garbage, and trigger resync.
+  await page.evaluate(() => {
+    const integrity = (blocks: Array<{ type: 'text' | 'thinking'; text: string }>) => {
+      let hash = 0x811c9dc5, len = 0;
+      const mix = (v: number) => { hash ^= v & 0xff; hash = Math.imul(hash, 0x01000193); };
+      mix(blocks.length);
+      for (const b of blocks) {
+        mix(0x1f); mix(b.type === 'text' ? 1 : 2);
+        const n = b.text.length; len += n;
+        mix(n); mix(n >>> 8); mix(n >>> 16);
+        for (let j = 0; j < n; j++) { const c = b.text.charCodeAt(j); mix(c); if (c > 0xff) mix(c >>> 8); }
+      }
+      return { len, hash: (hash >>> 0).toString(16).padStart(8, '0') };
+    };
+    const b0 = [{ type: 'thinking' as const, text: 'old server thought' }, { type: 'text' as const, text: 'old server full reply' }];
+    const b1 = [{ type: 'thinking' as const, text: 'old server thought' }, { type: 'text' as const, text: 'old server full reply UNCONFIRMED_GARBAGE' }];
+    window.emitOwnedStream(0, 'message_update', {
+      message: { role: 'assistant', timestamp: 10, content: [{ type: 'thinking', thinking: b0[0]!.text }, { type: 'text', text: b0[1]!.text }] },
+      delta: { base: 1, seq: 0, ...integrity(b0) },
+    });
+    window.emitOwnedStream(0, 'message_delta', {
+      base: 1, seq: 1, ...integrity(b1),
+      blocks: [{ i: 1, type: 'text', append: ' UNCONFIRMED_GARBAGE' }],
+    });
+  });
+  await expect(page.locator('#messages [data-streaming="true"] .markdown-body')).not.toContainText('UNCONFIRMED_GARBAGE');
+  expect(await page.evaluate(() => window.streamSources.length)).toBe(2);
+  await page.evaluate(() => window.ownedStream.dispose());
+});
+
+test('client reconstructs multi-block/unicode deltas, resyncs on mismatch, and disables delta on repeated mismatch', async ({ page, fleet }) => {
+  await setup(page, fleet);
+  await page.evaluate(() => {
+    window.streamEndpoint.token = null;
+    window.ownedStream.start();
+    window.emitOwnedStream(0, 'init', { turnInProgress: true, compacting: false, delta: 1 });
+    // Compute exact FNV-1a integrity via a matching helper check from the base + delta frames.
+    const integrity = (blocks: Array<{ type: 'text' | 'thinking'; text: string }>) => {
+      let hash = 0x811c9dc5, len = 0;
+      const mix = (v: number) => { hash ^= v & 0xff; hash = Math.imul(hash, 0x01000193); };
+      mix(blocks.length);
+      for (const b of blocks) {
+        mix(0x1f); mix(b.type === 'text' ? 1 : 2);
+        const n = b.text.length; len += n;
+        mix(n); mix(n >>> 8); mix(n >>> 16);
+        for (let j = 0; j < n; j++) { const c = b.text.charCodeAt(j); mix(c); if (c > 0xff) mix(c >>> 8); }
+      }
+      return { len, hash: (hash >>> 0).toString(16).padStart(8, '0') };
+    };
+    const b0 = [{ type: 'thinking' as const, text: 'Step नम' }, { type: 'text' as const, text: 'Launch \uD83D' }];
+    const i0 = integrity(b0);
+    window.emitOwnedStream(0, 'message_update', {
+      message: { role: 'assistant', timestamp: 20, content: [{ type: 'thinking', thinking: b0[0]!.text }, { type: 'text', text: b0[1]!.text }] },
+      delta: { base: 1, seq: 0, ...i0 },
+    });
+    const b1 = [{ type: 'thinking' as const, text: 'Step नमस्ते' }, { type: 'text' as const, text: 'Launch \uD83D\uDE80 👨‍👩‍👧‍👦' }];
+    const i1 = integrity(b1);
+    window.emitOwnedStream(0, 'message_delta', {
+      base: 1, seq: 1, ...i1,
+      blocks: [
+        { i: 0, type: 'thinking', append: 'स्ते' },
+        { i: 1, type: 'text', append: '\uDE80 👨‍👩‍👧‍👦' },
+      ],
+    });
+  });
+  await expect(page.locator('#messages [data-streaming="true"] .thinking-text')).toHaveText('Step नमस्ते');
+  await expect(page.locator('#messages [data-streaming="true"] .markdown-body')).toContainText('Launch 🚀 👨‍👩‍👧‍👦');
+  expect(await page.evaluate(() => window.streamSources.length)).toBe(1);
+
+  // 1st mismatch (exact matching length, bad checksum): never renders garbage and reconnects once still requesting delta=1.
+  await page.evaluate(() => {
+    const append = ' BAD_CHECKSUM';
+    const exactLen = 'Step नमस्ते'.length + 'Launch \uD83D\uDE80 👨‍👩‍👧‍👦'.length + append.length;
+    window.emitOwnedStream(0, 'message_delta', {
+      base: 1, seq: 2, len: exactLen, hash: '00000000',
+      blocks: [{ i: 1, type: 'text', append }],
+    });
+  });
+  await expect(page.locator('#messages [data-streaming="true"] .markdown-body')).not.toContainText('BAD_CHECKSUM');
+  expect(await page.evaluate(() => window.streamSources.map(s => s.url))).toEqual([
+    `http://original/api/sessions/${ROOT}/stream?modes=full&delta=1`,
+    `http://original/api/sessions/${ROOT}/stream?modes=full&delta=1`,
+  ]);
+
+  // 2nd consecutive mismatch (missing base / seq gap on reconnect): falls back to full frames without delta=1.
+  await page.evaluate(() => {
+    window.emitOwnedStream(1, 'init', { turnInProgress: true, compacting: false, delta: 1 });
+    window.emitOwnedStream(1, 'message_delta', {
+      base: 1, seq: 9, len: 5, hash: '00000000',
+      blocks: [{ i: 0, type: 'text', append: 'GAP' }],
+    });
+  });
+  expect(await page.evaluate(() => window.streamSources.map(s => s.url))).toEqual([
+    `http://original/api/sessions/${ROOT}/stream?modes=full&delta=1`,
+    `http://original/api/sessions/${ROOT}/stream?modes=full&delta=1`,
+    `http://original/api/sessions/${ROOT}/stream?modes=full`,
+  ]);
+  await page.evaluate(() => window.ownedStream.dispose());
+});
+
+test.describe('live SSE delta streaming and mid-stream reconnect', () => {
+  test.use({ instrumentApp: false, liveSessions: true });
+
+  test('streams deltas end-to-end, falls back on rewrite/toolCall, resyncs mid-stream reconnect, and matches persisted output', async ({ page, fleet }) => {
+    const streamReq = page.waitForRequest(r => r.url().includes(`/api/sessions/${ROOT}/stream`));
+    await fleet.select(fleet.self);
+    const req = await streamReq;
+    expect(new URL(req.url()).searchParams.get('delta')).toBe('1');
+
+    const waitCoalesce = () => page.waitForTimeout(80);
+    fleet.self.emit('turn_start', {});
+    fleet.self.emit('message_update', {
+      message: { role: 'assistant', timestamp: 500, content: [{ type: 'thinking', thinking: 'Checking ' }, { type: 'text', text: 'Part 1 नम' }] },
+    });
+    await expect(page.locator('#messages [data-streaming="true"] .markdown-body')).toContainText('Part 1 नम');
+    await waitCoalesce();
+
+    // Append across both blocks + emoji.
+    fleet.self.emit('message_update', {
+      message: { role: 'assistant', timestamp: 500, content: [{ type: 'thinking', thinking: 'Checking files' }, { type: 'text', text: 'Part 1 नमस्ते 🚀' }] },
+    });
+    await expect(page.locator('#messages [data-streaming="true"] .thinking-text')).toHaveText('Checking files');
+    await expect(page.locator('#messages [data-streaming="true"] .markdown-body')).toContainText('Part 1 नमस्ते 🚀');
+    await waitCoalesce();
+
+    // Non-append rewrite forces full frame.
+    fleet.self.emit('message_update', {
+      message: { role: 'assistant', timestamp: 500, content: [{ type: 'thinking', thinking: 'Updated plan' }, { type: 'text', text: 'Rewritten 🚀' }] },
+    });
+    await expect(page.locator('#messages [data-streaming="true"] .thinking-text')).toHaveText('Updated plan');
+    await expect(page.locator('#messages [data-streaming="true"] .markdown-body')).toContainText('Rewritten 🚀');
+    await waitCoalesce();
+
+    // Mid-stream SSE disconnect + reconnect resyncs cleanly and accepts fresh base + subsequent delta.
+    const reconnect = page.waitForResponse(r => r.url().includes(`/api/sessions/${ROOT}/stream`));
+    expect(await fleet.self.killStreams()).toBe(1);
+    await reconnect;
+    await page.waitForTimeout(100);
+
+    fleet.self.emit('message_update', {
+      message: { role: 'assistant', timestamp: 500, content: [{ type: 'thinking', thinking: 'Updated plan' }, { type: 'text', text: 'Rewritten 🚀 after reconnect' }] },
+    });
+    await expect(page.locator('#messages [data-streaming="true"] .markdown-body')).toContainText('Rewritten 🚀 after reconnect');
+    await waitCoalesce();
+
+    const finalMsg = {
+      role: 'assistant', timestamp: 500,
+      content: [
+        { type: 'thinking', thinking: 'Updated plan' },
+        { type: 'text', text: 'Rewritten 🚀 after reconnect — done!' },
+        { type: 'toolCall', id: 'tc-live', name: 'Read', arguments: { path: 'README.md' } },
+      ],
+    };
+    fleet.self.emit('message_update', { message: finalMsg });
+    await expect(page.locator('#messages [data-streaming="true"] .tool-call-name')).toHaveText('Read');
+    await waitCoalesce();
+
+    fleet.self.emit('message_end', { message: finalMsg }, { type: 'message', message: finalMsg });
+    fleet.self.emit('turn_end', {});
+
+    await expect(page.locator('#messages [data-streaming="true"]')).toHaveCount(0);
+    await expect(page.locator('#messages .message.assistant')).toHaveCount(1);
+    await expect(page.locator('#messages .message.assistant .thinking-text')).toHaveText('Updated plan');
+    await expect(page.locator('#messages .message.assistant .markdown-body')).toContainText('Rewritten 🚀 after reconnect — done!');
+    await expect(page.locator('#messages .message.assistant .tool-call-name')).toHaveText('Read');
+  });
 });
 
 export {};
