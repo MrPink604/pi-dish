@@ -6,7 +6,7 @@ import { decodeSessionTranscriptPatch, type SessionTranscriptPatch } from '../co
 import { record, finite } from '../core/helper-values';
 import { extractTextContent } from '../core/helper-content';
 import { sessionRefKey } from './helper-identity';
-import { escapeHtml, truncate } from '../core/helper-format';
+import { escapeHtml } from '../core/helper-format';
 import { createTranscriptCache } from './transcript-cache';
 import type { TranscriptCursors } from './transcript-cache';
 import { splitToolGroupRanges } from './message-groups';
@@ -101,10 +101,11 @@ export function createTranscript(options: {
     }
     // These rows came from the endpoint that rendered them; a replaced endpoint reloads before anything is read.
     if (!loaded || loaded.key !== sessionRefKey(owner.selection) || loaded.base !== owner.endpoint.base) { void load(owner.selection); return; }
-    const preview = pre.textContent || '', tail = button.dataset.capTail ?? '', lines = Number(button.dataset.capLines), chars = Number(button.dataset.capChars);
+    const lines = Number(button.dataset.capLines), chars = Number(button.dataset.capChars);
     let next = label;
     button.disabled = true; button.textContent = 'Loading…';
     try {
+      const prefix: unknown = JSON.parse(button.dataset.capPrefix || 'null');
       const data = await page(owner, `limit=1&before=${index + 1}`, false, exactRoute(owner.selection.id));
       if (!owns(owner) || !container.contains(button)) return;
       const full = data.messages.find(row => row.index === index);
@@ -112,7 +113,7 @@ export function createTranscript(options: {
       if (text === null) throw new Error(changed);
       let count = 1;
       for (let at = text.indexOf('\n'); at !== -1; at = text.indexOf('\n', at + 1)) count++;
-      if (text.length !== chars || count !== lines || truncate(text, 2000) !== preview || !text.startsWith(tail, 2000)) throw new Error(changed);
+      if (typeof prefix !== 'string' || text.length !== chars || count !== lines || !text.startsWith(prefix)) throw new Error(changed);
       pre.textContent = text;
       // Players for video paths past the preview; the ones it already found stay.
       delete pre.dataset.videosEnhanced; options.finalize(container, { stripLive: false, inserted: [message] });
@@ -317,10 +318,15 @@ export function createTranscript(options: {
       }
     }
   }
+  /** Rows from one endpoint never mix with another's: once the session's endpoint moves, paging reloads instead. */
+  function endpointMoved(owner: Owner) {
+    if (!loaded || loaded.key !== sessionRefKey(owner.selection) || loaded.base === owner.endpoint.base) return false;
+    void load(owner.selection); return true;
+  }
   async function loadOlder() {
     // Concurrent consumers join the existing request; the original operation
     // keeps its selection owner and applies the page under its own guards.
-    const owner = capture(); if (!owner) return;
+    const owner = capture(); if (!owner || endpointMoved(owner)) return;
     if (olderFlight) return olderFlight;
     if (!cursors.hasOlder || cursors.oldestIndex == null) return;
     const operation = Symbol('older'), before = cursors.oldestIndex; older = operation;
@@ -346,6 +352,7 @@ export function createTranscript(options: {
   async function catchup(selection = sessionState.captureSelection(), preserveLive = false): Promise<void> {
     const owner = capture(selection); if (!owner) return;
     if (cursors.lastIndex == null) { if (retryTimer === undefined) return load(selection); return; }
+    if (endpointMoved(owner)) return;
     const sequence = ++catchupSequence, after = cursors.lastIndex;
     try {
       const data = await page(owner, 'after=' + after); if (!owns(owner) || sequence !== catchupSequence) return;

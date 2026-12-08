@@ -11,15 +11,26 @@ const PREVIEW = `${FULL.slice(0, 2000)} … (truncated)`;
 /** The full read names a legacy Pi id by its exact `~sk1_` key. */
 const exact = (id: string) => `~sk1_${Buffer.from(JSON.stringify(['pi', id])).toString('base64url')}`;
 
-function writeSession(host: BrowserHost, id: string, text = FULL) {
+function writeSession(host: BrowserHost, id: string, texts: readonly string[] = [FULL, JSON_PREFIX]) {
   const dir = join(host.home, '.pi/agent/sessions/cap-project');
   mkdirSync(dir, { recursive: true });
   const result = (entry: string, text: string) => ({ type: 'message', id: entry, timestamp: '2026-12-08T03:00:01.000Z',
     message: { role: 'toolResult', toolCallId: `call-${entry}`, toolName: 'bash', content: [{ type: 'text', text }] } });
   writeFileSync(join(dir, `${id}.jsonl`), [
     { type: 'session', version: 3, id, cwd: '/fixture/cap-project', timestamp: '2026-12-08T03:00:00.000Z' },
-    result('r-cap', text), result('r-json', JSON_PREFIX),
+    ...texts.map((text, i) => result(i ? `r-${i}` : 'r-cap', text)),
   ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+}
+/** Serves the peer from another base and points its catalog entry there, as a re-added or edited host would. */
+async function moveEndpoint(page: Page, fleet: FleetFixture, moved: string) {
+  await page.route(`${moved}/**`, async route => {
+    // A reload may retire the request it just made; a relay of a cancelled request is not a failure.
+    try { await route.fulfill({ response: await route.fetch({ url: route.request().url().replace(moved, fleet.peer.base) }) }); } catch { await route.abort().catch(() => {}); }
+  });
+  await page.evaluate(({ hostId, moved }) => {
+    const directory = fixtureApp.features.hostDirectory;
+    directory.replaceCatalog(directory.catalog.map(entry => entry.hostId === hostId ? { ...entry, base: moved } : entry));
+  }, { hostId: fleet.peer.hostId, moved });
 }
 async function open(page: Page, fleet: FleetFixture, host: BrowserHost, id: string) {
   await page.reload();
@@ -138,10 +149,6 @@ test('a host endpoint replaced after render reloads the transcript before any fu
   const id = '2026-12-08T03-00-00-capmove1';
   writeSession(fleet.peer, id);
   const moved = 'http://cap-moved.test:9';
-  await page.route(`${moved}/**`, async route => {
-    const response = await route.fetch({ url: route.request().url().replace(moved, fleet.peer.base) });
-    return route.fulfill({ response });
-  });
   const reads: string[] = [], tails: string[] = [];
   page.on('request', request => {
     if (isFullRead(request)) reads.push(request.url());
@@ -150,10 +157,7 @@ test('a host endpoint replaced after render reloads the transcript before any fu
   await open(page, fleet, fleet.peer, id);
   const row = result(page, 0);
   await row.locator('summary.tool-result-header').click();
-  await page.evaluate(({ hostId, moved }) => {
-    const directory = fixtureApp.features.hostDirectory;
-    directory.replaceCatalog(directory.catalog.map(entry => entry.hostId === hostId ? { ...entry, base: moved } : entry));
-  }, { hostId: fleet.peer.hostId, moved });
+  await moveEndpoint(page, fleet, moved);
   tails.length = 0;
   await row.locator('.tool-output-btn').click();
   await expect.poll(() => tails).toEqual([expect.stringMatching(new RegExp(`^${moved}/api/sessions/${id}/messages\\?limit=50&`))]);
@@ -166,10 +170,47 @@ test('a host endpoint replaced after render reloads the transcript before any fu
   expect(reads.map(url => url.startsWith(`${moved}/api/sessions/${exact(id)}/messages?`))).toEqual([true]);
 });
 
+test('older pages and catch-up reload from a replaced endpoint instead of mixing its rows in', async ({ page, fleet }) => {
+  const id = '2026-12-08T03-00-00-cappage1';
+  writeSession(fleet.peer, id, Array.from({ length: 60 }, (_, i) => `row ${i}`));
+  const moved: string[] = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.host.startsWith('cap-moved') && url.pathname.endsWith('/messages')) moved.push(url.host + url.search);
+  });
+  await open(page, fleet, fleet.peer, id);
+  await moveEndpoint(page, fleet, 'http://cap-moved1.test:9');
+  const tail = (host: string) => `${host}?limit=50&view=client&outputCap=1`;
+  await page.evaluate(() => fixtureApp.features.transcriptController.loadOlder());
+  await expect.poll(() => moved).toContain(tail('cap-moved1.test:9'));
+  await expect(page.locator('#messages [data-msg-index="59"]')).toHaveCount(1);
+  await moveEndpoint(page, fleet, 'http://cap-moved2.test:9');
+  await page.evaluate(() => fixtureApp.features.transcriptController.catchup());
+  await expect.poll(() => moved).toContain(tail('cap-moved2.test:9'));
+  await expect(page.locator('#messages [data-msg-index="59"]')).toHaveCount(1);
+  // Only whole reloads reached the new endpoints: no older page or catch-up was appended to the old rows.
+  expect(moved.filter(search => !search.endsWith('?limit=50&view=client&outputCap=1'))).toEqual([]);
+});
+
+test('unchanged output with a leading blank line, CRLF or a lone CR near the prefix end still expands', async ({ page, fleet }) => {
+  const id = '2026-12-08T03-00-00-capeol01';
+  const texts = [`\n${FULL}`, FULL.replace(/\n/g, '\r\n'), `${FULL.slice(0, 2010)}\r${FULL.slice(2011)}`];
+  writeSession(fleet.self, id, texts);
+  await open(page, fleet, fleet.self, id);
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const [index, text] of texts.entries()) {
+    const row = result(page, index), button = row.locator('.tool-output-btn');
+    await row.locator('summary.tool-result-header').click();
+    await button.click();
+    await expect(button, `row ${index}`).toHaveText('Copy full output');
+    expect(await row.locator('.tool-result-content > pre').evaluate(node => node.textContent), `row ${index}`).toBe(text);
+  }
+});
+
 test('expanding finds video paths past the preview and keeps the players it already had', async ({ page, fleet }) => {
   const id = '2026-12-08T03-00-00-capvid01';
   const lines = FULL.split('\n');
-  writeSession(fleet.self, id, [`see clips/early.mp4`, ...lines.slice(1, -1), `then clips/late.mp4`].join('\n'));
+  writeSession(fleet.self, id, [[`see clips/early.mp4`, ...lines.slice(1, -1), `then clips/late.mp4`].join('\n')]);
   await page.route('**/file/content?**', route => route.fulfill({ status: 200, contentType: 'video/mp4', body: '' }));
   await open(page, fleet, fleet.self, id);
   const row = result(page, 0), players = row.locator('.msg-videos > .video-player[data-video-inferred]');

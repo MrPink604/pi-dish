@@ -3201,10 +3201,13 @@ recognition errors are the user's to fix before the agent sees them.
   `~sk1_` key (a bare Pi id may prefix-match another file), so the private
   gate, source lookup and fleet relay are the transcript's own. It reads
   only from the endpoint that rendered the transcript (a replaced endpoint
-  reloads first) and accepts the row only if it carries the rendered entry
-  id, preview, capped-prefix tail and `outputCap` counts; a body changed past
-  the prefix with equal counts is not detectable without a server revision
-  token (pd-iif1). The full text then lives in the transcript DOM, video
+  reloads first, as do older pages and catch-up, so one transcript never
+  mixes two endpoints' rows) and accepts the row only if it carries the
+  rendered entry id, the capped prefix and the `outputCap` counts. The prefix
+  rides on the button JSON-encoded, never compared with parsed DOM text: the
+  HTML parser normalises CR/CRLF and drops a leading LF inside `<pre>`. A
+  body changed past the prefix with equal counts is not detectable without a
+  server revision token (pd-iif1). The full text then lives in the transcript DOM, video
   paths past the preview gain players beside the ones it already had, and the
   same button copies it synchronously. Subagent peeks do not request the cap.
 - **Focus mode** hides tool results, tool-call details, live tool panels, and
