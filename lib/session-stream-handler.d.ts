@@ -1,5 +1,6 @@
 // Generated from src/core/session-stream-handler.ts; edit that source and run npm run build:core.
 import type { RouteHandler } from './http-boundary';
+import type { IncomingMessage } from 'http';
 import type { LiveSession } from './session-ownership';
 import type { LiveSourceObservation, SessionSource } from './session-source';
 export interface SessionStreamPorts {
@@ -20,5 +21,11 @@ export interface SessionStreamPorts {
     isRestarting?(sessionId: string): boolean;
     /** Wait for an in-flight transparent restart to finish before resolving the live session. */
     waitForRestart?(sessionId: string): Promise<void>;
+    /**
+     * Whether this request may not follow a live switch into `sessionId`: the
+     * gate authorized the route the stream opened on, not its destination.
+     * `sessionFile` is the switch's own claim; a fresh transcript is not discoverable yet.
+     */
+    switchRefused(req: IncomingMessage, sessionId: string, sessionFile: unknown): boolean;
 }
 export declare function createSessionStreamHandler(ports: SessionStreamPorts): RouteHandler;

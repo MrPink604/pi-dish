@@ -1,4 +1,5 @@
 import type { RouteHandler } from './http-boundary';
+import type { IncomingMessage } from 'http';
 import { BridgeSession } from './bridge-session';
 import { PrimeDaemonSession } from './prime-daemon';
 import { getHarness } from './harnesses';
@@ -29,6 +30,12 @@ export interface SessionStreamPorts {
   isRestarting?(sessionId: string): boolean;
   /** Wait for an in-flight transparent restart to finish before resolving the live session. */
   waitForRestart?(sessionId: string): Promise<void>;
+  /**
+   * Whether this request may not follow a live switch into `sessionId`: the
+   * gate authorized the route the stream opened on, not its destination.
+   * `sessionFile` is the switch's own claim; a fresh transcript is not discoverable yet.
+   */
+  switchRefused(req: IncomingMessage, sessionId: string, sessionFile: unknown): boolean;
 }
 
 interface ExtensionUIPayload {
@@ -64,6 +71,8 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     res.flush?.();
 
     const send = (event: string, data: unknown): void => {
+      // A stream ended mid-dispatch (refused switch) drops every later frame.
+      if (res.writableEnded || res.destroyed) return;
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       // Flush every frame so a reconnecting phone renders without waiting for the next event.
       res.flush?.();
@@ -225,6 +234,12 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
         // Discard any coalesced update from the outgoing session before announcing the switch.
         clearPendingUpdate();
         toolEvents.clear();
+        // End before any destination frame; the client's reconnect goes through the gate (pd-tzro).
+        if (ports.switchRefused(req, routed.sessionId, isRecord(data) ? data.sessionFile : undefined)) {
+          release();
+          res.end();
+          return;
+        }
         send('session_switch', routed);
       }
     });
@@ -346,12 +361,16 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
       sub('exit', onClose);
     }
 
-    req.on('close', () => {
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
       stopHeartbeat();
       clearPendingUpdate();
       clearSideChatTimer();
       toolEvents.clear();
       for (const off of offs) { try { off(); } catch {} }
-    });
+    };
+    req.on('close', release);
   };
 }

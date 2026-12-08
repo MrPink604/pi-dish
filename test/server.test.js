@@ -4818,6 +4818,119 @@ test('OMP session_switch re-keys the owned pane, active route, history source, a
         await new Promise((resolve, reject) => bridge.close(error => error ? reject(error) : resolve()));
     }
 });
+test('an SSE stream follows a public switch but never a locked one into a private session (pd-tzro)', async () => {
+    const ids = { a: 'omp-tzro-public-a', b: 'omp-tzro-public-b', p: 'omp-tzro-private' };
+    const route = (id) => encodeSessionKey('omp', (0, test_types_js_1.nativeId)(id));
+    const publicDir = path.join(tmpHome, '.omp', 'agent', 'sessions', 'tzro-switch');
+    const privateRoot = path.join(tmpHome, '.local', 'state', 'pi-dish', 'private-sessions', 'omp');
+    const files = { a: path.join(publicDir, `${ids.a}.jsonl`), b: path.join(publicDir, `${ids.b}.jsonl`),
+        // A fresh /new: the private transcript is not on disk yet when the switch arrives.
+        p: path.join(privateRoot, `2026-12-08T00-00-00-000Z_${ids.p}.jsonl`) };
+    fs.mkdirSync(publicDir, { recursive: true });
+    fs.mkdirSync(privateRoot, { recursive: true });
+    for (const key of ['a', 'b']) {
+        fs.writeFileSync(files[key], JSON.stringify({ type: 'session', version: 3, id: ids[key], cwd: ompCwd }) + '\n');
+    }
+    const socketPath = path.join(tmpHome, 'omp-tzro-switch.sock');
+    const identity = (0, test_types_js_1.present)(processIdentity(process.pid));
+    const instanceId = 'omp-tzro-switch-instance';
+    const claimFor = (key) => ({
+        protocolVersion: 2,
+        wrapper: { harnessId: 'omp', name: 'Oh My Pi', wrapperVersion: 'test' },
+        harnessId: 'omp', bridgeInstanceId: instanceId, instanceId,
+        socketPath, pid: identity.pid, startTime: identity.startTime,
+        cwd: ompCwd, spawnToken: null, capabilities: { commands: true },
+        nativeSessionId: ids[key], sessionId: ids[key], sessionFile: files[key],
+    });
+    let claim = claimFor('a');
+    const bridgeSockets = new Set();
+    const bridge = net.createServer(sock => {
+        bridgeSockets.add(sock);
+        sock.on('close', () => bridgeSockets.delete(sock));
+        sock.on('error', () => { });
+        sock.write(JSON.stringify({ type: 'hello', ...claim, turnInProgress: false }) + '\n');
+    });
+    await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(socketPath, resolve); });
+    const registryPath = path.join(tmpHome, '.pi', 'dish', 'sessions', `omp-${instanceId}.json`);
+    fs.mkdirSync(path.dirname(registryPath), { recursive: true });
+    const register = (key) => {
+        claim = claimFor(key);
+        fs.writeFileSync(registryPath, JSON.stringify(claim));
+        invalidateRegistryCache();
+    };
+    // The bridge broadcasts the switch, then streams the destination's content.
+    const switchTo = (from, to, marker, withFile = true) => {
+        const frames = [
+            { event: 'session_switch', data: { sessionId: ids[to], sessionFile: withFile ? files[to] : undefined, previousSessionId: ids[from], previousSessionFile: files[from], cwd: ompCwd, reason: 'new' } },
+            { event: 'message_end', data: { message: { role: 'user', content: [{ type: 'text', text: marker }], timestamp: 1 } } },
+            { event: 'tool_execution_start', data: { toolCallId: `${marker}-call`, toolName: 'bash', args: { command: marker } } },
+        ];
+        for (const sock of bridgeSockets)
+            sock.write(frames.map(frame => JSON.stringify({ type: 'event', ...frame }) + '\n').join(''));
+    };
+    const streamUrl = (key, query = '') => `${base}/api/sessions/${encodeURIComponent(route(ids[key]))}/stream${query}`;
+    const carries = (event, marker) => JSON.stringify(event).includes(marker);
+    const streams = [];
+    const open = (url) => { const stream = sseReader(url); streams.push(stream); return stream; };
+    try {
+        register('a');
+        await put('/api/private-sessions/pin', { pin: '2580' });
+        const token = text((await post('/api/private-sessions/unlock', { pin: '2580' })).body.token);
+        // Public → public: a locked reader still follows the switch and its content.
+        const followsPublic = open(streamUrl('a'));
+        await followsPublic.waitFor(event => event.event === 'init');
+        register('b');
+        switchTo('a', 'b', 'tzro-public-marker');
+        const publicSwitch = await followsPublic.waitFor(event => event.event === 'session_switch');
+        assert.equal(eventData(publicSwitch).sessionId, route(ids.b));
+        await followsPublic.waitFor(event => event.event === 'message_end' && carries(event, 'tzro-public-marker'));
+        await followsPublic.waitFor(event => event.event === 'tool_execution_start' && carries(event, 'tzro-public-marker'));
+        // Public → private: locked readers end before any destination frame; an unlocked reader follows.
+        const locked = open(streamUrl('b'));
+        const unlocked = open(streamUrl('b', `?privateUnlock=${encodeURIComponent(token)}`));
+        await Promise.all([locked, unlocked].map(stream => stream.waitFor(event => event.event === 'init')));
+        switchTo('b', 'p', 'tzro-private-marker');
+        const privateSwitch = await unlocked.waitFor(event => event.event === 'session_switch');
+        assert.equal(eventData(privateSwitch).sessionId, route(ids.p));
+        await unlocked.waitFor(event => event.event === 'tool_execution_start' && carries(event, 'tzro-private-marker'));
+        for (const [label, stream] of [['followed public stream', followsPublic], ['locked stream', locked]]) {
+            await stream.waitForEnd();
+            const leaked = stream.events.filter(event => event.event === 'session_switch' && eventData(event).sessionId === route(ids.p)
+                || carries(event, 'tzro-private-marker') || carries(event, ids.p) || carries(event, privateRoot));
+            assert.deepEqual(leaked, [], `${label} must not see the private destination`);
+        }
+        assert.equal(unlocked.ended, false, 'the unlocked reader stays attached');
+        // The browser's reconnect goes back through the gate on the old route, which is no longer live.
+        register('p');
+        const reconnect = open(streamUrl('b'));
+        const refused = await reconnect.waitFor(event => event.event === 'stream_error');
+        assert.deepEqual(eventData(refused), { error: 'Session not active' });
+        await reconnect.waitForEnd();
+        assert.ok(!reconnect.events.some(event => carries(event, 'tzro-private-marker') || carries(event, ids.p)));
+        // A switch carrying no transcript path is refused by the gate's own predicate (the live claim).
+        register('a');
+        switchTo('p', 'a', 'tzro-back-marker');
+        await unlocked.waitFor(event => event.event === 'message_end' && carries(event, 'tzro-back-marker'));
+        const lockedAgain = open(streamUrl('a'));
+        await lockedAgain.waitFor(event => event.event === 'init');
+        register('p');
+        switchTo('a', 'p', 'tzro-claim-marker', false);
+        await unlocked.waitFor(event => event.event === 'message_end' && carries(event, 'tzro-claim-marker'));
+        await lockedAgain.waitForEnd();
+        assert.ok(!lockedAgain.events.some(event => carries(event, 'tzro-claim-marker') || carries(event, ids.p)));
+    }
+    finally {
+        for (const stream of streams)
+            stream.close();
+        fs.rmSync(registryPath, { force: true });
+        fs.rmSync(publicDir, { recursive: true, force: true });
+        fs.rmSync(path.join(tmpHome, '.pi', 'dish', 'private-pin.json'), { force: true });
+        invalidateRegistryCache();
+        for (const socket of bridgeSockets)
+            socket.destroy();
+        await new Promise((resolve, reject) => bridge.close(error => error ? reject(error) : resolve()));
+    }
+});
 test('SSE replays remembered extension UI state to new connections', async () => {
     const BRIDGE_ID = '2026-07-04T13-00-00-eeff0011';
     const registryDir = path.join(tmpHome, '.pi', 'dish', 'sessions');
@@ -5899,6 +6012,7 @@ test('SSE stream handler sends observable keepalives and stops them on close', a
         getLiveSession: async () => fakeSession,
         viewers,
         heartbeatMs: 25,
+        switchRefused: () => false,
     });
     const req = Object.assign(new EventEmitter(), { params: { id: 'heartbeat-test' }, destroyed: false });
     const headers = {};

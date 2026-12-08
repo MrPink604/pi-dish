@@ -5,6 +5,7 @@ exports.sseReader = sseReader;
 function sseReader(url) {
     const ctrl = new AbortController();
     const events = [];
+    let ended = false;
     let notify = () => { };
     void (async () => {
         try {
@@ -40,19 +41,29 @@ function sseReader(url) {
                     }
                 }
             }
+            ended = true;
+            notify();
         }
         catch { } // aborted on close()
     })();
-    const waitFor = async (pred, timeout = 5000) => {
+    const until = async (done, timeout, what) => {
         const deadline = Date.now() + timeout;
-        for (;;) {
-            const hit = events.find(pred);
-            if (hit)
-                return hit;
+        while (!done()) {
             if (Date.now() > deadline)
-                throw new Error('timed out waiting for SSE event');
+                throw new Error(`timed out waiting for ${what}`);
             await new Promise(resolve => { notify = resolve; setTimeout(resolve, 100); });
         }
     };
-    return { events, waitFor, close: () => ctrl.abort() };
+    const waitFor = async (pred, timeout = 5000) => {
+        let hit;
+        await until(() => !!(hit = events.find(pred)), timeout, 'SSE event');
+        return hit;
+    };
+    return {
+        events,
+        get ended() { return ended; },
+        waitFor,
+        waitForEnd: (timeout = 5000) => until(() => ended, timeout, 'SSE end'),
+        close: () => ctrl.abort(),
+    };
 }

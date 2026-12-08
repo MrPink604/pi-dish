@@ -4,9 +4,19 @@ export interface TestSseEvent {
   data: unknown;
 }
 
-function sseReader(url: string) {
+export interface TestSseReader {
+  readonly events: TestSseEvent[];
+  /** True once the server ended the response (not after close()). */
+  readonly ended: boolean;
+  waitFor(pred: (event: TestSseEvent) => boolean, timeout?: number): Promise<TestSseEvent>;
+  waitForEnd(timeout?: number): Promise<void>;
+  close(): void;
+}
+
+function sseReader(url: string): TestSseReader {
   const ctrl = new AbortController();
   const events: TestSseEvent[] = [];
+  let ended = false;
   let notify = (): void => {};
   void (async () => {
     try {
@@ -33,18 +43,29 @@ function sseReader(url: string) {
           if (ev.event) { events.push(ev); notify(); }
         }
       }
+      ended = true;
+      notify();
     } catch {} // aborted on close()
   })();
-  const waitFor = async (pred: (event: TestSseEvent) => boolean, timeout = 5000): Promise<TestSseEvent> => {
+  const until = async (done: () => boolean, timeout: number, what: string): Promise<void> => {
     const deadline = Date.now() + timeout;
-    for (;;) {
-      const hit = events.find(pred);
-      if (hit) return hit;
-      if (Date.now() > deadline) throw new Error('timed out waiting for SSE event');
+    while (!done()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
       await new Promise<void>(resolve => { notify = resolve; setTimeout(resolve, 100); });
     }
   };
-  return { events, waitFor, close: () => ctrl.abort() };
+  const waitFor = async (pred: (event: TestSseEvent) => boolean, timeout = 5000): Promise<TestSseEvent> => {
+    let hit: TestSseEvent | undefined;
+    await until(() => !!(hit = events.find(pred)), timeout, 'SSE event');
+    return hit!;
+  };
+  return {
+    events,
+    get ended() { return ended; },
+    waitFor,
+    waitForEnd: (timeout = 5000) => until(() => ended, timeout, 'SSE end'),
+    close: () => ctrl.abort(),
+  };
 }
 
 export { sseReader };

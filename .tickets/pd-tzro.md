@@ -1,6 +1,6 @@
 ---
 id: pd-tzro
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-08T07:33:03Z
@@ -19,3 +19,9 @@ Fix: end the stream before forwarding the switch destination's metadata, and req
 
 Also: revoking an unlock token (lock / PIN change) does not disconnect already-authorized private SSE, terminal or review-wait readers. Refs: src/core/private-access.ts:94-105; src/core/terminal.ts:165-184; src/core/review-handlers.ts:644-655.
 
+
+## Notes
+
+**2026-12-08T08:08:30Z**
+
+Fixed: the SSE handler ends a stream whose switch destination the request may not read (privateSessions.refused on the destination route, plus the switch's own transcript path). Token revocation for already-authorized readers split to pd-wzmp.

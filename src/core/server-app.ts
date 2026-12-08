@@ -1278,6 +1278,10 @@ export function startServer(rootDirectory: string): Server {
         if (entry) await entry.settled;
       } catch {}
     },
+    // The gate's predicate for the destination route, plus the switch's own
+    // transcript path, which a fresh private /new has not written yet.
+    switchRefused: (req, id, file) => privateSessions.refused(req, id)
+      || (!privateUnlocked(req) && fileIsPrivate(routeIdentity(id)?.harnessId, file)),
   }));
 
   const terminalHandlers = terminal.isTerminalEnabled() ? createTerminalHandlers({

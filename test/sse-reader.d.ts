@@ -4,9 +4,13 @@ export interface TestSseEvent {
     event: string | null;
     data: unknown;
 }
-declare function sseReader(url: string): {
-    events: TestSseEvent[];
-    waitFor: (pred: (event: TestSseEvent) => boolean, timeout?: number) => Promise<TestSseEvent>;
-    close: () => void;
-};
+export interface TestSseReader {
+    readonly events: TestSseEvent[];
+    /** True once the server ended the response (not after close()). */
+    readonly ended: boolean;
+    waitFor(pred: (event: TestSseEvent) => boolean, timeout?: number): Promise<TestSseEvent>;
+    waitForEnd(timeout?: number): Promise<void>;
+    close(): void;
+}
+declare function sseReader(url: string): TestSseReader;
 export { sseReader };
