@@ -1,5 +1,5 @@
 import type { MermaidRuntime, MermaidConfig } from './rich-text-vendors';
-import type { createBrowserAssets } from './browser-assets';
+import { resolveVersionedAssetUrl, type createBrowserAssets } from './browser-assets';
 import { resolveColorToHex } from './host-presentation';
 import { isDarkColorHex } from './helper-markdown';
 import { errorMessage } from './api-client';
@@ -37,7 +37,7 @@ let diagramSeq = 0;
 function loadMermaid() {
   if (disposed) return Promise.reject(new Error('Diagrams disposed'));
   if (mermaidPromise) return mermaidPromise;
-  mermaidPromise = options.assets.load('script', { src: 'vendor/mermaid.min.js' }).then(() => {
+  mermaidPromise = options.assets.load('script', { src: resolveVersionedAssetUrl(document, 'pi-dish-asset-mermaid', 'vendor/mermaid.min.js') }).then(() => {
     const mermaid = options.runtime();
     if (!mermaid) throw new Error('mermaid did not load');
     if (disposed) throw new Error('Diagrams disposed');

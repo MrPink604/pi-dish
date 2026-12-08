@@ -1265,4 +1265,59 @@ test('peer-proxied SSE streams forward ?delta=1 to new peers and degrade cleanly
   }
 });
 
+test('hub relay preserves Content-Encoding, Vary, Cache-Control, ETag, and Content-Length without double-compression', async () => {
+  const zlib = require('node:zlib') as typeof import('node:zlib');
+  const payload = Buffer.from('export const relayed = "' + 'abc12345'.repeat(200) + '";\n');
+  const brPayload = zlib.brotliCompressSync(payload);
+  const peer = http.createServer((req, res) => {
+    const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+    if (parsed.pathname === '/api/cache-test') {
+      const matched = parsed.searchParams.get('v') === '0123456789abcdef';
+      const wantsBr = /\bbr\b/i.test(String(req.headers['accept-encoding'] || ''));
+      const body = wantsBr ? brPayload : payload;
+      res.writeHead(200, {
+        'content-type': 'application/javascript; charset=UTF-8',
+        'cache-control': matched ? 'public, max-age=31536000, immutable' : 'no-store',
+        ...(wantsBr ? { 'content-encoding': 'br' } : {}),
+        vary: 'Accept-Encoding',
+        etag: matched ? 'W/"0123456789abcdef-br"' : 'W/"0123456789abcdef-id"',
+        'content-length': String(body.length),
+      });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  closables.push(peer);
+  const peerPort = await listenHttp(peer);
+  const home = makeHome();
+  writeSettings(home, { remotes: [{ name: 'cache-peer', url: `http://127.0.0.1:${peerPort}` }] });
+  const proxyHub = await boot(home);
+
+  const rawRelay = (urlPath: string, headers: http.OutgoingHttpHeaders) => new Promise<{ status?: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+    const req = http.get(`${proxyHub.base}${urlPath}`, { headers }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+  });
+
+  const matchedRes = await rawRelay('/hosts/cache-peer/api/cache-test?v=0123456789abcdef', { 'Accept-Encoding': 'br, gzip' });
+  assert.equal(matchedRes.status, 200);
+  assert.equal(matchedRes.headers['content-encoding'], 'br');
+  assert.equal(matchedRes.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.match(String(matchedRes.headers.vary || ''), /Accept-Encoding/i);
+  assert.equal(matchedRes.headers.etag, 'W/"0123456789abcdef-br"');
+  assert.equal(Number(matchedRes.headers['content-length']), brPayload.length);
+  assert.deepEqual(zlib.brotliDecompressSync(matchedRes.body), payload);
+
+  const mismatchedRes = await rawRelay('/hosts/cache-peer/api/cache-test?v=fedcba9876543210', { 'Accept-Encoding': 'identity' });
+  assert.equal(mismatchedRes.status, 200);
+  assert.equal(mismatchedRes.headers['content-encoding'], undefined);
+  assert.equal(mismatchedRes.headers['cache-control'], 'no-store');
+  assert.match(String(mismatchedRes.headers.vary || ''), /Accept-Encoding/i);
+  assert.deepEqual(mismatchedRes.body, payload);
+});
+
 export {};

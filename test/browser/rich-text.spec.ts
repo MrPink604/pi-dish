@@ -297,8 +297,8 @@ test('a math-free transcript never requests the KaTeX bundle', async ({ page, fl
 
 test('math loads on first render and hydrates a retired fragment once KaTeX arrives', async ({ page, fleet }) => {
   let script: Route | null = null, styles: Route | null = null;
-  await page.route('**/vendor/katex.min.js', route => { script = route; });
-  await page.route('**/vendor/katex.min.css', route => { styles = route; });
+  await page.route('**/vendor/katex.min.js*', route => { script = route; });
+  await page.route('**/vendor/katex.min.css*', route => { styles = route; });
   const markdown = 'Energy $E=mc^2$ here.\n\n$$\\int_0^1 x\\,dx$$\n\nUnsafe $\\text{<img src=x onerror=window.richInjected=1>}$';
   const page1 = { messages: [{ role: 'assistant', index: 0, content: markdown }], session: {}, firstIndex: 0, lastIndex: 0, hasMore: false, totalMessages: 1 };
   await page.route(`${fleet.self.base}/api/sessions/${ROOT}/messages?**`, route => route.fulfill({ json: page1 }));
@@ -382,8 +382,8 @@ test('video embeds, links, and media paths in markdown render inline players for
 
 test('streamed math keeps an inert placeholder until the bundle lands, then hydrates in place', async ({ page, fleet }) => {
   let script: Route | null = null, styles: Route | null = null;
-  await page.route('**/vendor/katex.min.js', route => { script = route; });
-  await page.route('**/vendor/katex.min.css', route => { styles = route; });
+  await page.route('**/vendor/katex.min.js*', route => { script = route; });
+  await page.route('**/vendor/katex.min.css*', route => { styles = route; });
   await fleet.select(fleet.self);
   await page.evaluate(() => {
     fixtureElement(document.getElementById('messages'), '#messages').replaceChildren();

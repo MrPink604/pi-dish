@@ -114,7 +114,7 @@ html {
    80% matches the sidebar's emoji treatment. */
 @font-face {
   font-family: 'Nerd Symbols Text';
-  src: url('vendor/nerd-symbols.woff2') format('woff2');
+  src: url('vendor/nerd-symbols.woff2?v=c780e18b3ca27720') format('woff2');
   font-display: swap;
   size-adjust: 80%;
   unicode-range: U+E000-F8FE, U+F0000-FFFFD, U+100000-10FFFD;
@@ -10978,7 +10978,7 @@ mark.comment-mark {
    the terminal is the only place the 1.2MB font is worth downloading. */
 @font-face {
   font-family: 'Symbols Nerd Font Mono';
-  src: url('vendor/nerd-symbols.woff2') format('woff2');
+  src: url('vendor/nerd-symbols.woff2?v=c780e18b3ca27720') format('woff2');
   font-display: swap;
 }
 

@@ -20,6 +20,7 @@ import { knownWorkspaceCwds } from './skill-feature-handlers';
 import { getHarness, listHarnesses } from './harnesses';
 import { dishDir, readDishSettings, readStore, replaceFile } from './dish-store';
 import { createAccessHandlers } from './access-handlers';
+import { createStaticAssetMiddleware } from './static-assets';
 import { createCuBrokerClient } from './cu-broker';
 import { createCuAgentLeases, CuBrokerUnavailableError, CuSeatBusyError, cuBrokerUnavailableResponseFields, type CuCommandTarget } from './cu-agent-leases';
 import { createCuHandlers } from './cu-handlers';
@@ -166,13 +167,10 @@ export function startServer(rootDirectory: string): Server {
   app.use(accessHandlers.compression);
   app.use(accessHandlers.jsonBody);
   app.use(accessHandlers.cors);
-  app.use(express.static(path.join(rootDirectory, 'public'), {
-    setHeaders(res, filePath) {
-      // Shell paths are mutable and unhashed: a query version still names the
-      // same file while a rollout is in progress, so never let a cache store it.
-      if (/\.(?:html|css|js)$/i.test(filePath)) res.setHeader('Cache-Control', 'no-store');
-    },
-  }));
+  const publicRoot = path.join(rootDirectory, 'public');
+  const staticAssets = createStaticAssetMiddleware(publicRoot);
+  app.use(staticAssets.compressed);
+  app.use(express.static(publicRoot, { setHeaders: staticAssets.setHeaders }));
 
   // The vault's loopback bridge carries its own token and must answer before
   // the bearer gate; the browser routes are ordinary gated /api routes.

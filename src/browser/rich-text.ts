@@ -1,6 +1,6 @@
 import type { MarkedRuntime, HighlightRuntime, MarkdownToken } from './rich-text-vendors';
 import type { KatexRenderer } from '../core/helper-types';
-import type { createBrowserAssets } from './browser-assets';
+import { resolveVersionedAssetUrl, type createBrowserAssets } from './browser-assets';
 import type { createDiagrams } from './diagrams';
 import { escapeHtml } from '../core/helper-format';
 import { createMathExtensions } from '../core/helper-markdown';
@@ -443,16 +443,16 @@ function linkifyFilePaths(root: ParentNode) {
   function loadMathAssets() {
     if (disposed) return Promise.reject(new Error('Rich text disposed'));
     return mathAssetsPromise ||= Promise.all([
-      options.assets.load('link', { rel: 'stylesheet', href: 'vendor/katex.min.css' }),
-      options.assets.load('script', { src: 'vendor/katex.min.js' }),
+      options.assets.load('link', { rel: 'stylesheet', href: resolveVersionedAssetUrl(document, 'pi-dish-asset-katex-css', 'vendor/katex.min.css') }),
+      options.assets.load('script', { src: resolveVersionedAssetUrl(document, 'pi-dish-asset-katex-js', 'vendor/katex.min.js') }),
     ]).then(() => { if (!disposed) hydrateMathRoots(); })
       .catch(error => { mathAssetsPromise = null; throw error; });
   }
   function loadHighlightAssets() {
     if (disposed) return Promise.reject(new Error('Rich text disposed'));
     return highlightAssetsPromise ||= Promise.all([
-      options.assets.load('link', { rel: 'stylesheet', href: 'vendor/hljs-theme.min.css' }),
-      options.assets.load('script', { src: 'vendor/highlight.js' }),
+      options.assets.load('link', { rel: 'stylesheet', href: resolveVersionedAssetUrl(document, 'pi-dish-asset-hljs-theme', 'vendor/hljs-theme.min.css') }),
+      options.assets.load('script', { src: resolveVersionedAssetUrl(document, 'pi-dish-asset-highlight', 'vendor/highlight.js') }),
     ]).then(() => { const runtime = options.highlight(); if (!runtime) throw new Error('Syntax highlighter did not load'); return runtime; })
       .catch(error => { highlightAssetsPromise = null; throw error; });
   }

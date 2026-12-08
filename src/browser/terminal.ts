@@ -1,4 +1,4 @@
-import type { VendorAttributes } from './browser-assets';
+import { resolveVersionedAssetUrl, type VendorAttributes } from './browser-assets';
 import type { Terminal, ITerminalOptions, ITheme } from '@xterm/xterm';
 import type { FitAddon } from '@xterm/addon-fit';
 import { sameEndpoint, type HostEndpoint } from './api-client';
@@ -51,8 +51,11 @@ export function createTerminalController(options: {
   function loadAssets(): Promise<void> {
     if (disposed) return Promise.resolve();
     if (!assets) assets = (async () => {
-      await Promise.all([options.asset('link', { rel: 'stylesheet', href: 'vendor/xterm.css' }), options.asset('script', { src: 'vendor/xterm.js' })]);
-      await options.asset('script', { src: 'vendor/xterm-addon-fit.js' });
+      await Promise.all([
+        options.asset('link', { rel: 'stylesheet', href: resolveVersionedAssetUrl(document, 'pi-dish-asset-xterm-css', 'vendor/xterm.css') }),
+        options.asset('script', { src: resolveVersionedAssetUrl(document, 'pi-dish-asset-xterm-js', 'vendor/xterm.js') }),
+      ]);
+      await options.asset('script', { src: resolveVersionedAssetUrl(document, 'pi-dish-asset-xterm-fit', 'vendor/xterm-addon-fit.js') });
     })();
     return assets;
   }

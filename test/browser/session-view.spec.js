@@ -143,8 +143,8 @@ const fixtures_js_1 = require("./fixtures.js");
 });
 (0, fixtures_js_1.test)('a transcript with math paints before the KaTeX bundle arrives', async ({ page, fleet }) => {
     let script = null, styles = null;
-    await page.route('**/vendor/katex.min.js', route => { script = route; });
-    await page.route('**/vendor/katex.min.css', route => { styles = route; });
+    await page.route('**/vendor/katex.min.js*', route => { script = route; });
+    await page.route('**/vendor/katex.min.css*', route => { styles = route; });
     await page.route(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/messages?**`, route => route.fulfill({ json: { messages: [{ role: 'assistant', index: 0, content: 'answer $x$ here' }], session: {} } }));
     await page.evaluate(({ id, host }) => fixtureApp.features.sessionView.select(id, { host, forceTranscriptReload: true }), { id: fixtures_js_1.ROOT, host: fleet.self.hostId });
     // Selecting must not gate the transcript on the math assets it requested.

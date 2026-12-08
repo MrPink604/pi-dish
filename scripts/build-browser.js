@@ -46,6 +46,16 @@ const prepared = entries.map(entry => {
     }
     return { file: entry.target, target: path.join(build_output_js_1.root, entry.target), content: result.outputFiles[0].contents, mode: 0o644 };
 });
+// Content-hash local font/SVG URLs in public/style.css before hashing style.css into index.html.
+const styleFile = 'public/style.css';
+const stylePath = path.join(build_output_js_1.root, styleFile);
+const style = (0, node_fs_1.readFileSync)(stylePath, 'utf8');
+const versionedStyle = style.replace(/\burl\((['"]?)(vendor\/[\w./-]+\.(?:woff2|svg))(?:\?v=[0-9a-f]+)?\1\)/g, (_match, quote, asset) => {
+    const version = (0, node_crypto_1.createHash)('sha256').update((0, node_fs_1.readFileSync)(path.join(build_output_js_1.root, 'public', asset))).digest('hex').slice(0, 16);
+    return `url(${quote}${asset}?v=${version}${quote})`;
+});
+if (versionedStyle !== style)
+    prepared.push({ file: styleFile, target: stylePath, content: versionedStyle, mode: 0o644 });
 // Every local JS/CSS reference in the shell gets a new cache key when its bytes change.
 const shellFile = 'public/index.html';
 const shellPath = path.join(build_output_js_1.root, shellFile);

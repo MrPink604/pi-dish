@@ -18,6 +18,8 @@ import net = require('node:net');
 import os = require('node:os');
 import path = require('node:path');
 import zlib = require('node:zlib');
+import express = require('express');
+import { createStaticAssetMiddleware, negotiateStaticEncoding, sha16Of } from '../lib/static-assets.js';
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-test-'));
 process.env.HOME = tmpHome;
@@ -5334,12 +5336,12 @@ test('shell documents, styles and scripts are never stored by caches', async () 
 
 test('startup omits feature assets and compresses large static text', async () => {
   const html = await (await fetch(base + '/')).text();
-  assert.doesNotMatch(html, /vendor\/xterm(?:-addon-fit)?\.(?:js|css)/,
-    'terminal assets must not be part of the initial document');
-  assert.doesNotMatch(html, /vendor\/(?:highlight\.js|hljs-theme\.min\.css)/,
-    'syntax-highlighting assets must not be part of the initial document');
-  assert.doesNotMatch(html, /vendor\/katex\.min\.(?:js|css)/,
-    'math-rendering assets must not be part of the initial document');
+  assert.doesNotMatch(html, /<(?:script|link)\b[^>]*vendor\/xterm(?:-addon-fit)?\.(?:js|css)/i,
+    'terminal assets must not be eagerly loaded by the initial document');
+  assert.doesNotMatch(html, /<(?:script|link)\b[^>]*vendor\/(?:highlight\.js|hljs-theme\.min\.css)/i,
+    'syntax-highlighting assets must not be eagerly loaded by the initial document');
+  assert.doesNotMatch(html, /<(?:script|link)\b[^>]*vendor\/katex\.min\.(?:js|css)/i,
+    'math-rendering assets must not be eagerly loaded by the initial document');
 
   const identity = await rawGet('/app.js', { 'Accept-Encoding': 'identity' });
   const gzip = await rawGet('/app.js', { 'Accept-Encoding': 'gzip' });
@@ -5348,6 +5350,214 @@ test('startup omits feature assets and compresses large static text', async () =
   assert.deepEqual(zlib.gunzipSync(gzip.body), identity.body);
   assert.ok(gzip.body.length < identity.body.length * 0.5,
     `expected at least 50% savings (${identity.body.length} -> ${gzip.body.length})`);
+});
+
+test('verified-hash static assets get immutable caching, HTML/SW never immutable, and br/gzip/identity/HEAD/Range work cleanly', async () => {
+  const rawReq = (method: string, requestPath: string, headers: http.OutgoingHttpHeaders = {}) => new Promise<RawResponse>((resolve, reject) => {
+    const req = http.request(base + requestPath, { method, headers }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  const html = await (await fetch(base + '/')).text();
+  const css = await (await fetch(base + '/style.css')).text();
+  const extractUrl = (src: string, pattern: RegExp, label: string) => {
+    const m = pattern.exec(src);
+    assert.ok(m && m[1], `expected versioned URL for ${label}`);
+    return '/' + m[1];
+  };
+
+  // Every shell script/style, lazy vendor, and Nerd Font URL carries a verified hash -> immutable.
+  const versionedUrls = [
+    extractUrl(html, /src="(app\.js\?v=[0-9a-f]{16})"/, 'app.js'),
+    extractUrl(html, /href="(style\.css\?v=[0-9a-f]{16})"/, 'style.css'),
+    extractUrl(html, /src="(theme-prepaint\.js\?v=[0-9a-f]{16})"/, 'theme-prepaint.js'),
+    extractUrl(html, /src="(vendor\/marked\.min\.js\?v=[0-9a-f]{16})"/, 'marked.min.js'),
+    extractUrl(html, /name="pi-dish-asset-highlight" content="(vendor\/highlight\.js\?v=[0-9a-f]{16})"/, 'highlight.js'),
+    extractUrl(html, /name="pi-dish-asset-mermaid" content="(vendor\/mermaid\.min\.js\?v=[0-9a-f]{16})"/, 'mermaid.min.js'),
+    extractUrl(html, /name="pi-dish-asset-three-gltf" content="(vendor\/three-gltf\.js\?v=[0-9a-f]{16})"/, 'three-gltf.js'),
+    extractUrl(css, /url\('(vendor\/nerd-symbols\.woff2\?v=[0-9a-f]{16})'\)/, 'nerd-symbols.woff2'),
+  ];
+  for (const url of versionedUrls) {
+    const res = await rawReq('GET', url, { 'Accept-Encoding': 'br, gzip' });
+    assert.equal(res.status, 200, url);
+    assert.equal(res.headers['cache-control'], 'public, max-age=31536000, immutable', `${url} should be immutable`);
+  }
+
+  // HTML and sw.js NEVER get immutable even when requested with their exact current SHA-256 prefix.
+  const indexHash = sha16Of(fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html')));
+  const swHash = sha16Of(fs.readFileSync(path.join(__dirname, '..', 'public', 'sw.js')));
+  for (const neverImmutable of [`/?v=${indexHash}`, `/index.html?v=${indexHash}`, `/sw.js?v=${swHash}`]) {
+    const res = await rawReq('GET', neverImmutable, { 'Accept-Encoding': 'br, gzip' });
+    assert.equal(res.status, 200, neverImmutable);
+    assert.equal(res.headers['cache-control'], 'no-store', `${neverImmutable} must stay no-store`);
+  }
+
+  // Missing, mismatched, malformed, or duplicate ?v= fails closed to no-store and still serves current bytes (never 404).
+  const appUrl = versionedUrls[0]!;
+  const identity = await rawReq('GET', appUrl, { 'Accept-Encoding': 'identity' });
+  assert.equal(identity.status, 200);
+  assert.equal(identity.headers['content-encoding'], undefined);
+  assert.match(identity.headers.vary || '', /Accept-Encoding/i);
+  assert.equal(identity.headers['cache-control'], 'public, max-age=31536000, immutable');
+
+  const appHash = appUrl.split('?v=')[1]!;
+  for (const badUrl of ['/app.js', '/app.js?v=0000000000000000', '/app.js?v=nothex', `/app.js?v=${appHash}&v=${appHash}`, '/vendor/nerd-symbols.woff2?v=0000000000000000']) {
+    const res = await rawReq('GET', badUrl, { 'Accept-Encoding': 'identity' });
+    assert.equal(res.status, 200, badUrl);
+    assert.equal(res.headers['cache-control'], 'no-store', `${badUrl} must fail closed to no-store`);
+    if (badUrl.startsWith('/app.js')) assert.deepEqual(res.body, identity.body, `${badUrl} still serves current bytes`);
+  }
+
+  // Compression negotiation: br, gzip (including br;q=0), identity (br;q=0, gzip;q=0), distinct ETags, 304, HEAD, Range.
+  const br = await rawReq('GET', appUrl, { 'Accept-Encoding': 'gzip, deflate, br' });
+  assert.equal(br.status, 200);
+  assert.equal(br.headers['content-encoding'], 'br');
+  assert.match(br.headers.vary || '', /Accept-Encoding/i);
+  assert.equal(Number(br.headers['content-length']), br.body.length);
+  assert.deepEqual(zlib.brotliDecompressSync(br.body), identity.body);
+  assert.ok(br.body.length < identity.body.length * 0.35, `expected strong br compression (${identity.body.length} -> ${br.body.length})`);
+
+  const gz = await rawReq('GET', appUrl, { 'Accept-Encoding': 'br;q=0, gzip' });
+  assert.equal(gz.status, 200);
+  assert.equal(gz.headers['content-encoding'], 'gzip');
+  assert.match(gz.headers.vary || '', /Accept-Encoding/i);
+  assert.equal(Number(gz.headers['content-length']), gz.body.length);
+  assert.deepEqual(zlib.gunzipSync(gz.body), identity.body);
+  assert.notEqual(br.headers.etag, gz.headers.etag, 'br and gzip must carry distinct ETags');
+  assert.notEqual(br.headers.etag, identity.headers.etag, 'br and identity must carry distinct ETags');
+  assert.notEqual(gz.headers.etag, identity.headers.etag, 'gzip and identity must carry distinct ETags');
+
+  const noEnc = await rawReq('GET', appUrl, { 'Accept-Encoding': 'br;q=0, gzip;q=0' });
+  assert.equal(noEnc.status, 200);
+  assert.equal(noEnc.headers['content-encoding'], undefined);
+  assert.deepEqual(noEnc.body, identity.body);
+
+  // If-None-Match 304 matches only the same encoding's ETag.
+  const notModified = await rawReq('GET', appUrl, { 'Accept-Encoding': 'br', 'If-None-Match': String(br.headers.etag) });
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.body.length, 0);
+  assert.match(notModified.headers.vary || '', /Accept-Encoding/i);
+  const wrongEtag = await rawReq('GET', appUrl, { 'Accept-Encoding': 'br', 'If-None-Match': String(gz.headers.etag) });
+  assert.equal(wrongEtag.status, 200);
+  assert.equal(wrongEtag.headers['content-encoding'], 'br');
+
+  // HEAD matches GET headers & encoded Content-Length with empty body.
+  const headBr = await rawReq('HEAD', appUrl, { 'Accept-Encoding': 'br' });
+  assert.equal(headBr.status, 200);
+  assert.equal(headBr.headers['content-encoding'], 'br');
+  assert.equal(headBr.headers['content-length'], br.headers['content-length']);
+  assert.equal(headBr.headers.etag, br.headers.etag);
+  assert.equal(headBr.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.match(headBr.headers.vary || '', /Accept-Encoding/i);
+  assert.equal(headBr.body.length, 0);
+
+  // Range bypasses compression and serves exact uncompressed byte slice (206).
+  const ranged = await rawReq('GET', appUrl, { 'Accept-Encoding': 'br, gzip', Range: 'bytes=0-63' });
+  assert.equal(ranged.status, 206);
+  assert.equal(ranged.headers['content-encoding'], undefined);
+  assert.equal(ranged.headers['content-range'], `bytes 0-63/${identity.body.length}`);
+  assert.equal(Number(ranged.headers['content-length']), 64);
+  assert.equal(ranged.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.match(ranged.headers.vary || '', /Accept-Encoding/i);
+  assert.deepEqual(ranged.body, identity.body.subarray(0, 64));
+
+  // Already-compressed types (woff2, png) are never compressed.
+  const fontUrl = versionedUrls[versionedUrls.length - 1]!;
+  const fontRes = await rawReq('GET', fontUrl, { 'Accept-Encoding': 'br, gzip' });
+  assert.equal(fontRes.status, 200);
+  assert.equal(fontRes.headers['content-encoding'], undefined, 'woff2 must not be compressed');
+  const pngRes = await rawReq('GET', '/icon-192.png', { 'Accept-Encoding': 'br, gzip' });
+  assert.equal(pngRes.status, 200);
+  assert.equal(pngRes.headers['content-encoding'], undefined, 'png must not be compressed');
+});
+
+test('static asset cache invalidates immediately on file rewrite, atomic replace, and deletion; encoding negotiation respects q-values', async () => {
+  assert.equal(negotiateStaticEncoding('br, gzip'), 'br');
+  assert.equal(negotiateStaticEncoding('br;q=0, gzip'), 'gzip');
+  assert.equal(negotiateStaticEncoding('br;q=0.5, gzip;q=1'), 'gzip');
+  assert.equal(negotiateStaticEncoding('identity;q=1, gzip;q=0.5'), null);
+  assert.equal(negotiateStaticEncoding('br;q=0, gzip;q=0'), null);
+  assert.equal(negotiateStaticEncoding('*'), 'br');
+  assert.equal(negotiateStaticEncoding('*;q=0'), null);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-static-mut-'));
+  const miniApp = express();
+  const staticAssets = createStaticAssetMiddleware(dir);
+  miniApp.use(staticAssets.compressed);
+  miniApp.use(express.static(dir, { setHeaders: staticAssets.setHeaders }));
+  const miniServer = await new Promise<http.Server>(resolve => {
+    const srv = miniApp.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const addr = miniServer.address();
+  assert.ok(addr && typeof addr === 'object');
+  const fetchMini = (requestPath: string, headers: http.OutgoingHttpHeaders = {}) => new Promise<RawResponse>((resolve, reject) => {
+    const req = http.get(`http://127.0.0.1:${addr.port}${requestPath}`, { headers }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+  });
+
+  try {
+    const file = path.join(dir, 'bundle.js');
+    const v1 = Buffer.from(`console.log("version-1");\n${'/* pad */\n'.repeat(150)}`);
+    const h1 = sha16Of(v1);
+    fs.writeFileSync(file, v1);
+
+    const r1 = await fetchMini(`/bundle.js?v=${h1}`, { 'Accept-Encoding': 'br' });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers['cache-control'], 'public, max-age=31536000, immutable');
+    assert.equal(r1.headers['content-encoding'], 'br');
+    assert.deepEqual(zlib.brotliDecompressSync(r1.body), v1);
+
+    // 1. In-place rewrite (different content + size): old hash -> no-store + new bytes; new hash -> immutable + new bytes.
+    const v2 = Buffer.from(`console.log("version-2-rewritten");\n${'/* updated */\n'.repeat(160)}`);
+    const h2 = sha16Of(v2);
+    fs.writeFileSync(file, v2);
+
+    const rOld = await fetchMini(`/bundle.js?v=${h1}`, { 'Accept-Encoding': 'br' });
+    assert.equal(rOld.status, 200);
+    assert.equal(rOld.headers['cache-control'], 'no-store', 'stale hash after rewrite must fail closed to no-store');
+    assert.deepEqual(zlib.brotliDecompressSync(rOld.body), v2, 'stale hash must receive fresh disk bytes, never old cached br');
+
+    const r2 = await fetchMini(`/bundle.js?v=${h2}`, { 'Accept-Encoding': 'br' });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers['cache-control'], 'public, max-age=31536000, immutable');
+    assert.notEqual(r2.headers.etag, r1.headers.etag);
+    assert.deepEqual(zlib.brotliDecompressSync(r2.body), v2);
+
+    // 2. Atomic replace with IDENTICAL byte length (simulating git pull / deploy replacing inode immediately).
+    const v3 = Buffer.from(`console.log("version-3-samesizes");\n${'/* updated */\n'.repeat(160)}`);
+    assert.equal(v3.length, v2.length);
+    const h3 = sha16Of(v3);
+    const staging = path.join(dir, 'bundle.js.tmp');
+    fs.writeFileSync(staging, v3);
+    fs.renameSync(staging, file);
+
+    const rStale2 = await fetchMini(`/bundle.js?v=${h2}`, { 'Accept-Encoding': 'br' });
+    assert.equal(rStale2.status, 200);
+    assert.equal(rStale2.headers['cache-control'], 'no-store');
+    assert.deepEqual(zlib.brotliDecompressSync(rStale2.body), v3);
+
+    const r3 = await fetchMini(`/bundle.js?v=${h3}`, { 'Accept-Encoding': 'br' });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.headers['cache-control'], 'public, max-age=31536000, immutable');
+    assert.deepEqual(zlib.brotliDecompressSync(r3.body), v3);
+
+    // 3. Deleted file must return 404, never stale cached buffer.
+    fs.rmSync(file);
+    const rGone = await fetchMini(`/bundle.js?v=${h3}`, { 'Accept-Encoding': 'br' });
+    assert.equal(rGone.status, 404);
+  } finally {
+    await new Promise<void>(resolve => miniServer.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('GET /api/skills discovers the fixture skill with mined usage rollups', async () => {

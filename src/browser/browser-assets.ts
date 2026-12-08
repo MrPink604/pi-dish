@@ -1,5 +1,11 @@
 export type VendorAttributes = { src: string } | { rel: 'stylesheet'; href: string };
 
+/** Resolve a build-versioned local vendor asset from its `<meta name="pi-dish-asset-...">` tag. */
+export function resolveVersionedAssetUrl(document: Document, metaName: string, fallback: string): string {
+  const raw = document.querySelector<HTMLMetaElement>(`meta[name="${metaName}"]`)?.content?.trim();
+  return raw && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(raw) ? raw : fallback;
+}
+
 /** One local resource request per URL, with retry after load errors. */
 export function createBrowserAssets(document: Document) {
   let disposed = false;

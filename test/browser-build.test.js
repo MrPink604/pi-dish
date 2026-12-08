@@ -96,6 +96,22 @@ test('browser build detects stale output and preserves it on type failure', () =
         assert.equal(run().status, 0);
         assert.notEqual(fs.readFileSync(shell, 'utf8'), metaShellOne);
         fs.rmSync(lazyVendor);
+        fs.writeFileSync(shell, cleanShell);
+        // Vendored font URLs referenced from public/style.css get content-hashed and cascade into index.html's style.css?v=.
+        const testFont = path.join(root, 'public/vendor/test-symbols.woff2');
+        fs.writeFileSync(testFont, 'wOF2-version-one');
+        fs.writeFileSync(style, "@font-face { src: url('vendor/test-symbols.woff2') format('woff2'); }");
+        assert.equal(run().status, 0);
+        const fontCssOne = fs.readFileSync(style, 'utf8');
+        assert.match(fontCssOne, /url\('vendor\/test-symbols\.woff2\?v=[0-9a-f]{16}'\)/);
+        assert.equal(run('--check').status, 0);
+        fs.writeFileSync(testFont, 'wOF2-version-two');
+        assert.equal(run('--check').status, 1, 'changing a versioned vendor font must fail --check until style.css hash updates');
+        assert.equal(run().status, 0);
+        assert.notEqual(fs.readFileSync(style, 'utf8'), fontCssOne);
+        fs.rmSync(testFont);
+        fs.writeFileSync(style, 'body { color: blue; }');
+        fs.writeFileSync(shell, cleanShell);
         // Unresolved merge conflict markers or duplicate app.js tags must never pass build or check.
         fs.writeFileSync(shell, '<<<<<<< HEAD\n<script src="app.js" defer></script>\n=======\n<script src="app.js" defer></script>\n>>>>>>> other\n');
         const conflicted = run('--check');
