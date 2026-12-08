@@ -2031,9 +2031,14 @@ Raw API, public artifact and parsed comment relays remain separate policies.
   hook must read), forwards an allowlist of request headers (never caller
   cookies, `Authorization`, `host` or `origin`), attaches the peer credential,
   returns only allowlisted response headers (`RELAY_RESPONSE_HEADERS`: body
-  framing, ranges, caching, downloads and the peer's own CSP/nosniff/referrer
-  restrictions; never Set-Cookie, Location, HSTS or CORS; a relayed 101 only the
-  WebSocket handshake headers), and is excluded from compression and `express.json`
+  framing, ranges, caching, downloads and the peer's own CSP/referrer
+  restrictions, CSP and Vary appended to the hub's own; never Set-Cookie,
+  Location, HSTS or CORS; a relayed 101 only the WebSocket handshake headers).
+  The hub adds `nosniff` to every relayed reply and `Content-Security-Policy:
+  sandbox` to every API reply except a single `video/*` type (Chrome leaves a
+  sandboxed video document unloaded), so a peer's Raw file or export can never
+  script the hub's origin; it is the browser-facing hub's protection, so deploy
+  that hub first. The proxy is excluded from compression and `express.json`
   entirely. WS upgrades use the dispatcher constructed before listener binding;
   handlers claim or pass each socket in the existing order;
   the proxied terminal splices raw sockets and works with the hub's own

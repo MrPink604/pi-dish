@@ -1,5 +1,7 @@
 import type { Page } from '@playwright/test';
 import fs = require('node:fs');
+import http = require('node:http');
+import type { AddressInfo } from 'node:net';
 import path = require('node:path');
 import { record as isRecord } from '../../lib/helper-values.js';
 import { test, expect, ROOT } from './fixtures.js';
@@ -108,4 +110,37 @@ test('a published page runs its scripts, assets and comments without the app ori
   expect(await tab.evaluate(() => localStorage.getItem('pi-dish-history-probe'))).toBe('["a lost prompt"]');
   expect(errors).toEqual([]);
   await tab.close();
+});
+
+// A peer's Raw file or export opens on the hub's origin through /hosts. Whatever
+// the peer declares (here explicit HTML with no CSP), the hub sandboxes it.
+test('a peer document opened through /hosts cannot reach the hub origin', async ({ page, fleet }) => {
+  const { self } = fleet;
+  const peer = http.createServer((req, res) => {
+    res.writeHead(req.url === '/api/doc' ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<output id="storage">pending</output><script>
+      try { document.getElementById('storage').textContent = 'read:' + localStorage.getItem('pi-dish-history-probe'); }
+      catch (error) { document.getElementById('storage').textContent = error.name; }
+    </script>`);
+  });
+  await new Promise<void>(resolve => peer.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const settingsFile = path.join(self.home, '.pi/dish/settings.json');
+    const settings: unknown = fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : {};
+    const { port } = peer.address() as AddressInfo;
+    fs.writeFileSync(settingsFile, JSON.stringify({ ...(isRecord(settings) ? settings : {}), remotes: [{ name: 'rogue', url: `http://127.0.0.1:${port}` }] }));
+
+    const tab = await page.context().newPage();
+    await tab.goto(`${self.base}/api/host`);
+    await tab.evaluate(() => localStorage.setItem('pi-dish-history-probe', 'secret'));
+    await tab.goto(`${self.base}/hosts/rogue/api/doc`);
+    // The inline script would have run during parsing, before `load`: plain `sandbox` forbids scripts.
+    await expect(tab.locator('#storage')).toHaveText('pending');
+    expect(await tab.evaluate(() => origin)).toBe('null');
+    expect(await tab.evaluate(() => { try { return localStorage.length; } catch (error) { return (error as Error).name; } })).toBe('SecurityError');
+    await tab.close();
+  } finally {
+    peer.closeAllConnections();
+    await new Promise<void>(resolve => peer.close(() => resolve()));
+  }
 });

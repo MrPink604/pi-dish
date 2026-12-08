@@ -360,10 +360,16 @@ const RELAY_RESPONSE_HEADERS: readonly string[] = [
   'etag', 'last-modified', 'cache-control', 'vary', 'content-disposition',
   // SSE buffering hint and a 405's method list.
   'x-accel-buffering', 'allow',
-  // Restrictions the peer puts on its own document (a raw HTML/SVG file, a
+  // Restrictions the peer puts on its own document (a raw SVG file, a
   // file-rendered page): they only narrow what that response may do.
-  'content-security-policy', 'x-content-type-options', 'referrer-policy',
+  'content-security-policy', 'referrer-policy',
 ];
+// Lists that accumulate: the hub's CORS `Vary: Origin` and its own CSP survive the peer's.
+const RELAY_APPENDED_HEADERS: Record<string, true> = { vary: true, 'content-security-policy': true };
+// The one type a relayed API reply opens unsandboxed: Chrome leaves a video
+// document unloaded under `sandbox`, and a video runs no script. A comma could
+// smuggle a second type past this (Fetch reads the last), so none is allowed.
+const UNSANDBOXED_RELAY_TYPE = /^video\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 
 // The request promise includes SSH setup, so deadlines arm only once it yields a
 // request; any response clears both the socket inactivity timeout and response
@@ -482,11 +488,12 @@ function copyRelayResponseHeaders(peerRes: IncomingMessage, res: TransportRespon
   for (const name of RELAY_RESPONSE_HEADERS) {
     const value = peerRes.headers[name];
     if (value === undefined || nominated.has(name)) continue;
-    // Vary accumulates: the hub's CORS `Vary: Origin` must survive the peer's own.
-    if (name === 'vary') res.append(name, value);
+    if (RELAY_APPENDED_HEADERS[name] === true) res.append(name, value);
     else res.setHeader(name, value);
   }
   if (routeLocation !== undefined && peerRes.headers.location === routeLocation) res.setHeader('Location', routeLocation);
+  // The declared type is the only one the browser may act on.
+  res.setHeader('X-Content-Type-Options', 'nosniff');
 }
 
 // The race keeps one wedged peer from holding the fleet list open.
@@ -738,7 +745,11 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
           }
           res.status(peerRes.statusCode!);
           copyRelayResponseHeaders(peerRes, res);
-          res.setHeader('X-Content-Type-Options', 'nosniff');
+          // Any document the peer returns (Raw view, export, an HTML or SVG
+          // body) opens on this hub's origin: give it an opaque one.
+          const type = peerRes.headers['content-type'];
+          const essence = typeof type === 'string' && !type.includes(',') ? type.split(';')[0].trim().toLowerCase() : '';
+          if (!UNSANDBOXED_RELAY_TYPE.test(essence)) res.append('Content-Security-Policy', 'sandbox');
           if (hook && String(peerRes.headers['content-type'] || '').includes('application/json')) {
             // The body may be rewritten, changing its length.
             res.removeHeader('Content-Length');
