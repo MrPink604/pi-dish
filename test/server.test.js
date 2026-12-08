@@ -5566,6 +5566,69 @@ test('private sessions stay hidden from lists, search and session routes until t
         await get('/api/sessions');
     }
 });
+test('the private gate authorizes every source a handler can resolve for overlapping public/private ids (pd-wq2a)', async () => {
+    // The private id is a prefix of a public one: a partial lookup finds the
+    // public file (its root is searched first), an exact lookup the private one.
+    const privateId = '2026-07-06T09-00-00-ovlp0001';
+    const publicId = `${privateId}-pub`;
+    const privateFile = path.join(tmpHome, '.local', 'state', 'pi-dish', 'private-sessions', 'pi', `${privateId}.jsonl`);
+    const publicFile = path.join(sessionDir, `${publicId}.jsonl`);
+    const transcript = (cwd, words) => [
+        { type: 'session', cwd, timestamp: '2026-07-06T09:00:00.000Z' },
+        { type: 'message', message: { role: 'user', content: [{ type: 'text', text: words }], timestamp: '2026-07-06T09:00:01.000Z' } },
+    ].map(e => JSON.stringify(e)).join('\n') + '\n';
+    fs.mkdirSync(path.dirname(privateFile), { recursive: true });
+    fs.writeFileSync(privateFile, transcript('/home/user/ovlp-hidden', 'wombatprivate secret'));
+    fs.writeFileSync(publicFile, transcript('/home/user/ovlp-public', 'wombatpublic hello'));
+    const settingsFile = path.join(tmpHome, '.pi', 'dish', 'settings.json');
+    const savedSettings = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile, 'utf8') : null;
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    fs.writeFileSync(settingsFile, JSON.stringify({ ...(savedSettings ? JSON.parse(savedSettings) : {}), remotes: [{ name: 'loop', url: base }] }));
+    const encoded = encodeSessionKey('pi', (0, test_types_js_1.nativeId)(privateId));
+    const fetchText = async (requestPath, headers = {}) => {
+        const response = await fetch(base + requestPath, { headers, signal: AbortSignal.timeout(5000) });
+        if (response.headers.get('content-type')?.includes('text/event-stream')) {
+            await response.body?.cancel();
+            return { status: response.status, body: '' };
+        }
+        return { status: response.status, body: await response.text() };
+    };
+    // related/lineage resolve exactly; messages/search/stats partially for a bare id.
+    const routes = ['related', 'lineage', 'messages', 'messages?after=0', 'search?q=wombatprivate', 'stats', 'tree',
+        'export', 'share', 'pages', 'diff', 'files?q=x', 'file?path=x', 'stream'];
+    try {
+        await put('/api/private-sessions/pin', { pin: '1357' });
+        for (const id of [encoded, privateId]) {
+            for (const prefix of ['', '/hosts/loop']) {
+                for (const route of routes) {
+                    const locked = await fetchText(`${prefix}/api/sessions/${encodeURIComponent(id)}/${route}`);
+                    assert.equal(locked.status, 404, `${prefix}${id === encoded ? ' encoded' : ' bare'} /${route} must look unknown while locked`);
+                    assert.ok(!locked.body.includes('wombatprivate') && !locked.body.includes('ovlp-hidden'), `${prefix} /${route} must not leak the private transcript`);
+                }
+            }
+        }
+        // A partial id naming only the public session keeps working.
+        const partial = await fetchText(`/api/sessions/${encodeURIComponent('ovlp0001-pub')}/messages`);
+        assert.equal(partial.status, 200);
+        assert.ok(partial.body.includes('wombatpublic') && !partial.body.includes('wombatprivate'));
+        assert.equal((await fetchText(`/api/sessions/${encodeURIComponent(publicId)}/messages`)).status, 200);
+        assert.equal((await fetchText(`/hosts/loop/api/sessions/${encodeURIComponent(publicId)}/messages`)).status, 200, 'the relay reaches this host, so its 404s above are the gate');
+        const token = text((await post('/api/private-sessions/unlock', { pin: '1357' })).body.token);
+        const opened = await fetchText(`/api/sessions/${encodeURIComponent(encoded)}/messages`, { 'X-Pi-Dish-Private-Unlock': token });
+        assert.equal(opened.status, 200, 'an unlocked request still reads the private session');
+        assert.ok(opened.body.includes('wombatprivate'));
+    }
+    finally {
+        fs.rmSync(privateFile, { force: true });
+        fs.rmSync(publicFile, { force: true });
+        fs.rmSync(path.join(tmpHome, '.pi', 'dish', 'private-pin.json'), { force: true });
+        if (savedSettings === null)
+            fs.rmSync(settingsFile, { force: true });
+        else
+            fs.writeFileSync(settingsFile, savedSettings);
+        await get('/api/sessions');
+    }
+});
 test('wrong private-session PINs escalate to a timed lockout', () => {
     const { createPrivateAccess } = require('../lib/private-access');
     let now = 1_000_000;

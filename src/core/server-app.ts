@@ -526,8 +526,18 @@ export function startServer(rootDirectory: string): Server {
       ? routeSessionId(identity.harnessId, identity.nativeSessionId)
       : null;
     if (canonical) {
-      if ([...liveSourceObservations(canonical), findSessionSource(canonical)]
-        .some(entry => !!entry && fileIsPrivate(entry.harnessId, entry.file))) return true;
+      // Authorize every source a handler can resolve for this request, not one
+      // lookup: handlers resolve the original route bytes (an encoded Pi key is
+      // always exact) or the canonical id, exact or partial. A partial lookup
+      // returns the first root's match, so a public id containing a private
+      // one hides the private exact match from it (pd-wq2a). A partial miss
+      // means no root holds even an exact match, so only a hit needs both.
+      const sources: ({ harnessId: unknown; file: unknown } | null)[] = [...liveSourceObservations(canonical)];
+      for (const route of new Set([routeId!, canonical])) {
+        const partial = findSessionSource(route);
+        sources.push(partial, partial && findSessionSource(route, { exact: true }));
+      }
+      if (sources.some(entry => !!entry && fileIsPrivate(entry.harnessId, entry.file))) return true;
       if (!saved) {
         const stored = recoveryStore.readRecord(identity!.harnessId, identity!.nativeSessionId);
         if (stored && fileIsPrivate(stored.harnessId, stored.sessionFile)) return true;
