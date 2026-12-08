@@ -501,8 +501,12 @@ class BridgeSession extends EventEmitter<BridgeEvents> {
       const ev = frame.event;
       const data = asRecord(frame.data);
       const switchedId = ev === 'session_switch' && validSessionId(data.sessionId) ? data.sessionId : null;
-      // An identity-less switch only clears replay state; never adopt a malformed id.
-      if (ev === 'session_switch' && data.sessionId && !switchedId) return;
+      // An identity-less switch only clears replay state; never adopt a malformed id,
+      // but tell readers the bridge moved somewhere unroutable (pd-tzro).
+      if (ev === 'session_switch' && data.sessionId && !switchedId) {
+        this.emit('session_switch_rejected', frame.data);
+        return;
+      }
       trackRunningToolCalls(this.runningToolCalls, ev, {
         toolCallId: typeof data.toolCallId === 'string' ? data.toolCallId : undefined,
         toolName: typeof data.toolName === 'string' ? data.toolName : undefined,

@@ -172,6 +172,8 @@ export declare function sessionSwitchRouteData(session: LiveSession, input: unkn
     nativeSessionId: NativeSessionId;
     previousNativeSessionId: NativeSessionId;
 } | null;
+/** The route a live transport answers for now; it can move after a gate authorized another. */
+export declare function liveSessionRouteId(session: LiveSession): string | null;
 /** Persisted Pi ids keep their legacy raw route; alternate routes require an encoded tuple. */
 export declare function recoveryRouteId(saved: Pick<RecoveryRecord, 'harnessId' | 'nativeSessionId'>): string;
 /** Validate historical evidence without granting ownership of any live runtime. */

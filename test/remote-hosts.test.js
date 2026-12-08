@@ -1173,7 +1173,7 @@ test('peer-proxied SSE streams forward ?delta=1 to new peers and degrade cleanly
         getLiveSession: async () => live,
         viewers: new Map(),
         heartbeatMs: 0,
-        switchRefused: () => false,
+        privateUnlocked: () => true, mayBePrivate: () => false,
     });
     const seenUrls = [];
     const newPeer = http.createServer((req, res) => {

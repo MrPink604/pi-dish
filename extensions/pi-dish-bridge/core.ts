@@ -1452,7 +1452,11 @@ export function createBridge(descriptor: BridgeDescriptor) {
     if (!descriptor.nativeProjection) return;
     nativeProjectionOwner = field(lastCtx, "sessionManager");
     try {
-      nativeProjectionUnsub = descriptor.nativeProjection.subscribe(nativeProjectionOwner, projectNativeState);
+      // A store change can land before session_switch reaches the bridge; the
+      // switch handler re-projects after announcing the new identity (pd-tzro).
+      nativeProjectionUnsub = descriptor.nativeProjection.subscribe(nativeProjectionOwner, (value: unknown) => {
+        if ((optionalHostCall(nativeProjectionOwner, "getSessionFile") ?? null) === sessionFile) projectNativeState(value);
+      });
     } catch {}
     refreshNativeProjection();
   }
@@ -2891,7 +2895,6 @@ export function createBridge(descriptor: BridgeDescriptor) {
     if (sessionName) syncTmuxTitle(sessionName);
     ({ sessionFile, sessionId, cwd } = identity);
     recoveryObserver.initialize();
-    refreshNativeProjection();
 
     // The registry and socket are instance-keyed, not session-keyed: update
     // the claim in place so existing socket/SSE clients stay attached. The
@@ -2901,25 +2904,30 @@ export function createBridge(descriptor: BridgeDescriptor) {
 
     // OMP's reload emits session_switch for the same identity. Refreshing the
     // registry above is useful, but a wire event would make the browser bounce
-    // and reload an unchanged transcript.
-    if (!previousSessionId || sessionId === previousSessionId) return;
-    // The side chat was forked from the previous session's context; its
-    // answers must not reappear under the new identity. Broadcast the empty
-    // state before the switch so clients clear the panel first.
-    clearSideChat(true);
-    toolEvents.clear();
-    broadcast({
-      type: "event",
-      event: "session_switch",
-      data: {
-        sessionId,
-        sessionFile,
-        previousSessionId,
-        previousSessionFile: previousSessionFile ?? event?.previousSessionFile ?? null,
-        cwd,
-        reason: event?.reason,
-      },
-    });
+    // and reload an unchanged transcript. A new file under the same id is a
+    // transition: the server re-authorizes its readers.
+    if (previousSessionId && (sessionId !== previousSessionId || sessionFile !== previousSessionFile)) {
+      // The side chat was forked from the previous session's context; its
+      // answers must not reappear under the new identity. Broadcast the empty
+      // state before the switch so clients clear the panel first.
+      clearSideChat(true);
+      toolEvents.clear();
+      // The switch is the first frame about the destination: the server retires
+      // readers who may not see it before any projection below reaches them.
+      broadcast({
+        type: "event",
+        event: "session_switch",
+        data: {
+          sessionId,
+          sessionFile,
+          previousSessionId,
+          previousSessionFile: previousSessionFile ?? event?.previousSessionFile ?? null,
+          cwd,
+          reason: event?.reason,
+        },
+      });
+    }
+    refreshNativeProjection();
   });
 
   on("session_shutdown", async () => {

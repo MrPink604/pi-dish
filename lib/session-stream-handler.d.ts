@@ -21,11 +21,13 @@ export interface SessionStreamPorts {
     isRestarting?(sessionId: string): boolean;
     /** Wait for an in-flight transparent restart to finish before resolving the live session. */
     waitForRestart?(sessionId: string): Promise<void>;
+    /** Whether the request carries a live private-session unlock. */
+    privateUnlocked(req: IncomingMessage): boolean;
     /**
-     * Whether this request may not follow a live switch into `sessionId`: the
-     * gate authorized the route the stream opened on, not its destination.
-     * `sessionFile` is the switch's own claim; a fresh transcript is not discoverable yet.
+     * Whether a live identity may be private: the gate's predicate for the route
+     * plus the transport's own transcript path, which a fresh /new has not
+     * written yet. An unprovable path counts as private.
      */
-    switchRefused(req: IncomingMessage, sessionId: string, sessionFile: unknown): boolean;
+    mayBePrivate(sessionId: string, sessionFile: unknown): boolean;
 }
 export declare function createSessionStreamHandler(ports: SessionStreamPorts): RouteHandler;

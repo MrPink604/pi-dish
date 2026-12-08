@@ -6,7 +6,7 @@ import { getHarness } from './harnesses';
 import { errorMessage } from './http-boundary';
 import { canonicalSessionId } from './session-key';
 import { createNestedSubsessionResolver } from './session-discovery';
-import { sessionSwitchRouteData } from './session-ownership';
+import { liveSessionRouteId, sessionSwitchRouteData } from './session-ownership';
 import { createToolEventStream, sanitizeAssistantTaskBlocks } from './tool-event-stream';
 import { record as isRecord } from './helper-values';
 import { assistantEnvelopeSignature, computeDeltaPatches, deltaBlocksIntegrity, extractDeltaBlocks, type StreamDeltaBlock } from './stream-delta';
@@ -30,12 +30,14 @@ export interface SessionStreamPorts {
   isRestarting?(sessionId: string): boolean;
   /** Wait for an in-flight transparent restart to finish before resolving the live session. */
   waitForRestart?(sessionId: string): Promise<void>;
+  /** Whether the request carries a live private-session unlock. */
+  privateUnlocked(req: IncomingMessage): boolean;
   /**
-   * Whether this request may not follow a live switch into `sessionId`: the
-   * gate authorized the route the stream opened on, not its destination.
-   * `sessionFile` is the switch's own claim; a fresh transcript is not discoverable yet.
+   * Whether a live identity may be private: the gate's predicate for the route
+   * plus the transport's own transcript path, which a fresh /new has not
+   * written yet. An unprovable path counts as private.
    */
-  switchRefused(req: IncomingMessage, sessionId: string, sessionFile: unknown): boolean;
+  mayBePrivate(sessionId: string, sessionFile: unknown): boolean;
 }
 
 interface ExtensionUIPayload {
@@ -58,6 +60,9 @@ const MESSAGE_UPDATE_COALESCE_MS = 50;
 const SIDE_CHAT_COALESCE_MS = 100;
 // Below reverse-proxy idle read timeouts (Cloudflare ~100s, nginx 60s) and mobile NAT timeouts.
 const DEFAULT_HEARTBEAT_MS = 25_000;
+// Bridges before pd-tzro project the destination's widgets and statuses just
+// before announcing a switch; a locked reader holds them this long.
+const LOCKED_UI_HOLD_MS = 250;
 
 export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHandler {
   const heartbeatMs = ports.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
@@ -70,12 +75,25 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     res.write(': connected\n\n');
     res.flush?.();
 
-    const send = (event: string, data: unknown): void => {
-      // A stream ended mid-dispatch (refused switch) drops every later frame.
+    const write = (event: string, data: unknown): void => {
+      // A stream ended mid-dispatch (retired reader) drops every later frame.
       if (res.writableEnded || res.destroyed) return;
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       // Flush every frame so a reconnecting phone renders without waiting for the next event.
       res.flush?.();
+    };
+    let heldUI: unknown[] = [];
+    let heldTimer: NodeJS.Timeout | null = null;
+    const dropHeldUI = () => {
+      if (heldTimer) { clearTimeout(heldTimer); heldTimer = null; }
+      const frames = heldUI;
+      heldUI = [];
+      return frames;
+    };
+    // Held frames go out before any later frame, so ordering is unchanged.
+    const send = (event: string, data: unknown): void => {
+      if (heldUI.length) for (const frame of dropHeldUI()) write('extension_ui_request', frame);
+      write(event, data);
     };
 
     let session = await ports.getLiveSession(sessionId).catch((error: unknown) => errorMessage(error));
@@ -93,6 +111,16 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     }
     // A stream that closed during the await above has already emitted 'close'.
     if (req.destroyed || res.destroyed) return res.end();
+    // The gate authorized the route as it was; the transport may have moved
+    // during the await. A locked reader attaches only to that route, proved public (pd-tzro).
+    const locked = !ports.privateUnlocked(req);
+    if (locked) {
+      const current = liveSessionRouteId(session);
+      if (!current || canonicalSessionId(current) !== canonicalSessionId(sessionId) || ports.mayBePrivate(current, session.sessionFile)) {
+        send('stream_error', { error: 'Session not active' });
+        return res.end();
+      }
+    }
     const viewerKey = canonicalSessionId(sessionId);
     ports.viewers.set(viewerKey, (ports.viewers.get(viewerKey) || 0) + 1);
     req.on('close', () => {
@@ -227,22 +255,25 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     });
 
     sub('session_tree', (data) => send('session_tree', data || {}));
-    // Clients on the old route learn which route now owns the same pane.
+    // Clients on the old route learn which route now owns the same pane. A
+    // locked reader is retired, before any destination frame, on any
+    // transition not proved public; its reconnect goes through the gate (pd-tzro).
+    const retire = () => { release(); res.end(); };
     sub('session_switch', (data) => {
       const routed = sessionSwitchRouteData(session, data);
-      if (routed && routed.sessionId !== routed.previousSessionId) {
+      const file = isRecord(data) ? data.sessionFile : undefined;
+      const moved = !!routed && (routed.sessionId !== routed.previousSessionId
+        || file !== (isRecord(data) ? data.previousSessionFile : undefined));
+      if (locked && (!routed || (moved && ports.mayBePrivate(routed.sessionId, file)))) return retire();
+      if (moved) {
         // Discard any coalesced update from the outgoing session before announcing the switch.
         clearPendingUpdate();
         toolEvents.clear();
-        // End before any destination frame; the client's reconnect goes through the gate (pd-tzro).
-        if (ports.switchRefused(req, routed.sessionId, isRecord(data) ? data.sessionFile : undefined)) {
-          release();
-          res.end();
-          return;
-        }
         send('session_switch', routed);
       }
     });
+    // BridgeSession reports a switch to an id it cannot adopt without emitting session_switch.
+    sub('session_switch_rejected', () => { if (locked) retire(); });
 
     sub('tool_execution_start', (data) => toolEvents.push('tool_execution_start', data));
     sub('tool_execution_update', (data) => toolEvents.push('tool_execution_update', data));
@@ -276,7 +307,10 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
         if (lastExtensionUI.get(key) === signature) return;
         lastExtensionUI.set(key, signature);
       }
-      send('extension_ui_request', data);
+      if (locked && (payload.method === 'setWidget' || payload.method === 'setStatus')) {
+        heldUI.push(data);
+        heldTimer ??= setTimeout(() => { for (const frame of dropHeldUI()) write('extension_ui_request', frame); }, LOCKED_UI_HOLD_MS);
+      } else send('extension_ui_request', data);
     });
     sub('extension_ui_resolved', (data) => send('extension_ui_resolved', data));
 
@@ -369,6 +403,7 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
       clearPendingUpdate();
       clearSideChatTimer();
       toolEvents.clear();
+      dropHeldUI();
       for (const off of offs) { try { off(); } catch {} }
     };
     req.on('close', release);

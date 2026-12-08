@@ -254,7 +254,7 @@ test('session stream handler sends byte-identical full frames to old clients wit
         getLiveSession: async () => live,
         viewers: new Map(),
         heartbeatMs: 0,
-        switchRefused: () => false,
+        privateUnlocked: () => true, mayBePrivate: () => false,
     });
     const sse = createMockSse({});
     await handler(sse.req, sse.res, () => { });
@@ -282,7 +282,7 @@ test('session stream handler ?delta=1 negotiates, reconstructs multi-block/unico
         getLiveSession: async () => live,
         viewers: new Map(),
         heartbeatMs: 0,
-        switchRefused: () => false,
+        privateUnlocked: () => true, mayBePrivate: () => false,
     });
     const sse = createMockSse({ delta: '1' });
     await handler(sse.req, sse.res, () => { });
@@ -411,7 +411,7 @@ test('session_switch discards any pending coalesced message_update for both lega
             getLiveSession: async () => live,
             viewers: new Map(),
             heartbeatMs: 0,
-            switchRefused: () => false,
+            privateUnlocked: () => true, mayBePrivate: () => false,
         });
         const sse = createMockSse(query);
         await handler(sse.req, sse.res, () => { });

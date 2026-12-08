@@ -60,27 +60,41 @@ async function emit(event: string, data: HostEvent): Promise<void> {
   for (const handler of handlers.get(event) || []) await handler(data, ctx);
 }
 
+// The projection profile's store notifies its subscriber as soon as the host
+// adopts a new session, before the host's session_switch handlers run.
+let projectionListener: ((projection: unknown) => void) | null = null;
+const projection = () => ({ todos: [{ name: `todos of ${path.basename(currentFile, '.jsonl')}`, tasks: [] }] });
+
 if (profile === 'omp') {
   createHarnessBridge('fake-switch-token')(pi);
 } else {
   const descriptor: BridgeDescriptor = {
     harnessId: 'pi', name: 'Fake Pi', hostVersion: 'test', wrapperVersion: 'test',
     eventProfile: [], capabilities: {},
+    ...(profile === 'projection' ? {
+      sessionSwitchEvents: true,
+      nativeProjection: { get: projection, subscribe: (_owner, listener) => { projectionListener = listener; return () => {}; } },
+    } : {}),
   };
   createBridge(descriptor)(pi);
 }
 
 await emit('session_start', { type: 'session_start' });
 
-async function switchSession(reason: 'new' | 'resume'): Promise<void> {
+async function switchSession(reason: 'new' | 'resume' | 'move'): Promise<void> {
   const previousSessionFile = currentFile;
-  currentFile = reason === 'new' ? newFile : oldFile;
+  // A move keeps the basename, so the session id, under another directory.
+  currentFile = reason === 'move' ? path.join(path.dirname(newFile), 'moved', path.basename(currentFile))
+    : reason === 'new' ? newFile : oldFile;
+  projectionListener?.(projection());
   await emit('session_switch', { type: 'session_switch', reason, previousSessionFile });
   fs.appendFileSync(marker, reason + '\n');
 }
 
 process.on('SIGUSR1', () => { void switchSession('new'); });
 process.on('SIGUSR2', () => { void switchSession('resume'); });
+process.on('SIGHUP', () => { void switchSession('move'); });
+
 process.on('SIGTERM', async () => {
   await emit('session_shutdown', { type: 'session_shutdown' });
   process.exit(0);

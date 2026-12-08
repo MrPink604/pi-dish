@@ -125,6 +125,15 @@ test('OMP bridge adopts session_switch identity in place and suppresses same-id 
         await waitFor(() => fs.readFileSync(host.marker, 'utf8').trim().split('\n').length === 2, 'same-id switch completion');
         await delay(100);
         assert.equal(events.length, 1);
+        // A new transcript under the same id is a transition the server must re-authorize (pd-tzro).
+        host.child.kill('SIGHUP');
+        await waitFor(() => events.length === 2, 'same-id file-move session_switch');
+        const movedFile = path.join(path.dirname(host.newFile), 'moved', 'new-session.jsonl');
+        assert.deepEqual((0, test_types_js_1.record)(events[1]), {
+            sessionId: 'new-session', sessionFile: movedFile,
+            previousSessionId: 'new-session', previousSessionFile: host.newFile,
+            cwd: '/workspace/new', reason: 'move',
+        });
     }
     finally {
         await host.stop();
@@ -142,6 +151,27 @@ test('Pi descriptor does not subscribe to preserved-runner session_switch events
         assert.equal(unchanged.nativeSessionId, 'old-session');
         assert.equal(unchanged.sessionFile, host.oldFile);
         assert.equal(events.length, 0);
+    }
+    finally {
+        await host.stop();
+    }
+});
+test('the bridge announces a switch before any projection of the destination (pd-tzro)', { skip: !bunAvailable }, async () => {
+    const host = await startHost('projection');
+    const wire = [];
+    for (const event of ['session_switch', 'extension_ui_request']) {
+        host.session.on(event, (data) => wire.push({ event, data }));
+    }
+    try {
+        host.child.kill('SIGUSR1');
+        await waitFor(() => fs.readFileSync(host.marker, 'utf8').includes('new'), 'projection host switch completion');
+        await delay(100);
+        const switchAt = wire.findIndex(frame => frame.event === 'session_switch');
+        const destination = wire.map((frame, index) => ({ index, text: JSON.stringify(frame.data) }))
+            .filter(frame => frame.text.includes('todos of new-session'));
+        assert.ok(switchAt >= 0, 'the switch is announced');
+        assert.ok(destination.length > 0, 'the destination is projected after it');
+        assert.ok(destination.every(frame => frame.index > switchAt), `destination projected before the switch: ${JSON.stringify(wire)}`);
     }
     finally {
         await host.stop();

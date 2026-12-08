@@ -4818,117 +4818,262 @@ test('OMP session_switch re-keys the owned pane, active route, history source, a
         await new Promise((resolve, reject) => bridge.close(error => error ? reject(error) : resolve()));
     }
 });
-test('an SSE stream follows a public switch but never a locked one into a private session (pd-tzro)', async () => {
-    const ids = { a: 'omp-tzro-public-a', b: 'omp-tzro-public-b', p: 'omp-tzro-private' };
-    const route = (id) => encodeSessionKey('omp', (0, test_types_js_1.nativeId)(id));
-    const publicDir = path.join(tmpHome, '.omp', 'agent', 'sessions', 'tzro-switch');
-    const privateRoot = path.join(tmpHome, '.local', 'state', 'pi-dish', 'private-sessions', 'omp');
-    const files = { a: path.join(publicDir, `${ids.a}.jsonl`), b: path.join(publicDir, `${ids.b}.jsonl`),
-        // A fresh /new: the private transcript is not on disk yet when the switch arrives.
-        p: path.join(privateRoot, `2026-12-08T00-00-00-000Z_${ids.p}.jsonl`) };
+async function startTzroBridge(tag) {
+    const publicDir = path.join(tmpHome, '.omp', 'agent', 'sessions', `tzro-${tag}`);
     fs.mkdirSync(publicDir, { recursive: true });
-    fs.mkdirSync(privateRoot, { recursive: true });
-    for (const key of ['a', 'b']) {
-        fs.writeFileSync(files[key], JSON.stringify({ type: 'session', version: 3, id: ids[key], cwd: ompCwd }) + '\n');
-    }
-    const socketPath = path.join(tmpHome, 'omp-tzro-switch.sock');
+    const socketPath = path.join(tmpHome, `tzro-${tag}.sock`);
     const identity = (0, test_types_js_1.present)(processIdentity(process.pid));
-    const instanceId = 'omp-tzro-switch-instance';
-    const claimFor = (key) => ({
-        protocolVersion: 2,
-        wrapper: { harnessId: 'omp', name: 'Oh My Pi', wrapperVersion: 'test' },
-        harnessId: 'omp', bridgeInstanceId: instanceId, instanceId,
-        socketPath, pid: identity.pid, startTime: identity.startTime,
-        cwd: ompCwd, spawnToken: null, capabilities: { commands: true },
-        nativeSessionId: ids[key], sessionId: ids[key], sessionFile: files[key],
-    });
-    let claim = claimFor('a');
-    const bridgeSockets = new Set();
-    const bridge = net.createServer(sock => {
-        bridgeSockets.add(sock);
-        sock.on('close', () => bridgeSockets.delete(sock));
-        sock.on('error', () => { });
-        sock.write(JSON.stringify({ type: 'hello', ...claim, turnInProgress: false }) + '\n');
-    });
-    await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(socketPath, resolve); });
+    const instanceId = `omp-tzro-${tag}`;
     const registryPath = path.join(tmpHome, '.pi', 'dish', 'sessions', `omp-${instanceId}.json`);
     fs.mkdirSync(path.dirname(registryPath), { recursive: true });
-    const register = (key) => {
-        claim = claimFor(key);
-        fs.writeFileSync(registryPath, JSON.stringify(claim));
-        invalidateRegistryCache();
-    };
-    // The bridge broadcasts the switch, then streams the destination's content.
-    const switchTo = (from, to, marker, withFile = true) => {
-        const frames = [
-            { event: 'session_switch', data: { sessionId: ids[to], sessionFile: withFile ? files[to] : undefined, previousSessionId: ids[from], previousSessionFile: files[from], cwd: ompCwd, reason: 'new' } },
-            { event: 'message_end', data: { message: { role: 'user', content: [{ type: 'text', text: marker }], timestamp: 1 } } },
-            { event: 'tool_execution_start', data: { toolCallId: `${marker}-call`, toolName: 'bash', args: { command: marker } } },
-        ];
-        for (const sock of bridgeSockets)
-            sock.write(frames.map(frame => JSON.stringify({ type: 'event', ...frame }) + '\n').join(''));
-    };
-    const streamUrl = (key, query = '') => `${base}/api/sessions/${encodeURIComponent(route(ids[key]))}/stream${query}`;
-    const carries = (event, marker) => JSON.stringify(event).includes(marker);
+    const encode = (frames) => frames.map(frame => JSON.stringify({ type: 'event', ...frame }) + '\n').join('');
+    const route = (id) => encodeSessionKey('omp', (0, test_types_js_1.nativeId)(id));
+    let claim = {};
+    let greeting = '';
+    const sockets = new Set();
+    const server = net.createServer(sock => {
+        sockets.add(sock);
+        sock.on('close', () => sockets.delete(sock));
+        sock.on('error', () => { });
+        sock.write(JSON.stringify({ type: 'hello', ...claim, turnInProgress: false }) + '\n' + greeting);
+        greeting = '';
+    });
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
     const streams = [];
-    const open = (url) => { const stream = sseReader(url); streams.push(stream); return stream; };
+    return {
+        publicDir,
+        route,
+        publicFile(id) {
+            const file = path.join(publicDir, `${id}.jsonl`);
+            fs.writeFileSync(file, JSON.stringify({ type: 'session', version: 3, id, cwd: ompCwd }) + '\n');
+            return file;
+        },
+        register(id, file) {
+            claim = {
+                protocolVersion: 2, wrapper: { harnessId: 'omp', name: 'Oh My Pi', wrapperVersion: 'test' },
+                harnessId: 'omp', bridgeInstanceId: instanceId, instanceId, socketPath, pid: identity.pid, startTime: identity.startTime,
+                cwd: ompCwd, spawnToken: null, capabilities: { commands: true }, nativeSessionId: id, sessionId: id, sessionFile: file,
+            };
+            fs.writeFileSync(registryPath, JSON.stringify(claim));
+            invalidateRegistryCache();
+        },
+        greet(frames) { greeting = encode(frames); },
+        send(frames) { for (const sock of sockets)
+            sock.write(encode(frames)); },
+        open(id, query = '') {
+            const stream = sseReader(`${base}/api/sessions/${encodeURIComponent(route(id))}/stream${query}`);
+            streams.push(stream);
+            return stream;
+        },
+        async close() {
+            for (const stream of streams)
+                stream.close();
+            fs.rmSync(registryPath, { force: true });
+            fs.rmSync(publicDir, { recursive: true, force: true });
+            invalidateRegistryCache();
+            for (const sock of sockets)
+                sock.destroy();
+            await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+        },
+    };
+}
+/** A fresh /new: the private transcript is not on disk yet when the switch arrives. */
+function tzroPrivateFile(harness, id) {
+    const root = path.join(tmpHome, '.local', 'state', 'pi-dish', 'private-sessions', harness);
+    fs.mkdirSync(root, { recursive: true });
+    return path.join(root, `2026-12-08T00-00-00-000Z_${id}.jsonl`);
+}
+const tzroSwitch = (from, to, toFile, fromFile) => ({ event: 'session_switch', data: { sessionId: to, sessionFile: toFile, previousSessionId: from, previousSessionFile: fromFile, cwd: ompCwd, reason: 'new' } });
+const tzroContent = (marker) => [
+    { event: 'message_end', data: { message: { role: 'user', content: [{ type: 'text', text: marker }], timestamp: 1 } } },
+    { event: 'tool_execution_start', data: { toolCallId: `${marker}-call`, toolName: 'bash', args: { command: marker } } },
+];
+const tzroProjection = (marker) => [
+    { event: 'extension_ui_request', data: { method: 'setWidget', widgetKey: 'Todos', widgetLines: [marker], widgetPlacement: 'aboveEditor' } },
+    { event: 'extension_ui_request', data: { method: 'setStatus', statusKey: 'goal', statusText: marker } },
+];
+const tzroCarries = (event, needle) => JSON.stringify(event).includes(needle);
+const tzroLeaks = (stream, ...needles) => stream.events.filter(event => needles.some(needle => tzroCarries(event, needle)));
+const tzroInit = (event) => event.event === 'init';
+async function withTzroPin(run) {
+    await put('/api/private-sessions/pin', { pin: '2580' });
     try {
-        register('a');
-        await put('/api/private-sessions/pin', { pin: '2580' });
         const token = text((await post('/api/private-sessions/unlock', { pin: '2580' })).body.token);
-        // Public → public: a locked reader still follows the switch and its content.
-        const followsPublic = open(streamUrl('a'));
-        await followsPublic.waitFor(event => event.event === 'init');
-        register('b');
-        switchTo('a', 'b', 'tzro-public-marker');
-        const publicSwitch = await followsPublic.waitFor(event => event.event === 'session_switch');
-        assert.equal(eventData(publicSwitch).sessionId, route(ids.b));
-        await followsPublic.waitFor(event => event.event === 'message_end' && carries(event, 'tzro-public-marker'));
-        await followsPublic.waitFor(event => event.event === 'tool_execution_start' && carries(event, 'tzro-public-marker'));
-        // Public → private: locked readers end before any destination frame; an unlocked reader follows.
-        const locked = open(streamUrl('b'));
-        const unlocked = open(streamUrl('b', `?privateUnlock=${encodeURIComponent(token)}`));
-        await Promise.all([locked, unlocked].map(stream => stream.waitFor(event => event.event === 'init')));
-        switchTo('b', 'p', 'tzro-private-marker');
-        const privateSwitch = await unlocked.waitFor(event => event.event === 'session_switch');
-        assert.equal(eventData(privateSwitch).sessionId, route(ids.p));
-        await unlocked.waitFor(event => event.event === 'tool_execution_start' && carries(event, 'tzro-private-marker'));
-        for (const [label, stream] of [['followed public stream', followsPublic], ['locked stream', locked]]) {
-            await stream.waitForEnd();
-            const leaked = stream.events.filter(event => event.event === 'session_switch' && eventData(event).sessionId === route(ids.p)
-                || carries(event, 'tzro-private-marker') || carries(event, ids.p) || carries(event, privateRoot));
-            assert.deepEqual(leaked, [], `${label} must not see the private destination`);
-        }
-        assert.equal(unlocked.ended, false, 'the unlocked reader stays attached');
-        // The browser's reconnect goes back through the gate on the old route, which is no longer live.
-        register('p');
-        const reconnect = open(streamUrl('b'));
-        const refused = await reconnect.waitFor(event => event.event === 'stream_error');
-        assert.deepEqual(eventData(refused), { error: 'Session not active' });
-        await reconnect.waitForEnd();
-        assert.ok(!reconnect.events.some(event => carries(event, 'tzro-private-marker') || carries(event, ids.p)));
-        // A switch carrying no transcript path is refused by the gate's own predicate (the live claim).
-        register('a');
-        switchTo('p', 'a', 'tzro-back-marker');
-        await unlocked.waitFor(event => event.event === 'message_end' && carries(event, 'tzro-back-marker'));
-        const lockedAgain = open(streamUrl('a'));
-        await lockedAgain.waitFor(event => event.event === 'init');
-        register('p');
-        switchTo('a', 'p', 'tzro-claim-marker', false);
-        await unlocked.waitFor(event => event.event === 'message_end' && carries(event, 'tzro-claim-marker'));
-        await lockedAgain.waitForEnd();
-        assert.ok(!lockedAgain.events.some(event => carries(event, 'tzro-claim-marker') || carries(event, ids.p)));
+        await run(`?privateUnlock=${encodeURIComponent(token)}`);
     }
     finally {
-        for (const stream of streams)
-            stream.close();
-        fs.rmSync(registryPath, { force: true });
-        fs.rmSync(publicDir, { recursive: true, force: true });
         fs.rmSync(path.join(tmpHome, '.pi', 'dish', 'private-pin.json'), { force: true });
-        invalidateRegistryCache();
-        for (const socket of bridgeSockets)
-            socket.destroy();
-        await new Promise((resolve, reject) => bridge.close(error => error ? reject(error) : resolve()));
+    }
+}
+test('an SSE stream follows a public switch but never a locked one into a private session (pd-tzro)', async () => {
+    const bridge = await startTzroBridge('follow');
+    const [a, b, p] = ['omp-tzro-public-a', 'omp-tzro-public-b', 'omp-tzro-private'];
+    const files = { a: bridge.publicFile(a), b: bridge.publicFile(b), p: tzroPrivateFile('omp', p) };
+    const secrets = [p, bridge.route(p)];
+    try {
+        await withTzroPin(async (unlockQuery) => {
+            bridge.register(a, files.a);
+            // Public → public: a locked reader still follows the switch and its content.
+            const followsPublic = bridge.open(a);
+            await followsPublic.waitFor(tzroInit);
+            bridge.register(b, files.b);
+            bridge.send([tzroSwitch(a, b, files.b, files.a), ...tzroContent('tzro-public-marker')]);
+            assert.equal(eventData(await followsPublic.waitFor(event => event.event === 'session_switch')).sessionId, bridge.route(b));
+            await followsPublic.waitFor(event => event.event === 'tool_execution_start' && tzroCarries(event, 'tzro-public-marker'));
+            // Public → private: locked readers end before any destination frame; an unlocked reader follows.
+            const locked = bridge.open(b);
+            const unlocked = bridge.open(b, unlockQuery);
+            await Promise.all([locked, unlocked].map(stream => stream.waitFor(tzroInit)));
+            bridge.send([tzroSwitch(b, p, files.p, files.b), ...tzroContent('tzro-private-marker')]);
+            assert.equal(eventData(await unlocked.waitFor(event => event.event === 'session_switch')).sessionId, bridge.route(p));
+            await unlocked.waitFor(event => event.event === 'tool_execution_start' && tzroCarries(event, 'tzro-private-marker'));
+            for (const stream of [followsPublic, locked]) {
+                await stream.waitForEnd();
+                assert.deepEqual(tzroLeaks(stream, 'tzro-private-marker', ...secrets), []);
+            }
+            assert.equal(unlocked.ended, false, 'the unlocked reader stays attached');
+            // The browser's reconnect goes back through the gate on the old route, which is no longer live.
+            bridge.register(p, files.p);
+            const reconnect = bridge.open(b);
+            assert.deepEqual(eventData(await reconnect.waitFor(event => event.event === 'stream_error')), { error: 'Session not active' });
+            await reconnect.waitForEnd();
+            assert.deepEqual(tzroLeaks(reconnect, 'tzro-private-marker', ...secrets), []);
+            // A switch carrying no transcript path is refused by the gate's own predicate (the live claim).
+            bridge.register(a, files.a);
+            bridge.send([tzroSwitch(p, a, files.a, files.p), ...tzroContent('tzro-back-marker')]);
+            await unlocked.waitFor(event => tzroCarries(event, 'tzro-back-marker'));
+            const lockedAgain = bridge.open(a);
+            await lockedAgain.waitFor(tzroInit);
+            bridge.register(p, files.p);
+            bridge.send([tzroSwitch(a, p, undefined, files.a), ...tzroContent('tzro-claim-marker')]);
+            await unlocked.waitFor(event => tzroCarries(event, 'tzro-claim-marker'));
+            await lockedAgain.waitForEnd();
+            assert.deepEqual(tzroLeaks(lockedAgain, 'tzro-claim-marker', ...secrets), []);
+        });
+    }
+    finally {
+        await bridge.close();
+    }
+});
+test('a locked stream drops the destination projection an older bridge sends before its switch (pd-tzro)', async () => {
+    const bridge = await startTzroBridge('projection');
+    const [a, b, p] = ['omp-tzro-proj-a', 'omp-tzro-proj-b', 'omp-tzro-proj-private'];
+    const files = { a: bridge.publicFile(a), b: bridge.publicFile(b), p: tzroPrivateFile('omp', p) };
+    try {
+        await withTzroPin(async () => {
+            bridge.register(a, files.a);
+            const stream = bridge.open(a);
+            await stream.waitFor(tzroInit);
+            bridge.register(b, files.b);
+            // Bridges before pd-tzro project the destination, then announce it, in one write.
+            bridge.send([...tzroProjection('tzro-widget-public'), tzroSwitch(a, b, files.b, files.a)]);
+            await stream.waitFor(event => event.event === 'session_switch');
+            assert.ok(tzroLeaks(stream, 'tzro-widget-public').length >= 2, 'a public projection is still delivered, before the switch');
+            bridge.send(tzroProjection('tzro-widget-late'));
+            await stream.waitFor(event => tzroCarries(event, 'tzro-widget-late'), 2000);
+            bridge.send([...tzroProjection('tzro-widget-secret'), tzroSwitch(b, p, files.p, files.b)]);
+            await stream.waitForEnd();
+            assert.deepEqual(tzroLeaks(stream, 'tzro-widget-secret', p), []);
+        });
+    }
+    finally {
+        await bridge.close();
+    }
+});
+test('a locked stream whose transport switched while it attached is refused before init (pd-tzro)', async () => {
+    const bridge = await startTzroBridge('attach');
+    const [a, p] = ['omp-tzro-attach-a', 'omp-tzro-attach-private'];
+    const files = { a: bridge.publicFile(a), p: tzroPrivateFile('omp', p) };
+    try {
+        await withTzroPin(async () => {
+            bridge.register(a, files.a);
+            // The gate saw the public claim; the switch lands while the handler awaits its connection.
+            bridge.greet([tzroSwitch(a, p, files.p, files.a), ...tzroProjection('tzro-attach-secret'), ...tzroContent('tzro-attach-secret')]);
+            const stream = bridge.open(a);
+            assert.deepEqual(eventData(await stream.waitFor(event => event.event === 'stream_error')), { error: 'Session not active' });
+            await stream.waitForEnd();
+            assert.deepEqual(tzroLeaks(stream, 'tzro-attach-secret', p), []);
+            assert.ok(!stream.events.some(tzroInit));
+        });
+    }
+    finally {
+        await bridge.close();
+    }
+});
+test('a same-id switch to a new file re-authorizes a locked stream without navigating it (pd-tzro)', async () => {
+    const bridge = await startTzroBridge('same-id');
+    const a = 'omp-tzro-same-a';
+    const files = { a: bridge.publicFile(a), moved: path.join(bridge.publicDir, 'moved', `${a}.jsonl`), p: tzroPrivateFile('omp', a) };
+    try {
+        await withTzroPin(async () => {
+            bridge.register(a, files.a);
+            const stream = bridge.open(a);
+            await stream.waitFor(tzroInit);
+            bridge.send([tzroSwitch(a, a, files.moved, files.a), ...tzroContent('tzro-moved-public')]);
+            const moved = eventData(await stream.waitFor(event => event.event === 'session_switch'));
+            assert.equal(moved.sessionId, bridge.route(a), 'the route is unchanged, so the browser stays put');
+            await stream.waitFor(event => event.event === 'tool_execution_start' && tzroCarries(event, 'tzro-moved-public'));
+            bridge.send([tzroSwitch(a, a, files.p, files.moved), ...tzroContent('tzro-moved-secret')]);
+            await stream.waitForEnd();
+            assert.deepEqual(tzroLeaks(stream, 'tzro-moved-secret', files.p), []);
+        });
+    }
+    finally {
+        await bridge.close();
+    }
+});
+test('an unroutable or unprovable switch retires a locked stream; an unlocked one stays (pd-tzro)', async () => {
+    const bridge = await startTzroBridge('invalid');
+    const [a, b] = ['omp-tzro-invalid-a', 'omp-tzro-invalid-b'];
+    const files = { a: bridge.publicFile(a), b: bridge.publicFile(b) };
+    try {
+        await withTzroPin(async (unlockQuery) => {
+            bridge.register(a, files.a);
+            const locked = bridge.open(a);
+            const unlocked = bridge.open(a, unlockQuery);
+            await Promise.all([locked, unlocked].map(stream => stream.waitFor(tzroInit)));
+            bridge.send([tzroSwitch(a, 'bad id', files.b, files.a), ...tzroContent('tzro-invalid-marker')]);
+            await unlocked.waitFor(event => tzroCarries(event, 'tzro-invalid-marker'));
+            await locked.waitForEnd();
+            assert.deepEqual(tzroLeaks(locked, 'tzro-invalid-marker'), []);
+            const unprovable = bridge.open(a);
+            await unprovable.waitFor(tzroInit);
+            bridge.send([tzroSwitch(undefined, b, files.b), ...tzroContent('tzro-unprovable-marker')]);
+            await unlocked.waitFor(event => tzroCarries(event, 'tzro-unprovable-marker'));
+            await unprovable.waitForEnd();
+            assert.deepEqual(tzroLeaks(unprovable, 'tzro-unprovable-marker'), []);
+            assert.equal(unlocked.ended, false);
+        });
+    }
+    finally {
+        await bridge.close();
+    }
+});
+test('a locked stream is retired by a switch into another harness private root or to an unplaceable path (pd-tzro)', async () => {
+    const bridge = await startTzroBridge('roots');
+    const [a, b, p] = ['omp-tzro-roots-a', 'omp-tzro-roots-b', 'omp-tzro-roots-private'];
+    const files = { a: bridge.publicFile(a), b: bridge.publicFile(b), piRoot: tzroPrivateFile('pi', p) };
+    try {
+        await withTzroPin(async (unlockQuery) => {
+            bridge.register(a, files.a);
+            const observer = bridge.open(a, unlockQuery);
+            const intoPiRoot = bridge.open(a);
+            await Promise.all([observer, intoPiRoot].map(stream => stream.waitFor(tzroInit)));
+            bridge.send([tzroSwitch(a, p, files.piRoot, files.a), ...tzroContent('tzro-pi-root-secret')]);
+            await intoPiRoot.waitForEnd();
+            assert.deepEqual(tzroLeaks(intoPiRoot, 'tzro-pi-root-secret', files.piRoot), []);
+            bridge.send([tzroSwitch(p, a, files.a, files.piRoot), ...tzroContent('tzro-roots-back')]);
+            await observer.waitFor(event => tzroCarries(event, 'tzro-roots-back'));
+            const relative = bridge.open(a);
+            await relative.waitFor(tzroInit);
+            bridge.send([tzroSwitch(a, b, `tzro-relative/${b}.jsonl`, files.a), ...tzroContent('tzro-relative-marker')]);
+            await observer.waitFor(event => tzroCarries(event, 'tzro-relative-marker'));
+            await relative.waitForEnd();
+            assert.deepEqual(tzroLeaks(relative, 'tzro-relative-marker'), []);
+        });
+    }
+    finally {
+        await bridge.close();
     }
 });
 test('SSE replays remembered extension UI state to new connections', async () => {
@@ -6012,7 +6157,7 @@ test('SSE stream handler sends observable keepalives and stops them on close', a
         getLiveSession: async () => fakeSession,
         viewers,
         heartbeatMs: 25,
-        switchRefused: () => false,
+        privateUnlocked: () => true, mayBePrivate: () => false,
     });
     const req = Object.assign(new EventEmitter(), { params: { id: 'heartbeat-test' }, destroyed: false });
     const headers = {};

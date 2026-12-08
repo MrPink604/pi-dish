@@ -371,10 +371,14 @@ export function sessionIdentityFields(harnessId: HarnessId, nativeSessionId: Nat
   };
 }
 
+function liveSessionDescriptor(session: LiveSession) {
+  return session instanceof PrimeDaemonSession ? getHarness('prime')
+    : session instanceof BridgeSession ? getHarness(session.harnessId || 'pi') : getHarness('pi');
+}
+
 export function sessionSwitchRouteData(session: LiveSession, input: unknown) {
   if (!record(input) || !input.sessionId || !input.previousSessionId) return null;
-  const descriptor = session instanceof PrimeDaemonSession ? getHarness('prime')
-    : session instanceof BridgeSession ? getHarness(session.harnessId || 'pi') : getHarness('pi');
+  const descriptor = liveSessionDescriptor(session);
   if (!descriptor || !validSessionId(input.sessionId) || !validSessionId(input.previousSessionId)) return null;
   return {
     ...input,
@@ -382,6 +386,13 @@ export function sessionSwitchRouteData(session: LiveSession, input: unknown) {
     previousSessionId: routeSessionId(descriptor.id, input.previousSessionId),
     nativeSessionId: input.sessionId, previousNativeSessionId: input.previousSessionId,
   };
+}
+
+/** The route a live transport answers for now; it can move after a gate authorized another. */
+export function liveSessionRouteId(session: LiveSession): string | null {
+  const descriptor = liveSessionDescriptor(session);
+  const nativeId = session instanceof PrimeDaemonSession || session instanceof BridgeSession ? session.nativeSessionId : session.id;
+  return descriptor && validSessionId(nativeId) ? routeSessionId(descriptor.id, nativeId) : null;
 }
 
 /** Persisted Pi ids keep their legacy raw route; alternate routes require an encoded tuple. */
@@ -813,7 +824,15 @@ export function createSessionOwnership(observations: OwnershipObservations): Ses
 
   function adoptBridgeSessionSwitch(session: LiveSession, data: unknown): void {
     const routed = sessionSwitchRouteData(session, data);
-    if (!routed || routed.sessionId === routed.previousSessionId) return;
+    if (!routed) return;
+    if (routed.sessionId === routed.previousSessionId) {
+      // Same route, new transcript: the gate must see the new file at once.
+      if (record(data) && data.sessionFile !== data.previousSessionFile) {
+        invalidateRegistryCache();
+        sessionSources.invalidateRoute(routed.sessionId);
+      }
+      return;
+    }
     const spawn = tmux.getSpawn(routed.previousSessionId);
     const instance = session instanceof BridgeSession ? session.bridgeInstanceId : undefined;
     if (spawn && (!spawn.bridgeInstanceId || !instance || spawn.bridgeInstanceId === instance)) {

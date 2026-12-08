@@ -25,3 +25,7 @@ Also: revoking an unlock token (lock / PIN change) does not disconnect already-a
 **2026-12-08T08:08:30Z**
 
 Fixed: the SSE handler ends a stream whose switch destination the request may not read (privateSessions.refused on the destination route, plus the switch's own transcript path). Token revocation for already-authorized readers split to pd-wzmp.
+
+**2026-12-08T08:31:23Z**
+
+Astra round 1: retire locked readers on any unprovable transition (switch-first bridge ordering plus a 250 ms server hold for older bridges' projections, attach re-gate, same-id file moves, unroutable switches, every private root, relative paths fail closed). Follow-ups split out: unlock does not upgrade an open stream; Pi RPC replacement without a switch event.

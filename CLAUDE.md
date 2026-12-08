@@ -396,7 +396,15 @@ relation and usage handlers pass it, from `privateUnlocked(req)`;
 `getActiveSessions()` stays unfiltered because lifecycle, hibernation, bounce and
 push consumers need every live row. The `/api/sessions/:id` gate and the
 terminal upgrade answer 404 for a private route (live claim or resolved source)
-without a token, so locked and unknown ids look identical. The browser keeps
+without a token, so locked and unknown ids look identical. The gate authorizes
+a route once, but a bridge keeps its SSE clients across session switches, so
+`session-stream-handler.ts` re-gates a reader that is not unlocked: at attach
+(the transport's current id and file) and on every switch, ending the stream
+before any destination frame unless the destination is proved public (an
+unroutable switch, or a path that is relative or in any harness's private
+root, is not). Bridges announce `session_switch` before projecting the
+destination; for older bridges such a reader's widget/status frames are held
+250 ms so a refused switch can drop them (pd-tzro). The browser keeps
 tokens per host base in memory only (`src/browser/private-sessions.ts`): the
 transport adds the `X-Pi-Dish-Private-Unlock` header, EventSource/WebSocket URLs
 add `privateUnlock`, and locking revokes then reloads the page.
