@@ -68,6 +68,10 @@ export interface ToolEventProjectionOptions {
   readonly resolveTaskSubagent?: (agentId: string) => string | null;
   /** Creates one frame-scoped resolver per emitted snapshot (called only after coalescing). */
   readonly resolveTaskSubagentsFrame?: () => (agentId: string) => string | null;
+  /** Preserve `cell.code` on `eval` details (needed by historical transcript rendering; omitted on live SSE). */
+  readonly includeEvalCode?: boolean;
+  /** Override max `statusEvents` kept per `eval` cell (live SSE defaults to 50; transcript uses 100). */
+  readonly evalEventLimit?: number;
 }
 
 function validTaskId(value: unknown): value is string {
@@ -229,7 +233,7 @@ function resolveFrameOf(options?: ToolEventProjectionOptions): ((agentId: string
  * subagent links. Everything else in result.details (task traces, widgets,
  * previews) stays on the server.
  */
-function projectToolDetails(
+export function projectToolDetails(
   toolName: unknown,
   details: unknown,
   options?: ToolEventProjectionOptions,
@@ -276,13 +280,15 @@ function projectToolDetails(
   }
   if (toolName === 'eval' && Array.isArray(details.cells)) {
     const multi = details.cells.length > 1;
+    const eventLimit = options?.evalEventLimit ?? EVAL_EVENT_LIMIT;
     return { cells: details.cells.flatMap((cell: unknown) => {
       if (!record(cell)) return [];
       const out = pick(cell, EVAL_CELL_KEYS);
+      if (options?.includeEvalCode && typeof cell.code === 'string') out.code = cell.code;
       // A single cell's output is the result content already; only split cells need their own.
       if (multi && typeof cell.output === 'string') out.output = cell.output.slice(0, OUTPUT_TEXT_LIMIT);
       if (Array.isArray(cell.statusEvents)) {
-        out.statusEvents = cell.statusEvents.slice(0, EVAL_EVENT_LIMIT).flatMap((event: unknown) => {
+        out.statusEvents = cell.statusEvents.slice(0, eventLimit).flatMap((event: unknown) => {
           if (!record(event)) return [];
           const kept: Record<string, unknown> = {};
           for (const key of EVAL_EVENT_KEYS) {

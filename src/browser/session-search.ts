@@ -13,6 +13,7 @@ export function createSessionSearch(options: {
   document: Document; sessionState: SessionState; request: ApiRequest;
   endpoint: (host: string | null) => HostEndpoint | null; focusMode: () => boolean;
   ensureMessage: (index: number, owns: () => boolean) => Promise<unknown>;
+  expandToolOutput?: (el: HTMLElement, owns: () => boolean) => Promise<unknown>;
   stopFollowing: () => void; updateJumpButton: (container: HTMLElement) => void;
 }) {
   const { document, sessionState } = options;
@@ -94,6 +95,12 @@ export function createSessionSearch(options: {
       const el = container.querySelector<HTMLElement>(`[data-msg-index="${match.index}"]`);
       if (!el) { updateCount('not loaded'); return; }
       const group = el.closest<HTMLDetailsElement>('details.tool-group'); if (group) group.open = true;
+      if (el.dataset.outputCapped === '1') {
+        const details = el.querySelector<HTMLDetailsElement>('details.tool-result-details');
+        if (details) details.open = true;
+        await options.expandToolOutput?.(el, owns);
+        if (!owns() || !el.isConnected) return;
+      }
       clearMarks(); el.classList.add('search-current'); markSearchTokens(el, tokens);
       options.stopFollowing(); el.scrollIntoView({ block: 'center' }); options.updateJumpButton(container); updateCount();
     } catch (error) {

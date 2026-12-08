@@ -533,6 +533,44 @@ test('the proxy reaches the peer with the peer\'s own credential', async () => {
     const page = (0, test_types_js_1.record)(await messages.json());
     assert.equal((0, test_types_js_1.records)(page.messages).length, 1);
 });
+test('proxied ?view=client projection and on-demand tool output endpoint work end-to-end through /hosts/peer', async () => {
+    const relayTrimId = '2026-12-08T01-00-00-relaytr1';
+    const relayFile = path.join(peer.home, '.pi', 'agent', 'sessions', '--tmp--', `${relayTrimId}.jsonl`);
+    const fullText = Array.from({ length: 130 }, (_, i) => `peer-output-line-${i + 1}: ${'p'.repeat(24)}`).join('\n');
+    fs.mkdirSync(path.dirname(relayFile), { recursive: true });
+    fs.writeFileSync(relayFile, [
+        { type: 'session', version: 3, id: relayTrimId, cwd: '/tmp', timestamp: '2026-12-08T01:00:00.000Z' },
+        {
+            type: 'message', id: 'peer-r1', timestamp: '2026-12-08T01:00:01.000Z',
+            message: { role: 'toolResult', toolCallId: 'c1', toolName: 'read', content: [{ type: 'text', text: fullText }], details: { raw: 'drop-on-client' } },
+        },
+    ].map(e => JSON.stringify(e)).join('\n') + '\n');
+    try {
+        // Old client through relay (no view=client): full unprojected shape.
+        const fullPage = (0, test_types_js_1.record)(await (await fetch(`${hub.base}/hosts/peer/api/sessions/${relayTrimId}/messages?limit=10`)).json());
+        assert.equal(fullPage.view, undefined);
+        const fullRow = (0, test_types_js_1.present)((0, test_types_js_1.records)(fullPage.messages)[0]);
+        assert.equal((0, test_types_js_1.records)(fullRow.content)[0]?.text, fullText);
+        assert.equal(fullRow.outputTruncated, undefined);
+        assert.equal((0, test_types_js_1.record)(fullRow.details).raw, 'drop-on-client');
+        // New client through relay (?view=client): confirmed projection + capped output + relayable /output fetch.
+        const clientPage = (0, test_types_js_1.record)(await (await fetch(`${hub.base}/hosts/peer/api/sessions/${relayTrimId}/messages?limit=10&view=client`)).json());
+        assert.equal(clientPage.view, 'client');
+        const clientRow = (0, test_types_js_1.present)((0, test_types_js_1.records)(clientPage.messages)[0]);
+        assert.equal(clientRow.details, undefined);
+        const truncated = (0, test_types_js_1.record)(clientRow.outputTruncated);
+        assert.equal(truncated.lines, 130);
+        assert.equal(truncated.chars, fullText.length);
+        assert.equal(typeof truncated.url, 'string');
+        const outRes = await fetch(`${hub.base}/hosts/peer${String(truncated.url)}`);
+        assert.equal(outRes.status, 200);
+        assert.equal(outRes.headers.get('cache-control'), 'private, no-store');
+        assert.deepEqual(await outRes.json(), { text: fullText, lines: 130, chars: fullText.length });
+    }
+    finally {
+        fs.rmSync(relayFile, { force: true });
+    }
+});
 test('a proxied upload outlasting the first-response timer streams into the peer\'s session uploads', async () => {
     // Eleven chunks 1.1s apart, ~11s of real time (the timer runs in the hub child
     // process, out of reach of fake clocks): the peer answers only after the last

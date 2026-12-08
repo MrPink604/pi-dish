@@ -17,12 +17,97 @@ export interface TranscriptPage {
   readonly lastIndex: number | null;
   readonly hasMore: boolean;
   readonly totalMessages: number | null;
+  readonly view?: 'client';
 }
 const cursor = (value: unknown) => finite(value) && Number.isInteger(value) && value >= 0 ? value : null;
 export function decodeTranscriptPage(value: unknown): TranscriptPage {
   if (!record(value) || !Array.isArray(value.messages)) throw new Error('Invalid transcript page');
   const session = record(value.session) ? decodeSessionTranscriptPatch(value.session) : {};
-  return { messages: value.messages.map(message => decodeRenderMessage(message)), session, firstIndex: cursor(value.firstIndex), lastIndex: cursor(value.lastIndex), hasMore: value.hasMore === true, totalMessages: cursor(value.totalMessages) };
+  const projected = value.view === 'client';
+  return {
+    messages: value.messages.map(message => decodeRenderMessage(message, { projected })),
+    session, firstIndex: cursor(value.firstIndex), lastIndex: cursor(value.lastIndex),
+    hasMore: value.hasMore === true, totalMessages: cursor(value.totalMessages),
+    ...(projected ? { view: 'client' as const } : {}),
+  };
+}
+export function decodeToolOutputResponse(value: unknown): { readonly text: string; readonly lines: number; readonly chars: number } {
+  if (!record(value) || typeof value.text !== 'string') throw new Error('Invalid tool output response');
+  return { text: value.text, lines: finite(value.lines) && value.lines >= 0 ? value.lines : value.text.split('\n').length, chars: finite(value.chars) && value.chars >= 0 ? value.chars : value.text.length };
+}
+const isAbortError = (error: unknown) => error instanceof Error && error.name === 'AbortError';
+/** Shared on-demand full-output expansion + copy guard for capped plain-text tool results. */
+export function createToolOutputController(options: {
+  container: HTMLElement; request: ApiRequest; copy?: (text: string) => Promise<unknown>; status?: (message: string, type?: string) => void;
+  highlight?: (root: HTMLElement) => void; signal: AbortSignal;
+  capture: () => { endpoint: Readonly<HostEndpoint>; stillCurrent: () => boolean; track?: (controller: AbortController) => () => void } | null;
+}) {
+  const { container } = options, cached = new WeakMap<HTMLElement, string>(), flights = new WeakMap<HTMLElement, Promise<string>>();
+  async function fetchFull(el: HTMLElement, isCurrent?: () => boolean): Promise<string | null> {
+    if (!el.isConnected || !container.contains(el)) return null;
+    if (el.dataset.outputCapped !== '1') return el.querySelector<HTMLElement>('.tool-result-content > pre')?.textContent ?? '';
+    const ctx = options.capture(); if (!ctx) return null;
+    const hit = cached.get(el);
+    if (hit !== undefined) return !ctx.stillCurrent() || (isCurrent && !isCurrent()) ? null : hit;
+    let flight = flights.get(el);
+    if (!flight) {
+      const url = el.dataset.outputUrl; if (!url || !url.startsWith('/api/sessions/')) return null;
+      const controller = new AbortController(), untrack = ctx.track?.(controller);
+      flight = (async () => {
+        try {
+          const response = await options.request(ctx.endpoint, url, { signal: controller.signal });
+          const decoded = decodeToolOutputResponse(await jsonResponse(response, `Tool output request failed (${response.status})`));
+          cached.set(el, decoded.text); return decoded.text;
+        } finally { untrack?.(); if (flights.get(el) === flight) flights.delete(el); }
+      })();
+      flights.set(el, flight);
+    }
+    const text = await flight;
+    return !ctx.stillCurrent() || (isCurrent && !isCurrent()) || !el.isConnected || !container.contains(el) ? null : text;
+  }
+  async function expand(el: HTMLElement, isCurrent?: () => boolean): Promise<string | null> {
+    if (!el.isConnected || !container.contains(el)) return null;
+    if (el.dataset.outputCapped !== '1') return el.querySelector<HTMLElement>('.tool-result-content > pre')?.textContent ?? '';
+    const fullBtn = el.querySelector<HTMLButtonElement>('.tool-result-full-btn'), origLabel = fullBtn?.textContent || 'Show full output';
+    if (fullBtn) { fullBtn.disabled = true; fullBtn.textContent = 'Loading…'; }
+    try {
+      const text = await fetchFull(el, isCurrent);
+      if (text === null) { if (fullBtn && el.dataset.outputCapped === '1') { fullBtn.disabled = false; fullBtn.textContent = origLabel; } return null; }
+      const pre = el.querySelector<HTMLElement>('.tool-result-content > pre');
+      if (pre) { pre.textContent = text; delete pre.dataset.videosEnhanced; }
+      delete el.dataset.outputCapped; delete el.dataset.outputUrl; cached.delete(el);
+      fullBtn?.remove(); options.highlight?.(el);
+      return text;
+    } catch (error) {
+      if (fullBtn && el.dataset.outputCapped === '1') { fullBtn.disabled = false; fullBtn.textContent = origLabel; }
+      if (!isAbortError(error)) options.status?.('Failed to load full output: ' + errorMessage(error), 'error');
+      return null;
+    }
+  }
+  async function copyOutput(el: HTMLElement, btn: HTMLButtonElement): Promise<void> {
+    if (!options.copy || btn.disabled) return;
+    const ctx = options.capture(); if (!ctx) return;
+    const origLabel = btn.textContent || 'Copy'; btn.disabled = true;
+    try {
+      const text = el.dataset.outputCapped === '1'
+        ? (btn.textContent = 'Loading…', await fetchFull(el, ctx.stillCurrent))
+        : (el.querySelector<HTMLElement>('.tool-result-content > pre')?.textContent ?? '');
+      if (text === null || !ctx.stillCurrent() || !el.isConnected || !container.contains(el)) return;
+      await options.copy(text);
+      if (!ctx.stillCurrent() || !btn.isConnected) return;
+      btn.textContent = 'Copied'; setTimeout(() => { if (btn.isConnected) btn.textContent = origLabel; }, 1200);
+    } catch (error) {
+      if (ctx.stillCurrent() && !isAbortError(error)) options.status?.('Copy failed: ' + errorMessage(error), 'error');
+    } finally { btn.disabled = false; if (btn.textContent === 'Loading…') btn.textContent = origLabel; }
+  }
+  container.addEventListener('click', event => {
+    if (!(event.target instanceof Element)) return;
+    const fullBtn = event.target.closest<HTMLButtonElement>('.tool-result-full-btn');
+    if (fullBtn && container.contains(fullBtn)) { const msgEl = fullBtn.closest<HTMLElement>('.message.tool-result'); if (msgEl && container.contains(msgEl)) void expand(msgEl); return; }
+    const copyBtn = event.target.closest<HTMLButtonElement>('.tool-result-copy-btn');
+    if (copyBtn && container.contains(copyBtn)) { const msgEl = copyBtn.closest<HTMLElement>('.message.tool-result'); if (msgEl && container.contains(msgEl)) void copyOutput(msgEl, copyBtn); }
+  }, { signal: options.signal });
+  return { expand };
 }
 /** The selected transcript owns its paging cursors, endpoint, requests and retained DOM. */
 export function createTranscript(options: {
@@ -32,9 +117,13 @@ export function createTranscript(options: {
   pinned: (root: HTMLElement) => boolean; scroll: (root: HTMLElement) => void; jump: (root: HTMLElement) => void;
   consumeEcho: (id: string, content: unknown) => void;
   originFailure?: (failure: OriginFailure | null) => void;
+  copy?: (text: string) => Promise<unknown>;
+  status?: (message: string, type?: string) => void;
+  highlight?: (root: HTMLElement) => void;
 }) {
   const { document, sessionState } = options, container = document.getElementById('messages')!;
   const cache = createTranscriptCache(document), requests = new Set<AbortController>();
+  const lifecycle = new AbortController();
   /** Retained indexed messages, and the context kept around the reader or a search hit. */
   const MAX_ACTIVE = 300, ACTIVE_CONTEXT = 25;
   let disposed = false, generation = 0, catchupSequence = 0, seekSequence = 0, older: symbol | null = null, olderFlight: Promise<void> | null = null, barEvents = new AbortController();
@@ -67,11 +156,25 @@ export function createTranscript(options: {
   async function page(owner: Owner, suffix: string) {
     const endpoint = options.host(owner.selection.host); if (!owns(owner) || !endpoint) throw new Error('Transcript ownership changed');
     const controller = new AbortController(); requests.add(controller);
+    const query = suffix ? `${suffix}&view=client` : 'view=client';
     try {
-      const response = await options.request({ ...owner.endpoint, token: endpoint.token }, `/api/sessions/${encodeURIComponent(owner.selection.id)}/messages?${suffix}`, { signal: controller.signal });
+      const response = await options.request({ ...owner.endpoint, token: endpoint.token }, `/api/sessions/${encodeURIComponent(owner.selection.id)}/messages?${query}`, { signal: controller.signal });
       return decodeTranscriptPage(await jsonResponse(response, `Transcript request failed (${response.status})`));
     } finally { requests.delete(controller); }
   }
+  const toolOutputs = createToolOutputController({
+    container, request: options.request, copy: options.copy, status: options.status, highlight: options.highlight,
+    signal: lifecycle.signal,
+    capture() {
+      const owner = capture();
+      if (!owner) return null;
+      return {
+        endpoint: owner.endpoint,
+        stillCurrent: () => owns(owner),
+        track: controller => { requests.add(controller); return () => { requests.delete(controller); }; },
+      };
+    },
+  });
   function barHtml() { return cursors.hasOlder ? `<div class="load-older-bar" id="loadOlderBar"><button class="load-older-btn">Load older messages (${cursors.oldestIndex ?? 0} earlier)</button></div>` : ''; }
   function bindBar() {
     barEvents.abort(); barEvents = new AbortController(); const owner = capture(), button = container.querySelector<HTMLButtonElement>('#loadOlderBar .load-older-btn');
@@ -322,8 +425,8 @@ export function createTranscript(options: {
       if (pinned) options.scroll(container); else options.jump(container);
     } catch (error) { if (owns(owner) && sequence === catchupSequence) console.error('fetchNewMessagesSince failed:', error); }
   }
-  return { load, loadOlder, ensureMessage, catchup, render, stash, restore, reset, retire, barHtml, maybeOlder(root: HTMLElement | null) { if (root && root.scrollTop <= 200) void loadOlder(); },
+  return { load, loadOlder, ensureMessage, catchup, render, stash, restore, reset, retire, barHtml, expandToolOutput: toolOutputs.expand, maybeOlder(root: HTMLElement | null) { if (root && root.scrollTop <= 200) void loadOlder(); },
     deleteCached: (key: string) => cache.delete(key), retainedRoots: cache.roots, pruneCache: cache.prune,
     get oldestIndex() { return cursors.oldestIndex; }, get lastIndex() { return cursors.lastIndex; }, get hasOlder() { return cursors.hasOlder; }, get total() { return cursors.total; }, get loadingOlder() { return !!older; },
-    dispose() { if (disposed) return; retire(); disposed = true; cache.clear(); loaded = null; } };
+    dispose() { if (disposed) return; lifecycle.abort(); retire(); disposed = true; cache.clear(); loaded = null; } };
 }

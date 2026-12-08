@@ -25,6 +25,10 @@ export interface ToolEventProjectionOptions {
     readonly resolveTaskSubagent?: (agentId: string) => string | null;
     /** Creates one frame-scoped resolver per emitted snapshot (called only after coalescing). */
     readonly resolveTaskSubagentsFrame?: () => (agentId: string) => string | null;
+    /** Preserve `cell.code` on `eval` details (needed by historical transcript rendering; omitted on live SSE). */
+    readonly includeEvalCode?: boolean;
+    /** Override max `statusEvents` kept per `eval` cell (live SSE defaults to 50; transcript uses 100). */
+    readonly evalEventLimit?: number;
 }
 /**
  * Project OMP `task` subagent identities from structured OMP details (`progress`/`results`)
@@ -34,6 +38,13 @@ export interface ToolEventProjectionOptions {
  * within the frame. Never walks traces, outputs, text content, or arbitrary keys on `details`.
  */
 export declare function extractTaskSubagents(details: unknown, resolveTaskSubagent?: (agentId: string) => string | null, options?: ExtractTaskSubagentsOptions): TaskSubagentProjection[];
+/**
+ * The few result details the browser formats: OMP bash timing/exit/deadline,
+ * wait job rows, eval cell status/activity, codemode call rows and task
+ * subagent links. Everything else in result.details (task traces, widgets,
+ * previews) stays on the server.
+ */
+export declare function projectToolDetails(toolName: unknown, details: unknown, options?: ToolEventProjectionOptions): Record<string, unknown> | undefined;
 /** Tool panels consume content plus projected details, not harness-native traces in result.details. */
 export declare function projectToolEvent(event: string, value: unknown, options?: ToolEventProjectionOptions): unknown;
 export interface ToolEventStream {

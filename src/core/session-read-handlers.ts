@@ -18,7 +18,9 @@ import { refreshHarnessPricing } from './harness-pricing';
 import * as piSDK from './pi-sdk';
 import { subsessionLabel } from './session-catalog';
 import { createNestedSubsessionResolver } from './session-discovery';
-import { extractTaskSubagents, stripUntrustedTaskCallBlock, type TaskSubagentProjection } from './tool-event-stream';
+import {
+  extractTaskSubagents, projectToolDetails, stripUntrustedTaskCallBlock, type TaskSubagentProjection,
+} from './tool-event-stream';
 import {
   getSessionStats, readSessionMessageById, readSessionMessages, readSessionMessagesAtLeaf, readSessionSearchText,
 } from './session-files';
@@ -48,6 +50,7 @@ type ReadHandler = RequestHandler<Record<string, string>, unknown, unknown,
 export interface SessionReadHandlers {
   image: ReadHandler;
   media: ReadHandler;
+  output: ReadHandler;
   messages: ReadHandler;
   search: ReadHandler;
   stats: ReadHandler;
@@ -59,6 +62,53 @@ export interface SessionReadHandlers {
 
 const VALID_ENTRY_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9])?$/;
 const BLOB_REF_RE = /^blob:sha256:([0-9a-f]{64})$/;
+/** Plain-text toolResult cap under `?view=client` (strictly above the UI's 2,000-char `<pre>` preview). */
+export const CLIENT_TOOL_OUTPUT_CAP = 2048;
+const CLIENT_EVAL_EVENT_LIMIT = 100;
+const UNCAPPED_TOOL_NAMES = new Set(['spawn_worker', 'codemode', 'wait', 'eval']);
+const UNIFIED_DIFF_RE = /(?:^|\n)(?:diff --git |--- [^\n]+\n\+\+\+ )/;
+const IPYTHON_RESULT_RE = /^BashResult\(exit_code=-?\d+,\s*output=(['"])/;
+const CLIENT_THINKING_DROP_KEYS = new Set(['thinkingSignature', 'signature', 'encrypted_content']);
+
+function isStructuredOrDiffToolText(text: string): boolean {
+  const trimmed = text.trim();
+  if (IPYTHON_RESULT_RE.test(trimmed) || UNIFIED_DIFF_RE.test(text)) return true;
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try { const parsed: unknown = JSON.parse(trimmed); return parsed !== null && typeof parsed === 'object'; } catch {}
+  }
+  return false;
+}
+
+function shouldCapToolResultText(message: SessionMessage, fullText: string): boolean {
+  if (message.role !== 'toolResult' || fullText.length <= CLIENT_TOOL_OUTPUT_CAP) return false;
+  if (typeof message.toolName === 'string' && UNCAPPED_TOOL_NAMES.has(message.toolName)) return false;
+  if (Array.isArray(message.content) && message.content.some(v => { const t = asRecord(v).type; return t === 'image' || t === 'video'; })) return false;
+  return !isStructuredOrDiffToolText(fullText);
+}
+
+function capToolResultContent(content: unknown, fullText: string): unknown {
+  const code = fullText.charCodeAt(CLIENT_TOOL_OUTPUT_CAP - 1);
+  const prefix = fullText.slice(0, code >= 0xd800 && code <= 0xdbff ? CLIENT_TOOL_OUTPUT_CAP - 1 : CLIENT_TOOL_OUTPUT_CAP);
+  if (typeof content === 'string') return prefix;
+  if (!Array.isArray(content)) return content;
+  const out: unknown[] = [];
+  let inserted = false;
+  for (const value of content) {
+    if (typeof value === 'string' || (isRecord(value) && value.type === 'text')) {
+      if (!inserted) { out.push({ type: 'text', text: prefix }); inserted = true; }
+      continue;
+    }
+    out.push(value);
+  }
+  return inserted ? out : [{ type: 'text', text: prefix }, ...out];
+}
+
+function stripClientBlockKeys(block: Record<string, unknown>, keys: ReadonlySet<string>): Record<string, unknown> | null {
+  if (!Object.keys(block).some(key => keys.has(key))) return null;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(block)) if (!keys.has(key)) out[key] = value;
+  return out;
+}
 
 interface TaskMessageProjection {
   forCall(msgIdx: number, blockIdx: number): readonly TaskSubagentProjection[] | undefined;
@@ -170,12 +220,18 @@ export function pairTaskCallsInMemory(messages: readonly SessionMessage[]): Map<
 }
 
 /** Copy only the projected image/video blocks and verified task subagent links; never mutate the borrowed parser cache. */
-function messageForClient(sessionId: string, message: SessionMessage, index: number, taskProjection?: TaskMessageProjection) {
+function messageForClient(
+  sessionId: string,
+  message: SessionMessage,
+  index: number,
+  taskProjection?: TaskMessageProjection,
+  clientView = false,
+) {
   let content: unknown = message.content;
   let contentChanged = false;
+  const resourceId = typeof message.id === 'string' && VALID_ENTRY_ID_RE.test(message.id)
+    ? message.id : String(index);
   if (Array.isArray(message.content)) {
-    const resourceId = typeof message.id === 'string' && VALID_ENTRY_ID_RE.test(message.id)
-      ? message.id : String(index);
     content = message.content.map((value: unknown, blockIndex: number) => {
       const block = asRecord(value);
       if (block.type === 'image' && typeof block.data === 'string' && block.data) {
@@ -196,43 +252,81 @@ function messageForClient(sessionId: string, message: SessionMessage, index: num
           url: `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(resourceId)}/media/${blockIndex}`,
         };
       }
+      if (clientView && block.type === 'thinking') {
+        const trimmed = stripClientBlockKeys(block, CLIENT_THINKING_DROP_KEYS);
+        if (trimmed) {
+          contentChanged = true;
+          return trimmed;
+        }
+      }
       if (block.type === 'toolCall') {
         const cleaned = stripUntrustedTaskCallBlock(block);
-        const base = cleaned || block;
+        let base = cleaned || block;
+        let blockChanged = !!cleaned;
+        if (clientView && Object.prototype.hasOwnProperty.call(base, 'partialJson')) {
+          const { partialJson: _partialJson, ...rest } = base;
+          base = rest;
+          blockChanged = true;
+        }
         const verified = block.name === 'task' ? taskProjection?.forCall(index, blockIndex) : undefined;
         if (verified?.length) {
           contentChanged = true;
           return { ...base, taskSubagents: verified };
         }
-        if (cleaned) {
+        if (blockChanged) {
           // Strip any persisted/untrusted taskSubagents or route fields from raw JSONL blocks.
           contentChanged = true;
-          return cleaned;
+          return base;
         }
       }
       return value;
     });
   }
+  let outputTruncated: { lines: number; chars: number; url: string } | undefined;
+  if (clientView && message.role === 'toolResult') {
+    const fullText = extractTextContent(message.content);
+    if (shouldCapToolResultText(message, fullText)) {
+      content = capToolResultContent(content, fullText);
+      contentChanged = true;
+      outputTruncated = {
+        lines: fullText.split('\n').length,
+        chars: fullText.length,
+        url: `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(resourceId)}/output`,
+      };
+    }
+  }
   let details: unknown = message.details;
   let detailsChanged = false;
-  if (message.role === 'toolResult' && message.toolName === 'task') {
-    const verified = taskProjection?.forResult(index);
-    const rawDetails = isRecord(message.details) ? message.details : null;
-    const hasRawSubagents = !!(rawDetails && Object.prototype.hasOwnProperty.call(rawDetails, 'subagents'));
-    if (verified?.length) {
+  if (message.role === 'toolResult') {
+    if (message.toolName === 'task') {
+      const verified = taskProjection?.forResult(index);
+      const rawDetails = isRecord(message.details) ? message.details : null;
+      const hasRawSubagents = !!(rawDetails && Object.prototype.hasOwnProperty.call(rawDetails, 'subagents'));
+      if (clientView) {
+        detailsChanged = true;
+        details = verified?.length ? { subagents: verified } : undefined;
+      } else if (verified?.length) {
+        detailsChanged = true;
+        details = { ...(rawDetails || {}), subagents: verified };
+      } else if (hasRawSubagents) {
+        // Strip any persisted/untrusted details.subagents when the server produced no verified entries.
+        detailsChanged = true;
+        const { subagents: _stripped, ...rest } = rawDetails!;
+        details = rest;
+      }
+    } else if (clientView && message.details !== undefined) {
       detailsChanged = true;
-      details = { ...(rawDetails || {}), subagents: verified };
-    } else if (hasRawSubagents) {
-      // Strip any persisted/untrusted details.subagents when the server produced no verified entries.
-      detailsChanged = true;
-      const { subagents: _stripped, ...rest } = rawDetails!;
-      details = rest;
+      details = projectToolDetails(message.toolName, message.details, {
+        includeEvalCode: true,
+        evalEventLimit: CLIENT_EVAL_EVENT_LIMIT,
+      });
     }
   }
   return {
     ...message,
     ...(contentChanged ? { content } : {}),
     ...(detailsChanged ? { details } : {}),
+    ...(outputTruncated ? { outputTruncated } : {}),
     index,
   };
 }
@@ -411,15 +505,53 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     res.type(mimeType).send(bytes);
   }
 
+  async function readMessagesForSession(source: SessionSource, sessionId: string, isActive: boolean): Promise<readonly SessionMessage[]> {
+    if (source.harnessId === 'omp' && isActive) {
+      try {
+        const sess = await getLiveSession(sessionId);
+        if (sess instanceof BridgeSession && liveSessionSupports(sess, 'treeRead')) {
+          return readSessionMessagesAtLeaf(source, await liveTreeLeafId(sess));
+        }
+      } catch {
+        // History stays readable when the captured bridge disappears.
+      }
+    }
+    return readSessionMessages(source);
+  }
+
   const image: ReadHandler = (req, res) => serveMessageMediaBlock(req, res, false);
   const media: ReadHandler = (req, res) => serveMessageMediaBlock(req, res, true);
 
+  const output: ReadHandler = async (req, res) => {
+    try {
+      const messageId = req.params.messageId;
+      if (!VALID_ENTRY_ID_RE.test(messageId)) { res.status(400).json({ error: 'valid message id required' }); return; }
+      const sessionId = req.params.id;
+      const source = findSessionSource(sessionId);
+      if (!source) { res.status(404).json({ error: 'Session not found' }); return; }
+      let message = readSessionMessageById(source, messageId);
+      if (!message) {
+        const active = isLive(sessionId), isNumeric = /^\d+$/.test(messageId);
+        if (isNumeric || (source.harnessId === 'omp' && active)) {
+          const all = await readMessagesForSession(source, sessionId, active);
+          message = all.find(m => m.id === messageId) || (isNumeric && Number.isSafeInteger(Number(messageId)) ? all[Number(messageId)] : null) || null;
+        }
+      }
+      if (!message || message.role !== 'toolResult') { res.status(404).json({ error: 'Tool output not found' }); return; }
+      const text = extractTextContent(message.content);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json({ text, lines: text.split('\n').length, chars: text.length });
+    } catch (error) { res.status(500).json({ error: errorMessage(error) }); }
+  };
+
   const messages: ReadHandler = async (req, res) => {
     const sessionId = req.params.id;
+    const clientView = req.query.view === 'client';
+    const viewField = clientView ? { view: 'client' as const } : {};
     const isActive = isLive(sessionId);
     const source = findSessionSource(sessionId);
     if (!source) {
-      res.json({ messages: [], session: { id: sessionId, isActive }, totalMessages: 0,
+      res.json({ ...viewField, messages: [], session: { id: sessionId, isActive }, totalMessages: 0,
         firstIndex: null, lastIndex: null, hasMore: false });
       return;
     }
@@ -441,18 +573,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     if (liveUsage.tokens != null) info.contextTokens = liveUsage.tokens;
     if (liveUsage.percent != null) info.contextPercent = Math.round(Number(liveUsage.percent) * 10) / 10;
     if (liveUsage.contextWindow) info.contextWindow = liveUsage.contextWindow;
-    let all: readonly SessionMessage[] | undefined;
-    if (source.harnessId === 'omp' && isActive) {
-      try {
-        const sess = await getLiveSession(sessionId);
-        if (sess instanceof BridgeSession && liveSessionSupports(sess, 'treeRead')) {
-          all = readSessionMessagesAtLeaf(source, await liveTreeLeafId(sess));
-        }
-      } catch {
-        // History stays readable when the captured bridge disappears.
-      }
-    }
-    if (!all) all = readSessionMessages(source);
+    const all = await readMessagesForSession(source, sessionId, isActive);
     const totalMessages = all.length;
     let startIdx: number, endIdx: number;
     if (after != null) {
@@ -463,7 +584,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       endIdx = totalMessages - 1; startIdx = Math.max(0, endIdx - limit + 1);
     }
     if (startIdx > endIdx || totalMessages === 0) {
-      res.json({ messages: [], session: { ...identity, isActive, ...info }, totalMessages,
+      res.json({ ...viewField, messages: [], session: { ...identity, isActive, ...info }, totalMessages,
         firstIndex: null, lastIndex: null, hasMore: startIdx > 0 && totalMessages > 0 });
       return;
     }
@@ -506,8 +627,8 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
         };
       }
     }
-    const slice = pageMessages.map((m, i) => messageForClient(routeId, m, startIdx + i, taskProjection));
-    res.json({ messages: slice, session: { ...identity, isActive, ...info }, totalMessages,
+    const slice = pageMessages.map((m, i) => messageForClient(routeId, m, startIdx + i, taskProjection, clientView));
+    res.json({ ...viewField, messages: slice, session: { ...identity, isActive, ...info }, totalMessages,
       firstIndex: startIdx, lastIndex: endIdx, hasMore: startIdx > 0 });
   };
 
@@ -680,5 +801,5 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     } catch (error) { res.status(500).json({ error: errorMessage(error) }); }
   };
 
-  return { image, media, messages, search, stats, tree, export: exportHandler, exportSessionHtml, getOmpShareSnapshot };
+  return { image, media, output, messages, search, stats, tree, export: exportHandler, exportSessionHtml, getOmpShareSnapshot };
 }

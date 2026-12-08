@@ -250,7 +250,7 @@ test.describe('hidden-tab pause and boot dedup', () => {
     expect(selfCounts.get('/api/settings')).toBe(1);
     expect(selfCounts.get('/api/vault')).toBe(1);
     expect(selfCounts.get('/api/reviews')).toBe(1);
-    expect(selfCounts.get(`/api/sessions/${ROOT}/messages?limit=50`)).toBe(1);
+    expect(selfCounts.get(`/api/sessions/${ROOT}/messages?limit=50&view=client`)).toBe(1);
     expect(peerIdentityCalls).toBe(1);
 
     // Parallel bootstrap: /api/hosts, /config, /themes, /settings, /vault start while /api/host is held,
