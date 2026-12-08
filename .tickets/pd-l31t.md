@@ -20,3 +20,9 @@ Pre-existing; surfaced by Astra review of pd-wq2a.
 (e) The /api/sessions/:id gate treats the literals resolve, resolve-batch and new as session ids; mount those routes before the id middleware. Refs: src/core/server-app.ts:613,646-647,933.
 (f) A fresh partial miss rules out only a freshly discoverable exact match. A warm, exact basename cache entry can outlive bounded discovery: discovery enforces entry and file limits, while the cache only checks that the file exists (src/core/session-discovery.ts:189-194; src/core/session-source.ts:164-168). Check a warm exact entry before treating a raw partial miss as conclusive (the pd-wq2a gate in src/core/server-app.ts:529-541 skips its exact probe on a partial miss).
 
+
+## Notes
+
+**2026-12-08T08:38:31Z**
+
+From pd-7hi7 review (Astra round 2): (1) the public-share serve try in publication-handlers.ts serveSharedSession is not handler-wide - token lookup (shares.getShare), HTML-share serving and relay dispatch (ports.relay.serve) run before it, so a store read failure there is an unhandled rejection under Express 4. (2) The public relay writes its mapping store on discovery and on a peer 404 (relay-handlers.ts:919-922, 1015-1019) from the unauthenticated listener. (3) The privacy predicate isPrivateSession (server-app.ts:538-547) re-resolves by route id rather than checking the file a handler actually opened.

@@ -51,6 +51,33 @@ test('OMP export uses its native renderer, preserves the pre-header, and injects
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
+test('OMP export of supplied share content never exposes subsessions (pd-7hi7)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-omp-export-share-'));
+    const sessionFile = path.join(root, 'session.jsonl');
+    const content = [
+        { type: 'title', title: 'OMP title record' },
+        { type: 'session', version: 3, id: 'omp-share-test', cwd: root },
+    ].map(entry => JSON.stringify(entry)).join('\n') + '\n';
+    fs.writeFileSync(sessionFile, content);
+    fs.mkdirSync(sessionFile.slice(0, -'.jsonl'.length));
+    fs.writeFileSync(path.join(sessionFile.slice(0, -'.jsonl'.length), 'worker.jsonl'), JSON.stringify({ type: 'session', id: 'emuchildonly' }));
+    const previous = process.env.PI_DISH_OMP_COMMAND;
+    process.env.PI_DISH_OMP_COMMAND = `${process.execPath} ${fakeExporter}`;
+    try {
+        const shared = readOmpExportData(fs.readFileSync(await exportOmpSessionHtml(sessionFile, path.join(root, 'share.html'), { content }), 'utf8'));
+        assert.equal(shared.subSessionDirectoryPresent, false);
+        assert.ok(!JSON.stringify(shared).includes('emuchildonly'), 'child-only text is not in a public share');
+        const full = readOmpExportData(fs.readFileSync(await exportOmpSessionHtml(sessionFile, path.join(root, 'full.html')), 'utf8'));
+        assert.ok(JSON.stringify(full).includes('emuchildonly'), 'the authenticated export keeps subsessions');
+    }
+    finally {
+        if (previous === undefined)
+            delete process.env.PI_DISH_OMP_COMMAND;
+        else
+            process.env.PI_DISH_OMP_COMMAND = previous;
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
 test('OMP export data injection rejects malformed native HTML', () => {
     assert.throws(() => injectOmpExportSnapshot('<html></html>', { systemPrompt: 'x' }), /no embedded session data/);
     const malformed = '<html><script id="session-data">bm90LWpzb24=</script></html>';

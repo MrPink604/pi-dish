@@ -19,11 +19,17 @@ if (exportIndex >= 0) {
     process.stderr.write('session header must be first\n');
     process.exit(3);
   }
+  const subSessions = input.slice(0, -'.jsonl'.length);
   const data = {
     header,
     entries: records.slice(1),
     leafId: records.length ? record(records.at(-1)).id || null : null,
-    subSessionDirectoryPresent: fs.existsSync(input.slice(0, -'.jsonl'.length)),
+    subSessionDirectoryPresent: fs.existsSync(subSessions),
+    // Real OMP renders child transcripts into the parent's export.
+    subSessionText: fs.existsSync(subSessions)
+      ? fs.readdirSync(subSessions).filter(name => name.endsWith('.jsonl'))
+        .map(name => fs.readFileSync(`${subSessions}/${name}`, 'utf8')).join('\n')
+      : '',
   };
   const encoded = Buffer.from(JSON.stringify(data)).toString('base64');
   fs.writeFileSync(output, `<!doctype html><html><head><title>Native OMP fixture export</title></head><body>

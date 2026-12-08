@@ -4884,6 +4884,28 @@ test('public OMP shares omit the live system prompt and tools; the authed export
   }
 });
 
+test('public OMP shares never include subsession transcripts; the authed export does (pd-7hi7)', async () => {
+  const childFile = path.join(ompSessionFile.slice(0, -'.jsonl'.length), 'ChildOnly.jsonl');
+  fs.mkdirSync(path.dirname(childFile), { recursive: true });
+  fs.writeFileSync(childFile, [
+    { type: 'session', version: 3, id: 'omp-child-only', cwd: ompCwd },
+    { type: 'message', id: 'omp-child-u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'koalachildonly worker text' }] } },
+  ].map(value => JSON.stringify(value)).join('\n') + '\n');
+  const route = `/api/sessions/${encodeURIComponent(OMP_ROUTE_ID)}`;
+  try {
+    await del(`${route}/share`);
+    const shared = await fetch(`${base}${text((await post(`${route}/share`, {})).body.path)}`);
+    assert.equal(shared.status, 200);
+    const payload = await sharePayloadText(shared);
+    assert.ok(!payload.includes('koalachildonly'), 'child-only text is not bound to the parent token');
+    assert.equal(record(JSON.parse(payload)).subSessionDirectoryPresent, false);
+    assert.ok((await sharePayloadText(await fetch(`${base}${route}/export`))).includes('koalachildonly'));
+  } finally {
+    fs.rmSync(childFile, { force: true });
+    await get('/api/sessions');
+  }
+});
+
 test('OMP custom /share imports and serves its exact native live HTML', async () => {
   const data = {
     header: { type: 'session', id: 'live-omp-share' },

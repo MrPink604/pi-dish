@@ -1514,7 +1514,7 @@ A token is bound to a *transcript*, not an id or path (pd-7hi7): creation
 stores the resolved full id plus `binding` = harness, dev+ino and header
 session id read from one descriptor. `serveSharedSession` resolves exactly,
 opens the file, requires the same binding from that fd and exports the bytes
-read from it, never the live OMP snapshot (it names no session). A
+read from it, never the live OMP snapshot (it names no session) nor OMP subsessions (unbound children). A
 replacement or rewrite to a new inode 404s; appends keep serving. Unbound
 legacy rows always 404 and the public listener never writes the store.
 Re-sharing retires every other row for the id. GET/DELETE resolve the route

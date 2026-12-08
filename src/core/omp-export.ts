@@ -101,9 +101,11 @@ function headerFirstSession(sessionPath: string, content?: string): { sessionPat
   const normalizedPath = path.join(tempDir, path.basename(sessionPath));
   const normalized = [lines[headerIndex], ...lines.slice(0, headerIndex), ...lines.slice(headerIndex + 1)];
   fs.writeFileSync(normalizedPath, normalized.join('\n'));
+  // Supplied content is a public share bound to this one transcript: its
+  // subsessions are not part of that binding, so they are never exposed.
   const subSessions = sessionPath.slice(0, -'.jsonl'.length);
   try {
-    if (fs.statSync(subSessions).isDirectory()) {
+    if (content === undefined && fs.statSync(subSessions).isDirectory()) {
       fs.symlinkSync(
         subSessions,
         normalizedPath.slice(0, -'.jsonl'.length),
