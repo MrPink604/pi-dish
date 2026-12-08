@@ -519,8 +519,15 @@ export function startServer(rootDirectory: string): Server {
       return false;
     }
   }
+  // A bridge or recovery record may name another harness's private root, so a
+  // transcript path is checked against every root; one that cannot be placed
+  // (not an absolute string) is private. No path at all proves nothing.
+  function pathMayBePrivate(file: unknown): boolean {
+    return file != null && (typeof file !== 'string' || !path.isAbsolute(file)
+      || listHarnesses().some(descriptor => fileIsPrivate(descriptor.id, file)));
+  }
   function isPrivateSession(routeId: string | null, saved: recoveryStore.RecoveryRecord | null = null): boolean {
-    if (saved && fileIsPrivate(saved.harnessId, saved.sessionFile)) return true;
+    if (saved && pathMayBePrivate(saved.sessionFile)) return true;
     const identity = routeId ? routeIdentity(routeId) : null;
     const canonical = identity && getHarness(identity.harnessId)
       ? routeSessionId(identity.harnessId, identity.nativeSessionId)
@@ -540,10 +547,10 @@ export function startServer(rootDirectory: string): Server {
         const partial = findSessionSource(route);
         sources.push(partial, partial && !route.startsWith(VERSION) ? findSessionSource(route, { exact: true }) : null);
       }
-      if (sources.some(entry => !!entry && fileIsPrivate(entry.harnessId, entry.file))) return true;
+      if (sources.some(entry => !!entry && pathMayBePrivate(entry.file))) return true;
       if (!saved) {
         const stored = recoveryStore.readRecord(identity!.harnessId, identity!.nativeSessionId);
-        if (stored && fileIsPrivate(stored.harnessId, stored.sessionFile)) return true;
+        if (stored && pathMayBePrivate(stored.sessionFile)) return true;
       }
     }
     return false;
@@ -1282,8 +1289,7 @@ export function startServer(rootDirectory: string): Server {
     // The gate's predicate for the route, plus the transport's own transcript
     // path: a fresh private /new has not written it yet, and a bridge may name
     // another harness's private root. A path that cannot be placed is private.
-    mayBePrivate: (id, file) => isPrivateSession(id) || (file != null && (typeof file !== 'string'
-      || !path.isAbsolute(file) || listHarnesses().some(descriptor => fileIsPrivate(descriptor.id, file)))),
+    mayBePrivate: (id, file) => isPrivateSession(id) || pathMayBePrivate(file),
   }));
 
   const terminalHandlers = terminal.isTerminalEnabled() ? createTerminalHandlers({

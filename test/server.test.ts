@@ -5490,6 +5490,51 @@ test('a locked stream is retired by a switch into another harness private root o
   }
 });
 
+test('the HTTP gate refuses a live claim in another harness private root or at an unplaceable path (pd-ozdd)', async () => {
+  const bridge = await startTzroBridge('http-roots');
+  const id = 'omp-ozdd-http-roots';
+  const marker = 'ozdd-cross-root-secret';
+  const file = tzroPrivateFile('pi', id);
+  fs.writeFileSync(file, [
+    { type: 'session', version: 3, id, cwd: ompCwd, timestamp: '2026-12-08T00:00:00.000Z' },
+    { type: 'message', id: 'ozdd-u1', timestamp: '2026-12-08T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: marker }] } },
+    { type: 'message', id: 'ozdd-r1', timestamp: '2026-12-08T00:00:02.000Z', message: { role: 'toolResult', toolCallId: 'c1', toolName: 'bash', content: [{ type: 'text', text: `${marker}\n${'x'.repeat(4000)}` }] } },
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  const route = encodeURIComponent(bridge.route(id));
+  const reads = ['messages?limit=10', 'messages?limit=10&view=client', 'messages?limit=10&view=client&outputCap=1',
+    'stats', `search?q=${marker}`, 'related', 'lineage', 'file?path=x.txt', 'diff'];
+  const read = async (suffix: string, token?: string) => {
+    const response = await fetch(`${base}/api/sessions/${route}/${suffix}`, token ? { headers: { 'X-Pi-Dish-Private-Unlock': token } } : {});
+    return { status: response.status, text: await response.text() };
+  };
+  const listed = async (token?: string) => records(responseObject(await (await fetch(`${base}/api/sessions?active=1`,
+    token ? { headers: { 'X-Pi-Dish-Private-Unlock': token } } : {})).json()).active).find(session => session.id === bridge.route(id));
+  try {
+    await withTzroPin(async unlockQuery => {
+      const token = present(new URLSearchParams(unlockQuery).get('privateUnlock'));
+      bridge.register(id, file);
+      for (const suffix of reads) {
+        assert.deepEqual(await read(suffix), { status: 404, text: JSON.stringify({ error: 'Session not found' }) }, suffix);
+      }
+      assert.equal(await listed(), undefined, 'a locked list hides the row');
+      assert.equal(present(await listed(token)).private, true);
+      for (const suffix of reads.slice(0, 3)) {
+        const unlocked = await read(suffix, token);
+        assert.equal(unlocked.status, 200, suffix);
+        assert.match(unlocked.text, new RegExp(marker), suffix);
+      }
+
+      bridge.register(id, `ozdd-relative/${id}.jsonl`);
+      for (const suffix of ['messages?limit=10', 'related']) {
+        assert.deepEqual(await read(suffix), { status: 404, text: JSON.stringify({ error: 'Session not found' }) }, `relative ${suffix}`);
+      }
+    });
+  } finally {
+    fs.rmSync(file, { force: true });
+    await bridge.close();
+  }
+});
+
 test('SSE replays remembered extension UI state to new connections', async () => {
   const BRIDGE_ID = '2026-07-04T13-00-00-eeff0011';
   const registryDir = path.join(tmpHome, '.pi', 'dish', 'sessions');

@@ -20,6 +20,8 @@ import {
 import { record as isRecord } from './helper-values';
 import { asRecord } from './wire-protocol';
 import { FORM_CLIENT_HEADER, PAGE_FORMS_CAPABILITY, PAGE_FORMS_RELAY_LIMIT, SUBMISSION_ID_RE } from './page-forms';
+import { PRIVATE_UNLOCK_HEADER } from './private-access';
+import { REVIEW_CLIENT_HEADER } from './reviews';
 
 /**
  * Matches any `/hosts/:name/api` suffix that a downstream hop could interpret
@@ -154,11 +156,21 @@ const HUB_CU_READ_HEADERS: readonly string[] = [
   'user-agent',
 ];
 
-const HUB_CU_WS_HEADERS: readonly string[] = [
+// The WebSocket handshake (CU media and the terminal); Connection is set downstream.
+const HUB_WS_HEADERS: readonly string[] = [
   'upgrade',
   'sec-websocket-key',
   'sec-websocket-version',
   'sec-websocket-protocol',
+];
+
+// The generic /hosts/:name/api relay forwards only what peer routes read, so the
+// hub's cookies, Cf-Access-*, forwarded-identity headers and Authorization (the
+// peer bearer replaces it downstream) never reach a peer.
+const HUB_API_RELAY_HEADERS: readonly string[] = [
+  'accept', 'accept-encoding', 'content-type', 'content-length',
+  'if-none-match', 'if-modified-since', 'range', 'if-range', 'last-event-id',
+  PRIVATE_UNLOCK_HEADER, REVIEW_CLIENT_HEADER, 'x-pi-dish-session-id', 'x-pi-dish-session-source',
 ];
 
 type CuResponseKind = 'json' | 'sse' | 'grpc-web';
@@ -247,7 +259,7 @@ export function buildHubCuSpacesHttpHeaders(incoming: IncomingMessage['headers']
 
 /** Strict hub->guest header allowlist for CU `/media` WebSocket upgrades. */
 export function buildHubCuWsHeaders(incoming: IncomingMessage['headers']): OutgoingHttpHeaders {
-  return allowlistHeaders(incoming, HUB_CU_WS_HEADERS, { keepUpgradeToken: true });
+  return allowlistHeaders(incoming, HUB_WS_HEADERS, { keepUpgradeToken: true });
 }
 
 /**
@@ -653,7 +665,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     if (known && !known.reachable) return unreachable(known.error || 'unreachable');
 
     // A hooked response is parsed, not relayed byte for byte, so it must be uncompressed.
-    const baseHeaders = override.headers ?? req.headers;
+    const baseHeaders = override.headers ?? allowlistHeaders(req.headers, HUB_API_RELAY_HEADERS);
     const headers = hook ? { ...baseHeaders, 'accept-encoding': 'identity' } : baseHeaders;
     const targetPath = override.path ?? `/api${req.url}`;
     const timeoutMs = override.timeoutMs ?? proxyResponseTimeoutMs;
@@ -1236,7 +1248,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
   ) {
     const teardown = () => { try { socket.destroy(); } catch {} };
     const peerPath = override?.peerPath ?? (url.pathname.slice(`/hosts/${remote.name}`.length) + url.search);
-    const headers = override?.headers ?? req.headers;
+    const headers = override?.headers ?? allowlistHeaders(req.headers, HUB_WS_HEADERS, { keepUpgradeToken: true });
 
     remoteHosts.request(remote, { method: 'GET', path: peerPath, headers, upgrade: true })
       .then((upstream) => {

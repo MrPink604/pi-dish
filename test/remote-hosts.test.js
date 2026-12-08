@@ -444,6 +444,7 @@ let peer;
 let echo; // in-process reflector, registered as a second remote
 let echoPort = 0;
 let downPort = 0; // nothing listens here
+let echoUpgradeHeaders = null;
 test('boot a peer, an echo peer and a hub that knows about them', async () => {
     const peerHome = makeHome();
     writeFixtureSession(peerHome);
@@ -465,6 +466,11 @@ test('boot a peer, an echo peer and a hub that knows about them', async () => {
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ url: req.url, method: req.method, headers: req.headers, body }));
         });
+    });
+    // Records a terminal handshake's headers, then refuses it.
+    echoServer.on('upgrade', (req, socket) => {
+        echoUpgradeHeaders = req.headers;
+        socket.end('HTTP/1.1 418 Teapot\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
     });
     closables.push(echoServer);
     echoPort = await listenHttp(echoServer);
@@ -614,30 +620,85 @@ test('a proxied upload outlasting the first-response timer streams into the peer
     assert.equal(fs.readFileSync(String(stored.path), 'utf8'), content);
     assert.equal(stored.reference, `[Attached file: ${String(stored.path)} (original name "../notes v1.txt", text/plain, ${content.length} B)]`);
 });
-test('proxied requests carry the peer token and nothing of the caller\'s', async () => {
+// The hub's own cookies and auth-proxy identity, which a peer must never see.
+const HUB_IDENTITY_HEADERS = {
+    Authorization: 'Bearer caller-secret',
+    Origin: 'https://dash.example',
+    Cookie: 'CF_Authorization=hub-session-jwt',
+    'Cf-Access-Jwt-Assertion': 'hub-session-jwt',
+    'Cf-Access-Authenticated-User-Email': 'owner@example.com',
+    'Cf-Connecting-Ip': '203.0.113.7',
+    'X-Forwarded-For': '203.0.113.7',
+    'X-Forwarded-Host': 'dash.example',
+    'X-Forwarded-Proto': 'https',
+    'X-Real-Ip': '203.0.113.7',
+    'X-Custom': 'dropped',
+};
+test('proxied requests carry the peer token and only allowlisted caller headers', async () => {
+    const body = JSON.stringify({ message: 'hello from the hub' });
     const res = await fetch(`${hub.base}/hosts/echo/api/sessions/abc/prompt?x=1`, {
         method: 'POST',
         headers: {
+            ...HUB_IDENTITY_HEADERS,
             'Content-Type': 'application/json',
-            // A caller's credential and browser origin must not reach a peer.
-            Authorization: 'Bearer caller-secret',
-            Origin: 'https://dash.example',
-            'X-Custom': 'kept',
+            Accept: 'application/json',
+            'Accept-Encoding': 'identity',
+            'If-None-Match': '"etag-1"',
+            'X-Pi-Dish-Private-Unlock': 'peer-unlock-token',
+            'X-Pi-Dish-Client': '1',
+            'X-Pi-Dish-Session-Id': 'caller-session',
         },
-        body: JSON.stringify({ message: 'hello from the hub' }),
+        body,
     });
     assert.equal(res.status, 200);
     const seen = (0, test_types_js_1.record)(await res.json());
     assert.equal(seen.method, 'POST');
     assert.equal(seen.url, '/api/sessions/abc/prompt?x=1');
-    const headers = (0, test_types_js_1.record)(seen.headers);
-    assert.equal(headers.authorization, `Bearer ${ECHO_TOKEN}`);
-    assert.equal(headers.origin, undefined);
-    assert.equal(headers.host, `127.0.0.1:${echoPort}`);
-    assert.equal(headers['x-custom'], 'kept');
-    assert.equal(headers['content-type'], 'application/json');
+    const { host, connection, ...headers } = (0, test_types_js_1.record)(seen.headers);
+    assert.equal(host, `127.0.0.1:${echoPort}`);
+    assert.ok(connection === undefined || connection === 'keep-alive' || connection === 'close', String(connection));
+    assert.deepEqual(headers, {
+        accept: 'application/json',
+        'accept-encoding': 'identity',
+        authorization: `Bearer ${ECHO_TOKEN}`,
+        'content-length': String(Buffer.byteLength(body)),
+        'content-type': 'application/json',
+        'if-none-match': '"etag-1"',
+        'x-pi-dish-client': '1',
+        'x-pi-dish-private-unlock': 'peer-unlock-token',
+        'x-pi-dish-session-id': 'caller-session',
+    });
     // The body reached the peer as bytes: nothing parsed or re-serialized it.
-    assert.deepEqual(JSON.parse(String(seen.body)), { message: 'hello from the hub' });
+    assert.equal(seen.body, body);
+});
+test('a proxied terminal handshake carries only the WebSocket headers and the peer token', async () => {
+    echoUpgradeHeaders = null;
+    const key = Buffer.from('0123456789abcdef').toString('base64');
+    const status = await new Promise((resolve, reject) => {
+        const url = new URL(`${hub.base}/hosts/echo/api/sessions/abc/terminal?privateUnlock=peer-unlock-token`);
+        const req = http.request({
+            hostname: url.hostname, port: url.port, path: url.pathname + url.search,
+            headers: {
+                ...HUB_IDENTITY_HEADERS,
+                Connection: 'Upgrade', Upgrade: 'websocket',
+                'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': key,
+            },
+        });
+        req.on('response', response => { response.resume(); resolve(response.statusCode ?? 0); });
+        req.on('upgrade', (_response, socket) => { socket.destroy(); resolve(101); });
+        req.on('error', reject);
+        req.end();
+    });
+    assert.equal(status, 418);
+    const { host, ...headers } = (0, test_types_js_1.record)(echoUpgradeHeaders);
+    assert.equal(host, `127.0.0.1:${echoPort}`);
+    assert.deepEqual(headers, {
+        authorization: `Bearer ${ECHO_TOKEN}`,
+        connection: 'Upgrade',
+        upgrade: 'websocket',
+        'sec-websocket-key': key,
+        'sec-websocket-version': '13',
+    });
 });
 test('unknown and malformed host names are bare 404s; peer statuses pass through', async () => {
     for (const name of ['nobody', 'PEER', '-peer', 'peer.evil', 'x'.repeat(40)]) {

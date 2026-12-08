@@ -256,7 +256,9 @@ function buildActiveSession(live: CatalogLiveObservation, options: SessionCatalo
   const model = registered ? fields.model || info?.model : fields.model;
   const percent = registered ? fields.contextPercent ?? info?.contextPercent : fields.contextPercent;
   const parentSession = live.info?.parentSession || (registered ? live.source?.parentSession : null) || null;
-  const harness = options.harnesses.get(live.harnessId);
+  // A bridge may claim a transcript in another harness's private root.
+  const claimed = live.claimedFile || live.source?.file;
+  const isPrivate = [...options.harnesses.values()].some(descriptor => isPrivateSessionFile(descriptor, claimed));
   return {
     ...identityFields(live.harnessId, live.nativeSessionId, options),
     capabilities: { ...live.advice.capabilities }, closeMode: live.advice.closeMode,
@@ -276,7 +278,7 @@ function buildActiveSession(live: CatalogLiveObservation, options: SessionCatalo
     parentSession,
     parentSessionSource: registered && !live.info?.parentSession && live.source?.parentSession ? 'omp-subsession-layout' : null,
     pid: live.pid || null,
-    ...(isPrivateSessionFile(harness, live.claimedFile || live.source?.file) ? { private: true } : {}),
+    ...(isPrivate ? { private: true } : {}),
   };
 }
 
