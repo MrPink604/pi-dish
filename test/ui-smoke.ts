@@ -412,7 +412,7 @@ const bridge2 = net.createServer((sock) => {
 const registerSession2 = () => fs.writeFileSync(path.join(registryDir, `${SESSION2_ID}.json`), JSON.stringify({
   sessionId: SESSION2_ID, socketPath: socket2Path, sessionFile: session2File,
   pid: process.pid, cwd: CWD, name: 'widget session', model: 'smoke-model',
-  contextUsage: { tokens: 100, contextWindow: 100000, percent: 0.1 },
+  contextUsage: { tokens: 100, contextWindow: 100000, percent: 0.1 }, capabilities: { switchFirst: true },
 }));
 
 // The server relays recorded audio here as OpenAI-shaped multipart; the browser
@@ -513,6 +513,7 @@ let registryState: UiRegistryState = {
   name: 'smoke session',
   model: 'smoke-model',
   contextUsage: { tokens: 1200, contextWindow: 100000, percent: 1.2 },
+  capabilities: { switchFirst: true },
 };
 
 function writeRegistry(patch: Partial<UiRegistryState> = {}): void {

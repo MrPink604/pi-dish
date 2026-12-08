@@ -13,6 +13,8 @@ export interface UiRegistryState {
   name: string;
   model: string;
   contextUsage: { tokens: number; contextWindow: number; percent: number };
+  /** Current bridges announce switches before projecting (pd-tzro). */
+  capabilities: { switchFirst: true };
 }
 
 export interface UiScenarioContext {

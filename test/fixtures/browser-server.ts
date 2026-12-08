@@ -47,6 +47,8 @@ process.once('disconnect', () => process.exit(0));
     fs.mkdirSync(registry, { recursive: true });
     fs.writeFileSync(path.join(registry, `${id}.json`), JSON.stringify({
       sessionId: id, sessionFile, socketPath, pid: process.pid, cwd: '/fixture/project', name: 'Live fixture',
+      // A current bridge: no compatibility hold on its widgets (pd-tzro).
+      capabilities: { switchFirst: true },
     }));
     process.on('message', (message: unknown) => {
       if (!isRecord(message)) throw new Error('Invalid browser fixture event');
