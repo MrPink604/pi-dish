@@ -137,4 +137,23 @@ test('plan-limit breakdown renders weekly bars only, handover share, external re
   assert.equal(clamped[0].handoverFraction, 0.31, 'browser helper clamps handoverFraction to currentWeekFraction');
 });
 
+test('a provider with a passive weekly window from another host is not also listed as "no usage data"', () => {
+  const now = Date.parse('2026-12-06T20:00:00.000Z');
+  const entries = [{ hostLabel: 'Beelink', payload: { harnesses: [{ harness: 'omp', reports: [], accountsWithoutUsage: ['anthropic', 'opencode-go'] }] } }];
+  const planLimits = present(decodePlanLimits({
+    generatedAt: now, indexing: false, unattributedHosts: [], rates: [],
+    windows: [{
+      account: 'default', provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', planType: null,
+      sliding: false, usedFraction: 0.2, resetsAt: now + 86_400_000, sampledAt: now,
+      calibration: { status: 'learning', fractionPerUsd: null, usdPerPercent: null, intervals: 1, needIntervals: 5, scaled: false },
+      observedSpendUsd: 0, attributedFraction: null, externalFraction: null, rows: [], otherRow: null,
+    }],
+  }));
+  const html = context.PiDishHelpers.usageLimitsHtml(entries, { now, planLimits });
+  assert.ok(html.includes('20% used'), 'the passive window renders');
+  assert.equal((html.match(/no usage data/g) || []).length, 1);
+  assert.ok(html.includes('opencode-go <small>no usage data</small>'));
+  assert.ok(!html.includes('anthropic <small>no usage data</small>'));
+});
+
 export {};

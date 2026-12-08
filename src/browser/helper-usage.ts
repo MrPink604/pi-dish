@@ -552,9 +552,10 @@ export function usageLimitsHtml(
     const plan = list[0]?.planType ? ` <small>${escapeHtml(list[0].planType)}</small>` : '';
     return `<div class="usage-limits-provider"><div class="usage-limits-provider-name">${escapeHtml(provider)}${plan}</div>${list.map(w => barHtml(w.label, w.usedFraction, w.resetsAt, null, w)).join('')}</div>`;
   }).join('');
-  const noUsageBody = noUsage.map(provider =>
+  // Passive weekly windows also count as usage for their provider.
+  const noUsageBody = noUsage.filter(provider => !passive.has(provider)).map(provider =>
     `<div class="usage-limits-provider usage-limits-no-data"><div class="usage-limits-provider-name">${escapeHtml(provider)} <small>no usage data</small></div></div>`).join('');
-  if (!reports.length && !passive.size && !errors.length && !noUsage.length) return '';
+  if (!reports.length && !passive.size && !errors.length && !noUsageBody) return '';
   const errHtml = errors.map(e =>
     `<div class="usage-limits-error">${escapeHtml(e.harnessLabel)} on ${escapeHtml(e.hostLabel)}: ${escapeHtml(e.error)}</div>`).join('');
   return `<section class="usage-section usage-limits"><h4>Subscription limits <span class="usage-hint">reported by the harness CLI — quota, not spend</span></h4>${body}${passiveBody}${noUsageBody}${errHtml}</section>`;
