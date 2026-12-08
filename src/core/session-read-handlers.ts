@@ -50,7 +50,6 @@ type ReadHandler = RequestHandler<Record<string, string>, unknown, unknown,
 export interface SessionReadHandlers {
   image: ReadHandler;
   media: ReadHandler;
-  output: ReadHandler;
   messages: ReadHandler;
   search: ReadHandler;
   stats: ReadHandler;
@@ -62,46 +61,7 @@ export interface SessionReadHandlers {
 
 const VALID_ENTRY_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9])?$/;
 const BLOB_REF_RE = /^blob:sha256:([0-9a-f]{64})$/;
-/** Plain-text toolResult cap under `?view=client` (strictly above the UI's 2,000-char `<pre>` preview). */
-export const CLIENT_TOOL_OUTPUT_CAP = 2048;
-const CLIENT_EVAL_EVENT_LIMIT = 100;
-const UNCAPPED_TOOL_NAMES = new Set(['spawn_worker', 'codemode', 'wait', 'eval']);
-const UNIFIED_DIFF_RE = /(?:^|\n)(?:diff --git |--- [^\n]+\n\+\+\+ )/;
-const IPYTHON_RESULT_RE = /^BashResult\(exit_code=-?\d+,\s*output=(['"])/;
 const CLIENT_THINKING_DROP_KEYS = new Set(['thinkingSignature', 'signature', 'encrypted_content']);
-
-function isStructuredOrDiffToolText(text: string): boolean {
-  const trimmed = text.trim();
-  if (IPYTHON_RESULT_RE.test(trimmed) || UNIFIED_DIFF_RE.test(text)) return true;
-  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-    try { const parsed: unknown = JSON.parse(trimmed); return parsed !== null && typeof parsed === 'object'; } catch {}
-  }
-  return false;
-}
-
-function shouldCapToolResultText(message: SessionMessage, fullText: string): boolean {
-  if (message.role !== 'toolResult' || fullText.length <= CLIENT_TOOL_OUTPUT_CAP) return false;
-  if (typeof message.toolName === 'string' && UNCAPPED_TOOL_NAMES.has(message.toolName)) return false;
-  if (Array.isArray(message.content) && message.content.some(v => { const t = asRecord(v).type; return t === 'image' || t === 'video'; })) return false;
-  return !isStructuredOrDiffToolText(fullText);
-}
-
-function capToolResultContent(content: unknown, fullText: string): unknown {
-  const code = fullText.charCodeAt(CLIENT_TOOL_OUTPUT_CAP - 1);
-  const prefix = fullText.slice(0, code >= 0xd800 && code <= 0xdbff ? CLIENT_TOOL_OUTPUT_CAP - 1 : CLIENT_TOOL_OUTPUT_CAP);
-  if (typeof content === 'string') return prefix;
-  if (!Array.isArray(content)) return content;
-  const out: unknown[] = [];
-  let inserted = false;
-  for (const value of content) {
-    if (typeof value === 'string' || (isRecord(value) && value.type === 'text')) {
-      if (!inserted) { out.push({ type: 'text', text: prefix }); inserted = true; }
-      continue;
-    }
-    out.push(value);
-  }
-  return inserted ? out : [{ type: 'text', text: prefix }, ...out];
-}
 
 function stripClientBlockKeys(block: Record<string, unknown>, keys: ReadonlySet<string>): Record<string, unknown> | null {
   if (!Object.keys(block).some(key => keys.has(key))) return null;
@@ -229,9 +189,9 @@ function messageForClient(
 ) {
   let content: unknown = message.content;
   let contentChanged = false;
-  const resourceId = typeof message.id === 'string' && VALID_ENTRY_ID_RE.test(message.id)
-    ? message.id : String(index);
   if (Array.isArray(message.content)) {
+    const resourceId = typeof message.id === 'string' && VALID_ENTRY_ID_RE.test(message.id)
+      ? message.id : String(index);
     content = message.content.map((value: unknown, blockIndex: number) => {
       const block = asRecord(value);
       if (block.type === 'image' && typeof block.data === 'string' && block.data) {
@@ -282,19 +242,6 @@ function messageForClient(
       return value;
     });
   }
-  let outputTruncated: { lines: number; chars: number; url: string } | undefined;
-  if (clientView && message.role === 'toolResult') {
-    const fullText = extractTextContent(message.content);
-    if (shouldCapToolResultText(message, fullText)) {
-      content = capToolResultContent(content, fullText);
-      contentChanged = true;
-      outputTruncated = {
-        lines: fullText.split('\n').length,
-        chars: fullText.length,
-        url: `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(resourceId)}/output`,
-      };
-    }
-  }
   let details: unknown = message.details;
   let detailsChanged = false;
   if (message.role === 'toolResult') {
@@ -316,17 +263,13 @@ function messageForClient(
       }
     } else if (clientView && message.details !== undefined) {
       detailsChanged = true;
-      details = projectToolDetails(message.toolName, message.details, {
-        includeEvalCode: true,
-        evalEventLimit: CLIENT_EVAL_EVENT_LIMIT,
-      });
+      details = projectToolDetails(message.toolName, message.details, { historical: true });
     }
   }
   return {
     ...message,
     ...(contentChanged ? { content } : {}),
     ...(detailsChanged ? { details } : {}),
-    ...(outputTruncated ? { outputTruncated } : {}),
     index,
   };
 }
@@ -505,44 +448,8 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     res.type(mimeType).send(bytes);
   }
 
-  async function readMessagesForSession(source: SessionSource, sessionId: string, isActive: boolean): Promise<readonly SessionMessage[]> {
-    if (source.harnessId === 'omp' && isActive) {
-      try {
-        const sess = await getLiveSession(sessionId);
-        if (sess instanceof BridgeSession && liveSessionSupports(sess, 'treeRead')) {
-          return readSessionMessagesAtLeaf(source, await liveTreeLeafId(sess));
-        }
-      } catch {
-        // History stays readable when the captured bridge disappears.
-      }
-    }
-    return readSessionMessages(source);
-  }
-
   const image: ReadHandler = (req, res) => serveMessageMediaBlock(req, res, false);
   const media: ReadHandler = (req, res) => serveMessageMediaBlock(req, res, true);
-
-  const output: ReadHandler = async (req, res) => {
-    try {
-      const messageId = req.params.messageId;
-      if (!VALID_ENTRY_ID_RE.test(messageId)) { res.status(400).json({ error: 'valid message id required' }); return; }
-      const sessionId = req.params.id;
-      const source = findSessionSource(sessionId);
-      if (!source) { res.status(404).json({ error: 'Session not found' }); return; }
-      let message = readSessionMessageById(source, messageId);
-      if (!message) {
-        const active = isLive(sessionId), isNumeric = /^\d+$/.test(messageId);
-        if (isNumeric || (source.harnessId === 'omp' && active)) {
-          const all = await readMessagesForSession(source, sessionId, active);
-          message = all.find(m => m.id === messageId) || (isNumeric && Number.isSafeInteger(Number(messageId)) ? all[Number(messageId)] : null) || null;
-        }
-      }
-      if (!message || message.role !== 'toolResult') { res.status(404).json({ error: 'Tool output not found' }); return; }
-      const text = extractTextContent(message.content);
-      res.setHeader('Cache-Control', 'private, no-store');
-      res.json({ text, lines: text.split('\n').length, chars: text.length });
-    } catch (error) { res.status(500).json({ error: errorMessage(error) }); }
-  };
 
   const messages: ReadHandler = async (req, res) => {
     const sessionId = req.params.id;
@@ -573,7 +480,18 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     if (liveUsage.tokens != null) info.contextTokens = liveUsage.tokens;
     if (liveUsage.percent != null) info.contextPercent = Math.round(Number(liveUsage.percent) * 10) / 10;
     if (liveUsage.contextWindow) info.contextWindow = liveUsage.contextWindow;
-    const all = await readMessagesForSession(source, sessionId, isActive);
+    let all: readonly SessionMessage[] | undefined;
+    if (source.harnessId === 'omp' && isActive) {
+      try {
+        const sess = await getLiveSession(sessionId);
+        if (sess instanceof BridgeSession && liveSessionSupports(sess, 'treeRead')) {
+          all = readSessionMessagesAtLeaf(source, await liveTreeLeafId(sess));
+        }
+      } catch {
+        // History stays readable when the captured bridge disappears.
+      }
+    }
+    if (!all) all = readSessionMessages(source);
     const totalMessages = all.length;
     let startIdx: number, endIdx: number;
     if (after != null) {
@@ -801,5 +719,5 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     } catch (error) { res.status(500).json({ error: errorMessage(error) }); }
   };
 
-  return { image, media, output, messages, search, stats, tree, export: exportHandler, exportSessionHtml, getOmpShareSnapshot };
+  return { image, media, messages, search, stats, tree, export: exportHandler, exportSessionHtml, getOmpShareSnapshot };
 }

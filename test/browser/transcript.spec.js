@@ -1,6 +1,8 @@
 // Generated test/tool from test/browser/transcript.spec.ts; edit that source and run npm run build:tests.
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+const node_fs_1 = require("node:fs");
+const node_path_1 = require("node:path");
 const fixtures_js_1 = require("./fixtures.js");
 async function setup(page, fleet) {
     await fleet.select(fleet.self);
@@ -638,167 +640,96 @@ for (const change of ['query', 'host', 'selection', 'endpoint', 'token']) {
         (0, fixtures_js_1.expect)(result).toEqual({ stale: false, oldest: 10, last: 10 });
     });
 }
-(0, fixtures_js_1.test)('new client treats an unconfirmed old-server /messages response as full', async ({ page, fleet }) => {
-    const fullText = Array.from({ length: 120 }, (_, i) => `old-server-line-${i + 1}: ${'x'.repeat(24)}`).join('\n');
+(0, fixtures_js_1.test)('new client confirms ?view=client when returned and falls back cleanly on old servers omitting view', async ({ page, fleet }) => {
     await page.route(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/messages?**`, route => route.fulfill({
         json: {
-            // Old server omits `view: 'client'`; even an unexpected `outputTruncated` field must be ignored.
-            messages: [{
-                    index: 0, id: 'old-1', role: 'toolResult', toolName: 'read',
-                    content: [{ type: 'text', text: fullText }],
-                    outputTruncated: { lines: 999, chars: 99999, url: `/api/sessions/${fixtures_js_1.ROOT}/messages/old-1/output` },
-                }],
+            messages: [{ index: 0, id: 'old-1', role: 'toolResult', toolName: 'read', content: [{ type: 'text', text: 'legacy full output' }] }],
             firstIndex: 0, lastIndex: 0, totalMessages: 1, hasMore: false, session: {},
         },
     }));
     await fleet.select(fleet.self);
+    const views = await page.evaluate(() => ({
+        unconfirmed: PiDishBrowser.decodeTranscriptPage({ messages: [], session: {} }).view ?? null,
+        confirmed: PiDishBrowser.decodeTranscriptPage({ view: 'client', messages: [], session: {} }).view ?? null,
+    }));
+    (0, fixtures_js_1.expect)(views).toEqual({ unconfirmed: null, confirmed: 'client' });
     await page.locator('#messages details.tool-group > summary').click();
-    const msg = page.locator('#messages .message.tool-result[data-msg-index="0"]');
-    await (0, fixtures_js_1.expect)(msg).toBeVisible();
-    await (0, fixtures_js_1.expect)(msg).not.toHaveAttribute('data-output-capped', '1');
-    await (0, fixtures_js_1.expect)(msg.locator('.tool-result-cap-bar')).toHaveCount(0);
-    await (0, fixtures_js_1.expect)(msg.locator('.tool-result-header')).toContainText('120 lines');
+    await (0, fixtures_js_1.expect)(page.locator('#messages .message.tool-result[data-msg-index="0"]')).toContainText('legacy full output');
 });
-(0, fixtures_js_1.test)('capped tool output preserves counts, copies full text before expand, and expands to exact full text', async ({ page, fleet }) => {
-    const fullLines = Array.from({ length: 250 }, (_, i) => `tool-out-line-${String(i + 1).padStart(3, '0')}: ${'payload_chunk_'.repeat(2)}`);
-    const fullText = fullLines.join('\n');
-    const cappedPrefix = fullText.slice(0, 2048);
-    const outputPath = `/api/sessions/${fixtures_js_1.ROOT}/messages/cap-1/output`;
-    let failNextOutput = false;
-    let outputFetches = 0;
-    await page.route(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/messages?**`, route => route.fulfill({
-        json: {
-            view: 'client',
-            messages: [{
-                    index: 0, id: 'cap-1', role: 'toolResult', toolName: 'read',
-                    content: [{ type: 'text', text: cappedPrefix }],
-                    outputTruncated: { lines: 250, chars: fullText.length, url: outputPath },
-                }],
-            firstIndex: 0, lastIndex: 0, totalMessages: 1, hasMore: false, session: {},
+(0, fixtures_js_1.test)('?view=client preserves codemode write path and truncation notices on long wait and multi-cell eval results', async ({ page, fleet }) => {
+    const sessionId = '2026-12-08T02-00-00-projf301';
+    const sessionDir = (0, node_path_1.join)(fleet.self.home, '.pi/agent/sessions/proj-f3');
+    const sessionFile = (0, node_path_1.join)(sessionDir, `${sessionId}.jsonl`);
+    const longWaitOut = 'W'.repeat(8500);
+    const longEvalOut = 'E'.repeat(8500);
+    const longWriteArgsJson = JSON.stringify({ content: 'P'.repeat(700), path: 'src/patch.ts' });
+    const longWriteArgsObj = { content: 'Q'.repeat(700), path: 'src/second.ts' };
+    (0, node_fs_1.mkdirSync)(sessionDir, { recursive: true });
+    (0, node_fs_1.writeFileSync)(sessionFile, [
+        { type: 'session', version: 3, id: sessionId, cwd: '/fixture/proj-f3', timestamp: '2026-12-08T02:00:00.000Z' },
+        {
+            type: 'message', id: 'm-cm', timestamp: '2026-12-08T02:00:01.000Z',
+            message: {
+                role: 'toolResult', toolCallId: 'c-cm', toolName: 'codemode',
+                content: [{ type: 'text', text: 'Script completed (0.3s)\ndone' }],
+                details: {
+                    calls: [
+                        { id: 1, name: 'write', args: longWriteArgsJson, status: 'ok', durationMs: 12 },
+                        { id: 2, name: 'write', args: longWriteArgsObj, status: 'ok', durationMs: 9 },
+                    ],
+                    callsTruncated: true,
+                    unusedMeta: 'drop',
+                },
+            },
         },
-    }));
-    await page.route(`${fleet.self.base}${outputPath}`, route => {
-        outputFetches++;
-        if (failNextOutput) {
-            failNextOutput = false;
-            return route.fulfill({ status: 500, json: { error: 'output unavailable' } });
-        }
-        return route.fulfill({ json: { text: fullText, lines: 250, chars: fullText.length } });
-    });
-    await fleet.select(fleet.self);
-    // Intercept clipboard writes so we verify the exact string copied (no truncated copy).
-    await page.evaluate(() => {
-        const writes = [];
-        window.__copiedOutputs = writes;
-        Object.defineProperty(navigator, 'clipboard', {
-            configurable: true,
-            value: { writeText: async (value) => { writes.push(value); } },
+        {
+            type: 'message', id: 'm-wait', timestamp: '2026-12-08T02:00:02.000Z',
+            message: {
+                role: 'toolResult', toolCallId: 'c-wait', toolName: 'wait',
+                content: [{ type: 'text', text: 'wait done' }],
+                details: { jobs: [{ id: 'job-1', type: 'bash', status: 'completed', label: 'tests', durationMs: 400, exitCode: 0, resultText: longWaitOut }] },
+            },
+        },
+        {
+            type: 'message', id: 'm-eval', timestamp: '2026-12-08T02:00:03.000Z',
+            message: {
+                role: 'toolResult', toolCallId: 'c-eval', toolName: 'eval',
+                content: [{ type: 'text', text: 'eval done' }],
+                details: {
+                    cells: [
+                        { index: 0, title: 'prep', language: 'python', status: 'complete', exitCode: 0, durationMs: 10, code: 'x = 1', output: 'ok' },
+                        { index: 1, title: 'dump', language: 'python', status: 'complete', exitCode: 0, durationMs: 25, code: 'print(big)', output: longEvalOut },
+                    ],
+                },
+            },
+        },
+    ].map(e => JSON.stringify(e)).join('\n') + '\n');
+    try {
+        let sawClientView = false;
+        page.on('response', res => {
+            if (res.url().includes(`/api/sessions/${sessionId}/messages`) && res.url().includes('view=client'))
+                sawClientView = true;
         });
-    });
-    const msg = page.locator('#messages .message.tool-result[data-msg-index="0"]');
-    await (0, fixtures_js_1.expect)(msg).toHaveAttribute('data-output-capped', '1');
-    await page.locator('#messages details.tool-group > summary').click();
-    await (0, fixtures_js_1.expect)(msg.locator('details.tool-result-details')).not.toHaveAttribute('open', '');
-    await (0, fixtures_js_1.expect)(msg.locator('.tool-result-header')).toContainText('250 lines');
-    // Open the tool result; default <pre> shows exact 2,000-char preview + Show full output + Copy.
-    await msg.locator('summary.tool-result-header').click();
-    await (0, fixtures_js_1.expect)(msg.locator('details.tool-result-details')).toHaveAttribute('open', '');
-    await (0, fixtures_js_1.expect)(msg.locator('.tool-result-full-btn')).toContainText('Show full output (250 lines)');
-    (0, fixtures_js_1.expect)(await msg.locator('.tool-result-content > pre').textContent()).toBe(fullText.slice(0, 2000) + ' … (truncated)');
-    // Copy failure on a still-capped result MUST refuse to fall back to copying the truncated prefix.
-    failNextOutput = true;
-    await msg.locator('.tool-result-copy-btn').click();
-    await (0, fixtures_js_1.expect)(page.locator('#status')).toContainText('Copy failed');
-    (0, fixtures_js_1.expect)(await page.evaluate(() => window.__copiedOutputs)).toEqual([]);
-    // Copy on a still-capped result fetches /output and copies the EXACT full 250-line text.
-    await msg.locator('.tool-result-copy-btn').click();
-    await (0, fixtures_js_1.expect)(msg.locator('.tool-result-copy-btn')).toHaveText('Copied');
-    const copiedBeforeExpand = await page.evaluate(() => window.__copiedOutputs);
-    (0, fixtures_js_1.expect)(copiedBeforeExpand).toEqual([fullText]);
-    (0, fixtures_js_1.expect)(outputFetches).toBe(2);
-    // Clicking "Show full output" uses the cached full output without refetching and replaces <pre> with exact full text.
-    await msg.locator('.tool-result-full-btn').click();
-    await (0, fixtures_js_1.expect)(msg).not.toHaveAttribute('data-output-capped', '1');
-    await (0, fixtures_js_1.expect)(msg.locator('.tool-result-full-btn')).toHaveCount(0);
-    (0, fixtures_js_1.expect)(await msg.locator('.tool-result-content > pre').textContent()).toBe(fullText);
-    (0, fixtures_js_1.expect)(outputFetches).toBe(2);
-});
-(0, fixtures_js_1.test)('in-session search landing on a capped tool result auto-expands and highlights matches past the cap', async ({ page, fleet }) => {
-    const fullText = Array.from({ length: 240 }, (_, i) => i === 235 ? 'line-236: DEEP_CAPPED_SEARCH_NEEDLE_XYZ' : `filler-line-${i + 1}: ${'k'.repeat(24)}`).join('\n');
-    const outputPath = `/api/sessions/${fixtures_js_1.ROOT}/messages/cap-search/output`;
-    await page.route(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/messages?**`, route => route.fulfill({
-        json: {
-            view: 'client',
-            messages: [{
-                    index: 0, id: 'cap-search', role: 'toolResult', toolName: 'bash',
-                    content: [{ type: 'text', text: fullText.slice(0, 2048) }],
-                    outputTruncated: { lines: 240, chars: fullText.length, url: outputPath },
-                }],
-            firstIndex: 0, lastIndex: 0, totalMessages: 1, hasMore: false, session: {},
-        },
-    }));
-    await page.route(`${fleet.self.base}${outputPath}`, route => route.fulfill({
-        json: { text: fullText, lines: 240, chars: fullText.length },
-    }));
-    await page.route(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/search?*`, route => route.fulfill({
-        json: { matches: [{ index: 0, role: 'toolResult' }], totalMessages: 1 },
-    }));
-    await fleet.select(fleet.self);
-    const msg = page.locator('#messages .message.tool-result[data-msg-index="0"]');
-    await (0, fixtures_js_1.expect)(msg).toHaveAttribute('data-output-capped', '1');
-    await page.evaluate(() => fixtureApp.features.sessionSearch.run('deep_capped_search_needle_xyz'));
-    await (0, fixtures_js_1.expect)(msg).not.toHaveAttribute('data-output-capped', '1');
-    await (0, fixtures_js_1.expect)(msg.locator('details.tool-result-details')).toHaveAttribute('open', '');
-    await (0, fixtures_js_1.expect)(msg.locator('mark.search-mark')).toHaveText('DEEP_CAPPED_SEARCH_NEEDLE_XYZ');
-});
-(0, fixtures_js_1.test)('peer host full-output fetch targets /hosts/peer and ignores delayed responses after switching sessions', async ({ page, fleet }) => {
-    const fullText = Array.from({ length: 140 }, (_, i) => `peer-line-${i + 1}: ${'q'.repeat(24)}`).join('\n');
-    const outputPath = `/api/sessions/${fixtures_js_1.ROOT}/messages/peer-cap/output`;
-    let releaseDelayed = null;
-    let peerOutputRequests = 0;
-    await page.route(`${fleet.peer.base}/api/sessions/${fixtures_js_1.ROOT}/messages?**`, route => route.fulfill({
-        json: {
-            view: 'client',
-            messages: [{
-                    index: 0, id: 'peer-cap', role: 'toolResult', toolName: 'read',
-                    content: [{ type: 'text', text: fullText.slice(0, 2048) }],
-                    outputTruncated: { lines: 140, chars: fullText.length, url: outputPath },
-                }],
-            firstIndex: 0, lastIndex: 0, totalMessages: 1, hasMore: false, session: {},
-        },
-    }));
-    await page.route(`${fleet.peer.base}${outputPath}`, async (route) => {
-        peerOutputRequests++;
-        if (peerOutputRequests === 1) {
-            return route.fulfill({ json: { text: fullText, lines: 140, chars: fullText.length } });
-        }
-        await new Promise(resolve => { releaseDelayed = resolve; });
-        return route.fulfill({ json: { text: 'STALE_PEER_OUTPUT_MUST_NOT_COMMIT', lines: 1, chars: 33 } });
-    });
-    await fleet.select(fleet.peer);
-    await page.locator('#messages details.tool-group > summary').click();
-    const msg = page.locator('#messages .message.tool-result[data-msg-index="0"]');
-    await msg.locator('summary.tool-result-header').click();
-    await msg.locator('.tool-result-full-btn').click();
-    await (0, fixtures_js_1.expect)(msg).not.toHaveAttribute('data-output-capped', '1');
-    (0, fixtures_js_1.expect)(await msg.locator('.tool-result-content > pre').textContent()).toBe(fullText);
-    (0, fixtures_js_1.expect)(peerOutputRequests).toBe(1);
-    // Switch away while an in-flight /output request is pending on peer -> delayed reply must never leak into self.
-    await page.evaluate(url => {
-        const el = fixtureElement(document.querySelector('#messages .message.tool-result[data-msg-index="0"]'), 'tool result');
-        el.dataset.outputCapped = '1';
-        el.dataset.outputUrl = url;
-        const bar = fixtureElement(el.querySelector('.tool-result-cap-bar'), 'cap bar');
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'tool-result-full-btn';
-        btn.textContent = 'Show full output (140 lines)';
-        bar.prepend(btn);
-        btn.click();
-    }, outputPath);
-    await fixtures_js_1.expect.poll(() => peerOutputRequests).toBe(2);
-    await fleet.select(fleet.self);
-    releaseDelayed?.();
-    await page.waitForTimeout(100);
-    await (0, fixtures_js_1.expect)(page.locator('#messages')).not.toContainText('STALE_PEER_OUTPUT_MUST_NOT_COMMIT');
+        await page.reload();
+        await page.locator('#tabAll').click();
+        await (0, fixtures_js_1.expect)(fleet.row(fleet.self, sessionId)).toBeVisible();
+        await fleet.select(fleet.self, sessionId);
+        await page.locator('#messages details.tool-group > summary').click();
+        const cmMsg = page.locator('#messages .message.tool-result[data-msg-index="0"]');
+        await (0, fixtures_js_1.expect)(cmMsg.locator('.tool-result-header')).toContainText('2+ calls');
+        await cmMsg.locator('summary.tool-result-header').click();
+        const cmTexts = await cmMsg.locator('.eval-event-text').allTextContents();
+        (0, fixtures_js_1.expect)(cmTexts).toEqual(['src/patch.ts', 'src/second.ts']);
+        const waitMsg = page.locator('#messages .message.tool-result[data-msg-index="1"]');
+        await waitMsg.locator('summary.tool-result-header').click();
+        (0, fixtures_js_1.expect)(await waitMsg.locator('.wait-job-output').textContent()).toBe('W'.repeat(8000) + ' … (truncated)');
+        const evalMsg = page.locator('#messages .message.tool-result[data-msg-index="2"]');
+        await evalMsg.locator('summary.tool-result-header').click();
+        await (0, fixtures_js_1.expect)(evalMsg).toContainText('print(big)');
+        (0, fixtures_js_1.expect)(await evalMsg.locator('.eval-cell-output').nth(1).textContent()).toBe('E'.repeat(8000) + ' … (truncated)');
+        (0, fixtures_js_1.expect)(sawClientView).toBe(true);
+    }
+    finally {
+        (0, node_fs_1.rmSync)(sessionFile, { force: true });
+    }
 });

@@ -6,7 +6,6 @@ import { escapeHtml } from '../core/helper-format';
 import { finite, record, text } from '../core/helper-values';
 import { createMessageRenderer } from './message-render';
 import { decodeRenderMessage } from './message-data';
-import { createToolOutputController } from './transcript';
 import type { createResponseDetails } from './response-details';
 import { decodeSessionLineage } from './session-relations';
 import type { LineageNode, LineageSession, SessionLineage } from './session-relations';
@@ -1853,7 +1852,6 @@ export function createSubagentsView(options: {
       if (stale()) return;
       if (!res.ok) throw new Error(responseError(res, data));
       const payload = record(data) ? data : {};
-      const projected = payload.view === 'client';
       const messages = Array.isArray(payload.messages) ? payload.messages : [];
       if (reset && !messages.length) {
         const empty = document.createElement('div');
@@ -1863,7 +1861,7 @@ export function createSubagentsView(options: {
       }
       const stickToTail = trace.scrollHeight - trace.scrollTop - trace.clientHeight < 80;
       for (const value of messages) {
-        const html = renderer.message(decodeRenderMessage(value, { projected }));
+        const html = renderer.message(decodeRenderMessage(value));
         if (!html) continue;
         const template = document.createElement('template');
         template.innerHTML = html.trim();
@@ -1952,18 +1950,6 @@ export function createSubagentsView(options: {
   }, { signal: events.signal });
 
   // Static control listeners live for the module's lifetime.
-  createToolOutputController({
-    container: element('subagentsTrace'),
-    request: options.request,
-    copy: copyText,
-    status: options.status,
-    signal: events.signal,
-    capture() {
-      if (!owns() || !peekTarget || !viewEndpoint) return null;
-      const targetId = peekTarget.id, selGen = peekSelectionGen, endpoint = Object.freeze({ ...viewEndpoint });
-      return { endpoint, stillCurrent: () => owns() && samePeekSelection(targetId, selGen) };
-    },
-  });
   element('subagentsOpenBtn').addEventListener('click', () => { void openTarget(); }, { signal: events.signal });
   element('subagentsSendBtn').addEventListener('click', () => { void sendSignal('prompt'); }, { signal: events.signal });
   element('subagentsSteerBtn').addEventListener('click', () => { void sendSignal('steer'); }, { signal: events.signal });

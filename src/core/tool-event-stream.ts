@@ -6,6 +6,7 @@ const OUTPUT_TEXT_LIMIT = 8000;
 const EVAL_CELL_KEYS = ['index', 'title', 'language', 'status', 'exitCode', 'durationMs'] as const;
 const EVAL_EVENT_KEYS = ['op', 'detail', 'path', 'cmd', 'args', 'key', 'action', 'chars', 'bytes', 'count', 'error', 'exit_code'] as const;
 const EVAL_EVENT_LIMIT = 50;
+const HISTORICAL_EVAL_EVENT_LIMIT = 100;
 const EVAL_EVENT_TEXT_LIMIT = 300;
 const CODEMODE_CALL_LIMIT = 100;
 const CODEMODE_CALL_TEXT_LIMIT = 500;
@@ -68,10 +69,8 @@ export interface ToolEventProjectionOptions {
   readonly resolveTaskSubagent?: (agentId: string) => string | null;
   /** Creates one frame-scoped resolver per emitted snapshot (called only after coalescing). */
   readonly resolveTaskSubagentsFrame?: () => (agentId: string) => string | null;
-  /** Preserve `cell.code` on `eval` details (needed by historical transcript rendering; omitted on live SSE). */
-  readonly includeEvalCode?: boolean;
-  /** Override max `statusEvents` kept per `eval` cell (live SSE defaults to 50; transcript uses 100). */
-  readonly evalEventLimit?: number;
+  /** Historical `/messages?view=client` projection: drop unconsumed fields without clipping text, keep `eval` cell code and 100 events. Live SSE leaves this false. */
+  readonly historical?: boolean;
 }
 
 function validTaskId(value: unknown): value is string {
@@ -238,6 +237,7 @@ export function projectToolDetails(
   details: unknown,
   options?: ToolEventProjectionOptions,
 ): Record<string, unknown> | undefined {
+  const historical = options?.historical === true;
   if (toolName === 'task') {
     const subagents = extractTaskSubagents(details, resolveFrameOf(options), { allowProjectedSubagents: true });
     return subagents.length ? { subagents } : undefined;
@@ -253,47 +253,50 @@ export function projectToolDetails(
       if (!record(job)) return [];
       const out = pick(job, WAIT_JOB_KEYS);
       for (const key of ['resultText', 'errorText'] as const) {
-        if (typeof job[key] === 'string') out[key] = job[key].slice(0, OUTPUT_TEXT_LIMIT);
+        if (typeof job[key] === 'string') out[key] = historical ? job[key] : job[key].slice(0, OUTPUT_TEXT_LIMIT);
       }
       return [out];
     }) };
   }
   if (toolName === 'codemode' && Array.isArray(details.calls)) {
-    const callsTruncated = details.calls.length > CODEMODE_CALL_LIMIT;
+    const callsTruncated = details.callsTruncated === true || details.calls.length > CODEMODE_CALL_LIMIT;
     const calls = details.calls.slice(0, CODEMODE_CALL_LIMIT).flatMap((call: unknown) => {
       if (!record(call) || typeof call.name !== 'string' || !call.name) return [];
       const out: Record<string, unknown> = {};
       if (finite(call.id)) out.id = call.id;
-      else if (typeof call.id === 'string') out.id = call.id.slice(0, CODEMODE_CALL_TEXT_LIMIT);
-      out.name = call.name.slice(0, CODEMODE_CALL_TEXT_LIMIT);
-      if (typeof call.args === 'string') out.args = call.args.slice(0, CODEMODE_CALL_TEXT_LIMIT);
-      else if (record(call.args)) {
+      else if (typeof call.id === 'string') out.id = historical ? call.id : call.id.slice(0, CODEMODE_CALL_TEXT_LIMIT);
+      out.name = historical ? call.name : call.name.slice(0, CODEMODE_CALL_TEXT_LIMIT);
+      if (historical) {
+        if (typeof call.args === 'string' || record(call.args)) out.args = call.args;
+      } else if (typeof call.args === 'string') {
+        out.args = call.args.slice(0, CODEMODE_CALL_TEXT_LIMIT);
+      } else if (record(call.args)) {
         const preview = summarizeCodemodeObjectArgs(call.args);
         if (preview) out.args = preview;
       }
-      if (typeof call.status === 'string') out.status = call.status.slice(0, CODEMODE_CALL_TEXT_LIMIT);
+      if (typeof call.status === 'string') out.status = historical ? call.status : call.status.slice(0, CODEMODE_CALL_TEXT_LIMIT);
       if (finite(call.durationMs)) out.durationMs = call.durationMs;
-      if (typeof call.error === 'string') out.error = call.error.slice(0, CODEMODE_CALL_TEXT_LIMIT);
+      if (typeof call.error === 'string') out.error = historical ? call.error : call.error.slice(0, CODEMODE_CALL_TEXT_LIMIT);
       return [out];
     });
     return callsTruncated ? { calls, callsTruncated: true } : { calls };
   }
   if (toolName === 'eval' && Array.isArray(details.cells)) {
     const multi = details.cells.length > 1;
-    const eventLimit = options?.evalEventLimit ?? EVAL_EVENT_LIMIT;
+    const eventLimit = historical ? HISTORICAL_EVAL_EVENT_LIMIT : EVAL_EVENT_LIMIT;
     return { cells: details.cells.flatMap((cell: unknown) => {
       if (!record(cell)) return [];
       const out = pick(cell, EVAL_CELL_KEYS);
-      if (options?.includeEvalCode && typeof cell.code === 'string') out.code = cell.code;
+      if (historical && typeof cell.code === 'string') out.code = cell.code;
       // A single cell's output is the result content already; only split cells need their own.
-      if (multi && typeof cell.output === 'string') out.output = cell.output.slice(0, OUTPUT_TEXT_LIMIT);
+      if (multi && typeof cell.output === 'string') out.output = historical ? cell.output : cell.output.slice(0, OUTPUT_TEXT_LIMIT);
       if (Array.isArray(cell.statusEvents)) {
         out.statusEvents = cell.statusEvents.slice(0, eventLimit).flatMap((event: unknown) => {
           if (!record(event)) return [];
           const kept: Record<string, unknown> = {};
           for (const key of EVAL_EVENT_KEYS) {
             const value = event[key];
-            if (typeof value === 'string') kept[key] = value.slice(0, EVAL_EVENT_TEXT_LIMIT);
+            if (typeof value === 'string') kept[key] = historical ? value : value.slice(0, EVAL_EVENT_TEXT_LIMIT);
             else if (typeof value === 'number' || typeof value === 'boolean') kept[key] = value;
           }
           return [kept];

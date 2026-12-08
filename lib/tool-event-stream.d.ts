@@ -25,10 +25,8 @@ export interface ToolEventProjectionOptions {
     readonly resolveTaskSubagent?: (agentId: string) => string | null;
     /** Creates one frame-scoped resolver per emitted snapshot (called only after coalescing). */
     readonly resolveTaskSubagentsFrame?: () => (agentId: string) => string | null;
-    /** Preserve `cell.code` on `eval` details (needed by historical transcript rendering; omitted on live SSE). */
-    readonly includeEvalCode?: boolean;
-    /** Override max `statusEvents` kept per `eval` cell (live SSE defaults to 50; transcript uses 100). */
-    readonly evalEventLimit?: number;
+    /** Historical `/messages?view=client` projection: drop unconsumed fields without clipping text, keep `eval` cell code and 100 events. Live SSE leaves this false. */
+    readonly historical?: boolean;
 }
 /**
  * Project OMP `task` subagent identities from structured OMP details (`progress`/`results`)

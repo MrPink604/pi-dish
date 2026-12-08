@@ -20,7 +20,6 @@ type ReadHandler = RequestHandler<Record<string, string>, unknown, unknown, Reco
 export interface SessionReadHandlers {
     image: ReadHandler;
     media: ReadHandler;
-    output: ReadHandler;
     messages: ReadHandler;
     search: ReadHandler;
     stats: ReadHandler;
@@ -29,8 +28,6 @@ export interface SessionReadHandlers {
     exportSessionHtml(source: SessionSource, outputPath: string, options?: SessionExportOptions): Promise<string>;
     getOmpShareSnapshot(source: SessionSource): Promise<unknown>;
 }
-/** Plain-text toolResult cap under `?view=client` (strictly above the UI's 2,000-char `<pre>` preview). */
-export declare const CLIENT_TOOL_OUTPUT_CAP = 2048;
 /**
  * Pair task toolCall occurrences to their matching toolResult message index in
  * chronological order, purely in memory (zero filesystem reads).

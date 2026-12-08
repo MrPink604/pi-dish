@@ -535,40 +535,37 @@ test('the proxy reaches the peer with the peer\'s own credential', async () => {
   assert.equal(records(page.messages).length, 1);
 });
 
-test('proxied ?view=client projection and on-demand tool output endpoint work end-to-end through /hosts/peer', async () => {
+test('proxied ?view=client projection works end-to-end through /hosts/peer while preserving legacy default shape', async () => {
   const relayTrimId = '2026-12-08T01-00-00-relaytr1';
   const relayFile = path.join(peer.home, '.pi', 'agent', 'sessions', '--tmp--', `${relayTrimId}.jsonl`);
-  const fullText = Array.from({ length: 130 }, (_, i) => `peer-output-line-${i + 1}: ${'p'.repeat(24)}`).join('\n');
   fs.mkdirSync(path.dirname(relayFile), { recursive: true });
   fs.writeFileSync(relayFile, [
     { type: 'session', version: 3, id: relayTrimId, cwd: '/tmp', timestamp: '2026-12-08T01:00:00.000Z' },
     {
-      type: 'message', id: 'peer-r1', timestamp: '2026-12-08T01:00:01.000Z',
-      message: { role: 'toolResult', toolCallId: 'c1', toolName: 'read', content: [{ type: 'text', text: fullText }], details: { raw: 'drop-on-client' } },
+      type: 'message', id: 'peer-a1', timestamp: '2026-12-08T01:00:01.000Z',
+      message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'hmm', thinkingSignature: 'sig-peer' }, { type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'a.ts' }, partialJson: '{}' }] },
+    },
+    {
+      type: 'message', id: 'peer-r1', timestamp: '2026-12-08T01:00:02.000Z',
+      message: { role: 'toolResult', toolCallId: 'c1', toolName: 'read', content: [{ type: 'text', text: 'peer file text' }], details: { raw: 'drop-on-client' } },
     },
   ].map(e => JSON.stringify(e)).join('\n') + '\n');
   try {
     // Old client through relay (no view=client): full unprojected shape.
     const fullPage = record(await (await fetch(`${hub.base}/hosts/peer/api/sessions/${relayTrimId}/messages?limit=10`)).json());
     assert.equal(fullPage.view, undefined);
-    const fullRow = present(records(fullPage.messages)[0]);
-    assert.equal(records(fullRow.content)[0]?.text, fullText);
-    assert.equal(fullRow.outputTruncated, undefined);
-    assert.equal(record(fullRow.details).raw, 'drop-on-client');
+    assert.equal(records(present(records(fullPage.messages)[0]).content)[0]?.thinkingSignature, 'sig-peer');
+    assert.equal(record(present(records(fullPage.messages)[1]).details).raw, 'drop-on-client');
 
-    // New client through relay (?view=client): confirmed projection + capped output + relayable /output fetch.
+    // New client through relay (?view=client): confirmed projection strips signatures/partialJson/unused details.
     const clientPage = record(await (await fetch(`${hub.base}/hosts/peer/api/sessions/${relayTrimId}/messages?limit=10&view=client`)).json());
     assert.equal(clientPage.view, 'client');
-    const clientRow = present(records(clientPage.messages)[0]);
-    assert.equal(clientRow.details, undefined);
-    const truncated = record(clientRow.outputTruncated);
-    assert.equal(truncated.lines, 130);
-    assert.equal(truncated.chars, fullText.length);
-    assert.equal(typeof truncated.url, 'string');
-    const outRes = await fetch(`${hub.base}/hosts/peer${String(truncated.url)}`);
-    assert.equal(outRes.status, 200);
-    assert.equal(outRes.headers.get('cache-control'), 'private, no-store');
-    assert.deepEqual(await outRes.json(), { text: fullText, lines: 130, chars: fullText.length });
+    const asstBlocks = records(present(records(clientPage.messages)[0]).content);
+    assert.equal(asstBlocks[0]?.thinkingSignature, undefined);
+    assert.equal(asstBlocks[1]?.partialJson, undefined);
+    const resultRow = present(records(clientPage.messages)[1]);
+    assert.equal(resultRow.details, undefined);
+    assert.equal(records(resultRow.content)[0]?.text, 'peer file text');
   } finally {
     fs.rmSync(relayFile, { force: true });
   }

@@ -900,7 +900,6 @@ const sessionControls: ReturnType<typeof createSessionControls> = createSessionC
 const sessionSearch: ReturnType<typeof createSessionSearch> = createSessionSearch({
   document, sessionState, request, endpoint: hostEntryFor,
   focusMode: () => appChrome.focus, ensureMessage: (index, owns) => transcriptController.ensureMessage(index, owns),
-  expandToolOutput: (el, owns) => transcriptController.expandToolOutput(el, owns),
   stopFollowing: () => appChrome.stopFollowing(), updateJumpButton: chromeScroll.jump,
 });
 
@@ -1102,7 +1101,6 @@ const transcriptController: ReturnType<typeof createTranscript> = createTranscri
   closeSearch: () => sessionSearch.close(), cancelStreaming: () => streamingRenderer.cancel(), mood: (description, face) => moodController.set(description, face),
   updateMood: messages => moodController.fromMessages(messages), ...chromeScroll,
   consumeEcho: (id, content) => promptDelivery.consume(keyForSessionId(id), content),
-  copy: copyTextToClipboard, status: setStatus, highlight: root => richText.highlight(root),
 });
 
 const messageRenderer: ReturnType<typeof createMessageRenderer> = createMessageRenderer({

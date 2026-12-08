@@ -23,6 +23,7 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const express = require("express");
 const static_assets_js_1 = require("../lib/static-assets.js");
+const tool_event_stream_js_1 = require("../lib/tool-event-stream.js");
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-test-'));
 process.env.HOME = tmpHome;
 process.env.PORT = '0'; // random free port
@@ -5521,15 +5522,12 @@ test('GET /api/agent-docs/:topic serves markdown and gates the topic name', asyn
 test('private sessions stay hidden from lists, search and session routes until the PIN unlocks them', async () => {
     const privateId = '2026-07-05T10-00-00-privat01';
     const privateFile = path.join(tmpHome, '.local', 'state', 'pi-dish', 'private-sessions', 'pi', `${privateId}.jsonl`);
-    const privateToolText = Array.from({ length: 120 }, (_, i) => `private-secret-line-${i + 1}: ${'x'.repeat(24)}`).join('\n');
     fs.mkdirSync(path.dirname(privateFile), { recursive: true });
     fs.writeFileSync(privateFile, [
         { type: 'session', cwd: '/home/user/hidden', timestamp: '2026-07-05T10:00:00.000Z' },
-        { type: 'message', id: 'priv-u1', message: { role: 'user', content: [{ type: 'text', text: 'quokkaprivate hidden question' }], timestamp: '2026-07-05T10:00:01.000Z' } },
-        { type: 'message', id: 'priv-out-1', message: { role: 'toolResult', toolName: 'read', toolCallId: 'c1', content: [{ type: 'text', text: privateToolText }], timestamp: '2026-07-05T10:00:02.000Z' } },
+        { type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'quokkaprivate hidden question' }], timestamp: '2026-07-05T10:00:01.000Z' } },
     ].map(e => JSON.stringify(e)).join('\n') + '\n');
     const route = `/api/sessions/${encodeURIComponent(privateId)}`;
-    const outputRoute = `${route}/messages/priv-out-1/output`;
     const unlocked = (token) => ({ 'X-Pi-Dish-Private-Unlock': token });
     const listed = async (headers = {}) => {
         const response = await fetch(`${base}/api/sessions`, { headers });
@@ -5543,7 +5541,6 @@ test('private sessions stay hidden from lists, search and session routes until t
         assert.equal(await listed(), undefined, 'a locked list omits the row');
         assert.deepEqual(await searched(), [], 'a locked search omits its content');
         assert.equal((await get(`${route}/messages`)).status, 404, 'a locked route looks unknown');
-        assert.equal((await get(outputRoute)).status, 404, 'a locked full-output route looks unknown');
         assert.equal((await get(`/api/sessions/resolve?id=${privateId.slice(0, 12)}`)).status, 404);
         assert.equal((await post('/api/private-sessions/unlock', { pin: '1234' })).status, 409, 'no PIN set yet');
         assert.equal((await put('/api/private-sessions/pin', { pin: '12' })).status, 400);
@@ -5558,17 +5555,9 @@ test('private sessions stay hidden from lists, search and session routes until t
         assert.deepEqual(await searched(unlocked(token)), [privateId]);
         assert.equal((await fetch(`${base}${route}/messages`, { headers: unlocked(token) })).status, 200);
         assert.equal((await fetch(`${base}${route}/messages?privateUnlock=${encodeURIComponent(token)}`)).status, 200, 'EventSource-style query tokens unlock too');
-        const unlockedOutputRes = await fetch(`${base}${outputRoute}`, { headers: unlocked(token) });
-        assert.equal(unlockedOutputRes.status, 200, 'unlocked private full-output request succeeds');
-        assert.equal(unlockedOutputRes.headers.get('cache-control'), 'private, no-store');
-        const unlockedOutput = (0, test_types_js_1.record)(await unlockedOutputRes.json());
-        assert.equal(unlockedOutput.text, privateToolText);
-        assert.equal(unlockedOutput.lines, 120);
-        assert.equal(unlockedOutput.chars, privateToolText.length);
         assert.deepEqual(await (await fetch(`${base}/api/private-sessions`, { headers: unlocked(token) })).json(), { pinSet: true, unlocked: true });
         await fetch(`${base}/api/private-sessions/lock`, { method: 'POST', headers: unlocked(token) });
         assert.equal((await fetch(`${base}${route}/messages`, { headers: unlocked(token) })).status, 404, 'locking revokes the token');
-        assert.equal((await fetch(`${base}${outputRoute}`, { headers: unlocked(token) })).status, 404, 'locking revokes full-output access');
         assert.equal(await listed(unlocked(token)), undefined);
     }
     finally {
@@ -5743,22 +5732,22 @@ test('GET /api/sessions?active=1 does not cache a bridge miss when discovery was
         invalidateRegistryCache();
     }
 });
-test('GET /api/sessions/:id/messages?view=client opts into projection, caps plain-text tool outputs, and serves full text on demand', async () => {
+test('GET /api/sessions/:id/messages?view=client opts into projection without clipping historical tool details or changing live SSE', async () => {
     const trimId = '2026-12-08T01-00-00-trim0001';
     const trimFile = path.join(sessionDir, `${trimId}.jsonl`);
     const longRead = Array.from({ length: 120 }, (_, i) => `read-line-${String(i + 1).padStart(3, '0')}: ${'code_payload_'.repeat(3)}`).join('\n');
-    const longLegacy = Array.from({ length: 110 }, (_, i) => `legacy-line-${i + 1}: ${'z'.repeat(24)}`).join('\n');
-    const longJson = JSON.stringify({ status: 'ok', rows: Array.from({ length: 60 }, (_, i) => ({ id: i, label: `item-${i}-${'a'.repeat(30)}` })) }, null, 2);
-    const longDiff = [
-        'diff --git a/src/example.ts b/src/example.ts',
-        '--- a/src/example.ts',
-        '+++ b/src/example.ts',
-        '@@ -1,5 +1,60 @@',
-        ...Array.from({ length: 70 }, (_, i) => `+export const line_${i} = ${i}; // ${'keep-diff-'.repeat(4)}`),
-    ].join('\n');
-    const longIpython = `BashResult(exit_code=0, output='${Array.from({ length: 80 }, (_, i) => `ipy-${i}-${'v'.repeat(35)}`).join('\\n')}')`;
-    const longCodemode = `Script completed (0.4s)\n${Array.from({ length: 80 }, (_, i) => `cm-line-${i}: ${'m'.repeat(35)}`).join('\n')}`;
-    const pngBase64 = Buffer.from('fake-png-bytes').toString('base64');
+    const longWaitOut = 'W'.repeat(8500);
+    const longEvalCellOut = 'E'.repeat(8500);
+    const longWriteArgsJson = JSON.stringify({ content: 'P'.repeat(700), path: 'src/patch.ts' });
+    const longWriteArgsObj = { content: 'Q'.repeat(700), path: 'src/second.ts' };
+    const manyCalls = [
+        { id: 1, name: 'write', args: longWriteArgsJson, status: 'ok', durationMs: 12, rawExtra: 'drop' },
+        { id: 2, name: 'write', args: longWriteArgsObj, status: 'ok', durationMs: 8, rawExtra: 'drop' },
+        ...Array.from({ length: 105 }, (_, i) => ({ id: i + 3, name: 'read', args: `{"path":"f${i}.ts"}`, status: 'ok', durationMs: 1 })),
+    ];
+    const manyEvalEvents = Array.from({ length: 80 }, (_, i) => ({
+        op: 'read', path: `src/file-${i}.ts`, detail: 'D'.repeat(400), internal: 'drop',
+    }));
     fs.writeFileSync(trimFile, [
         { type: 'session', version: 3, id: trimId, cwd: tmpHome, timestamp: '2026-12-08T01:00:00.000Z' },
         {
@@ -5772,7 +5761,7 @@ test('GET /api/sessions/:id/messages?view=client opts into projection, caps plai
             },
         },
         {
-            type: 'message', id: 'r-long', timestamp: '2026-12-08T01:00:02.000Z',
+            type: 'message', id: 'r-read', timestamp: '2026-12-08T01:00:02.000Z',
             message: {
                 role: 'toolResult', toolCallId: 'c-read', toolName: 'read',
                 content: [{ type: 'text', text: longRead }],
@@ -5780,11 +5769,7 @@ test('GET /api/sessions/:id/messages?view=client opts into projection, caps plai
             },
         },
         {
-            type: 'message', timestamp: '2026-12-08T01:00:03.000Z', // no entry id -> falls back to numeric index (2)
-            message: { role: 'toolResult', toolCallId: 'c-leg', toolName: 'bash', content: [{ type: 'text', text: longLegacy }] },
-        },
-        {
-            type: 'message', id: 'r-bash', timestamp: '2026-12-08T01:00:04.000Z',
+            type: 'message', id: 'r-bash', timestamp: '2026-12-08T01:00:03.000Z',
             message: {
                 role: 'toolResult', toolCallId: 'c-bash', toolName: 'bash',
                 content: [{ type: 'text', text: 'ok' }],
@@ -5792,27 +5777,43 @@ test('GET /api/sessions/:id/messages?view=client opts into projection, caps plai
             },
         },
         {
-            type: 'message', id: 'r-wait', timestamp: '2026-12-08T01:00:05.000Z',
+            type: 'message', id: 'r-wait', timestamp: '2026-12-08T01:00:04.000Z',
             message: {
                 role: 'toolResult', toolCallId: 'c-wait', toolName: 'wait',
                 content: [{ type: 'text', text: 'done' }],
-                details: { jobs: [{ id: 'j1', type: 'bash', status: 'completed', label: 'build', durationMs: 500, exitCode: 0, resultText: 'ok', agentUrlId: 'a1', rawTrace: 'drop' }], extra: 'drop' },
+                details: {
+                    jobs: [{ id: 'j1', type: 'bash', status: 'completed', label: 'build', durationMs: 500, exitCode: 0, resultText: longWaitOut, agentUrlId: 'a1', rawTrace: 'drop' }],
+                    extra: 'drop',
+                },
             },
         },
         {
-            type: 'message', id: 'r-eval', timestamp: '2026-12-08T01:00:06.000Z',
+            type: 'message', id: 'r-eval-single', timestamp: '2026-12-08T01:00:05.000Z',
             message: {
-                role: 'toolResult', toolCallId: 'c-eval', toolName: 'eval',
+                role: 'toolResult', toolCallId: 'c-eval1', toolName: 'eval',
                 content: [{ type: 'text', text: '1' }],
-                details: { cells: [{ index: 0, title: 'check', language: 'python', status: 'complete', exitCode: 0, durationMs: 50, code: 'print(1)', statusEvents: [{ op: 'read', path: 'a.ts', internal: 'drop' }], rawBlob: 'drop' }] },
+                details: { cells: [{ index: 0, title: 'single', language: 'python', status: 'complete', exitCode: 0, durationMs: 50, code: 'print(1)', output: 'redundant', statusEvents: manyEvalEvents, rawBlob: 'drop' }] },
+            },
+        },
+        {
+            type: 'message', id: 'r-eval-multi', timestamp: '2026-12-08T01:00:06.000Z',
+            message: {
+                role: 'toolResult', toolCallId: 'c-eval2', toolName: 'eval',
+                content: [{ type: 'text', text: 'multi' }],
+                details: {
+                    cells: [
+                        { index: 0, title: 'c1', language: 'python', status: 'complete', exitCode: 0, durationMs: 10, code: 'x = 1', output: 'ok', rawBlob: 'drop' },
+                        { index: 1, title: 'c2', language: 'python', status: 'complete', exitCode: 0, durationMs: 20, code: 'print(x)', output: longEvalCellOut, rawBlob: 'drop' },
+                    ],
+                },
             },
         },
         {
             type: 'message', id: 'r-cm', timestamp: '2026-12-08T01:00:07.000Z',
             message: {
                 role: 'toolResult', toolCallId: 'c-cm', toolName: 'codemode',
-                content: [{ type: 'text', text: longCodemode }],
-                details: { calls: [{ id: 1, name: 'read', args: '{"path":"a.ts"}', status: 'ok', durationMs: 12, rawExtra: 'drop' }], unusedMeta: 'drop' },
+                content: [{ type: 'text', text: 'Script completed (0.4s)\ndone' }],
+                details: { calls: manyCalls, unusedMeta: 'drop' },
             },
         },
         {
@@ -5824,26 +5825,7 @@ test('GET /api/sessions/:id/messages?view=client opts into projection, caps plai
             },
         },
         {
-            type: 'message', id: 'r-json', timestamp: '2026-12-08T01:00:09.000Z',
-            message: { role: 'toolResult', toolCallId: 'c-json', toolName: 'inspect', content: [{ type: 'text', text: longJson }], details: { raw: 'drop' } },
-        },
-        {
-            type: 'message', id: 'r-diff', timestamp: '2026-12-08T01:00:10.000Z',
-            message: { role: 'toolResult', toolCallId: 'c-diff', toolName: 'bash', content: [{ type: 'text', text: longDiff }] },
-        },
-        {
-            type: 'message', id: 'r-ipy', timestamp: '2026-12-08T01:00:11.000Z',
-            message: { role: 'toolResult', toolCallId: 'c-ipy', toolName: 'ipython', content: [{ type: 'text', text: longIpython }] },
-        },
-        {
-            type: 'message', id: 'r-img', timestamp: '2026-12-08T01:00:12.000Z',
-            message: {
-                role: 'toolResult', toolCallId: 'c-img', toolName: 'read',
-                content: [{ type: 'text', text: longRead }, { type: 'image', data: pngBase64, mimeType: 'image/png' }],
-            },
-        },
-        {
-            type: 'custom_message', id: 'm-custom', customType: 'advisor', display: true, timestamp: '2026-12-08T01:00:13.000Z',
+            type: 'custom_message', id: 'm-custom', customType: 'advisor', display: true, timestamp: '2026-12-08T01:00:09.000Z',
             content: 'advisor note', details: { notes: [{ note: 'keep custom details', severity: 'info' }] },
         },
     ].map(e => JSON.stringify(e)).join('\n') + '\n');
@@ -5853,19 +5835,17 @@ test('GET /api/sessions/:id/messages?view=client opts into projection, caps plai
         assert.equal(fullRes.status, 200);
         assert.equal(fullRes.body.view, undefined, 'old clients must not receive a projected view marker');
         const fullMsgs = (0, test_types_js_1.records)(fullRes.body.messages);
-        const fullAsst = (0, test_types_js_1.present)(fullMsgs.find(m => m.id === 'm-asst'));
-        const fullAsstBlocks = (0, test_types_js_1.records)(fullAsst.content);
+        const fullAsstBlocks = (0, test_types_js_1.records)((0, test_types_js_1.present)(fullMsgs.find(m => m.id === 'm-asst')).content);
         assert.equal(fullAsstBlocks[0]?.thinkingSignature, 'sig-blob');
         assert.equal(fullAsstBlocks[0]?.signature, 'sig-2');
         assert.equal(fullAsstBlocks[0]?.encrypted_content, 'enc-3');
         assert.equal(fullAsstBlocks[1]?.partialJson, '{"path":"a.ts"}');
-        const fullRead = (0, test_types_js_1.present)(fullMsgs.find(m => m.id === 'r-long'));
-        assert.equal((0, test_types_js_1.records)(fullRead.content)[0]?.text, longRead, 'default response keeps full toolResult text');
-        assert.equal(fullRead.outputTruncated, undefined);
+        const fullRead = (0, test_types_js_1.present)(fullMsgs.find(m => m.id === 'r-read'));
+        assert.equal((0, test_types_js_1.records)(fullRead.content)[0]?.text, longRead);
         assert.equal((0, test_types_js_1.record)(fullRead.details).rawExcerpt, 'drop-me', 'default response keeps raw toolResult details');
         assert.equal((0, test_types_js_1.record)((0, test_types_js_1.present)(fullMsgs.find(m => m.id === 'r-bash')).details).fullOutputPath, '/tmp/drop.log');
         assert.ok(Array.isArray((0, test_types_js_1.record)((0, test_types_js_1.present)(fullMsgs.find(m => m.id === 'r-task')).details).progress));
-        // 2. Opt-in ?view=client projection + plain-text toolResult capping.
+        // 2. Opt-in ?view=client: drops unconsumed fields without clipping historical tool detail text.
         const trimRes = await get(`/api/sessions/${trimId}/messages?limit=50&view=client`);
         assert.equal(trimRes.status, 200);
         assert.equal(trimRes.body.view, 'client', 'server confirms client projection');
@@ -5877,64 +5857,56 @@ test('GET /api/sessions/:id/messages?view=client opts into projection, caps plai
         assert.equal(trimAsstBlocks[0]?.encrypted_content, undefined);
         assert.equal(trimAsstBlocks[1]?.partialJson, undefined);
         assert.deepEqual(trimAsstBlocks[1]?.arguments, { path: 'a.ts' });
-        const trimRead = (0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-long'));
+        const trimRead = (0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-read'));
         assert.equal(trimRead.details, undefined, 'unused read details are dropped');
-        assert.equal(String((0, test_types_js_1.records)(trimRead.content)[0]?.text).length, 2048);
-        assert.deepEqual(trimRead.outputTruncated, {
-            lines: 120,
-            chars: longRead.length,
-            url: `/api/sessions/${encodeURIComponent(trimId)}/messages/r-long/output`,
+        assert.equal((0, test_types_js_1.records)(trimRead.content)[0]?.text, longRead, 'toolResult text is not capped in slice 4a');
+        assert.deepEqual((0, test_types_js_1.record)((0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-bash')).details), {
+            wallTimeMs: 420, exitCode: 0, timedOut: false, async: { jobId: 'bg-1' },
         });
-        const trimLegacy = (0, test_types_js_1.present)(trimMsgs[2]);
-        assert.deepEqual(trimLegacy.outputTruncated, {
-            lines: 110,
-            chars: longLegacy.length,
-            url: `/api/sessions/${encodeURIComponent(trimId)}/messages/2/output`,
-        });
-        const trimBash = (0, test_types_js_1.record)((0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-bash')).details);
-        assert.deepEqual(trimBash, { wallTimeMs: 420, exitCode: 0, timedOut: false, async: { jobId: 'bg-1' } });
         const trimWait = (0, test_types_js_1.record)((0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-wait')).details);
-        assert.deepEqual(trimWait, {
-            jobs: [{ id: 'j1', type: 'bash', status: 'completed', label: 'build', durationMs: 500, exitCode: 0, resultText: 'ok', agentUrlId: 'a1' }],
-        });
-        const trimEval = (0, test_types_js_1.record)((0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-eval')).details);
-        assert.deepEqual(trimEval, {
-            cells: [{ index: 0, title: 'check', language: 'python', status: 'complete', exitCode: 0, durationMs: 50, code: 'print(1)', statusEvents: [{ op: 'read', path: 'a.ts' }] }],
-        });
-        const trimCm = (0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-cm'));
-        assert.equal(trimCm.outputTruncated, undefined, 'codemode output is never capped');
-        assert.equal((0, test_types_js_1.records)(trimCm.content)[0]?.text, longCodemode);
-        assert.deepEqual((0, test_types_js_1.record)(trimCm.details), {
-            calls: [{ id: 1, name: 'read', args: '{"path":"a.ts"}', status: 'ok', durationMs: 12 }],
-        });
+        assert.equal(trimWait.extra, undefined);
+        const waitJob = (0, test_types_js_1.present)((0, test_types_js_1.records)(trimWait.jobs)[0]);
+        assert.equal(waitJob.rawTrace, undefined);
+        assert.equal(waitJob.resultText, longWaitOut, 'historical wait resultText is unclipped so >8000 renderer keeps truncation notice');
+        const trimEvalSingle = (0, test_types_js_1.record)((0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-eval-single')).details);
+        const singleCell = (0, test_types_js_1.present)((0, test_types_js_1.records)(trimEvalSingle.cells)[0]);
+        assert.equal(singleCell.code, 'print(1)');
+        assert.equal(singleCell.output, undefined, 'single-cell redundant output is dropped');
+        assert.equal(singleCell.rawBlob, undefined);
+        assert.equal((0, test_types_js_1.records)(singleCell.statusEvents).length, 80, 'historical eval retains up to 100 events');
+        assert.equal((0, test_types_js_1.records)(singleCell.statusEvents)[0]?.detail, 'D'.repeat(400));
+        assert.equal((0, test_types_js_1.records)(singleCell.statusEvents)[0]?.internal, undefined);
+        const trimEvalMulti = (0, test_types_js_1.record)((0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-eval-multi')).details);
+        const multiCells = (0, test_types_js_1.records)(trimEvalMulti.cells);
+        assert.equal(multiCells[0]?.code, 'x = 1');
+        assert.equal(multiCells[1]?.output, longEvalCellOut, 'historical multi-cell eval output is unclipped so >8000 renderer keeps truncation notice');
+        assert.equal(multiCells[1]?.rawBlob, undefined);
+        const trimCm = (0, test_types_js_1.record)((0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-cm')).details);
+        assert.equal(trimCm.unusedMeta, undefined);
+        assert.equal(trimCm.callsTruncated, true);
+        const cmCalls = (0, test_types_js_1.records)(trimCm.calls);
+        assert.equal(cmCalls.length, 100);
+        assert.equal(cmCalls[0]?.args, longWriteArgsJson, 'historical codemode string args stay intact for JSON parsing');
+        assert.deepEqual(cmCalls[1]?.args, longWriteArgsObj, 'historical codemode object args stay intact for getToolSummary');
+        assert.equal(cmCalls[0]?.rawExtra, undefined);
         assert.equal((0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-task')).details, undefined, 'bloated task progress/results are dropped');
-        const trimJson = (0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-json'));
-        assert.equal(trimJson.outputTruncated, undefined, 'structured JSON output is never capped');
-        assert.equal((0, test_types_js_1.records)(trimJson.content)[0]?.text, longJson);
-        assert.equal(trimJson.details, undefined);
-        const trimDiff = (0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-diff'));
-        assert.equal(trimDiff.outputTruncated, undefined, 'unified diff output is never capped');
-        assert.equal((0, test_types_js_1.records)(trimDiff.content)[0]?.text, longDiff);
-        const trimIpy = (0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-ipy'));
-        assert.equal(trimIpy.outputTruncated, undefined, 'Prime BashResult wrapper is never capped');
-        assert.equal((0, test_types_js_1.records)(trimIpy.content)[0]?.text, longIpython);
-        const trimImg = (0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'r-img'));
-        assert.equal(trimImg.outputTruncated, undefined, 'toolResult carrying image blocks is never capped');
-        assert.equal((0, test_types_js_1.records)(trimImg.content)[0]?.text, longRead);
-        assert.match(String((0, test_types_js_1.records)(trimImg.content)[1]?.url), /\/images\/1$/);
-        const trimCustom = (0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'm-custom'));
-        assert.deepEqual((0, test_types_js_1.record)(trimCustom.details), { notes: [{ note: 'keep custom details', severity: 'info' }] });
-        // 3. On-demand full-output endpoint (entry id, legacy numeric index, validation & non-toolResult guards).
-        const outRes = await fetch(`${base}/api/sessions/${trimId}/messages/r-long/output`);
-        assert.equal(outRes.status, 200);
-        assert.equal(outRes.headers.get('cache-control'), 'private, no-store');
-        assert.deepEqual(await outRes.json(), { text: longRead, lines: 120, chars: longRead.length });
-        const legacyOutRes = await fetch(`${base}/api/sessions/${trimId}/messages/2/output`);
-        assert.equal(legacyOutRes.status, 200);
-        assert.deepEqual(await legacyOutRes.json(), { text: longLegacy, lines: 110, chars: longLegacy.length });
-        assert.equal((await get(`/api/sessions/${trimId}/messages/m-asst/output`)).status, 404, 'non-toolResult messages are not served');
-        assert.equal((await get(`/api/sessions/${trimId}/messages/..bad/output`)).status, 400);
-        assert.equal((await get(`/api/sessions/${trimId}/messages/missing-id/output`)).status, 404);
+        assert.deepEqual((0, test_types_js_1.record)((0, test_types_js_1.present)(trimMsgs.find(m => m.id === 'm-custom')).details), {
+            notes: [{ note: 'keep custom details', severity: 'info' }],
+        });
+        // 3. Live SSE projectToolDetails (default options, historical omitted) remains unchanged.
+        const liveWait = (0, test_types_js_1.record)((0, tool_event_stream_js_1.projectToolDetails)('wait', { jobs: [{ id: 'j1', status: 'completed', resultText: longWaitOut }] }));
+        assert.equal(String((0, test_types_js_1.records)(liveWait.jobs)[0]?.resultText).length, 8000, 'live SSE wait keeps 8000-char clip');
+        const liveCm = (0, test_types_js_1.record)((0, tool_event_stream_js_1.projectToolDetails)('codemode', { calls: [{ id: 1, name: 'write', args: longWriteArgsJson, status: 'ok' }] }));
+        assert.equal(String((0, test_types_js_1.records)(liveCm.calls)[0]?.args).length, 500, 'live SSE codemode keeps 500-char clip');
+        const liveEval = (0, test_types_js_1.record)((0, tool_event_stream_js_1.projectToolDetails)('eval', {
+            cells: [
+                { index: 0, status: 'complete', code: 'x = 1', output: 'a', statusEvents: manyEvalEvents },
+                { index: 1, status: 'complete', code: 'y = 2', output: longEvalCellOut },
+            ],
+        }));
+        assert.equal((0, test_types_js_1.records)(liveEval.cells)[0]?.code, undefined, 'live SSE eval still omits cell.code');
+        assert.equal((0, test_types_js_1.records)((0, test_types_js_1.records)(liveEval.cells)[0]?.statusEvents).length, 50, 'live SSE eval keeps 50-event limit');
+        assert.equal(String((0, test_types_js_1.records)(liveEval.cells)[1]?.output).length, 8000, 'live SSE multi-cell eval keeps 8000-char clip');
     }
     finally {
         fs.rmSync(trimFile, { force: true });
