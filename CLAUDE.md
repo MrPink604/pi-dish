@@ -2035,10 +2035,12 @@ Raw API, public artifact and parsed comment relays remain separate policies.
   restrictions, CSP and Vary appended to the hub's own; never Set-Cookie,
   Location, HSTS or CORS; a relayed 101 only the WebSocket handshake headers).
   The hub adds `nosniff` to every relayed reply and `Content-Security-Policy:
-  sandbox` to every API reply except a single `video/*` type (Chrome leaves a
-  sandboxed video document unloaded), so a peer's Raw file or export can never
-  script the hub's origin; it is the browser-facing hub's protection, so deploy
-  that hub first. The proxy is excluded from compression and `express.json`
+  sandbox` to every API reply except a full `200` GET of a single `video/*`
+  type (Chrome leaves a sandboxed video document unloaded; a 304 or 206 is
+  never exempt, since revalidation keeps the cached body but takes the new
+  CSP), so a peer's Raw file or export can never script the hub's origin; it
+  is the browser-facing hub's protection, so deploy that hub first. The proxy
+  is excluded from compression and `express.json`
   entirely. WS upgrades use the dispatcher constructed before listener binding;
   handlers claim or pass each socket in the existing order;
   the proxied terminal splices raw sockets and works with the hub's own

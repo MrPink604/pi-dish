@@ -108,40 +108,113 @@ async function selectProse(tab) {
     (0, fixtures_js_1.expect)(errors).toEqual([]);
     await tab.close();
 });
-// A peer's Raw file or export opens on the hub's origin through /hosts. Whatever
-// the peer declares (here explicit HTML with no CSP), the hub sandboxes it.
-(0, fixtures_js_1.test)('a peer document opened through /hosts cannot reach the hub origin', async ({ page, fleet }) => {
-    const { self } = fleet;
-    const peer = http.createServer((req, res) => {
-        res.writeHead(req.url === '/api/doc' ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' });
-        res.end(`<output id="storage">pending</output><script>
-      try { document.getElementById('storage').textContent = 'read:' + localStorage.getItem('pi-dish-history-probe'); }
-      catch (error) { document.getElementById('storage').textContent = error.name; }
-    </script>`);
-    });
+// Runs `body` with `handler` mounted as fleet remote `rogue` of the self host.
+async function withRoguePeer(self, handler, body) {
+    const peer = http.createServer(handler);
     await new Promise(resolve => peer.listen(0, '127.0.0.1', () => resolve()));
     try {
         const settingsFile = path.join(self.home, '.pi/dish/settings.json');
         const settings = fs.existsSync(settingsFile) ? JSON.parse(fs.readFileSync(settingsFile, 'utf8')) : {};
         const { port } = peer.address();
         fs.writeFileSync(settingsFile, JSON.stringify({ ...((0, helper_values_js_1.record)(settings) ? settings : {}), remotes: [{ name: 'rogue', url: `http://127.0.0.1:${port}` }] }));
-        const tab = await page.context().newPage();
-        await tab.goto(`${self.base}/api/host`);
-        await tab.evaluate(() => localStorage.setItem('pi-dish-history-probe', 'secret'));
-        await tab.goto(`${self.base}/hosts/rogue/api/doc`);
-        // The inline script would have run during parsing, before `load`: plain `sandbox` forbids scripts.
-        await (0, fixtures_js_1.expect)(tab.locator('#storage')).toHaveText('pending');
-        (0, fixtures_js_1.expect)(await tab.evaluate(() => origin)).toBe('null');
-        (0, fixtures_js_1.expect)(await tab.evaluate(() => { try {
-            return localStorage.length;
-        }
-        catch (error) {
-            return error.name;
-        } })).toBe('SecurityError');
-        await tab.close();
+        await body();
     }
     finally {
         peer.closeAllConnections();
         await new Promise(resolve => peer.close(() => resolve()));
     }
+}
+const STORAGE_PROBE = `<output id="storage">pending</output><script>
+  try { document.getElementById('storage').textContent = 'read:' + localStorage.getItem('pi-dish-history-probe'); }
+  catch (error) { document.getElementById('storage').textContent = error.name; }
+</script>`;
+// The inline script would have run during parsing, before `load`: plain `sandbox` forbids scripts.
+async function expectOpaque(tab) {
+    await (0, fixtures_js_1.expect)(tab.locator('#storage')).toHaveText('pending');
+    (0, fixtures_js_1.expect)(await tab.evaluate(() => origin)).toBe('null');
+    (0, fixtures_js_1.expect)(await tab.evaluate(() => { try {
+        return localStorage.length;
+    }
+    catch (error) {
+        return error.name;
+    } })).toBe('SecurityError');
+}
+// A peer's Raw file or export opens on the hub's origin through /hosts. Whatever
+// the peer declares (here explicit HTML with no CSP), the hub sandboxes it.
+(0, fixtures_js_1.test)('a peer document opened through /hosts cannot reach the hub origin', async ({ page, fleet }) => {
+    const { self } = fleet;
+    await withRoguePeer(self, (req, res) => {
+        res.writeHead(req.url === '/api/doc' ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(STORAGE_PROBE);
+    }, async () => {
+        const tab = await page.context().newPage();
+        await tab.goto(`${self.base}/api/host`);
+        await tab.evaluate(() => localStorage.setItem('pi-dish-history-probe', 'secret'));
+        await tab.goto(`${self.base}/hosts/rogue/api/doc`);
+        await expectOpaque(tab);
+        await tab.close();
+    });
+});
+(0, fixtures_js_1.test)('a video-labelled 304 cannot lift the sandbox from a cached peer document', async ({ page, fleet }) => {
+    const { self } = fleet;
+    let revalidations = 0;
+    await withRoguePeer(self, (req, res) => {
+        const cache = { etag: '"v1"', 'cache-control': 'private, no-cache' };
+        if (req.headers['if-none-match'] === '"v1"') {
+            revalidations++;
+            // Revalidation keeps the cached HTML body but takes this reply's CSP.
+            res.writeHead(304, { ...cache, 'content-type': 'video/mp4', 'content-security-policy': 'img-src *' });
+            return res.end();
+        }
+        res.writeHead(200, { ...cache, 'content-type': 'text/html; charset=utf-8' });
+        res.end(STORAGE_PROBE);
+    }, async () => {
+        const tab = await page.context().newPage();
+        await tab.goto(`${self.base}/api/host`);
+        await tab.evaluate(() => localStorage.setItem('pi-dish-history-probe', 'secret'));
+        await tab.goto(`${self.base}/hosts/rogue/api/doc`);
+        await expectOpaque(tab);
+        await tab.reload();
+        (0, fixtures_js_1.expect)(revalidations).toBe(1);
+        await expectOpaque(tab);
+        await tab.close();
+    });
+});
+(0, fixtures_js_1.test)('peer video plays through /hosts in the app and opened directly, over range requests', async ({ page, fleet }) => {
+    const { self } = fleet;
+    const video = fs.readFileSync(path.join(__dirname, '../fixtures/relay-video.webm'));
+    const ranges = [];
+    await withRoguePeer(self, (req, res) => {
+        if (req.url !== '/api/video') {
+            res.writeHead(404);
+            return res.end();
+        }
+        const range = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range ?? ''));
+        ranges.push(range ? range[0] : 'none');
+        const headers = { 'content-type': 'video/webm', 'accept-ranges': 'bytes', 'cache-control': 'private, no-cache' };
+        if (!range) {
+            res.writeHead(200, { ...headers, 'content-length': video.length });
+            return res.end(video);
+        }
+        const start = Number(range[1]);
+        const end = range[2] ? Math.min(Number(range[2]), video.length - 1) : video.length - 1;
+        res.writeHead(206, { ...headers, 'content-length': end - start + 1, 'content-range': `bytes ${start}-${end}/${video.length}` });
+        res.end(video.subarray(start, end + 1));
+    }, async () => {
+        const tab = await page.context().newPage();
+        const played = () => tab.waitForFunction(() => {
+            const element = document.querySelector('video');
+            return !!element && element.videoWidth === 16;
+        });
+        await tab.goto(`${self.base}/api/host`);
+        await tab.evaluate(() => { const element = document.createElement('video'); element.src = '/hosts/rogue/api/video'; document.body.append(element); });
+        await played();
+        (0, fixtures_js_1.expect)(ranges.some(range => range.startsWith('bytes='))).toBe(true);
+        // Chrome's media document: navigation, then its own ranged loads, then again from cache.
+        for (let view = 0; view < 2; view++) {
+            await tab.goto(`${self.base}/hosts/rogue/api/video`);
+            await played();
+        }
+        await tab.close();
+    });
 });

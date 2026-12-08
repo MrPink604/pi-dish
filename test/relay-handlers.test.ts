@@ -610,6 +610,15 @@ test('the /hosts API relay passes only allowlisted response headers and sandboxe
       });
       return res.end('abcd');
     }
+    if (req.url === '/api/full-video') {
+      res.writeHead(200, { 'content-type': 'video/webm', 'content-length': '4' });
+      return res.end('abcd');
+    }
+    // Revalidation keeps the cached body and type but takes this reply's CSP.
+    if (req.url === '/api/revalidated') {
+      res.writeHead(304, { 'content-type': 'video/mp4', etag: '"v1"', 'content-security-policy': 'img-src *' });
+      return res.end();
+    }
     if (req.url === '/api/stream') {
       res.writeHead(200, { ...HOSTILE_RESPONSE_HEADERS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });
       return res.end('data: {}\n\n');
@@ -637,7 +646,16 @@ test('the /hosts API relay passes only allowlisted response headers and sandboxe
   const base = await mountRawApi(t, 2000);
   bindDirectPeer(t, 'peer', peerPort);
 
-  // A video stays playable: Chrome leaves a sandboxed video document unloaded.
+  // Only a full 200 video opens unsandboxed (Chrome leaves a sandboxed video
+  // document unloaded); a range or a revalidation is never exempt.
+  const fullVideo = await rawRequest(`${base}/hosts/peer/api/full-video`);
+  assert.equal(fullVideo.statusCode, 200);
+  assert.equal(fullVideo.headers['content-security-policy'], HUB_CSP);
+  assert.equal(fullVideo.headers['x-content-type-options'], 'nosniff', 'the hub adds nosniff the peer left out');
+  const revalidated = await rawRequest(`${base}/hosts/peer/api/revalidated`);
+  assert.equal(revalidated.statusCode, 304);
+  assert.equal(revalidated.headers['content-security-policy'], `${HUB_CSP}, img-src *, sandbox`);
+
   const video = await rawRequest(`${base}/hosts/peer/api/video`);
   assert.equal(video.statusCode, 206);
   assert.deepEqual(relayedNames(video.headers), [
@@ -647,8 +665,8 @@ test('the /hosts API relay passes only allowlisted response headers and sandboxe
   assert.equal(video.headers['content-range'], 'bytes 0-3/10');
   assert.equal(video.headers.etag, '"v1"');
   assert.equal(video.headers['content-disposition'], 'attachment; filename="clip.mp4"');
-  assert.equal(video.headers['content-security-policy'], HUB_CSP);
-  assert.equal(video.headers['x-content-type-options'], 'nosniff', 'the hub adds nosniff the peer left out');
+  assert.equal(video.headers['content-security-policy'], `${HUB_CSP}, sandbox`);
+  assert.equal(video.headers['x-content-type-options'], 'nosniff');
   assert.equal(video.headers.vary, 'Origin, Range', 'the hub\'s own Vary survives the peer\'s');
 
   const doc = await rawRequest(`${base}/hosts/peer/api/doc`);
