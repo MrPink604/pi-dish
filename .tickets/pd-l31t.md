@@ -1,0 +1,21 @@
+---
+id: pd-l31t
+status: open
+deps: []
+links: []
+created: 2026-12-08T07:33:03Z
+type: bug
+priority: 2
+assignee: MrPink604
+tags: [security, private]
+---
+# Security: remaining private-session privacy gaps (Astra pd-wq2a follow-ups)
+
+Pre-existing; surfaced by Astra review of pd-wq2a.
+
+(a) File preview, raw file and path completion can read or list private transcripts inside a public session's workspace; upload dirs collide because route punctuation becomes '_'. Refs: src/core/file-handlers.ts:64-91,110-136; src/core/file-mention.ts:218-238; src/core/upload-handlers.ts:28-30,99-102.
+(b) Global APIs skip session privacy: skill activations, comments, page inventory, bulk bounce preview and enqueue, session-qualified models and commands. Refs: src/core/skill-feature-handlers.ts; src/core/session-index.ts:609-622; src/core/publication-handlers.ts:333-385,619-627,653-667; src/core/server-app.ts:1030-1034,1100-1116; src/core/session-bounces.ts:208-244; src/core/model-feature-handlers.ts:115-136,188-212.
+(c) Catalog and route privacy disagree on symlink aliases. Refs: src/core/private-sessions.ts:37-43; src/core/session-catalog.ts:275-279,311-315.
+(d) Terminal PTY cache key collides across modes, and malformed percent-encoding throws. Refs: src/core/terminal-handlers.ts:36-48,54-78; src/core/terminal.ts:102-109,175-182; src/core/server-app.ts:1575-1579.
+(e) The /api/sessions/:id gate treats the literals resolve, resolve-batch and new as session ids; mount those routes before the id middleware. Refs: src/core/server-app.ts:613,646-647,933.
+

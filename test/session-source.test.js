@@ -167,6 +167,23 @@ test('invalidation retires all route and profile observations of a replaced file
     assert.equal((0, test_types_js_1.present)(readSessionHeader(file, 'omp-v1')).id, 'other');
     assert.equal(resolved('other').file, file);
 });
+test('a stale header alias answers with a fresh lookup, so consecutive lookups agree (pd-wq2a)', t => {
+    const privateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dish-source-stale-'));
+    t.after(() => fs.rmSync(privateDir, { recursive: true, force: true }));
+    const { roots, write, resolve } = fixture(t, { privateRoots: { pi: privateDir } });
+    // A public header-derived id contains the private basename id, so the
+    // partial lookup caches the public generic file first.
+    const publicFile = write(path.join(roots.pi, 'ws', 'one', 'session.jsonl'), 'stale-q-public');
+    const privateFile = write(path.join(privateDir, 'stale-q.jsonl'), 'stale-q');
+    assert.equal(resolve('stale-q')?.file, publicFile);
+    // A copied header makes the cached winner ambiguous: its revalidation fails.
+    write(path.join(roots.pi, 'ws', 'two', 'session.jsonl'), 'stale-q-public');
+    const first = resolve('stale-q');
+    const second = resolve('stale-q');
+    assert.equal(first?.file, privateFile, 'the failed revalidation falls through to a fresh lookup, not a miss');
+    assert.equal(second?.file, first?.file, 'a repeated partial lookup resolves the same source');
+    assert.equal(resolve('stale-q', { exact: true })?.file, privateFile);
+});
 test('route invalidation retires canonical and partial aliases while retaining unrelated routes and headers', t => {
     const { roots, write, resolved, resolver } = fixture(t);
     const old = write(path.join(roots.pi, 'z-workspace', 'native.jsonl'), 'native');

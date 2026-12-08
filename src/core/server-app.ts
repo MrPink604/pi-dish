@@ -75,7 +75,7 @@ import { lastBotTurn } from './bot-mirror';
 import { codeBuild, deployedBuild } from './code-build';
 import { createKnowledgeHandlers } from './knowledge-handlers';
 import { KNOWLEDGE_SETTING, openKnowledgeBase, type KnowledgeBase } from './knowledge';
-import { canonicalSessionId } from './session-key';
+import { canonicalSessionId, VERSION } from './session-key';
 import { record as isRecord } from './helper-values';
 import { listRegisteredSessions, invalidateRegistryCache, BridgeSession } from './bridge-session';
 import { createPrivateAccess } from './private-access';
@@ -531,11 +531,13 @@ export function startServer(rootDirectory: string): Server {
       // always exact) or the canonical id, exact or partial. A partial lookup
       // returns the first root's match, so a public id containing a private
       // one hides the private exact match from it (pd-wq2a). A partial miss
-      // means no root holds even an exact match, so only a hit needs both.
+      // means no root holds even an exact match (the resolver answers a stale
+      // cached alias with a fresh lookup, never a miss), so only a hit needs
+      // both; an encoded key's default lookup is already the exact one.
       const sources: ({ harnessId: unknown; file: unknown } | null)[] = [...liveSourceObservations(canonical)];
       for (const route of new Set([routeId!, canonical])) {
         const partial = findSessionSource(route);
-        sources.push(partial, partial && findSessionSource(route, { exact: true }));
+        sources.push(partial, partial && !route.startsWith(VERSION) ? findSessionSource(route, { exact: true }) : null);
       }
       if (sources.some(entry => !!entry && fileIsPrivate(entry.harnessId, entry.file))) return true;
       if (!saved) {
