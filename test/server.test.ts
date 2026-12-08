@@ -6366,8 +6366,11 @@ test('GET /api/sessions/:id/messages?view=client opts into projection without cl
     // 3. Live SSE projectToolDetails (default options, historical omitted) remains unchanged.
     const liveWait = record(projectToolDetails('wait', { jobs: [{ id: 'j1', status: 'completed', resultText: longWaitOut }] }));
     assert.equal(String(records(liveWait.jobs)[0]?.resultText).length, 8000, 'live SSE wait keeps 8000-char clip');
-    const liveCm = record(projectToolDetails('codemode', { calls: [{ id: 1, name: 'write', args: longWriteArgsJson, status: 'ok' }] }));
+    const liveCm = record(projectToolDetails('codemode', { calls: [{ id: 1, name: 'write', args: longWriteArgsJson, status: 'ok' }], callsTruncated: true }));
     assert.equal(String(records(liveCm.calls)[0]?.args).length, 500, 'live SSE codemode keeps 500-char clip');
+    assert.equal(liveCm.callsTruncated, undefined, 'live SSE omits incoming callsTruncated when calls.length <= 100');
+    const histCmFlag = record(projectToolDetails('codemode', { calls: [{ id: 1, name: 'write', args: longWriteArgsJson, status: 'ok' }], callsTruncated: true }, { historical: true }));
+    assert.equal(histCmFlag.callsTruncated, true, 'historical projection retains incoming callsTruncated');
     const liveEval = record(projectToolDetails('eval', {
       cells: [
         { index: 0, status: 'complete', code: 'x = 1', output: 'a', statusEvents: manyEvalEvents },

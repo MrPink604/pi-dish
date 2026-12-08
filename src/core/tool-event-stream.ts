@@ -259,7 +259,7 @@ export function projectToolDetails(
     }) };
   }
   if (toolName === 'codemode' && Array.isArray(details.calls)) {
-    const callsTruncated = details.callsTruncated === true || details.calls.length > CODEMODE_CALL_LIMIT;
+    const callsTruncated = (historical && details.callsTruncated === true) || details.calls.length > CODEMODE_CALL_LIMIT;
     const calls = details.calls.slice(0, CODEMODE_CALL_LIMIT).flatMap((call: unknown) => {
       if (!record(call) || typeof call.name !== 'string' || !call.name) return [];
       const out: Record<string, unknown> = {};

@@ -5896,8 +5896,11 @@ test('GET /api/sessions/:id/messages?view=client opts into projection without cl
         // 3. Live SSE projectToolDetails (default options, historical omitted) remains unchanged.
         const liveWait = (0, test_types_js_1.record)((0, tool_event_stream_js_1.projectToolDetails)('wait', { jobs: [{ id: 'j1', status: 'completed', resultText: longWaitOut }] }));
         assert.equal(String((0, test_types_js_1.records)(liveWait.jobs)[0]?.resultText).length, 8000, 'live SSE wait keeps 8000-char clip');
-        const liveCm = (0, test_types_js_1.record)((0, tool_event_stream_js_1.projectToolDetails)('codemode', { calls: [{ id: 1, name: 'write', args: longWriteArgsJson, status: 'ok' }] }));
+        const liveCm = (0, test_types_js_1.record)((0, tool_event_stream_js_1.projectToolDetails)('codemode', { calls: [{ id: 1, name: 'write', args: longWriteArgsJson, status: 'ok' }], callsTruncated: true }));
         assert.equal(String((0, test_types_js_1.records)(liveCm.calls)[0]?.args).length, 500, 'live SSE codemode keeps 500-char clip');
+        assert.equal(liveCm.callsTruncated, undefined, 'live SSE omits incoming callsTruncated when calls.length <= 100');
+        const histCmFlag = (0, test_types_js_1.record)((0, tool_event_stream_js_1.projectToolDetails)('codemode', { calls: [{ id: 1, name: 'write', args: longWriteArgsJson, status: 'ok' }], callsTruncated: true }, { historical: true }));
+        assert.equal(histCmFlag.callsTruncated, true, 'historical projection retains incoming callsTruncated');
         const liveEval = (0, test_types_js_1.record)((0, tool_event_stream_js_1.projectToolDetails)('eval', {
             cells: [
                 { index: 0, status: 'complete', code: 'x = 1', output: 'a', statusEvents: manyEvalEvents },
