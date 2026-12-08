@@ -248,9 +248,7 @@ fixtures_js_1.test.describe('hidden-tab pause and boot dedup', () => {
         (0, fixtures_js_1.expect)(selfCounts.get('/api/settings')).toBe(1);
         (0, fixtures_js_1.expect)(selfCounts.get('/api/vault')).toBe(1);
         (0, fixtures_js_1.expect)(selfCounts.get('/api/reviews')).toBe(1);
-        (0, fixtures_js_1.expect)(selfCounts.get(`/api/sessions/${fixtures_js_1.ROOT}/reviews?modes=full`)).toBe(1);
         (0, fixtures_js_1.expect)(selfCounts.get(`/api/sessions/${fixtures_js_1.ROOT}/messages?limit=50`)).toBe(1);
-        (0, fixtures_js_1.expect)([...selfCounts.keys()].filter(k => k.startsWith(`/api/sessions/${fixtures_js_1.ROOT}/messages?after=`))).toEqual([]);
         (0, fixtures_js_1.expect)(peerIdentityCalls).toBe(1);
         // Parallel bootstrap: /api/hosts, /config, /themes, /settings, /vault start while /api/host is held,
         // while /api/sessions waits for self identity before publishing.
@@ -274,6 +272,60 @@ fixtures_js_1.test.describe('hidden-tab pause and boot dedup', () => {
             page.off('request', recordEarly);
             await page.unroute(`${fleet.self.base}/api/host`);
             await heldIdentity?.continue().catch(() => { });
+        }
+    });
+    (0, fixtures_js_1.test)('message persisted between initial transcript GET and SSE connect appears via initial catch-up', async ({ page, fleet }) => {
+        let heldStream = null;
+        await page.route(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/stream*`, route => { heldStream = route; });
+        try {
+            await fleet.select(fleet.self);
+            await fixtures_js_1.expect.poll(() => !!heldStream).toBe(true);
+            await (0, fixtures_js_1.expect)(page.locator('#messages')).toContainText('self root transcript');
+            await (0, fixtures_js_1.expect)(page.locator('#messages')).not.toContainText('gap-persisted message');
+            // Append directly to JSONL while the session is idle and before SSE subscribes.
+            fleet.self.emit('', {}, { type: 'message', message: { role: 'assistant', content: 'gap-persisted message' } });
+            const streamRoute = heldStream;
+            heldStream = null;
+            await page.unroute(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/stream*`);
+            await streamRoute?.continue();
+            await (0, fixtures_js_1.expect)(page.locator('#messages')).toContainText('gap-persisted message');
+        }
+        finally {
+            await page.unroute(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/stream*`);
+            await heldStream?.continue().catch(() => { });
+        }
+    });
+    (0, fixtures_js_1.test)('review created between initial inline reviews GET and SSE connect shows its deck', async ({ page, fleet }) => {
+        let heldStream = null;
+        await page.route(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/stream*`, route => { heldStream = route; });
+        const initialReviews = page.waitForResponse(r => r.url().startsWith(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/reviews`));
+        try {
+            await fleet.select(fleet.self);
+            await initialReviews;
+            await fixtures_js_1.expect.poll(() => !!heldStream).toBe(true);
+            await (0, fixtures_js_1.expect)(page.locator('#messages .review-deck')).toHaveCount(0);
+            // Open a review after the initial snapshot finished and before SSE connects.
+            const res = await fetch(`${fleet.self.base}/api/sessions/${encodeURIComponent(fixtures_js_1.ROOT)}/reviews`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1' },
+                body: JSON.stringify({
+                    title: 'Gap review deck',
+                    cards: [{
+                            id: 'c1', title: 'Confirm', context: 'Created in the handoff gap.',
+                            questions: [{ id: 'q0', type: 'choice', prompt: 'Ship?', default: 'a', options: [{ value: 'a', label: 'Yes' }, { value: 'b', label: 'No' }] }],
+                        }],
+                }),
+            });
+            (0, fixtures_js_1.expect)(res.ok).toBe(true);
+            const streamRoute = heldStream;
+            heldStream = null;
+            await page.unroute(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/stream*`);
+            await streamRoute?.continue();
+            await (0, fixtures_js_1.expect)(page.locator('#messages .review-deck')).toContainText('Gap review deck');
+        }
+        finally {
+            await page.unroute(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/stream*`);
+            await heldStream?.continue().catch(() => { });
         }
     });
 });

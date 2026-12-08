@@ -207,7 +207,7 @@ wakeTest.describe('production wake recovery', () => {
     wakeTest(`recovers missed and live messages on ${signal}`, async ({ page, fleet }) => {
       const host = signal === 'visibilitychange' ? fleet.peer : fleet.self;
       const path = `${host.base}/api/sessions/${ROOT}`;
-      const initial = page.waitForResponse(r => r.url().startsWith(`${path}/stream`));
+      const initial = page.waitForResponse(r => r.url().startsWith(`${path}/messages?after=`));
       await fleet.select(host);
       await initial;
       let opens = 0, catchups = 0, navigations = 0;

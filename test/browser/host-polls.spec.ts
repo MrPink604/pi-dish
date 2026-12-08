@@ -250,9 +250,7 @@ test.describe('hidden-tab pause and boot dedup', () => {
     expect(selfCounts.get('/api/settings')).toBe(1);
     expect(selfCounts.get('/api/vault')).toBe(1);
     expect(selfCounts.get('/api/reviews')).toBe(1);
-    expect(selfCounts.get(`/api/sessions/${ROOT}/reviews?modes=full`)).toBe(1);
     expect(selfCounts.get(`/api/sessions/${ROOT}/messages?limit=50`)).toBe(1);
-    expect([...selfCounts.keys()].filter(k => k.startsWith(`/api/sessions/${ROOT}/messages?after=`))).toEqual([]);
     expect(peerIdentityCalls).toBe(1);
 
     // Parallel bootstrap: /api/hosts, /config, /themes, /settings, /vault start while /api/host is held,
@@ -275,6 +273,66 @@ test.describe('hidden-tab pause and boot dedup', () => {
       page.off('request', recordEarly);
       await page.unroute(`${fleet.self.base}/api/host`);
       await (heldIdentity as Route | null)?.continue().catch(() => {});
+    }
+  });
+
+  test('message persisted between initial transcript GET and SSE connect appears via initial catch-up', async ({ page, fleet }) => {
+    let heldStream: Route | null = null;
+    await page.route(`${fleet.self.base}/api/sessions/${ROOT}/stream*`, route => { heldStream = route; });
+    try {
+      await fleet.select(fleet.self);
+      await expect.poll(() => !!heldStream).toBe(true);
+      await expect(page.locator('#messages')).toContainText('self root transcript');
+      await expect(page.locator('#messages')).not.toContainText('gap-persisted message');
+
+      // Append directly to JSONL while the session is idle and before SSE subscribes.
+      fleet.self.emit('', {}, { type: 'message', message: { role: 'assistant', content: 'gap-persisted message' } });
+
+      const streamRoute = heldStream as Route | null;
+      heldStream = null;
+      await page.unroute(`${fleet.self.base}/api/sessions/${ROOT}/stream*`);
+      await streamRoute?.continue();
+
+      await expect(page.locator('#messages')).toContainText('gap-persisted message');
+    } finally {
+      await page.unroute(`${fleet.self.base}/api/sessions/${ROOT}/stream*`);
+      await (heldStream as Route | null)?.continue().catch(() => {});
+    }
+  });
+
+  test('review created between initial inline reviews GET and SSE connect shows its deck', async ({ page, fleet }) => {
+    let heldStream: Route | null = null;
+    await page.route(`${fleet.self.base}/api/sessions/${ROOT}/stream*`, route => { heldStream = route; });
+    const initialReviews = page.waitForResponse(r => r.url().startsWith(`${fleet.self.base}/api/sessions/${ROOT}/reviews`));
+    try {
+      await fleet.select(fleet.self);
+      await initialReviews;
+      await expect.poll(() => !!heldStream).toBe(true);
+      await expect(page.locator('#messages .review-deck')).toHaveCount(0);
+
+      // Open a review after the initial snapshot finished and before SSE connects.
+      const res = await fetch(`${fleet.self.base}/api/sessions/${encodeURIComponent(ROOT)}/reviews`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1' },
+        body: JSON.stringify({
+          title: 'Gap review deck',
+          cards: [{
+            id: 'c1', title: 'Confirm', context: 'Created in the handoff gap.',
+            questions: [{ id: 'q0', type: 'choice', prompt: 'Ship?', default: 'a', options: [{ value: 'a', label: 'Yes' }, { value: 'b', label: 'No' }] }],
+          }],
+        }),
+      });
+      expect(res.ok).toBe(true);
+
+      const streamRoute = heldStream as Route | null;
+      heldStream = null;
+      await page.unroute(`${fleet.self.base}/api/sessions/${ROOT}/stream*`);
+      await streamRoute?.continue();
+
+      await expect(page.locator('#messages .review-deck')).toContainText('Gap review deck');
+    } finally {
+      await page.unroute(`${fleet.self.base}/api/sessions/${ROOT}/stream*`);
+      await (heldStream as Route | null)?.continue().catch(() => {});
     }
   });
 });

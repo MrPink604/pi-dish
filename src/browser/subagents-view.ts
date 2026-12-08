@@ -140,6 +140,7 @@ export function createSubagentsView(options: {
   // Peek state: the selected relative's trace, loaded tail-first and caught up
   // through the after-cursor while the target stays live.
   let peekSeq = 0;
+  let peekSelectionGen = 0;
   let peekTarget: LineageSession | null = null;
   let peekLastIndex: number | null = null;
   let peekTimer: ReturnType<typeof setInterval> | undefined;
@@ -180,6 +181,7 @@ export function createSubagentsView(options: {
   });
 
   const owns = () => !disposed && !!viewOwner && sessionState.ownsSelection(viewOwner) && sameEndpoint(options.endpoint(viewOwner.host), viewEndpoint);
+  const samePeekSelection = (targetId: string, selGen: number) => selGen === peekSelectionGen && peekTarget?.id === targetId;
   const isOpen = () => !disposed && options.root.classList.contains('subagents-open');
   const isAgy = () => sessionState.currentSession?.harnessId === 'agy';
 
@@ -249,7 +251,7 @@ export function createSubagentsView(options: {
     tasksData = (typeof focus === 'object' && focus.kind === 'tasks' && focus.initialTasks?.supported) ? focus.initialTasks : EMPTY_TASKS;
     swarmData = EMPTY_SWARM;
     postsBySeq = new Map();
-    lastIndexing = false; selection = null; peekTarget = null; peekLastIndex = null;
+    lastIndexing = false; selection = null; peekSelectionGen++; peekTarget = null; peekLastIndex = null;
     pendingAgentId = null; pendingSwarmMember = null; showStartSwarmRow = false;
     channelFilter = 'all'; memberFilter = null; followBoard = true; boardDraft = ''; boardStatusText = '';
     addDrawerOpen = false; coordModelsForId = null; coordModels = []; modelsLoadingForId = null;
@@ -294,7 +296,7 @@ export function createSubagentsView(options: {
 
   function close() {
     if (!isOpen()) return;
-    lineageSeq++; agySeq++; peekSeq++; logSeq++;
+    lineageSeq++; agySeq++; peekSeq++; peekSelectionGen++; logSeq++;
     clearInterval(pollTimer); pollTimer = undefined;
     clearInterval(peekTimer); peekTimer = undefined;
     clearInterval(logTimer); logTimer = undefined;
@@ -719,6 +721,7 @@ export function createSubagentsView(options: {
   function selectNode(id: string) {
     if (!owns()) return;
     clearInterval(logTimer); logTimer = undefined;
+    peekSelectionGen++;
     selection = { kind: 'session', id };
     peekTarget = findNode(lineage.tree, session => session.id === id)?.session || null;
     renderTree(); renderDetail();
@@ -730,6 +733,7 @@ export function createSubagentsView(options: {
     if (!owns()) return;
     clearInterval(peekTimer); peekTimer = undefined;
     clearInterval(logTimer); logTimer = undefined;
+    peekSelectionGen++;
     selection = { kind: 'swarm-board' };
     peekTarget = null;
     renderTree(); renderDetail();
@@ -739,6 +743,7 @@ export function createSubagentsView(options: {
     if (!owns()) return;
     clearInterval(peekTimer); peekTimer = undefined;
     clearInterval(logTimer); logTimer = undefined;
+    peekSelectionGen++;
     selection = { kind: 'swarm-overview' };
     peekTarget = null;
     renderTree(); renderDetail();
@@ -747,6 +752,7 @@ export function createSubagentsView(options: {
   function selectTask(taskId: string) {
     if (!owns()) return;
     clearInterval(peekTimer); peekTimer = undefined;
+    peekSelectionGen++;
     selection = { kind: 'task', taskId };
     peekTarget = null;
     followLog = true;
@@ -1830,15 +1836,15 @@ export function createSubagentsView(options: {
 
   async function loadPeek(reset: boolean) {
     if (!owns() || !peekTarget || !viewEndpoint) return;
-    const target = peekTarget, endpoint = viewEndpoint, seq = ++peekSeq;
+    const target = peekTarget, targetId = target.id, selGen = peekSelectionGen, endpoint = viewEndpoint, seq = ++peekSeq;
     const trace = element('subagentsTrace');
     // Tag the trace container so lazy video enhancement (e.g. toggling a tool result) resolves
     // against the peeked subagent and its host instead of the parent session.
-    trace.dataset.videoSessionId = target.id;
+    trace.dataset.videoSessionId = targetId;
     if (viewOwner?.host) trace.dataset.videoHost = viewOwner.host;
     else delete trace.dataset.videoHost;
     if (reset) { peekLastIndex = null; trace.replaceChildren(); }
-    const stale = () => seq !== peekSeq || !owns() || peekTarget !== target;
+    const stale = () => seq !== peekSeq || !owns() || !samePeekSelection(targetId, selGen);
     const query = peekLastIndex == null ? '?limit=50' : `?after=${peekLastIndex}`;
     try {
       const res = await options.request(endpoint, `/api/sessions/${encodeURIComponent(target.id)}/messages${query}`);
@@ -1879,14 +1885,14 @@ export function createSubagentsView(options: {
 
   async function sendSignal(kind: 'prompt' | 'steer' | 'followUp') {
     if (!owns() || !peekTarget || !viewEndpoint) return;
-    const target = peekTarget, endpoint = viewEndpoint, seq = ++peekSeq - 1;
+    const target = peekTarget, targetId = target.id, selGen = peekSelectionGen, endpoint = viewEndpoint, seq = ++peekSeq - 1;
     const input = element<HTMLTextAreaElement>('subagentsSignalInput');
     const raw = input.value.trim();
     if (!raw) return;
     const status = element('subagentsSignalStatus');
 
     // For a live agy swarm worker without its own bridge socket, route through coordinator!
-    const member = isAgy() ? swarmMemberForSession(target.id) : null;
+    const member = isAgy() ? swarmMemberForSession(targetId) : null;
     if (member && member.name !== 'coordinator' && swarmData.isActive && member.state !== 'killed' && !target.isActive) {
       const msg = raw.toLowerCase().startsWith(`@${member.name.toLowerCase()}`)
         ? `Post this to the swarm board: ${raw}`
@@ -1895,7 +1901,7 @@ export function createSubagentsView(options: {
       const ok = await dispatchCoordinatorText(msg, kind === 'steer' ? 'steer' : 'auto', {
         successText: `Messaged @${member.name}`,
       });
-      if (owns() && peekTarget === target) {
+      if (owns() && samePeekSelection(targetId, selGen)) {
         if (ok) { input.value = ''; status.textContent = `Messaged @${member.name}`; }
         else status.textContent = boardStatusText || 'Failed';
       }
@@ -1905,12 +1911,12 @@ export function createSubagentsView(options: {
     const path = kind === 'steer' ? 'steer' : kind === 'followUp' ? 'follow-up' : 'prompt';
     status.textContent = 'Sending…';
     try {
-      await sendJson(options.request, endpoint, `/api/sessions/${encodeURIComponent(target.id)}/${path}`, { message: raw });
-      if (!owns() || seq !== peekSeq - 1 || peekTarget !== target) return;
+      await sendJson(options.request, endpoint, `/api/sessions/${encodeURIComponent(targetId)}/${path}`, { message: raw });
+      if (!owns() || seq !== peekSeq - 1 || !samePeekSelection(targetId, selGen)) return;
       input.value = '';
       status.textContent = kind === 'steer' ? 'Steered' : kind === 'followUp' ? 'Follow-up queued' : 'Sent';
     } catch (error) {
-      if (!owns() || peekTarget !== target) return;
+      if (!owns() || !samePeekSelection(targetId, selGen)) return;
       status.textContent = errorMessage(error);
     }
   }

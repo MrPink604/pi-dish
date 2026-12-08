@@ -66,7 +66,7 @@ export function createMessageStream(options: {
   let source: EventSource | null = null, reconnect: ReturnType<typeof setTimeout> | null = null, connectionGeneration = 0, disposed = false;
   let current: { owner: SelectionOwner; base: string } | null = null, failures = 0, opened = false;
   let activeErrorStatus: string | null = null, statusObservedInDom = false;
-  let lastActivityAt = -Infinity, resyncOnInit = false, skipInitialSync = false;
+  let lastActivityAt = -Infinity, resyncOnInit = false;
   function ownsConnection(owner: SelectionOwner, target: Readonly<HostEndpoint>, generation: number) {
     return !disposed && generation === connectionGeneration && sessionState.ownsSelection(owner) && options.endpoint(owner.host).base === target.base;
   }
@@ -96,9 +96,8 @@ export function createMessageStream(options: {
     current = null;
     failures = 0;
     opened = false;
-    skipInitialSync = false;
   }
-  async function start(owner = sessionState.captureSelection(), resync = false, startOptions: { freshLoad?: boolean } = {}) {
+  async function start(owner = sessionState.captureSelection(), resync = false) {
     if (disposed || !owner || !sessionState.ownsSelection(owner)) return;
     const target = Object.freeze({ ...options.endpoint(owner.host) });
     if (current?.base === target.base && sessionState.ownsSelection(current.owner)) {
@@ -107,7 +106,6 @@ export function createMessageStream(options: {
     } else stop();
     current = { owner, base: target.base };
     resyncOnInit = resync;
-    skipInitialSync = !resync && !!startOptions.freshLoad;
     lastActivityAt = Date.now();
     return connect(owner, target, connectionGeneration);
   }
@@ -127,7 +125,6 @@ export function createMessageStream(options: {
     source = null;
     lastActivityAt = -Infinity;
     resyncOnInit ||= opened;
-    skipInitialSync = false;
     // Park without a timer while hidden; lifecycle signals drive recovery.
     if (document.hidden) {
       clearTimeout(reconnect ?? undefined);
@@ -208,19 +205,14 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
         if (!data.turnInProgress) options.activity.endAbort(sessionKey(hostId, sessionId));
         // Set independently (auto-compaction runs inside a turn); compacting
         // first so the turn-off path doesn't wipe a live compaction's status.
-        const turnEndedBeforeInit = options.activity.turn && !data.turnInProgress;
         options.activity.setCompacting(!!data.compacting);
         options.activity.setTurn(!!data.turnInProgress);
-        const freshInitial = skipInitialSync && !resyncOnInit;
-        skipInitialSync = false;
-        if ((!freshInitial || turnEndedBeforeInit) && (!data.turnInProgress || resyncOnInit)) {
+        if (!data.turnInProgress || resyncOnInit) {
           resyncOnInit = false;
           options.catchup(owner, !!data.turnInProgress);
-        } else {
-          resyncOnInit = false;
         }
-        // Reconcile review decks on reconnect without duplicating selectSession's initial load.
-        if (!freshInitial) options.reviews?.(owner);
+        // Reconcile review decks on every connect/reconnect without polling.
+        options.reviews?.(owner);
       } catch {}
     });
 

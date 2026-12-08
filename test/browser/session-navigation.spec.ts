@@ -174,6 +174,50 @@ test.describe('live family chip', () => {
     }, { timeout: 10000 }).toContain('Subagents · 1');
     expect(reads).toBeGreaterThanOrEqual(2);
   });
+
+  test('peeking a child keeps wake final output even when lineage refreshes first and marks it finished', async ({ page, fleet }) => {
+    let childActive = true;
+    await page.route('**/api/sessions/*/lineage', route => route.fulfill({
+      json: {
+        session: { id: ROOT, name: 'Current', isActive: true },
+        tree: lineageNode(ROOT, 'Root', [lineageNode(CHILD, 'Worker', [], childActive)], true),
+        members: 2,
+      },
+    }));
+    await fleet.select(fleet.self);
+    await expect(page.locator('#sessionRelations .session-relation-chip')).toContainText('Subagents · 1');
+    await page.locator('#sessionRelations .session-relation-chip').click();
+    await expect(page.locator('.main')).toHaveClass(/\bsubagents-open\b/);
+    await page.locator(`.lineage-row[data-session-id="${CHILD}"]`).click();
+    await expect(page.locator('#subagentsTrace')).toContainText('self child transcript');
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => document.documentElement.hasAttribute('data-fixture-hidden') });
+    });
+    const setHidden = (hidden: boolean) => page.evaluate(value => {
+      document.documentElement.toggleAttribute('data-fixture-hidden', value);
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+    await setHidden(true);
+
+    // Child finishes while hidden; hold the wake peek reply until after wake lineage replaces peekTarget.
+    childActive = false;
+    let heldWakePeek: Route | null = null;
+    await page.route(`**/api/sessions/${CHILD}/messages?after=*`, route => { heldWakePeek = route; });
+    try {
+      await setHidden(false);
+      await expect(page.locator('#subagentsSignalNote')).toContainText('has ended');
+      await expect.poll(() => !!heldWakePeek).toBe(true);
+      await requiredRoute(heldWakePeek).fulfill({
+        json: { messages: [{ role: 'assistant', index: 1, content: 'final worker answer' }], lastIndex: 1 },
+      });
+      heldWakePeek = null;
+      await expect(page.locator('#subagentsTrace')).toContainText('final worker answer');
+    } finally {
+      await page.unroute(`**/api/sessions/${CHILD}/messages?after=*`);
+      await (heldWakePeek as Route | null)?.abort().catch(() => {});
+    }
+  });
 });
 
 for (const close of [false, true]) test(`a late same-session search cannot overwrite ${close ? 'a closed bar' : 'a newer query'}`, async ({ page, fleet }) => {

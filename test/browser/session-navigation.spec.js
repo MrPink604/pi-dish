@@ -160,6 +160,48 @@ fixtures_js_1.test.describe('live family chip', () => {
         }, { timeout: 10000 }).toContain('Subagents · 1');
         (0, fixtures_js_1.expect)(reads).toBeGreaterThanOrEqual(2);
     });
+    (0, fixtures_js_1.test)('peeking a child keeps wake final output even when lineage refreshes first and marks it finished', async ({ page, fleet }) => {
+        let childActive = true;
+        await page.route('**/api/sessions/*/lineage', route => route.fulfill({
+            json: {
+                session: { id: fixtures_js_1.ROOT, name: 'Current', isActive: true },
+                tree: lineageNode(fixtures_js_1.ROOT, 'Root', [lineageNode(fixtures_js_1.CHILD, 'Worker', [], childActive)], true),
+                members: 2,
+            },
+        }));
+        await fleet.select(fleet.self);
+        await (0, fixtures_js_1.expect)(page.locator('#sessionRelations .session-relation-chip')).toContainText('Subagents · 1');
+        await page.locator('#sessionRelations .session-relation-chip').click();
+        await (0, fixtures_js_1.expect)(page.locator('.main')).toHaveClass(/\bsubagents-open\b/);
+        await page.locator(`.lineage-row[data-session-id="${fixtures_js_1.CHILD}"]`).click();
+        await (0, fixtures_js_1.expect)(page.locator('#subagentsTrace')).toContainText('self child transcript');
+        await page.evaluate(() => {
+            Object.defineProperty(document, 'hidden', { configurable: true, get: () => document.documentElement.hasAttribute('data-fixture-hidden') });
+        });
+        const setHidden = (hidden) => page.evaluate(value => {
+            document.documentElement.toggleAttribute('data-fixture-hidden', value);
+            document.dispatchEvent(new Event('visibilitychange'));
+        }, hidden);
+        await setHidden(true);
+        // Child finishes while hidden; hold the wake peek reply until after wake lineage replaces peekTarget.
+        childActive = false;
+        let heldWakePeek = null;
+        await page.route(`**/api/sessions/${fixtures_js_1.CHILD}/messages?after=*`, route => { heldWakePeek = route; });
+        try {
+            await setHidden(false);
+            await (0, fixtures_js_1.expect)(page.locator('#subagentsSignalNote')).toContainText('has ended');
+            await fixtures_js_1.expect.poll(() => !!heldWakePeek).toBe(true);
+            await (0, fixtures_js_1.requiredRoute)(heldWakePeek).fulfill({
+                json: { messages: [{ role: 'assistant', index: 1, content: 'final worker answer' }], lastIndex: 1 },
+            });
+            heldWakePeek = null;
+            await (0, fixtures_js_1.expect)(page.locator('#subagentsTrace')).toContainText('final worker answer');
+        }
+        finally {
+            await page.unroute(`**/api/sessions/${fixtures_js_1.CHILD}/messages?after=*`);
+            await heldWakePeek?.abort().catch(() => { });
+        }
+    });
 });
 for (const close of [false, true])
     (0, fixtures_js_1.test)(`a late same-session search cannot overwrite ${close ? 'a closed bar' : 'a newer query'}`, async ({ page, fleet }) => {
