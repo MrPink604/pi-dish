@@ -1042,13 +1042,12 @@ test('All tab renders 1,500 sessions incrementally, supports full-corpus search,
   const restoredScroll = await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop);
   expect(Math.abs(restoredScroll - scrolledBeforePoll)).toBeLessThanOrEqual(4);
 
-  // 5. Search/filter covers ALL 1,500 sessions (including unrendered #1450), and clearing search waits for unfiltered history before restoring scroll.
+  // 5. Search/filter covers ALL 1,500 sessions (including unrendered #1450); clearing search resets to top of the unfiltered list.
   await page.locator('#filterInput').fill('Needle 1450');
   await expect(page.locator('#sessionList .session-item[data-id="hist-1450"]')).toHaveCount(1);
   await page.locator('#filterInput').fill('');
-  await expect.poll(() => page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop)).toBeGreaterThan(500);
-  const afterClearScroll = await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop);
-  expect(Math.abs(afterClearScroll - scrolledBeforePoll)).toBeLessThanOrEqual(4);
+  await expect.poll(() => page.locator('#sessionList .session-item').count()).toBe(25);
+  expect(await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop)).toBe(0);
 
   // 6. Selecting/revealing a far-down session (#1400) renders it with .active highlight and scrolls it into view WITHOUT rendering 1,400 intervening rows.
   await page.evaluate(host => fixtureApp.features.sessionView.select('hist-1400', { host }), fleet.self.hostId);

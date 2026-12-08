@@ -45,7 +45,6 @@ export interface SidebarProjection {
   readonly mode?: string;
   readonly visibleHostIds?: readonly (string | null)[];
   readonly hasMore?: boolean;
-  readonly awaitingQuery?: boolean;
   readonly html: string;
 }
 export const INITIAL_HOST_RENDER_LIMIT = 20;
@@ -691,7 +690,7 @@ function renderSessions() {
 
   const visibleHostIds = [...visibleHostSet];
   const mode = sidebarMode(options.tab, options.view, options.query, options.scope);
-  return { layout: html, rows, count: active.length + pending.length, mode, visibleHostIds, hasMore, awaitingQuery: options.query !== options.queriedFor,
+  return { layout: html, rows, count: active.length + pending.length, mode, visibleHostIds, hasMore,
     // String consumers get complete markup; the DOM controller only parses changed rows.
     get html() { let index = 0; return html.replace(/<template data-sidebar-row="[^"]*"><\/template>/g, () => rows[index++].html); } };
 }

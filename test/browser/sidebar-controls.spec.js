@@ -1011,13 +1011,12 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
     await fixtures_js_1.expect.poll(() => page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop)).toBeGreaterThan(500);
     const restoredScroll = await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop);
     (0, fixtures_js_1.expect)(Math.abs(restoredScroll - scrolledBeforePoll)).toBeLessThanOrEqual(4);
-    // 5. Search/filter covers ALL 1,500 sessions (including unrendered #1450), and clearing search waits for unfiltered history before restoring scroll.
+    // 5. Search/filter covers ALL 1,500 sessions (including unrendered #1450); clearing search resets to top of the unfiltered list.
     await page.locator('#filterInput').fill('Needle 1450');
     await (0, fixtures_js_1.expect)(page.locator('#sessionList .session-item[data-id="hist-1450"]')).toHaveCount(1);
     await page.locator('#filterInput').fill('');
-    await fixtures_js_1.expect.poll(() => page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop)).toBeGreaterThan(500);
-    const afterClearScroll = await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop);
-    (0, fixtures_js_1.expect)(Math.abs(afterClearScroll - scrolledBeforePoll)).toBeLessThanOrEqual(4);
+    await fixtures_js_1.expect.poll(() => page.locator('#sessionList .session-item').count()).toBe(25);
+    (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop)).toBe(0);
     // 6. Selecting/revealing a far-down session (#1400) renders it with .active highlight and scrolls it into view WITHOUT rendering 1,400 intervening rows.
     await page.evaluate(host => fixtureApp.features.sessionView.select('hist-1400', { host }), fleet.self.hostId);
     await (0, fixtures_js_1.expect)(page.locator('#sessionList .session-item[data-id="hist-1400"]')).toHaveClass(/\bactive\b/);

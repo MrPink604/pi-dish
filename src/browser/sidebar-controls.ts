@@ -49,12 +49,15 @@ export function createSidebarControls(options: {
     modeState.set(mode, { scrollTop: list.scrollTop, renderLimit: activeLimit, hostLimits: new Map(hostLimits) });
     if (modeState.size > MAX_SAVED_MODES) { const oldest = modeState.keys().next().value; if (oldest !== undefined) modeState.delete(oldest); }
   }
+  const modeQuery = (mode: string | null | undefined) => (mode ? mode.split('\0')[2] ?? '' : '');
   function renderLimitFor(mode: string): number {
     if (mode === lastMode) return activeLimit;
+    if (lastMode && modeQuery(lastMode) !== modeQuery(mode)) return INITIAL_ALL_RENDER_LIMIT;
     const saved = modeState.get(mode);
     return saved ? Math.min(saved.renderLimit, INITIAL_ALL_RENDER_LIMIT) : INITIAL_ALL_RENDER_LIMIT;
   }
   function hostRenderLimitsFor(mode: string): ReadonlyMap<string, number> | undefined {
+    if (mode !== lastMode && lastMode && modeQuery(lastMode) !== modeQuery(mode)) return undefined;
     const map = mode === lastMode ? hostLimits : modeState.get(mode)?.hostLimits;
     return map?.size ? map : undefined;
   }
@@ -272,7 +275,7 @@ export function createSidebarControls(options: {
     loadMorePending = false;
     const structureChanged = layout !== projection.layout;
     const changed = projection.rows.filter(row => renderedRows.get(row.key)?.html !== row.html);
-    if (!structureChanged && !changed.length && !(restoreTarget && !projection.awaitingQuery)) {
+    if (!structureChanged && !changed.length) {
       lastMode = projection.mode;
       hasMore = !!projection.hasMore;
       toggleAnchor = null;
@@ -299,15 +302,23 @@ export function createSidebarControls(options: {
     const preserveScroll = lastMode !== null && nextMode === lastMode;
     let restoreScrollNow = 0;
     if (lastMode !== null && lastMode !== undefined && nextMode !== lastMode) {
-      saveModeState(lastMode); cancelRestore();
-      const saved = nextMode ? modeState.get(nextMode) : undefined;
-      hostLimits = saved ? new Map(saved.hostLimits) : new Map();
-      if (saved && (saved.renderLimit > INITIAL_ALL_RENDER_LIMIT || (saved.scrollTop > 0 && projection.awaitingQuery))) {
-        activeLimit = Math.min(saved.renderLimit, INITIAL_ALL_RENDER_LIMIT);
-        restoreTarget = { mode: nextMode!, scrollTop: saved.scrollTop, renderLimit: saved.renderLimit };
+      const queryChanged = modeQuery(lastMode) !== modeQuery(nextMode);
+      cancelRestore();
+      if (queryChanged) {
+        if (nextMode) modeState.delete(nextMode);
+        activeLimit = INITIAL_ALL_RENDER_LIMIT;
+        hostLimits = new Map();
       } else {
-        activeLimit = saved?.renderLimit ?? INITIAL_ALL_RENDER_LIMIT;
-        restoreScrollNow = saved?.scrollTop ?? 0;
+        saveModeState(lastMode);
+        const saved = nextMode ? modeState.get(nextMode) : undefined;
+        hostLimits = saved ? new Map(saved.hostLimits) : new Map();
+        if (saved && saved.renderLimit > INITIAL_ALL_RENDER_LIMIT) {
+          activeLimit = INITIAL_ALL_RENDER_LIMIT;
+          restoreTarget = { mode: nextMode!, scrollTop: saved.scrollTop, renderLimit: saved.renderLimit };
+        } else {
+          activeLimit = saved?.renderLimit ?? INITIAL_ALL_RENDER_LIMIT;
+          restoreScrollNow = saved?.scrollTop ?? 0;
+        }
       }
     }
     const savedScrollTop = preserveScroll ? list.scrollTop : 0;
@@ -360,16 +371,14 @@ export function createSidebarControls(options: {
     let appliedRestore = false;
     if (restoreScrollNow > 0) { list.scrollTop = restoreScrollNow; appliedRestore = true; }
     else if (restoreTarget && nextMode === restoreTarget.mode) {
-      if (!projection.awaitingQuery) {
-        if (activeLimit >= restoreTarget.renderLimit || !hasMore) {
-          list.scrollTop = restoreTarget.scrollTop;
-          restoreTarget = null;
-          appliedRestore = true;
-        } else if (restoreFrame === null) restoreFrame = window.requestAnimationFrame(() => {
-          restoreFrame = null;
-          if (!disposed && restoreTarget && lastMode === restoreTarget.mode) { activeLimit = Math.min(restoreTarget.renderLimit, activeLimit + ALL_RENDER_BATCH_SIZE); render(); }
-        });
-      }
+      if (activeLimit >= restoreTarget.renderLimit || !hasMore) {
+        list.scrollTop = restoreTarget.scrollTop;
+        restoreTarget = null;
+        appliedRestore = true;
+      } else if (restoreFrame === null) restoreFrame = window.requestAnimationFrame(() => {
+        restoreFrame = null;
+        if (!disposed && restoreTarget && lastMode === restoreTarget.mode) { activeLimit = Math.min(restoreTarget.renderLimit, activeLimit + ALL_RENDER_BATCH_SIZE); render(); }
+      });
     } else if (!preserveScroll) list.scrollTop = 0;
     if (!appliedRestore && savedScrollTop > 0) {
       if (list.scrollTop !== savedScrollTop) list.scrollTop = savedScrollTop;
