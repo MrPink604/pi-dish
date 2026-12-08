@@ -60,8 +60,8 @@ const MESSAGE_UPDATE_COALESCE_MS = 50;
 const SIDE_CHAT_COALESCE_MS = 100;
 // Below reverse-proxy idle read timeouts (Cloudflare ~100s, nginx 60s) and mobile NAT timeouts.
 const DEFAULT_HEARTBEAT_MS = 25_000;
-// Bridges before pd-tzro project the destination's widgets and statuses just
-// before announcing a switch; a locked reader holds them this long.
+// Bridges before pd-tzro (no `switchFirst` capability) project the destination's
+// widgets and statuses just before announcing a switch; a locked reader holds them this long.
 const LOCKED_UI_HOLD_MS = 250;
 
 export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHandler {
@@ -82,18 +82,23 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
       // Flush every frame so a reconnecting phone renders without waiting for the next event.
       res.flush?.();
     };
-    let heldUI: unknown[] = [];
+    // A locked reader's held widgets/statuses (pd-tzro). While anything is held,
+    // every later frame queues behind it in order and never releases it early;
+    // only the timer flushes the queue, and retirement discards it.
+    let held: Array<[string, unknown]> = [];
     let heldTimer: NodeJS.Timeout | null = null;
-    const dropHeldUI = () => {
+    const dropHeld = () => {
       if (heldTimer) { clearTimeout(heldTimer); heldTimer = null; }
-      const frames = heldUI;
-      heldUI = [];
+      const frames = held;
+      held = [];
       return frames;
     };
-    // Held frames go out before any later frame, so ordering is unchanged.
     const send = (event: string, data: unknown): void => {
-      if (heldUI.length) for (const frame of dropHeldUI()) write('extension_ui_request', frame);
-      write(event, data);
+      if (held.length) held.push([event, data]); else write(event, data);
+    };
+    const hold = (data: unknown): void => {
+      held.push(['extension_ui_request', data]);
+      heldTimer ??= setTimeout(() => { for (const [event, frame] of dropHeld()) write(event, frame); }, LOCKED_UI_HOLD_MS);
     };
 
     let session = await ports.getLiveSession(sessionId).catch((error: unknown) => errorMessage(error));
@@ -307,10 +312,10 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
         if (lastExtensionUI.get(key) === signature) return;
         lastExtensionUI.set(key, signature);
       }
-      if (locked && (payload.method === 'setWidget' || payload.method === 'setStatus')) {
-        heldUI.push(data);
-        heldTimer ??= setTimeout(() => { for (const frame of dropHeldUI()) write('extension_ui_request', frame); }, LOCKED_UI_HOLD_MS);
-      } else send('extension_ui_request', data);
+      // Bridges advertising switchFirst never project a destination before announcing it.
+      if (locked && (payload.method === 'setWidget' || payload.method === 'setStatus')
+        && !(session instanceof BridgeSession && session.capabilities.switchFirst === true)) hold(data);
+      else send('extension_ui_request', data);
     });
     sub('extension_ui_resolved', (data) => send('extension_ui_resolved', data));
 
@@ -403,7 +408,7 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
       clearPendingUpdate();
       clearSideChatTimer();
       toolEvents.clear();
-      dropHeldUI();
+      dropHeld();
       for (const off of offs) { try { off(); } catch {} }
     };
     req.on('close', release);

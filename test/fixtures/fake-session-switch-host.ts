@@ -74,6 +74,12 @@ if (profile === 'omp') {
     ...(profile === 'projection' ? {
       sessionSwitchEvents: true,
       nativeProjection: { get: projection, subscribe: (_owner, listener) => { projectionListener = listener; return () => {}; } },
+      // Like OMP's native state, reading fast mode publishes the store, so
+      // registry construction notifies the projection subscriber synchronously.
+      fastMode: {
+        state: () => { projectionListener?.(projection()); return null; },
+        set: () => ({ ok: false, state: null }),
+      },
     } : {}),
   };
   createBridge(descriptor)(pi);
@@ -94,6 +100,8 @@ async function switchSession(reason: 'new' | 'resume' | 'move'): Promise<void> {
 process.on('SIGUSR1', () => { void switchSession('new'); });
 process.on('SIGUSR2', () => { void switchSession('resume'); });
 process.on('SIGHUP', () => { void switchSession('move'); });
+// A store update for the unchanged transcript.
+process.on('SIGWINCH', () => { projectionListener?.({ todos: [{ name: 'stable update', tasks: [] }] }); });
 
 process.on('SIGTERM', async () => {
   await emit('session_shutdown', { type: 'session_shutdown' });

@@ -5192,7 +5192,7 @@ interface TzroBridge {
   readonly publicDir: string;
   route(id: string): string;
   publicFile(id: string): string;
-  register(id: string, file: string): void;
+  register(id: string, file: string, capabilities?: TestRecord): void;
   /** Frames written in the same chunk as the next connection's hello. */
   greet(frames: readonly TzroFrame[]): void;
   send(frames: readonly TzroFrame[]): void;
@@ -5230,11 +5230,11 @@ async function startTzroBridge(tag: string): Promise<TzroBridge> {
       fs.writeFileSync(file, JSON.stringify({ type: 'session', version: 3, id, cwd: ompCwd }) + '\n');
       return file;
     },
-    register(id, file) {
+    register(id, file, capabilities = {}) {
       claim = {
         protocolVersion: 2, wrapper: { harnessId: 'omp', name: 'Oh My Pi', wrapperVersion: 'test' },
         harnessId: 'omp', bridgeInstanceId: instanceId, instanceId, socketPath, pid: identity.pid, startTime: identity.startTime,
-        cwd: ompCwd, spawnToken: null, capabilities: { commands: true }, nativeSessionId: id, sessionId: id, sessionFile: file,
+        cwd: ompCwd, spawnToken: null, capabilities: { commands: true, ...capabilities }, nativeSessionId: id, sessionId: id, sessionFile: file,
       };
       fs.writeFileSync(registryPath, JSON.stringify(claim));
       invalidateRegistryCache();
@@ -5357,9 +5357,34 @@ test('a locked stream drops the destination projection an older bridge sends bef
       bridge.send(tzroProjection('tzro-widget-late'));
       await stream.waitFor(event => tzroCarries(event, 'tzro-widget-late'), 2000);
 
-      bridge.send([...tzroProjection('tzro-widget-secret'), tzroSwitch(b, p, files.p, files.b)]);
+      // The older bridge also resets the side chat between projection and switch;
+      // that frame queues behind the held projection instead of releasing it.
+      bridge.send([...tzroProjection('tzro-widget-secret'), { event: 'side_chat', data: { sideChat: null } }, tzroSwitch(b, p, files.p, files.b)]);
       await stream.waitForEnd();
       assert.deepEqual(tzroLeaks(stream, 'tzro-widget-secret', p), []);
+    });
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('a locked stream holds widgets only from bridges that do not announce switches first (pd-tzro)', async () => {
+  const bridge = await startTzroBridge('switch-first');
+  const [a, p] = ['omp-tzro-first-a', 'omp-tzro-first-private'];
+  const files = { a: bridge.publicFile(a), p: tzroPrivateFile('omp', p) };
+  try {
+    await withTzroPin(async () => {
+      for (const switchFirst of [true, false]) {
+        bridge.register(a, files.a, switchFirst ? { switchFirst: true } : {});
+        const stream = bridge.open(a);
+        await stream.waitFor(tzroInit);
+        // A widget just before a refused switch: a switch-first bridge's belongs to the
+        // authorized session and goes out at once; an older bridge's is held and dropped.
+        const marker = `tzro-origin-widget-${switchFirst}`;
+        bridge.send([...tzroProjection(marker), tzroSwitch(a, p, files.p, files.a)]);
+        await stream.waitForEnd();
+        assert.equal(tzroLeaks(stream, marker).length, switchFirst ? 2 : 0, `switchFirst=${switchFirst}`);
+      }
     });
   } finally {
     await bridge.close();

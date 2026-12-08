@@ -898,6 +898,8 @@ export function createBridge(descriptor: BridgeDescriptor) {
   let registryPath: string | null = null;
   let sessionId: string | null = null;
   let sessionFile: string | null = null;
+  // The transcript clients were last told about (hello/session_start or session_switch).
+  let announcedSessionFile: string | null = null;
   let cwd: string | null = null;
   const clients = new Set<net.Socket>();
   const wrappedUIs = new Map<Record<string, unknown>, Map<string, { original: unknown; wrapped: unknown }>>();
@@ -953,7 +955,8 @@ export function createBridge(descriptor: BridgeDescriptor) {
   // Resolve that claim against the live public context before registration;
   // alternative hosts must fail closed rather than throwing at extension load.
   // followUpIfBusy: `prompt` takes deliverAs "followUpIfBusy" and answers whether the host admitted it.
-  const capabilities: Record<string, boolean> = { ...descriptor.capabilities, guardedReload: descriptor.selfPrime === true, followUpIfBusy: true };
+  // switchFirst: no destination projection precedes its session_switch (pd-tzro).
+  const capabilities: Record<string, boolean> = { ...descriptor.capabilities, guardedReload: descriptor.selfPrime === true, followUpIfBusy: true, switchFirst: true };
 
   function emulationAvailable(builtin: EmulatedBuiltin, phase: "listing" | "execution"): boolean {
     if (builtin.requiresSideTurn && !descriptor.runSideTurn) return false;
@@ -1452,10 +1455,12 @@ export function createBridge(descriptor: BridgeDescriptor) {
     if (!descriptor.nativeProjection) return;
     nativeProjectionOwner = field(lastCtx, "sessionManager");
     try {
-      // A store change can land before session_switch reaches the bridge; the
-      // switch handler re-projects after announcing the new identity (pd-tzro).
+      // A store change can land before or while the bridge adopts a switch
+      // (registry construction reads host state). Only the identity clients
+      // were last told about may project; the switch handler re-projects
+      // after announcing the new one (pd-tzro).
       nativeProjectionUnsub = descriptor.nativeProjection.subscribe(nativeProjectionOwner, (value: unknown) => {
-        if ((optionalHostCall(nativeProjectionOwner, "getSessionFile") ?? null) === sessionFile) projectNativeState(value);
+        if ((optionalHostCall(nativeProjectionOwner, "getSessionFile") ?? null) === announcedSessionFile) projectNativeState(value);
       });
     } catch {}
     refreshNativeProjection();
@@ -2855,6 +2860,7 @@ export function createBridge(descriptor: BridgeDescriptor) {
     const identity = deriveSessionIdentity(ctx, descriptor);
     if (!identity) return;
     ({ sessionFile, sessionId, cwd } = identity);
+    announcedSessionFile = sessionFile;
     const claimKey = `${descriptor.harnessId}:${instanceId}`;
     socketPath = socketPathFor(claimKey);
     registryPath = path.join(REGISTRY_DIR, `${descriptor.harnessId}-${instanceId}.json`);
@@ -2927,6 +2933,7 @@ export function createBridge(descriptor: BridgeDescriptor) {
         },
       });
     }
+    announcedSessionFile = sessionFile;
     refreshNativeProjection();
   });
 

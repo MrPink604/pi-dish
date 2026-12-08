@@ -172,6 +172,9 @@ test('the bridge announces a switch before any projection of the destination (pd
         assert.ok(switchAt >= 0, 'the switch is announced');
         assert.ok(destination.length > 0, 'the destination is projected after it');
         assert.ok(destination.every(frame => frame.index > switchAt), `destination projected before the switch: ${JSON.stringify(wire)}`);
+        // Store updates for the announced transcript still project.
+        host.child.kill('SIGWINCH');
+        await waitFor(() => wire.some(frame => JSON.stringify(frame.data).includes('stable update')), 'stable-file projection');
     }
     finally {
         await host.stop();
