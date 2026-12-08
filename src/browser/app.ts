@@ -22,7 +22,7 @@ import { createDrawerSwipe, isDrawerOpenBlocked } from './drawer-swipe';
 import { createSidebarLists } from './sidebar-lists';
 import { createSidebarControls } from './sidebar-controls';
 import { createBots } from './bots';
-import { renderSidebar, type SidebarProjectionMemo } from './sidebar-render';
+import { renderSidebar, sidebarMode, type SidebarProjectionMemo } from './sidebar-render';
 import { createSessionView } from './session-view';
 import { createMainPane } from './main-pane';
 import { createSessionResume } from './session-resume';
@@ -813,14 +813,19 @@ function renderSessions() {
     sessionListFrame = null;
     if (sidebarControls.dragging) return;
     const sidebarFamilyRootMap = sidebarControls.familyRoots();
+    const scope = sidebarQuery.scope();
+    const mode = sidebarMode(sidebarQuery.tab, sidebarQuery.view, sidebarQuery.query, scope);
     const projection = renderSidebar({
       ...sessionState.sessions, selected: sessionState.currentSession,
-      tab: sidebarQuery.tab, view: sidebarQuery.view, query: sidebarQuery.query, queriedFor: sidebarLists.queriedFor, scope: sidebarQuery.scope(), indexing: sidebarLists.indexing,
+      tab: sidebarQuery.tab, view: sidebarQuery.view, query: sidebarQuery.query, queriedFor: sidebarLists.queriedFor, scope, indexing: sidebarLists.indexing,
       contextMetric: displayPreferences.contextMetric, pending: [...pendingSessionSpawns.entries()], selectedSpawn: sessionView.spawnId,
       expanded: sidebarControls.expanded, collapsed: sidebarControls.collapsed, pinned: sidebarControls.pinned, roots: sidebarFamilyRootMap,
       closeConfirm: sidebarControls.closeConfirm, closeBusy: sidebarControls.closeBusy, multiHost: isMultiHost(),
       bots: bots.list, botRetireArmed: bots.armed, botsHostId: bots.hostId, selfHostId: hostDirectory.self.hostId, reviews: reviewInbox.sidebar(),
       unread: sidebarActivity.unread, hostChip, cuSeat: (hostId, context) => cuViewerController.seatCue(hostId, context),
+      renderLimit: sidebarQuery.tab === 'all' ? sidebarControls.renderLimitFor(mode) : undefined,
+      hostRenderLimits: sidebarQuery.tab === 'all' ? sidebarControls.hostRenderLimitsFor(mode) : undefined,
+      revealKey: sidebarControls.pendingScrollKey,
       hosts: effectiveHosts().map(host => {
         const cache = hostSessionLoader.getCache(host);
         return { ...host, state: hostConnections.stateOf(host), key: hostKeyOf(host), color: hostPresentation.colorFor(host.hostId || null),

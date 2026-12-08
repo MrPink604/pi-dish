@@ -4,8 +4,13 @@ import { sessionKey, sessionRefKey, parseSessionKey } from './helper-identity';
 import { buildSessionFamilies, resolveParentKey, sessionFamilyParentId } from './helper-sessions';
 import { escapeHtml } from '../core/helper-format';
 import type { SessionFamily } from './shared-helper-types';
-import type { SidebarProjection } from './sidebar-render';
+import { INITIAL_HOST_RENDER_LIMIT, type SidebarProjection } from './sidebar-render';
 import { BOT_CLOSED_PREFIX, botClosedKey, botCollapseKey, findBotRevealPath, type SidebarBot } from './bots';
+
+const INITIAL_ALL_RENDER_LIMIT = 24;
+const ALL_RENDER_BATCH_SIZE = 24;
+const MAX_SAVED_MODES = 8;
+const SCROLL_PREFETCH_PX = 250;
 
 /** Sidebar preferences and row actions own their DOM, timers and captured host endpoints. */
 export function createSidebarControls(options: {
@@ -32,6 +37,54 @@ export function createSidebarControls(options: {
   const rowKeys = new WeakMap<Element, string>();
   let lastProjection: SidebarProjection | null = null;
   let lastMode: string | undefined | null = null;
+  interface ModeScrollState { scrollTop: number; renderLimit: number; hostLimits: Map<string, number> }
+  const modeState = new Map<string, ModeScrollState>();
+  let activeLimit = INITIAL_ALL_RENDER_LIMIT, hostLimits = new Map<string, number>(), hasMore = false, loadMorePending = false, suppressAutoLoad = false;
+  let pendingScrollKey: string | null = null, restoreTarget: { mode: string; scrollTop: number; renderLimit: number } | null = null;
+  let restoreFrame: number | null = null, scrollCheckFrame: number | null = null;
+  let sentinelObserver: IntersectionObserver | null = null, observedSentinel: Element | null = null;
+  function cancelRestore() { restoreTarget = null; loadMorePending = false; if (restoreFrame !== null) { window.cancelAnimationFrame(restoreFrame); restoreFrame = null; } }
+  function saveModeState(mode: string) {
+    modeState.delete(mode);
+    modeState.set(mode, { scrollTop: list.scrollTop, renderLimit: activeLimit, hostLimits: new Map(hostLimits) });
+    if (modeState.size > MAX_SAVED_MODES) { const oldest = modeState.keys().next().value; if (oldest !== undefined) modeState.delete(oldest); }
+  }
+  function renderLimitFor(mode: string): number {
+    if (mode === lastMode) return activeLimit;
+    const saved = modeState.get(mode);
+    return saved ? Math.min(saved.renderLimit, INITIAL_ALL_RENDER_LIMIT) : INITIAL_ALL_RENDER_LIMIT;
+  }
+  function hostRenderLimitsFor(mode: string): ReadonlyMap<string, number> | undefined {
+    const map = mode === lastMode ? hostLimits : modeState.get(mode)?.hostLimits;
+    return map?.size ? map : undefined;
+  }
+  function loadMore() { if (!disposed && hasMore && !loadMorePending && !suppressAutoLoad) { loadMorePending = true; activeLimit += ALL_RENDER_BATCH_SIZE; render(); } }
+  function syncSentinel() {
+    const sentinel = hasMore ? list.querySelector('.sidebar-scroll-sentinel') : null;
+    if (!sentinel) { if (observedSentinel && sentinelObserver) sentinelObserver.unobserve(observedSentinel); observedSentinel = null; return; }
+    if (!sentinelObserver && typeof window.IntersectionObserver === 'function') {
+      sentinelObserver = new window.IntersectionObserver(entries => {
+        if (!disposed && hasMore && entries.some(entry => entry.isIntersecting)) loadMore();
+      }, { root: list, rootMargin: `${SCROLL_PREFETCH_PX}px 0px` });
+    }
+    if (sentinelObserver && observedSentinel !== sentinel) {
+      if (observedSentinel) sentinelObserver.unobserve(observedSentinel);
+      sentinelObserver.observe(sentinel); observedSentinel = sentinel;
+    }
+  }
+  function scrollPendingTarget() {
+    if (!pendingScrollKey) return;
+    const element = renderedRows.get(JSON.stringify([pendingScrollKey, 0]))?.element;
+    if (!element?.isConnected) return;
+    const listRect = list.getBoundingClientRect(), rect = element.getBoundingClientRect();
+    if (listRect.height > 0 && (rect.bottom <= listRect.top || rect.top >= listRect.bottom)) {
+      // Jumping to a far-down revealed row lands next to the sentinel; suppress its initial fire so intervening rows stay unrendered.
+      suppressAutoLoad = true;
+      element.scrollIntoView({ block: 'nearest' });
+      window.requestAnimationFrame(() => window.requestAnimationFrame(() => { suppressAutoLoad = false; }));
+    }
+    pendingScrollKey = null;
+  }
   interface ToggleAnchor { top: number; find: () => HTMLElement | undefined }
   let toggleAnchor: ToggleAnchor | null = null;
   function pinToggle(control: HTMLElement, find: () => HTMLElement | undefined) {
@@ -122,6 +175,11 @@ export function createSidebarControls(options: {
     if (classes.contains('host-section-empty')) return { key: 'host-section-empty', leaf: true };
     if (classes.contains('host-offline-note')) return { key: 'host-offline:' + (el.textContent || ''), leaf: true };
     if (classes.contains('scope-hidden-note')) return { key: 'scope-hidden:' + (el.textContent || ''), leaf: true };
+    if (classes.contains('sidebar-scroll-sentinel')) return { key: 'scroll-sentinel', leaf: true };
+    if (classes.contains('sidebar-load-more-host')) {
+      const key = el.getAttribute('data-host-more');
+      return key ? { key: 'host-more:' + key, leaf: true } : null;
+    }
     return null;
   }
   function liveChildKey(el: Element): string | null {
@@ -209,13 +267,17 @@ export function createSidebarControls(options: {
     if (disposed || drag) return false;
     // An unchanged poll hands back the very projection it rendered last time
     // (the renderer's memo), so there is nothing to compare row by row.
-    if (projection === lastProjection) { toggleAnchor = null; return false; }
+    if (projection === lastProjection) { loadMorePending = false; toggleAnchor = null; scrollPendingTarget(); return false; }
     lastProjection = projection;
+    loadMorePending = false;
     const structureChanged = layout !== projection.layout;
     const changed = projection.rows.filter(row => renderedRows.get(row.key)?.html !== row.html);
     if (!structureChanged && !changed.length) {
       lastMode = projection.mode;
+      hasMore = !!projection.hasMore;
       toggleAnchor = null;
+      scrollPendingTarget();
+      syncSentinel();
       return false;
     }
     const pinnedToggle = toggleAnchor;
@@ -235,6 +297,19 @@ export function createSidebarControls(options: {
     for (const row of projection.rows) next.set(row.key, replacements.get(row.key) || renderedRows.get(row.key)!);
     const nextMode = projection.mode;
     const preserveScroll = lastMode !== null && nextMode === lastMode;
+    let restoreScrollNow = 0;
+    if (lastMode !== null && lastMode !== undefined && nextMode !== lastMode) {
+      saveModeState(lastMode); cancelRestore();
+      const saved = nextMode ? modeState.get(nextMode) : undefined;
+      hostLimits = saved ? new Map(saved.hostLimits) : new Map();
+      if (saved && saved.renderLimit > INITIAL_ALL_RENDER_LIMIT) {
+        activeLimit = INITIAL_ALL_RENDER_LIMIT;
+        restoreTarget = { mode: nextMode!, scrollTop: saved.scrollTop, renderLimit: saved.renderLimit };
+      } else {
+        activeLimit = saved?.renderLimit ?? INITIAL_ALL_RENDER_LIMIT;
+        restoreScrollNow = saved?.scrollTop ?? 0;
+      }
+    }
     const savedScrollTop = preserveScroll ? list.scrollTop : 0;
     let anchorCandidates: { key: string; top: number }[] = [];
     const headerAnchors: { attr: 'data-cwd' | 'data-host-section' | 'data-bot-id'; value: string; top: number }[] = [];
@@ -281,7 +356,15 @@ export function createSidebarControls(options: {
       for (const [key, row] of replacements) renderedRows.get(key)!.element.replaceWith(row.element);
     }
     for (const [key, row] of replacements) rowKeys.set(row.element, key);
-    layout = projection.layout; renderedRows = next; lastMode = nextMode;
+    layout = projection.layout; renderedRows = next; lastMode = nextMode; hasMore = !!projection.hasMore;
+    if (restoreScrollNow > 0) list.scrollTop = restoreScrollNow;
+    else if (restoreTarget && nextMode === restoreTarget.mode) {
+      if (activeLimit >= restoreTarget.renderLimit || !hasMore) { list.scrollTop = restoreTarget.scrollTop; restoreTarget = null; }
+      else if (restoreFrame === null) restoreFrame = window.requestAnimationFrame(() => {
+        restoreFrame = null;
+        if (!disposed && restoreTarget && lastMode === restoreTarget.mode) { activeLimit = Math.min(restoreTarget.renderLimit, activeLimit + ALL_RENDER_BATCH_SIZE); render(); }
+      });
+    } else if (!preserveScroll) list.scrollTop = 0;
     if (savedScrollTop > 0) {
       if (list.scrollTop !== savedScrollTop) list.scrollTop = savedScrollTop;
       const nextListTop = list.getBoundingClientRect().top;
@@ -334,6 +417,8 @@ export function createSidebarControls(options: {
       Array.from(list.querySelectorAll<HTMLElement>('.workspace-new-btn')).find(button =>
         button.dataset.path === focused.dataset.path && button.dataset.host === focused.dataset.host)?.focus({ preventScroll: true });
     }
+    if (!restoreTarget) scrollPendingTarget();
+    syncSentinel();
     return true;
   }
   function savePins() { write('pi-dish-pinned-sessions', pinned); }
@@ -363,18 +448,35 @@ export function createSidebarControls(options: {
     // List replacement is the only writer of lineage/cwd. Activity and name
     // patches retain the list object and cannot change family membership.
     if (rootLists === sessionState.sessions) return rootMap;
-    const rows = sessions(), roots = buildSessionFamilies(rows), map = new Map<string, string>();
-    const visit = (node: SessionFamily<SessionEntry>, root: string) => { map.set(sessionRefKey(node.session), root); for (const child of node.children) visit(child, root); };
-    for (const root of roots) visit(root, sessionRefKey(root.session));
-    const byKey = new Map(rows.map(row => [sessionRefKey(row), row]));
-    for (const [member, visibleRoot] of map) {
-      let canonical = visibleRoot, cursor = byKey.get(visibleRoot); const seen = new Set([canonical]);
-      while (cursor) {
-        const parent = resolveParentKey(cursor.host, sessionFamilyParentId(cursor));
-        if (!parent || seen.has(parent)) break;
-        canonical = parent; seen.add(canonical); cursor = byKey.get(canonical);
+    const rows = sessions(), map = new Map<string, string>();
+    const linked = rows.filter(row => !!sessionFamilyParentId(row));
+    if (linked.length) {
+      const needed = new Set<string>();
+      const byKey = new Map(rows.map(row => [sessionRefKey(row), row]));
+      for (const row of linked) {
+        let cur: SessionEntry | undefined = row;
+        while (cur) {
+          const key = sessionRefKey(cur);
+          if (needed.has(key)) break;
+          needed.add(key);
+          const parent = resolveParentKey(cur.host, sessionFamilyParentId(cur));
+          cur = parent ? byKey.get(parent) : undefined;
+        }
       }
-      map.set(member, canonical);
+      const subset = [...needed].map(key => byKey.get(key)!);
+      const roots = buildSessionFamilies(subset);
+      const visit = (node: SessionFamily<SessionEntry>, root: string) => { map.set(sessionRefKey(node.session), root); for (const child of node.children) visit(child, root); };
+      for (const root of roots) visit(root, sessionRefKey(root.session));
+      for (const [member, visibleRoot] of map) {
+        let canonical = visibleRoot, cursor = byKey.get(visibleRoot); const seen = new Set([canonical]);
+        while (cursor) {
+          const parent = resolveParentKey(cursor.host, sessionFamilyParentId(cursor));
+          if (!parent || seen.has(parent)) break;
+          canonical = parent; seen.add(canonical); cursor = byKey.get(canonical);
+        }
+        if (canonical === member) map.delete(member);
+        else map.set(member, canonical);
+      }
     }
     rootLists = sessionState.sessions; rootMap = map;
     return map;
@@ -382,6 +484,7 @@ export function createSidebarControls(options: {
   function reveal(id: string, host = sessionState.sessionHostId(id)) {
     if (disposed) return;
     const all = sessions(), key = sessionKey(host, id);
+    pendingScrollKey = key;
     const botList = options.bots?.() ?? [];
     if (botList.length) {
       const botPath = findBotRevealPath(botList, all, key, options.botsHostId?.() ?? options.selfHostId?.() ?? null);
@@ -494,6 +597,16 @@ export function createSidebarControls(options: {
   }
   function mount() {
     if (disposed || mounted) return; mounted = true; const { signal } = lifetime;
+    list.addEventListener('scroll', () => {
+      if (disposed || !hasMore || scrollCheckFrame !== null) return;
+      scrollCheckFrame = window.requestAnimationFrame(() => {
+        scrollCheckFrame = null;
+        if (!disposed && hasMore && list.clientHeight > 0 && list.scrollHeight - list.scrollTop - list.clientHeight < SCROLL_PREFETCH_PX) loadMore();
+      });
+    }, { passive: true, signal });
+    for (const eventName of ['wheel', 'touchstart', 'pointerdown'] as const) {
+      list.addEventListener(eventName, () => { cancelRestore(); suppressAutoLoad = false; }, { passive: true, signal });
+    }
     list.addEventListener('pointerdown', event => {
       if (drag || !(event.target instanceof Element)) return;
       const handle = event.target.closest('.session-drag-handle'), family = handle?.closest<HTMLElement>('.session-family-root'), segment = family?.parentElement;
@@ -566,6 +679,15 @@ export function createSidebarControls(options: {
       }
       if (target.closest('.session-close-btn')) { event.stopPropagation(); if (id) closeClick(id, host); return; }
       if (target.closest('.session-drag-handle')) return;
+      const moreHostBtn = target.closest<HTMLElement>('.sidebar-load-more-host');
+      if (moreHostBtn) {
+        const hostKey = moreHostBtn.dataset.hostMore;
+        if (hostKey) {
+          hostLimits.set(hostKey, (hostLimits.get(hostKey) ?? INITIAL_HOST_RENDER_LIMIT) + ALL_RENDER_BATCH_SIZE);
+          render();
+        }
+        return;
+      }
       const newButton = target.closest<HTMLElement>('.workspace-new-btn'); if (newButton) { if (newButton.dataset.path) options.create(newButton.dataset.path, newButton.dataset.host || null); return; }
       const hostHeader = target.closest<HTMLElement>('.host-section-header');
       if (hostHeader) {
@@ -596,8 +718,9 @@ export function createSidebarControls(options: {
       event.preventDefault(); openMenu(session, event.clientX, event.clientY);
     }, { signal });
   }
-  function dispose() { if (disposed) return; disposed = true; lifetime.abort(); clearConfirm(); busy = null; closeMenu(); menu?.remove(); menu = null; if (drag) finishDrag(drag, false); layout = ''; renderedRows.clear(); lastProjection = null; lastMode = null; toggleAnchor = null; rootMap.clear(); rootLists = null; }
-  return { mount, dispose, updateList, migrate, reloadPreferences, toggleGroup, toggleFamily, familyRoots, reveal, togglePin, closeClick, performClose, openMenu, closeMenu,
+  function dispose() { if (disposed) return; disposed = true; lifetime.abort(); cancelRestore(); if (scrollCheckFrame !== null) { window.cancelAnimationFrame(scrollCheckFrame); scrollCheckFrame = null; } sentinelObserver?.disconnect(); sentinelObserver = null; observedSentinel = null; modeState.clear(); hostLimits.clear(); hasMore = false; pendingScrollKey = null; clearConfirm(); busy = null; closeMenu(); menu?.remove(); menu = null; if (drag) finishDrag(drag, false); layout = ''; renderedRows.clear(); lastProjection = null; lastMode = null; toggleAnchor = null; rootMap.clear(); rootLists = null; }
+  return { mount, dispose, updateList, migrate, reloadPreferences, toggleGroup, toggleFamily, familyRoots, reveal, togglePin, closeClick, performClose, openMenu, closeMenu, renderLimitFor, hostRenderLimitsFor,
     get menuOpen() { return !!menuOwner; }, get dragging() { return !!drag; }, get closeConfirm() { return confirm?.key || null; }, get closeBusy() { return busy?.key || null; },
-    get collapsed(): ReadonlySet<string> { return collapsed; }, get expanded(): ReadonlySet<string> { return expanded; }, get pinned(): readonly string[] { return pinned; } };
+    get collapsed(): ReadonlySet<string> { return collapsed; }, get expanded(): ReadonlySet<string> { return expanded; }, get pinned(): readonly string[] { return pinned; },
+    get pendingScrollKey() { return pendingScrollKey; } };
 }

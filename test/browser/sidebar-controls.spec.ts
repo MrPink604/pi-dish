@@ -947,4 +947,124 @@ test('collapsed-headers-only viewport, unchanged ranked mode toggle, and double-
   expect(result.renameScrollDelta).toBeLessThanOrEqual(1);
 });
 
+test('All tab renders 1,500 sessions incrementally, supports full-corpus search, deep reveal, scroll restore, and in-place polls', async ({ page, fleet }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => localStorage.removeItem('pi-dish-hosts'));
+  await page.reload();
+  await expect.poll(() => page.evaluate(() => typeof fixtureApp !== 'undefined' && !!fixtureApp.features?.sidebarLists)).toBe(true);
+
+  const now = Date.now();
+  const totalPrevious = 1500;
+  const liveSession = {
+    id: 'live-0000', host: fleet.self.hostId, name: 'Live work', isActive: true,
+    cwd: '/work/proj-00', lastActivity: new Date(now - 5_000).toISOString(), model: 'claude-sonnet-4',
+  };
+  const historical = Array.from({ length: totalPrevious }, (_, i) => ({
+    id: `hist-${String(i).padStart(4, '0')}`,
+    host: fleet.self.hostId,
+    name: i === 1450 ? 'Unrendered Needle 1450' : i === 1400 ? 'Deep Selected 1400' : `History ${i}`,
+    isActive: false,
+    cwd: `/work/proj-${String(Math.floor(i / 50)).padStart(2, '0')}`,
+    lastActivity: new Date(now - (i + 1) * 60_000).toISOString(),
+    model: 'claude-sonnet-4',
+  }));
+
+  await page.route(`${fleet.self.base}/api/sessions?*`, route => {
+    const url = new URL(route.request().url());
+    const q = (url.searchParams.get('q') || '').toLowerCase();
+    const activeOnly = url.searchParams.get('active') === '1';
+    const match = (s: { name: string; id: string }) => !q || s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q);
+    return route.fulfill({
+      json: {
+        active: [liveSession].filter(match),
+        previous: activeOnly ? [] : historical.filter(match),
+        indexing: false,
+      },
+    });
+  });
+  await page.route('**/api/sessions/*/messages*', route => route.fulfill({ json: { messages: [], total: 0, hasMore: false } }));
+  await page.route('**/api/sessions/*/relations*', route => route.fulfill({ json: { parent: null, children: [], subagents: [] } }));
+  await page.route('**/api/sessions/*/stream*', route => route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'event: init\ndata: {"turnInProgress":false}\n\n' }));
+  await page.route('**/api/sessions/*/commands*', route => route.fulfill({ json: { commands: [] } }));
+  await page.route('**/api/sessions/*/models*', route => route.fulfill({ json: { models: [] } }));
+  await page.route('**/api/sessions/*/reviews*', route => route.fulfill({ json: { reviews: [] } }));
+  await page.route('**/api/sessions/*/stats', route => route.fulfill({ json: { model: 'claude-sonnet-4', cwd: '/work', hardCacheMisses: 0, costs: { total: 0 } } }));
+  await page.route('**/api/sessions/*/share*', route => route.fulfill({ status: 404, json: {} }));
+  await page.route('**/api/pages?*', route => route.fulfill({ json: [] }));
+
+  await page.locator('.header-menu-btn:visible, .empty-menu-btn:visible').first().click();
+  await expect(page.locator('#sidebar')).toHaveClass(/\bopen\b/);
+  await expect.poll(async () => (await page.locator('#sidebar').boundingBox())?.x).toBe(0);
+
+  // 1. Open All tab: renders only initial batch (1 live + 24 historical = 25, far below 1,501), keeps exact full workspace count (51 = 1 live + 50 hist), shows sentinel without Load more button.
+  await page.locator('#tabAll').click();
+  await expect.poll(() => page.locator('#sessionList .session-item').count()).toBe(25);
+  const initialStats = await page.evaluate(() => ({
+    items: document.querySelectorAll('#sessionList .session-item').length,
+    firstGroupCount: document.querySelector('#sessionList .workspace-group-header[data-cwd="/work/proj-00"] .workspace-group-count')?.textContent,
+    hasSentinel: !!document.querySelector('#sessionList .sidebar-scroll-sentinel'),
+    hasLoadMoreBtn: !!document.querySelector('#sessionList .sidebar-load-more-host'),
+  }));
+  expect(initialStats).toEqual({ items: 25, firstGroupCount: '51', hasSentinel: true, hasLoadMoreBtn: false });
+
+  // Retain handle to the first rendered row to prove incremental append & poll refresh do NOT rebuild unchanged DOM cards.
+  await page.evaluate(() => {
+    (window as unknown as { __keptCard?: Element }).__keptCard = fixtureElement(document.querySelector('#sessionList .session-item[data-id="live-0000"]'), 'live-0000');
+  });
+
+  // 2. Seamless infinite scroll appends more rows without detaching existing cards.
+  await page.evaluate(() => {
+    const list = fixtureElement(document.getElementById('sessionList'), '#sessionList');
+    list.scrollTop = list.scrollHeight;
+  });
+  await expect.poll(() => page.locator('#sessionList .session-item').count()).toBeGreaterThanOrEqual(48);
+  expect(await page.evaluate(() => (window as unknown as { __keptCard?: Element }).__keptCard?.isConnected)).toBe(true);
+  const scrolledBeforePoll = await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop);
+  expect(scrolledBeforePoll).toBeGreaterThan(500);
+
+  // 3. Poll refresh patches in place, preserves scrollTop and keeps existing DOM cards attached.
+  liveSession.name = 'Live work updated';
+  await page.evaluate(() => fixtureApp.features.sidebarLists.refresh());
+  await expect(page.locator('#sessionList .session-item[data-id="live-0000"] .session-item-name')).toHaveText('Live work updated');
+  const afterPoll = await page.evaluate(() => ({
+    scrollTop: fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop,
+    items: document.querySelectorAll('#sessionList .session-item').length,
+  }));
+  expect(Math.abs(afterPoll.scrollTop - scrolledBeforePoll)).toBeLessThanOrEqual(2);
+  expect(afterPoll.items).toBeGreaterThanOrEqual(48);
+
+  // 4. Switching Active -> All restores scroll position and rendered slice, while Active stays unaffected.
+  await page.locator('#tabActive').click();
+  await expect(page.locator('#sessionList .session-item')).toHaveCount(1);
+  expect(await page.locator('#sessionList .sidebar-scroll-sentinel').count()).toBe(0);
+  await page.locator('#tabAll').click();
+  await expect.poll(() => page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop)).toBeGreaterThan(500);
+  const restoredScroll = await page.evaluate(() => fixtureElement(document.getElementById('sessionList'), '#sessionList').scrollTop);
+  expect(Math.abs(restoredScroll - scrolledBeforePoll)).toBeLessThanOrEqual(4);
+
+  // 5. Search/filter covers ALL 1,500 sessions, including unrendered session #1450.
+  await page.locator('#filterInput').fill('Needle 1450');
+  await expect(page.locator('#sessionList .session-item[data-id="hist-1450"]')).toHaveCount(1);
+  await page.locator('#filterInput').fill('');
+  await expect.poll(() => page.locator('#sessionList .session-item').count()).toBeGreaterThanOrEqual(24);
+
+  // 6. Selecting/revealing a far-down session (#1400) renders it with .active highlight and scrolls it into view WITHOUT rendering 1,400 intervening rows.
+  await page.evaluate(host => fixtureApp.features.sessionView.select('hist-1400', { host }), fleet.self.hostId);
+  await expect(page.locator('#sessionList .session-item[data-id="hist-1400"]')).toHaveClass(/\bactive\b/);
+  await page.waitForTimeout(200); // ensure sentinel does not cascade-load intervening rows
+  const afterReveal = await page.evaluate(() => {
+    const list = fixtureElement(document.getElementById('sessionList'), '#sessionList');
+    const row = fixtureElement(list.querySelector<HTMLElement>('.session-item[data-id="hist-1400"]'), 'hist-1400');
+    const lr = list.getBoundingClientRect(), rr = row.getBoundingClientRect();
+    return {
+      items: list.querySelectorAll('.session-item').length,
+      inView: rr.bottom > lr.top && rr.top < lr.bottom,
+      groupCount: row.closest('.session-segment')?.querySelector('.workspace-group-count')?.textContent,
+    };
+  });
+  expect(afterReveal.items).toBeLessThan(120);
+  expect(afterReveal.inView).toBe(true);
+  expect(afterReveal.groupCount).toBe('50');
+});
+
 export {};

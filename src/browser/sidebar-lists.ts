@@ -11,6 +11,7 @@ import { queryHosts } from './search-data';
 import type { createSidebarActivity } from './sidebar-activity';
 import { classifyOriginError, type OriginFailure } from './origin-reachability';
 export type SidebarListHost = SessionHost & HelperHost;
+const HISTORY_POLL_MAX_AGE_MS = 60_000;
 /** Fan-out, polling and indexing timers share the current sidebar query generation. */
 export function createSidebarLists(options: {
   document: Document; request: ApiRequest; sessionState: SessionState; activity: ReturnType<typeof createSidebarActivity>;
@@ -71,6 +72,12 @@ export function createSidebarLists(options: {
     onAnswer: (host, ids, complete, startedAt) => { if (!disposed) sessionState.noteAnswer(host.hostId || null, ids, complete, startedAt); },
     onPublish: query => { if (disposed) return; if (query !== undefined) queriedFor = query; publish(); },
     onError: (host, error) => { if (!disposed && host.self) console.error('Failed to load sessions:', error); },
+    onActiveClosed: host => {
+      if (disposed || !options.all() || options.query()) return;
+      const key = hostKeyOf(host);
+      const target = options.pollable().find(entry => hostKeyOf(entry) === key);
+      if (target) void loadOne(target, undefined, true, sequence, true);
+    },
   });
   // Toast only on false → true; rows that drop out re-arm.
   let askPendingSeen = new Set<string>();
@@ -113,7 +120,7 @@ export function createSidebarLists(options: {
       }
     }
   }
-  async function load(query?: string, { withPrevious = options.all(), background = false, respectBackoff = false } = {}) {
+  async function load(query?: string, { withPrevious = options.all(), background = false, respectBackoff = false, reuseFreshHistory = false } = {}) {
     if (disposed) return;
     const current = background ? sequence : ++sequence;
     if (!background) { busy(false); pendingHosts.clear(); }
@@ -127,7 +134,8 @@ export function createSidebarLists(options: {
     renderProgress();
     await Promise.allSettled(hosts.map(host => {
       if (respectBackoff && host.self && Date.now() < retrySelfAt) return;
-      return loadOne(host, query, withPrevious, current, background);
+      const hostWithPrevious = withPrevious && !(reuseFreshHistory && !query && !indexing && loader.hasFreshHistory(host, HISTORY_POLL_MAX_AGE_MS));
+      return loadOne(host, query, hostWithPrevious, current, background);
     }));
   }
   /** Readiness is host-local; a slow peer or history scan must not hold a spawn. */
@@ -142,7 +150,11 @@ export function createSidebarLists(options: {
     clearInterval(pollTimer ?? undefined);
     pollTimer = null;
     if (disposed || document.hidden) return;
-    pollTimer = setInterval(() => { if (document.hidden) return; void refresh(true); }, 10000);
+    pollTimer = setInterval(() => {
+      if (document.hidden) return;
+      options.refreshFleet();
+      void load(options.query() || undefined, { background: true, respectBackoff: true, reuseFreshHistory: true });
+    }, 10000);
   }
   function onVisibilityChange() {
     if (disposed) return;

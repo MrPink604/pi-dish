@@ -17,6 +17,8 @@ export interface HostSessionLoaderOptions {
   onAnswer: (host: SessionHost, ids: readonly string[], complete: boolean, startedAt: number) => void;
   onPublish: (query?: string) => void;
   onError: (host: SessionHost, error: unknown) => void;
+  /** Fired when an active-only poll notices a previously live session left `active` while history is cached. */
+  onActiveClosed?: (host: SessionHost) => void;
 }
 
 interface RequestOwner { sequence: number; query: string }
@@ -71,6 +73,7 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
   const owners = new Map<string, RequestOwner>();
   const inflight = new Map<string, Inflight>();
   const indexing = new Map<string, boolean>();
+  const historyLoadedAt = new Map<string, number>();
 
   function load(host: SessionHost, query: string | undefined, withPrevious: boolean, sequence: number): Promise<void> {
     // Capture identity and routing before the first await, including callers
@@ -117,9 +120,13 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
       }
       const active = data.active.map(sessionEntryFromRow);
       let nextPrevious: readonly SessionEntry[];
+      let activeClosed = false;
       if (withPrevious) {
         nextPrevious = data.previous.map(sessionEntryFromRow);
+        if (!wireQuery && !data.indexing) historyLoadedAt.set(key, startedAt);
+        else historyLoadedAt.delete(key);
       } else {
+        if (wireQuery) historyLoadedAt.delete(key);
         nextPrevious = mergeLiveSubagents(cached.previous, data.children?.map(sessionEntryFromRow));
         if (data.previous?.length) {
           const bridges = new Map(data.previous.map(raw => {
@@ -138,6 +145,8 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
         // A resumed bridge moves into `active`; drop its stale closed copy so search doesn't duplicate it.
         const activeIds = new Set(active.map(session => session.id));
         if (activeIds.size) nextPrevious = nextPrevious.filter(session => !activeIds.has(session.id));
+        activeClosed = !wireQuery && historyLoadedAt.has(key)
+          && cached.active.some(session => !activeIds.has(session.id));
       }
       const next: SessionLists = {
         active: withPrevious ? active : mergeActiveHints(active, cached.active),
@@ -150,9 +159,11 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
         withPrevious && !wireQuery && !data.indexing && !data.discoveryTruncated, startedAt);
       caches.set(key, next);
       options.onPublish(owner.query);
+      if (activeClosed) options.onActiveClosed?.(host);
     } catch (error) {
       if (owners.get(key) !== owner) return;
       if (error instanceof ApiHttpError && error.status === 401) {
+        historyLoadedAt.delete(key);
         options.onConnection(host, 'blocked');
         options.onPublish();
         return;
@@ -168,11 +179,16 @@ export function createHostSessionLoader(options: HostSessionLoaderOptions) {
   /** Borrow state-owned rows so acknowledged patches survive failed/partial replay. */
   function retainPublished(host: SessionHost, lists: SessionLists): void { caches.set(hostKeyOf(host), lists); }
   function isIndexing(): boolean { return [...indexing.values()].some(Boolean); }
+  function hasFreshHistory(host: SessionHost, maxAgeMs: number): boolean {
+    const key = hostKeyOf(host);
+    const loadedAt = historyLoadedAt.get(key);
+    return loadedAt !== undefined && caches.has(key) && Date.now() - loadedAt < maxAgeMs;
+  }
   function prune(liveKeys: ReadonlySet<string>): void {
-    for (const map of [caches, owners, inflight, indexing]) {
+    for (const map of [caches, owners, inflight, indexing, historyLoadedAt]) {
       for (const key of map.keys()) if (!liveKeys.has(key)) map.delete(key);
     }
   }
 
-  return { load, getCache, retainPublished, isIndexing, prune, retireRequests() { owners.clear(); inflight.clear(); } };
+  return { load, getCache, retainPublished, isIndexing, hasFreshHistory, prune, retireRequests() { owners.clear(); inflight.clear(); } };
 }

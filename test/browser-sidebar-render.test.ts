@@ -709,4 +709,80 @@ test('open reviews: per-bot chips on a peer bots host, a header total, and leaf 
   assert.doesNotMatch(html, /class="sidebar-review-row[^"]*session-item/);
 });
 
+test('incremental All-tab renderLimit caps DOM rows while keeping full counts, search over all rows, far-down selection, and multi-host visibility', () => {
+  const now = Date.now();
+  const previous = Array.from({ length: 120 }, (_, i) => ({
+    id: `s-${String(i).padStart(3, '0')}`,
+    name: i === 115 ? 'needle-far-down' : `Session ${i}`,
+    cwd: `/work/proj-${String(Math.floor(i / 40)).padStart(2, '0')}`,
+    isActive: false,
+    lastActivity: now - (i + 1) * 60_000,
+  }));
+
+  // 1. Workspace view: renderLimit caps rendered rows, preserves exact full workspace count (40), emits sentinel.
+  const first = render({ previous, tab: 'all', view: 'workspace', renderLimit: 10 });
+  assert.equal(first.rows.length, 10);
+  assert.equal(first.hasMore, true);
+  assert.match(first.layout, /sidebar-scroll-sentinel/);
+  assert.match(first.html, /data-cwd="\/work\/proj-00"[\s\S]*?workspace-group-count">40</, 'group header still shows full 40-session count');
+
+  // 2. Active tab ignores renderLimit completely.
+  const activeAll = render({ active: previous.slice(0, 30).map(s => ({ ...s, isActive: true })), tab: 'active', view: 'workspace', renderLimit: 10 });
+  assert.equal(activeAll.rows.length, 30);
+  assert.equal(activeAll.hasMore, false);
+  assert.doesNotMatch(activeAll.layout, /sidebar-scroll-sentinel/);
+
+  // 3. Far-down selected session renders inside its real workspace header with exact count without rendering intervening rows.
+  const selectedFar = render({ previous, tab: 'all', view: 'workspace', renderLimit: 10, selected: previous[115] });
+  assert.equal(selectedFar.rows.length, 11, '10 budgeted rows + 1 far-down selected row');
+  assert.equal(selectedFar.hasMore, true);
+  assert.match(selectedFar.html, /data-id="s-115"/);
+  assert.match(selectedFar.html, /data-cwd="\/work\/proj-02"[\s\S]*?workspace-group-count">40</);
+  // Once renderLimit covers the selected session, it is never duplicated.
+  const expanded = render({ previous, tab: 'all', view: 'workspace', renderLimit: 120, selected: previous[115] });
+  assert.equal(expanded.rows.length, 120);
+  assert.equal(expanded.hasMore, false);
+  assert.equal(expanded.html.split('data-id="s-115"').length, 2);
+
+  // 4. Search filters ALL sessions before applying renderLimit, finding unrendered session #115.
+  const searched = render({ previous, tab: 'all', view: 'workspace', query: 'needle-far-down', renderLimit: 10 });
+  assert.equal(searched.rows.length, 1);
+  assert.equal(searched.hasMore, false);
+  assert.match(searched.html, /data-id="s-115"/);
+
+  // 5. Recent view keeps full bucket count and includes far-down revealed session without rendering all rows.
+  const recent = render({ previous, tab: 'all', view: 'recent', renderLimit: 10, revealKey: 's-115' });
+  assert.equal(recent.rows.length, 11);
+  assert.equal(recent.hasMore, true);
+  assert.match(recent.html, /data-id="s-115"/);
+
+  // 6. Multi-host workspace view renders BOTH host sections immediately with full counts and a non-last Show more button.
+  const SELF = '11111111-1111-4111-8111-111111111111';
+  const PEER = '22222222-2222-4222-8222-222222222222';
+  const hosts = [
+    { hostId: SELF, self: true, label: 'desktop', state: 'reachable', key: 'self', color: '#1af', dot: '', hasCache: true },
+    { hostId: PEER, self: false, label: 'tycho', state: 'reachable', key: 'tycho', color: '#fa1', dot: '', hasCache: true },
+  ];
+  const multiPrev = [
+    ...previous.slice(0, 60).map(s => ({ ...s, host: SELF })),
+    { id: 'remote-1', host: PEER, name: 'Remote session', cwd: '/work/proj-00', isActive: false, lastActivity: now - 5000 },
+  ];
+  const multi = render({ previous: multiPrev, tab: 'all', view: 'workspace', multiHost: true, hosts, selfHostId: SELF, renderLimit: 24 });
+  assert.match(multi.html, /host-section-name">desktop<\/span>[\s\S]*?host-section-count">60</);
+  assert.match(multi.html, /host-section-name">tycho<\/span>[\s\S]*?host-section-count">1</);
+  assert.match(multi.html, /data-id="remote-1"/, 'peer host renders immediately despite large first host');
+  assert.match(multi.html, /sidebar-load-more-host" data-host-more="self"/);
+  assert.equal(multi.hasMore, false, 'last host is complete so bottom infinite-scroll sentinel is omitted');
+
+  // 7. Memo invalidates when renderLimit, revealKey, or hostRenderLimits change.
+  const memo: NonNullable<Parameters<typeof renderSidebar>[1]> = {};
+  const m1 = renderSidebar(options({ previous, tab: 'all', view: 'workspace', renderLimit: 10 }), memo);
+  assert.equal(renderSidebar(options({ previous, tab: 'all', view: 'workspace', renderLimit: 10 }), memo), m1);
+  const m2 = renderSidebar(options({ previous, tab: 'all', view: 'workspace', renderLimit: 20 }), memo);
+  assert.notEqual(m2, m1);
+  assert.equal(m2.rows.length, 20);
+  const m3 = renderSidebar(options({ previous: multiPrev, tab: 'all', view: 'workspace', multiHost: true, hosts, selfHostId: SELF, renderLimit: 24, hostRenderLimits: new Map([['self', 40]]) }), memo);
+  assert.equal(m3.rows.length, 41);
+});
+
 export {};

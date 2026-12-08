@@ -668,6 +668,14 @@ body.sidebar-open {
   padding: 0 8px 8px;
 }
 
+.sidebar-scroll-sentinel { height: 1px; pointer-events: none; }
+.sidebar-load-more-host {
+  display: block; width: calc(100% - 16px); margin: 4px 8px 8px; padding: 6px 10px;
+  border: 1px solid var(--line); border-radius: 6px; background: transparent;
+  color: var(--text-muted); font: inherit; font-size: 12px; cursor: pointer;
+}
+.sidebar-load-more-host:hover { color: var(--text); background: var(--bg-hover); }
+
 /* Workspace group header — click toggles collapse; the group keeps its place */
 .workspace-group-header {
   display: flex;

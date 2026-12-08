@@ -29,6 +29,9 @@ export interface SidebarRenderOptions {
   cuSeat?: (hostId?: string | null, context?: CuSeatSessionContext) => CuSessionListCue | null;
   /** Open reviews from hosts reporting `reviewInboxV1`, shown as child rows under their owning session or bot. */
   reviews?: readonly SidebarReview[];
+  renderLimit?: number;
+  hostRenderLimits?: ReadonlyMap<string, number>;
+  revealKey?: string | null;
 }
 /** An open review as its owner's child row shows it; `openable` is false when this browser lacks a feature it requires. */
 export interface SidebarReview {
@@ -41,8 +44,11 @@ export interface SidebarProjection {
   readonly count: number;
   readonly mode?: string;
   readonly visibleHostIds?: readonly (string | null)[];
+  readonly hasMore?: boolean;
   readonly html: string;
 }
+export const INITIAL_HOST_RENDER_LIMIT = 20;
+export const sidebarMode = (tab: string, view: string, query: string, scope: string) => `${tab}\0${view}\0${query}\0${scope}`;
 const MAX_VISUAL_INDENT_DEPTH = 3;
 interface RowOptions {
   familyNode?: SessionFamily<SessionEntry>; familyRootKey?: string; familyDepth?: number; visualDepth?: number; familyPinned?: boolean;
@@ -88,12 +94,11 @@ function sidebarFingerprint(options: SidebarRenderOptions): readonly unknown[] {
     options.indexing ? 1 : 0, options.contextMetric, options.multiHost ? 1 : 0,
     options.selected ? sessionRefKey(options.selected) : null,
     options.selectedSpawn, options.closeConfirm, options.closeBusy, options.botRetireArmed,
-    options.botsHostId ?? null,
-    options.selfHostId ?? null,
-    JSON.stringify(options.bots),
-    JSON.stringify(options.reviews ?? []),
-    new Date(now).setHours(0, 0, 0, 0),
+    options.botsHostId ?? null, options.selfHostId ?? null, options.renderLimit ?? Infinity, options.revealKey ?? null,
+    JSON.stringify(options.bots), JSON.stringify(options.reviews ?? []), new Date(now).setHours(0, 0, 0, 0),
   ];
+  parts.push(options.hostRenderLimits?.size ?? 0);
+  if (options.hostRenderLimits?.size) for (const [key, limit] of [...options.hostRenderLimits.entries()].sort((a, b) => a[0].localeCompare(b[0]))) parts.push(key, limit);
   parts.push(options.pending.length);
   for (const [id, spawn] of options.pending) parts.push(id, spawn.cwd, spawn.harness, spawn.harnessLabel, spawn.target ? 1 : 0, spawn.host);
   parts.push(options.pinned.length);
@@ -124,15 +129,22 @@ function sidebarFingerprint(options: SidebarRenderOptions): readonly unknown[] {
       parts.push(host, cue ? `${cue.state}\0${cue.tone}\0${cue.label}\0${cue.title}` : '');
     }
   }
+  const rowCueCache = new Map<string, string>();
   for (const list of [options.active, options.previous]) {
     parts.push(list.length);
     for (const session of list) {
-      const rowCue = options.cuSeat?.(session.host || options.selfHostId || null, {
-        cuOwnerId: session.cuOwnerId ?? null,
-        desktopAccessLost: session.cuDesktopAccessLost === true,
-        desktopChecking: session.cuDesktopChecking === true,
-        sessionScoped: true,
-      }) ?? null;
+      let rowCueKey = '';
+      if (options.cuSeat) {
+        const cueHost = session.host || options.selfHostId || null;
+        const ownerId = session.cuOwnerId ?? null, lost = session.cuDesktopAccessLost === true, checking = session.cuDesktopChecking === true;
+        const cacheKey = `${cueHost ?? ''}\0${ownerId ?? ''}\0${lost ? 1 : 0}\0${checking ? 1 : 0}`;
+        rowCueKey = rowCueCache.get(cacheKey) ?? (() => {
+          const cue = options.cuSeat!(cueHost, { cuOwnerId: ownerId, desktopAccessLost: lost, desktopChecking: checking, sessionScoped: true });
+          const val = cue ? `${cue.state}\0${cue.tone}\0${cue.owner ?? ''}\0${cue.label}\0${cue.title}` : '';
+          rowCueCache.set(cacheKey, val);
+          return val;
+        })();
+      }
       parts.push(
         session.id, session.host, session.hostLabel, session.name, session.model,
         session.harnessId, session.harnessLabel, session.thinkingLevel,
@@ -142,7 +154,7 @@ function sidebarFingerprint(options: SidebarRenderOptions): readonly unknown[] {
         session.contextPercent, session.contextTokens, session.cwd, session.routine, session.routineId,
         session.private ? 1 : 0,
         session.cuOwnerId ?? '', session.cuDesktopAccessLost ? 1 : 0, session.cuDesktopChecking ? 1 : 0,
-        rowCue ? `${rowCue.state}\0${rowCue.tone}\0${rowCue.owner ?? ''}\0${rowCue.label}\0${rowCue.title}` : '',
+        rowCueKey,
         session.parentId, session.parentSource, session.familyParentId, session.searchScore,
         session.searchSnippet, session.lastActivity, relativeTimeFingerprint(session.lastActivity, now),
         cacheExpiryFingerprint(session.cacheExpiry, now), options.unread(session) ? 1 : 0,
@@ -159,9 +171,21 @@ function sameFingerprint(previous: readonly unknown[], next: readonly unknown[])
   return true;
 }
 
+const parsedTimestampMs = new Map<string, number>();
+function parseTimestampMs(ts: SessionEntry['lastActivity']): number {
+  if (typeof ts === 'number') return ts;
+  if (typeof ts !== 'string') return NaN;
+  const cached = parsedTimestampMs.get(ts);
+  if (cached !== undefined) return cached;
+  const parsed = Date.parse(ts);
+  if (parsedTimestampMs.size >= 4096) parsedTimestampMs.clear();
+  parsedTimestampMs.set(ts, parsed);
+  return parsed;
+}
+
 function relativeTimeFingerprint(ts: SessionEntry['lastActivity'], now: number): string {
   if (!ts) return '';
-  const seconds = Math.floor(Math.max(0, now - new Date(ts).getTime()) / 1000);
+  const seconds = Math.floor(Math.max(0, now - parseTimestampMs(ts)) / 1000);
   if (seconds < 60) return 'just now';
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `m${minutes}`;
@@ -512,6 +536,10 @@ function renderBotsSegment(tree: BotSessionTree, botsHostId: string | null) {
 
 function renderSessions() {
   hostSectionsShown = null; // only the workspace view builds host sections
+  const renderLimit = options.tab === 'all' && typeof options.renderLimit === 'number' && Number.isFinite(options.renderLimit)
+    ? Math.max(1, Math.floor(options.renderLimit)) : Infinity;
+  const targetKey = options.revealKey || selectedKey;
+  let hasMore = false;
   const { active, previous } = options;
   // Live subagents belong on the Active tab; the count badge still counts only controllable sessions.
   const showing = options.tab === 'active'
@@ -594,8 +622,18 @@ function renderSessions() {
       })
       // Equal server scores fall back to the local ordering during debounce.
       .sort((a, b) => b.score - a.score || b.activity - a.activity || b.localScore - a.localScore);
+    let visibleRanked = ranked;
+    if (Number.isFinite(renderLimit) && ranked.length > renderLimit) {
+      let left = renderLimit;
+      visibleRanked = ranked.filter(({ session }) => {
+        if (session.isActive || session.subagentLive || (targetKey && sessionRefKey(session) === targetKey)) return true;
+        if (left > 0) { left--; return true; }
+        hasMore = true;
+        return false;
+      });
+    }
     html += `<div class="session-segment ranked-segment">
-      ${ranked.map(({ session }) => renderSessionItem(session, { showCwd: true })).join('')}
+      ${visibleRanked.map(({ session }) => renderSessionItem(session, { showCwd: true })).join('')}
     </div>`;
   } else {
     const unclaimedBridgePool = bridgePool && botSessionTree?.botCount
@@ -612,13 +650,34 @@ function renderSessions() {
         ${pinnedFamilies.map(family => renderSessionFamily(family, { pinnedFamily: true, showCwd: true })).join('')}
       </div>`;
     }
+    const priority = new Set<SessionFamily<SessionEntry>>();
+    if (Number.isFinite(renderLimit)) {
+      for (const family of restFamilies) {
+        if (familyIsLive(family) || (targetKey && familyContainsKey(family, targetKey))) priority.add(family);
+      }
+    }
     if (options.view === 'recent') {
       // A family sits in its newest member's bucket so it isn't split.
-      html += groupSessionsByDate(restFamilies).map(renderDateBucket).join('');
+      const budget = createBudget(renderLimit, priority);
+      for (const bucket of groupSessionsByDate(restFamilies)) {
+        const isCollapsed = options.collapsed.has('date:' + bucket.key);
+        const hasPriority = bucket.sessions.some(family => priority.has(family));
+        if (isCollapsed) {
+          if (!consumeCollapsedUnit(budget, hasPriority)) continue;
+          html += renderDateBucket(bucket, []);
+          continue;
+        }
+        const shown = takeBudgetedFamilies(bucket.sessions, budget);
+        if (shown.length) html += renderDateBucket(bucket, shown);
+      }
+      if (budget.truncated) hasMore = true;
     } else {
-      html += renderWorkspaceTrees(restFamilies);
+      const trees = renderWorkspaceTrees(restFamilies, renderLimit, priority);
+      html += trees.html;
+      if (trees.hasMore) hasMore = true;
     }
   }
+  if (hasMore) html += '<div class="sidebar-scroll-sentinel" aria-hidden="true"></div>';
   // Down hosts with no cached rows would otherwise vanish silently.
   html += hostOfflineNotesHtml();
   // Keep automation-hidden rows discoverable.
@@ -630,10 +689,59 @@ function renderSessions() {
   }
 
   const visibleHostIds = [...visibleHostSet];
-  const mode = `${options.tab}\0${options.view}\0${options.query}\0${options.scope}`;
-  return { layout: html, rows, count: active.length + pending.length, mode, visibleHostIds,
+  const mode = sidebarMode(options.tab, options.view, options.query, options.scope);
+  return { layout: html, rows, count: active.length + pending.length, mode, visibleHostIds, hasMore,
     // String consumers get complete markup; the DOM controller only parses changed rows.
     get html() { let index = 0; return html.replace(/<template data-sidebar-row="[^"]*"><\/template>/g, () => rows[index++].html); } };
+}
+
+const FAMILY_BUDGET_UNIT = 4;
+interface RenderBudget { remainingUnits: number; truncated: boolean; priority: ReadonlySet<SessionFamily<SessionEntry>>; renderedSessions: number }
+function createBudget(limit: number, priority: ReadonlySet<SessionFamily<SessionEntry>>): RenderBudget {
+  return { remainingUnits: Number.isFinite(limit) ? limit * FAMILY_BUDGET_UNIT : Infinity, truncated: false, priority, renderedSessions: 0 };
+}
+function consumeCollapsedUnit(budget: RenderBudget, hasPriority: boolean): boolean {
+  if (budget.remainingUnits <= 0 && !hasPriority) { budget.truncated = true; return false; }
+  if (Number.isFinite(budget.remainingUnits)) budget.remainingUnits = Math.max(0, budget.remainingUnits - 1);
+  return true;
+}
+function takeBudgetedFamilies(families: readonly SessionFamily<SessionEntry>[], budget: RenderBudget): readonly SessionFamily<SessionEntry>[] {
+  if (!Number.isFinite(budget.remainingUnits)) {
+    for (const family of families) budget.renderedSessions += family.size;
+    return families;
+  }
+  const shown: SessionFamily<SessionEntry>[] = [];
+  for (const family of families) {
+    if (budget.priority.has(family)) {
+      shown.push(family);
+      budget.renderedSessions += family.size;
+    } else if (budget.remainingUnits >= FAMILY_BUDGET_UNIT) {
+      budget.remainingUnits -= FAMILY_BUDGET_UNIT;
+      shown.push(family);
+      budget.renderedSessions += family.size;
+    } else {
+      budget.truncated = true;
+    }
+  }
+  return shown;
+}
+function familyIsLive(node: SessionFamily<SessionEntry>): boolean {
+  return !!(node.session.isActive || node.session.subagentLive) || node.children.some(familyIsLive);
+}
+function familyContainsKey(node: SessionFamily<SessionEntry>, key: string): boolean {
+  return sessionRefKey(node.session) === key || node.children.some(child => familyContainsKey(child, key));
+}
+function collectPriorityNodes(nodes: readonly WorkspaceNode<SessionFamily<SessionEntry>>[], priority: ReadonlySet<SessionFamily<SessionEntry>>) {
+  const out = new Set<WorkspaceNode<SessionFamily<SessionEntry>>>();
+  if (!priority.size) return out;
+  const mark = (node: WorkspaceNode<SessionFamily<SessionEntry>>): boolean => {
+    let found = !!node.sessions?.some(family => priority.has(family));
+    for (const child of node.children) if (mark(child)) found = true;
+    if (found) out.add(node);
+    return found;
+  };
+  for (const node of nodes) mark(node);
+  return out;
 }
 
 /** Multi-host keys are host-qualified; single-host keys stay bare so existing collapse state stays valid. */
@@ -659,29 +767,47 @@ function groupFamiliesByWorkspace(families: readonly SessionFamily<SessionEntry>
   return [...groups.entries()].sort((a, b) => b[1][0].activity - a[1][0].activity);
 }
 
+function renderTreeSlice(families: readonly SessionFamily<SessionEntry>[], hostId: string | null, limit: number, priority: ReadonlySet<SessionFamily<SessionEntry>>) {
+  const tree = buildWorkspaceTree(groupFamiliesByWorkspace(families));
+  const priorityNodes = collectPriorityNodes(tree, priority), budget = createBudget(limit, priority);
+  return { html: tree.map(node => renderWorkspaceNode(node, hostId, budget, priorityNodes)).filter(Boolean).join(''), budget };
+}
+
 /** Multi-host: one section per host, self first then by label (not recency, so headings stay put). */
-function renderWorkspaceTrees(families: readonly SessionFamily<SessionEntry>[]) {
+function renderWorkspaceTrees(families: readonly SessionFamily<SessionEntry>[], renderLimit: number, priority: ReadonlySet<SessionFamily<SessionEntry>>) {
   if (!options.multiHost) {
-    const tree = buildWorkspaceTree(groupFamiliesByWorkspace(families));
-    return tree.map(node => renderWorkspaceNode(node)).join('');
+    const slice = renderTreeSlice(families, null, renderLimit, priority);
+    return { html: slice.html, hasMore: slice.budget.truncated };
   }
   hostSectionsShown = new Set();
-  let html = '';
-  for (const host of sortHostSections(options.hosts)) {
-    const hostId = host.hostId || null;
-    const mine = families.filter(family => (family.session.host || null) === hostId);
-    const mineSessions = flattenSessionFamilies(mine);
-    const down = hostIsDown(host);
-    // A down host keeps its heading so its absence is explained in place.
-    if (!mine.length && !down) continue;
-    hostSectionsShown.add(host.key);
+  const entries = sortHostSections(options.hosts).flatMap(host => {
+    const hostId = host.hostId || null, mine = families.filter(family => (family.session.host || null) === hostId), down = hostIsDown(host);
+    if (!mine.length && !down) return [];
+    hostSectionsShown!.add(host.key);
     const key = hostSectionKey(host.key);
-    const isCollapsed = options.collapsed.has(key);
+    return [{ host, hostId, mine, down, key, isCollapsed: options.collapsed.has(key) }];
+  });
+  const lastOpenKey = entries.filter(entry => !entry.isCollapsed && entry.mine.length > 0).at(-1)?.host.key ?? null;
+  let nonLastRendered = 0, html = '', hasMore = false;
+  for (const { host, hostId, mine, down, key, isCollapsed } of entries) {
+    const mineSessions = flattenSessionFamilies(mine);
     let body = '';
     if (!isCollapsed) {
-      body = buildWorkspaceTree(groupFamiliesByWorkspace(mine))
-        .map(node => renderWorkspaceNode(node, { hostId })).join('');
-      if (!mine.length) {
+      if (mine.length) {
+        const isLastOpen = host.key === lastOpenKey;
+        const hostLimit = !Number.isFinite(renderLimit) ? Infinity
+          : isLastOpen ? Math.max(INITIAL_HOST_RENDER_LIMIT, renderLimit - nonLastRendered)
+            : (options.hostRenderLimits?.get(host.key) ?? Math.min(renderLimit, INITIAL_HOST_RENDER_LIMIT));
+        const slice = renderTreeSlice(mine, hostId, hostLimit, priority);
+        body = slice.html;
+        if (isLastOpen) { if (slice.budget.truncated) hasMore = true; }
+        else {
+          nonLastRendered += Number.isFinite(hostLimit) ? Math.min(mine.length, hostLimit) : mine.length;
+          if (slice.budget.truncated) {
+            body += `<button type="button" class="sidebar-load-more-host" data-host-more="${escapeHtml(host.key)}">Show more (${countLabel(Math.max(1, mineSessions.length - slice.budget.renderedSessions), 'older session')})</button>`;
+          }
+        }
+      } else {
         body = `<div class="host-section-empty">${escapeHtml(host.state === 'blocked'
           ? 'Enter this host’s token in Settings.' : 'Nothing cached from this host yet.')}</div>`;
       }
@@ -701,7 +827,7 @@ function renderWorkspaceTrees(families: readonly SessionFamily<SessionEntry>[]) 
       ${isCollapsed ? '' : `<div class="host-section-body">${body}</div>`}
     </div>`;
   }
-  return html;
+  return { html, hasMore };
 }
 
 /** Down hosts without a workspace section heading get one quiet line each. */
@@ -716,19 +842,35 @@ function hostOfflineNotesHtml() {
 }
 
 /** Collapsing hides the subtree, so the header surfaces the best descendant signal. */
-function renderWorkspaceNode(node: WorkspaceNode<SessionFamily<SessionEntry>>, opts: { hostId?: string | null } = {}): string {
-  const hostId = opts.hostId || null;
+function renderWorkspaceNode(
+  node: WorkspaceNode<SessionFamily<SessionEntry>>,
+  hostId: string | null,
+  budget: RenderBudget,
+  priorityNodes: ReadonlySet<WorkspaceNode<SessionFamily<SessionEntry>>>,
+): string {
   const groupKey = workspaceGroupKey(hostId, node.path);
   const isCollapsed = options.collapsed.has(groupKey);
-  const allSessions = flattenSessionFamilies(collectTreeSessions(node));
-  const headerDot = isCollapsed ? groupHeaderStatusDot(allSessions) : '';
+  const hasPriority = priorityNodes.has(node);
+  if (isCollapsed) {
+    if (!consumeCollapsedUnit(budget, hasPriority)) return '';
+  } else if (budget.remainingUnits < FAMILY_BUDGET_UNIT && !hasPriority) {
+    budget.truncated = true;
+    return '';
+  }
   let body = '';
   if (!isCollapsed) {
     if (node.children.length) {
-      body = `<div class="workspace-children">${node.children.map(child => renderWorkspaceNode(child, { hostId })).join('')}</div>`;
+      const renderedChildren = node.children.map(child => renderWorkspaceNode(child, hostId, budget, priorityNodes)).filter(Boolean).join('');
+      if (renderedChildren) body = `<div class="workspace-children">${renderedChildren}</div>`;
     }
-    body += (node.sessions || []).map(family => renderSessionFamily(family)).join('');
+    if (node.sessions?.length) {
+      const shown = takeBudgetedFamilies(node.sessions, budget);
+      if (shown.length) body += shown.map(family => renderSessionFamily(family)).join('');
+    }
+    if (!body) { budget.truncated = true; return ''; }
   }
+  const allSessions = flattenSessionFamilies(collectTreeSessions(node));
+  const headerDot = isCollapsed ? groupHeaderStatusDot(allSessions) : '';
   return `<div class="session-segment${isCollapsed ? ' collapsed' : ''}">
     <div class="workspace-group-header" data-cwd="${escapeHtml(groupKey)}">
       <span class="workspace-group-chevron">${isCollapsed ? '▸' : '▾'}</span>
@@ -741,12 +883,15 @@ function renderWorkspaceNode(node: WorkspaceNode<SessionFamily<SessionEntry>>, o
 }
 
 /** Date buckets key collapse state as 'date:<key>' so it can't collide with workspace paths. */
-function renderDateBucket(bucket: { key: string; label: string; sessions: readonly SessionFamily<SessionEntry>[] }) {
+function renderDateBucket(
+  bucket: { key: string; label: string; sessions: readonly SessionFamily<SessionEntry>[] },
+  shownSessions: readonly SessionFamily<SessionEntry>[] = bucket.sessions,
+) {
   const key = 'date:' + bucket.key;
   const isCollapsed = options.collapsed.has(key);
   const bucketMembers = flattenSessionFamilies(bucket.sessions);
   const headerDot = isCollapsed ? groupHeaderStatusDot(bucketMembers) : '';
-  const body = isCollapsed ? '' : bucket.sessions.map(family => renderSessionFamily(family, { showCwd: true })).join('');
+  const body = isCollapsed ? '' : shownSessions.map(family => renderSessionFamily(family, { showCwd: true })).join('');
   return `<div class="session-segment${isCollapsed ? ' collapsed' : ''}">
     <div class="workspace-group-header" data-cwd="${escapeHtml(key)}">
       <span class="workspace-group-chevron">${isCollapsed ? '▸' : '▾'}</span>

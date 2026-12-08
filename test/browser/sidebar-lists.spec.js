@@ -123,3 +123,65 @@ async function setup(page) {
     await page.locator('.filter-search-btn').click();
     (0, fixtures_js_1.expect)(await page.locator('#searchViewInput').inputValue()).toBe('button query');
 });
+(0, fixtures_js_1.test)('All-tab background 10s polls use active=1 while history is fresh, reload full history when a live session closes or after 60s', async ({ page, fleet }) => {
+    await page.clock.install();
+    await setup(page);
+    await page.clock.pauseAt(Date.now());
+    const result = await page.evaluate(async () => {
+        const state = PiDishBrowser.createSessionState({ getSelfHostId: () => 'self', getHostLabel: id => id, onListsChanged() { }, onCurrentChanged() { } });
+        const activity = PiDishBrowser.createSidebarActivity({ document, storage: { getItem: () => null, setItem() { } }, sessionState: state });
+        const hosts = [{ hostId: 'self', base: '', self: true, key: 'self' }];
+        const paths = [];
+        let liveOpen = true;
+        const lists = PiDishBrowser.createSidebarLists({
+            document, sessionState: state, activity, hosts: () => hosts, pollable: () => hosts, selfId: () => 'self',
+            query: () => '', all: () => true, refreshFleet() { }, connection() { },
+            request: async (_host, path) => {
+                paths.push(path);
+                const activeOnly = new URL('http://x' + path).searchParams.get('active') === '1';
+                const active = liveOpen ? [{ id: 'live-1', name: 'Live 1', isActive: true, cwd: '/repo' }] : [];
+                const previous = activeOnly ? [] : [
+                    ...(!liveOpen ? [{ id: 'live-1', name: 'Live 1', isActive: false, cwd: '/repo' }] : []),
+                    { id: 'hist-1', name: 'Historical 1', isActive: false, cwd: '/repo' },
+                ];
+                return new Response(JSON.stringify({ active, previous, indexing: false }));
+            },
+        });
+        window.__bgPollLists = lists;
+        window.__bgPollPaths = paths;
+        window.__bgPollState = state;
+        window.__closeLive = () => { liveOpen = false; };
+        await lists.load();
+        lists.mount();
+        return { initialPaths: [...paths], prevCount: state.sessions.previous.length };
+    });
+    (0, fixtures_js_1.expect)(result).toEqual({ initialPaths: ['/api/sessions?view=client'], prevCount: 1 });
+    // 10s tick while history is fresh: polls active=1 only and keeps cached historical rows intact.
+    await page.clock.runFor(10_000);
+    await fixtures_js_1.expect.poll(() => page.evaluate(() => window.__bgPollPaths.length)).toBe(2);
+    const afterTick1 = await page.evaluate(() => ({
+        paths: [...window.__bgPollPaths],
+        prevIds: window.__bgPollState.sessions.previous.map(s => s.id),
+    }));
+    (0, fixtures_js_1.expect)(afterTick1).toEqual({ paths: ['/api/sessions?view=client', '/api/sessions?active=1&view=client'], prevIds: ['hist-1'] });
+    // Active session closes elsewhere: next 10s active=1 poll detects the drop and immediately fetches full history so live-1 appears in previous.
+    await page.evaluate(() => window.__closeLive());
+    await page.clock.runFor(10_000);
+    await fixtures_js_1.expect.poll(() => page.evaluate(() => window.__bgPollState.sessions.previous.length)).toBe(2);
+    const afterClose = await page.evaluate(() => ({
+        paths: [...window.__bgPollPaths],
+        prevIds: window.__bgPollState.sessions.previous.map(s => s.id),
+    }));
+    (0, fixtures_js_1.expect)(afterClose.paths.slice(2)).toEqual(['/api/sessions?active=1&view=client', '/api/sessions?view=client']);
+    (0, fixtures_js_1.expect)(afterClose.prevIds).toEqual(['live-1', 'hist-1']);
+    // Advance 60s across 6 ten-second ticks past the last full-history fetch: 5 active=1 ticks then the 60s full-history sweep.
+    const beforeSweepCount = afterClose.paths.length;
+    for (let tick = 1; tick <= 6; tick++) {
+        await page.clock.runFor(10_000);
+        await fixtures_js_1.expect.poll(() => page.evaluate(() => window.__bgPollPaths.length)).toBe(beforeSweepCount + tick);
+    }
+    const sweepPaths = await page.evaluate(n => window.__bgPollPaths.slice(n), beforeSweepCount);
+    (0, fixtures_js_1.expect)(sweepPaths.slice(0, 5)).toEqual(Array(5).fill('/api/sessions?active=1&view=client'));
+    (0, fixtures_js_1.expect)(sweepPaths[5]).toBe('/api/sessions?view=client');
+    await page.evaluate(() => window.__bgPollLists.dispose());
+});
