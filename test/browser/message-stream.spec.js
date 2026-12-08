@@ -590,10 +590,11 @@ wakeTest.describe('production wake recovery', () => {
 fixtures_js_1.test.describe('live SSE delta streaming and mid-stream reconnect', () => {
     fixtures_js_1.test.use({ instrumentApp: false, liveSessions: true });
     (0, fixtures_js_1.test)('streams deltas end-to-end, falls back on rewrite/toolCall, resyncs mid-stream reconnect, and matches persisted output', async ({ page, fleet }) => {
-        const streamReq = page.waitForRequest(r => r.url().includes(`/api/sessions/${fixtures_js_1.ROOT}/stream`));
+        const streamRes = page.waitForResponse(r => r.url().includes(`/api/sessions/${fixtures_js_1.ROOT}/stream`));
+        const initCatchup = page.waitForResponse(r => r.url().includes(`/api/sessions/${fixtures_js_1.ROOT}/messages`) && new URL(r.url()).searchParams.has('after'));
         await fleet.select(fleet.self);
-        const req = await streamReq;
-        (0, fixtures_js_1.expect)(new URL(req.url()).searchParams.get('delta')).toBe('1');
+        const [res] = await Promise.all([streamRes, initCatchup]);
+        (0, fixtures_js_1.expect)(new URL(res.url()).searchParams.get('delta')).toBe('1');
         const waitCoalesce = () => page.waitForTimeout(80);
         fleet.self.emit('turn_start', {});
         fleet.self.emit('message_update', {
@@ -617,9 +618,9 @@ fixtures_js_1.test.describe('live SSE delta streaming and mid-stream reconnect',
         await waitCoalesce();
         // Mid-stream SSE disconnect + reconnect resyncs cleanly and accepts fresh base + subsequent delta.
         const reconnect = page.waitForResponse(r => r.url().includes(`/api/sessions/${fixtures_js_1.ROOT}/stream`));
+        const reconnectInit = page.waitForResponse(r => r.url().includes(`/api/sessions/${fixtures_js_1.ROOT}/reviews`));
         (0, fixtures_js_1.expect)(await fleet.self.killStreams()).toBe(1);
-        await reconnect;
-        await page.waitForTimeout(100);
+        await Promise.all([reconnect, reconnectInit]);
         fleet.self.emit('message_update', {
             message: { role: 'assistant', timestamp: 500, content: [{ type: 'thinking', thinking: 'Updated plan' }, { type: 'text', text: 'Rewritten 🚀 after reconnect' }] },
         });

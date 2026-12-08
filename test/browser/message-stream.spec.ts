@@ -523,10 +523,11 @@ test.describe('live SSE delta streaming and mid-stream reconnect', () => {
   test.use({ instrumentApp: false, liveSessions: true });
 
   test('streams deltas end-to-end, falls back on rewrite/toolCall, resyncs mid-stream reconnect, and matches persisted output', async ({ page, fleet }) => {
-    const streamReq = page.waitForRequest(r => r.url().includes(`/api/sessions/${ROOT}/stream`));
+    const streamRes = page.waitForResponse(r => r.url().includes(`/api/sessions/${ROOT}/stream`));
+    const initCatchup = page.waitForResponse(r => r.url().includes(`/api/sessions/${ROOT}/messages`) && new URL(r.url()).searchParams.has('after'));
     await fleet.select(fleet.self);
-    const req = await streamReq;
-    expect(new URL(req.url()).searchParams.get('delta')).toBe('1');
+    const [res] = await Promise.all([streamRes, initCatchup]);
+    expect(new URL(res.url()).searchParams.get('delta')).toBe('1');
 
     const waitCoalesce = () => page.waitForTimeout(80);
     fleet.self.emit('turn_start', {});
@@ -554,9 +555,9 @@ test.describe('live SSE delta streaming and mid-stream reconnect', () => {
 
     // Mid-stream SSE disconnect + reconnect resyncs cleanly and accepts fresh base + subsequent delta.
     const reconnect = page.waitForResponse(r => r.url().includes(`/api/sessions/${ROOT}/stream`));
+    const reconnectInit = page.waitForResponse(r => r.url().includes(`/api/sessions/${ROOT}/reviews`));
     expect(await fleet.self.killStreams()).toBe(1);
-    await reconnect;
-    await page.waitForTimeout(100);
+    await Promise.all([reconnect, reconnectInit]);
 
     fleet.self.emit('message_update', {
       message: { role: 'assistant', timestamp: 500, content: [{ type: 'thinking', thinking: 'Updated plan' }, { type: 'text', text: 'Rewritten 🚀 after reconnect' }] },
