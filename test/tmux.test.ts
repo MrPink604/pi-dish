@@ -738,13 +738,18 @@ test('a launch wrapper that exits early never starts an RPC writer beside its su
     + `setsid ${process.execPath} ${FIXTURE} "$@" </dev/null >/dev/null 2>&1 & echo $! > ${childFile}; sleep 0.5; exit 0`;
   process.env.PI_DISH_SPAWN_TIMEOUT_MS = '8000';
   process.env.PI_DISH_PI_COMMAND = `env PI_FIXTURE_NOREGISTER=1 PI_FIXTURE_START_LOG=${startLog} sh -c '${router}' --`;
-  let childPid = 0;
+  // The wrapper records its child's pid; the finally reads it too, so a failed assertion cannot leak the child.
+  const wrapperChild = () => {
+    try { return Number(fs.readFileSync(childFile, 'utf8')) || 0; } catch { return 0; }
+  };
   try {
     const { status, body } = await post(`/api/sessions/${id}/resume`, {});
     assert.equal(status, 500, JSON.stringify(body));
-    assert.match(text(body.error), /Pi exited with status 0 during startup/);
+    // tmux can mark the pane dead at pty EOF before it reaps the wrapper, so the status is best effort.
+    assert.match(text(body.error), /Pi exited(?: with status 0)? during startup/);
     assert.doesNotMatch(text(body.error), /RPC/);
-    childPid = Number(fs.readFileSync(childFile, 'utf8'));
+    const childPid = wrapperChild();
+    assert.ok(childPid > 0, 'the wrapper recorded its child');
     assert.doesNotThrow(() => process.kill(childPid, 0), 'the wrapper child is still alive');
     assert.equal(fs.existsSync(startLog), false, 'no RPC fallback started');
     // Harness processes only: a tmux server started for this launch carries the whole argv too.
@@ -756,6 +761,7 @@ test('a launch wrapper that exits early never starts an RPC writer beside its su
     });
     assert.deepEqual(writers, [String(childPid)], 'only the surviving child has the transcript open');
   } finally {
+    const childPid = wrapperChild();
     if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch {} }
     delete process.env.PI_DISH_SPAWN_TIMEOUT_MS;
     process.env.PI_DISH_PI_COMMAND = `${process.execPath} ${FIXTURE}`;

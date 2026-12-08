@@ -1,6 +1,6 @@
 ---
 id: pd-i23v
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-08T09:25:19Z

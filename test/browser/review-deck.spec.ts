@@ -699,11 +699,20 @@ test('direct bearer-protected peer loads shots via revocable blob URLs and priva
   await expect(peerDeckEl).toBeVisible();
 
   const imgs = peerDeckEl.locator('img.review-shot-img');
-  await expect.poll(async () => imgs.evaluateAll(list =>
-    list.length === 2 && list.every(img => img instanceof HTMLImageElement && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0),
-  )).toBe(true);
+  // Both shots displayed from blob URLs outside `stale`; the srcs come from the same read that saw them loaded.
+  const loadedBlobSrcs = async (stale: readonly string[]): Promise<string[]> => {
+    let srcs: string[] = [];
+    await expect.poll(async () => {
+      srcs = await imgs.evaluateAll((list, staleSrcs) => list.every(img =>
+        img instanceof HTMLImageElement && img.src.startsWith('blob:') && !staleSrcs.includes(img.src)
+          && img.complete && img.naturalWidth > 0,
+      ) ? list.map(img => img instanceof HTMLImageElement ? img.src : '') : [], stale);
+      return srcs.length;
+    }).toBe(2);
+    return srcs;
+  };
 
-  const firstBlobSrcs = await imgs.evaluateAll(list => list.map(img => img instanceof HTMLImageElement ? img.src : ''));
+  const firstBlobSrcs = await loadedBlobSrcs([]);
   for (const src of firstBlobSrcs) expect(src).not.toContain(peer.token);
 
   // Lightbox also displays the authenticated blob URL and loads cleanly.
@@ -721,12 +730,10 @@ test('direct bearer-protected peer loads shots via revocable blob URLs and priva
   const revokedOnSwitch = await page.evaluate(() => Reflect.get(window, '__revokedBlobUrls') as string[]);
   for (const src of firstBlobSrcs) expect(revokedOnSwitch).toContain(src);
 
-  // Returning re-fetches fresh blob URLs, and submitting revokes them as well.
+  // Returning re-fetches fresh blob URLs, and submitting revokes them as well. The retained transcript
+  // briefly restores the old deck, whose decoded images still show the revoked URLs, until the deck re-renders.
   await fleet.row(peer, ROOT).click();
-  await expect.poll(async () => imgs.evaluateAll(list =>
-    list.length === 2 && list.every(img => img instanceof HTMLImageElement && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0),
-  )).toBe(true);
-  const secondBlobSrcs = await imgs.evaluateAll(list => list.map(img => img instanceof HTMLImageElement ? img.src : ''));
+  const secondBlobSrcs = await loadedBlobSrcs(firstBlobSrcs);
   await peerDeckEl.locator('[data-review-action="submit"]').click();
   await expect(peerDeckEl).toHaveClass(/\bis-submitted\b/);
   const revokedOnSubmit = await page.evaluate(() => Reflect.get(window, '__revokedBlobUrls') as string[]);

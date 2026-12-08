@@ -35,6 +35,8 @@ for (const statusKey of ['harness-version', 'agy-version']) {
         await fleet.select(fleet.self);
         const chip = page.locator('#sessionHarness');
         await (0, fixtures_js_1.expect)(chip).toBeVisible();
+        // The header's last row is the lineage link, filled in when the root's lineage arrives after selection.
+        await (0, fixtures_js_1.expect)(page.locator('#sessionRelations')).toContainText('Subagents · 1');
         const before = await page.locator('.session-header').boundingBox();
         await emitStatus(page, fleet, statusKey, TEXT);
         const warn = chip.locator('.harness-version-warn');

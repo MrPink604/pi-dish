@@ -297,24 +297,29 @@ function writeJsonl(file, rows) {
             return m ? { scrollWidth: m.scrollWidth, clientWidth: m.clientWidth } : null;
         });
         (0, fixtures_js_1.expect)(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
-        // 4. Expanding/collapsing liveAsha still works without navigating.
+        // 4. Expanding/collapsing liveAsha still works without navigating. `toggle` is dispatched in a later task,
+        //    so the recorder sees this expand's own event first; link clicks below must add none.
+        await page.evaluate(() => {
+            const el = fixtureDetails(document.querySelector('details.live-tool-panel[data-tool-call-id="live-asha"]'), 'live-asha');
+            const toggles = [];
+            window.__ashaToggles = toggles;
+            el.addEventListener('toggle', () => { toggles.push(el.open ? 'open' : 'closed'); });
+        });
+        const ashaToggles = () => page.evaluate(async () => {
+            // A toggle the last action queued is delivered within a frame; let it land before reading.
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            return window.__ashaToggles;
+        });
         await (0, fixtures_js_1.expect)(liveAsha).not.toHaveAttribute('open', '');
         await liveAsha.locator('.live-tool-name').click();
         await (0, fixtures_js_1.expect)(liveAsha).toHaveAttribute('open', '');
         await (0, fixtures_js_1.expect)(liveAsha.locator('.live-tool-output')).toContainText('Running agent AshaPass...');
+        await fixtures_js_1.expect.poll(ashaToggles).toEqual(['open']);
         // 5. Clicking AshaPass link opens the real subagent transcript via /hosts/desktop/ without toggling <details>.
-        await page.evaluate(() => {
-            const el = fixtureDetails(document.querySelector('details.live-tool-panel[data-tool-call-id="live-asha"]'), 'live-asha');
-            window.__ashaToggles = 0;
-            el.addEventListener('toggle', () => {
-                const w = window;
-                w.__ashaToggles = (w.__ashaToggles || 0) + 1;
-            });
-        });
         await ashaLink.click();
         await (0, fixtures_js_1.expect)(page.locator('#messages')).toContainText('AshaPass subagent transcript on desktop!');
         (0, fixtures_js_1.expect)(proxySubMessagesHits).toBeGreaterThanOrEqual(1);
-        (0, fixtures_js_1.expect)(await page.evaluate(() => window.__ashaToggles)).toBe(0);
+        (0, fixtures_js_1.expect)(await ashaToggles()).toEqual(['open']);
         // 6. Navigate back to parent: retained transcript restores liveAsha STILL open, and header click collapses it.
         await fleet.select(fleet.peer, OMP_PARENT_ROUTE);
         await (0, fixtures_js_1.expect)(liveAsha).toHaveAttribute('open', '');

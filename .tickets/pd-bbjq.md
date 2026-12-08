@@ -1,6 +1,6 @@
 ---
 id: pd-bbjq
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-02T02:55:09Z

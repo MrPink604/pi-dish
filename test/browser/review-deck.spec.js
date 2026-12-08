@@ -633,8 +633,17 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     const peerDeckEl = page.locator(`.review-deck[data-review-id="${peerDeck.id}"]`);
     await (0, fixtures_js_1.expect)(peerDeckEl).toBeVisible();
     const imgs = peerDeckEl.locator('img.review-shot-img');
-    await fixtures_js_1.expect.poll(async () => imgs.evaluateAll(list => list.length === 2 && list.every(img => img instanceof HTMLImageElement && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0))).toBe(true);
-    const firstBlobSrcs = await imgs.evaluateAll(list => list.map(img => img instanceof HTMLImageElement ? img.src : ''));
+    // Both shots displayed from blob URLs outside `stale`; the srcs come from the same read that saw them loaded.
+    const loadedBlobSrcs = async (stale) => {
+        let srcs = [];
+        await fixtures_js_1.expect.poll(async () => {
+            srcs = await imgs.evaluateAll((list, staleSrcs) => list.every(img => img instanceof HTMLImageElement && img.src.startsWith('blob:') && !staleSrcs.includes(img.src)
+                && img.complete && img.naturalWidth > 0) ? list.map(img => img instanceof HTMLImageElement ? img.src : '') : [], stale);
+            return srcs.length;
+        }).toBe(2);
+        return srcs;
+    };
+    const firstBlobSrcs = await loadedBlobSrcs([]);
     for (const src of firstBlobSrcs)
         (0, fixtures_js_1.expect)(src).not.toContain(peer.token);
     // Lightbox also displays the authenticated blob URL and loads cleanly.
@@ -649,10 +658,10 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     const revokedOnSwitch = await page.evaluate(() => Reflect.get(window, '__revokedBlobUrls'));
     for (const src of firstBlobSrcs)
         (0, fixtures_js_1.expect)(revokedOnSwitch).toContain(src);
-    // Returning re-fetches fresh blob URLs, and submitting revokes them as well.
+    // Returning re-fetches fresh blob URLs, and submitting revokes them as well. The retained transcript
+    // briefly restores the old deck, whose decoded images still show the revoked URLs, until the deck re-renders.
     await fleet.row(peer, fixtures_js_1.ROOT).click();
-    await fixtures_js_1.expect.poll(async () => imgs.evaluateAll(list => list.length === 2 && list.every(img => img instanceof HTMLImageElement && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0))).toBe(true);
-    const secondBlobSrcs = await imgs.evaluateAll(list => list.map(img => img instanceof HTMLImageElement ? img.src : ''));
+    const secondBlobSrcs = await loadedBlobSrcs(firstBlobSrcs);
     await peerDeckEl.locator('[data-review-action="submit"]').click();
     await (0, fixtures_js_1.expect)(peerDeckEl).toHaveClass(/\bis-submitted\b/);
     const revokedOnSubmit = await page.evaluate(() => Reflect.get(window, '__revokedBlobUrls'));
