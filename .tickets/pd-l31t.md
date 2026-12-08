@@ -18,4 +18,5 @@ Pre-existing; surfaced by Astra review of pd-wq2a.
 (c) Catalog and route privacy disagree on symlink aliases. Refs: src/core/private-sessions.ts:37-43; src/core/session-catalog.ts:275-279,311-315.
 (d) Terminal PTY cache key collides across modes, and malformed percent-encoding throws. Refs: src/core/terminal-handlers.ts:36-48,54-78; src/core/terminal.ts:102-109,175-182; src/core/server-app.ts:1575-1579.
 (e) The /api/sessions/:id gate treats the literals resolve, resolve-batch and new as session ids; mount those routes before the id middleware. Refs: src/core/server-app.ts:613,646-647,933.
+(f) A fresh partial miss rules out only a freshly discoverable exact match. A warm, exact basename cache entry can outlive bounded discovery: discovery enforces entry and file limits, while the cache only checks that the file exists (src/core/session-discovery.ts:189-194; src/core/session-source.ts:164-168). Check a warm exact entry before treating a raw partial miss as conclusive (the pd-wq2a gate in src/core/server-app.ts:529-541 skips its exact probe on a partial miss).
 
