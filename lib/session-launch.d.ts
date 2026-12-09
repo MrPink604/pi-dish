@@ -31,6 +31,8 @@ export interface NewSessionLaunchOptions {
     target?: HarnessLaunchTarget | null;
     /** Harness private root, outside fleet backups. */
     private?: boolean;
+    /** Variables set over the harness launch environment; such a launch never falls back to an RPC child. */
+    env?: Readonly<Record<string, string>>;
 }
 export interface ResumeSessionLaunchOptions extends PilotSelectionOptions {
     descriptor: HarnessDescriptor;
@@ -69,6 +71,8 @@ export interface SpawnHarnessOptions {
     cuSlice2?: boolean;
     /** When true alongside `restartPane`, transfers the session's active/displaced CU lease in place via `bind_transfer`. */
     cuBindTransfer?: boolean;
+    /** Variables set over the harness launch environment, after its configured ones. */
+    env?: Readonly<Record<string, string>>;
 }
 export interface CleanupEvidence extends tmux.PaneTarget {
     knownProcesses: ProcessIdentity[];

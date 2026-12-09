@@ -1122,6 +1122,11 @@ export const SIGN_IN_FAILED_NOTE = 'Sign-in failed. /login to sign in again, the
 const RETRY_BUSY = 'The bot is busy with a run: wait for it to end, or stop it, then /retry.';
 const NOTHING_TO_RETRY = 'Nothing to retry: the last run neither failed nor was stopped.';
 
+/** What the chat shows of an answer: a failed one that `signInRefused` carries the note in place of the provider's error. */
+function publicAnswer(message: ProtocolRecord): ProtocolRecord {
+  return message.stopReason === 'error' && signInRefused(message.errorMessage) ? { ...message, errorMessage: SIGN_IN_FAILED_NOTE } : message;
+}
+
 /**
  * `claude-code/<id>` runs on the Claude subscription through the Claude Code
  * CLI; anything else goes through Pi's model runtime and its credentials.
@@ -3179,10 +3184,12 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         }
       }
       lastUsage = usageTokens(message) || lastUsage;
-      mirror.appendMessage(entry.id, message);
-      if (!streaming) emit('message_start', { message });
+      // A refused sign-in is published as the note alone: the credential layer's words never reach the chat.
+      const shown = publicAnswer(message);
+      mirror.appendMessage(entry.id, shown);
+      if (!streaming) emit('message_start', { message: shown });
       streaming = false;
-      emit('message_end', { message });
+      emit('message_end', { message: shown });
     } else if (entry.kind === 'pi.tool-result') {
       const callId = String(message.toolCallId);
       const name = String(message.toolName);
@@ -3205,7 +3212,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   }
 
   function showLive(live: LiveView): void {
-    const partial = live.generation?.message;
+    const partial = live.generation?.message ? publicAnswer(live.generation.message) : undefined;
     if (partial && Array.isArray(partial.content) && partial.content.length) {
       if (!streaming) emit('message_start', { message: partial });
       streaming = true;
@@ -3775,8 +3782,9 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       const failure = live.runFailure;
       if (failure && failure.taskId !== lastFailure) {
         lastFailure = failure.taskId;
-        const signIn = failure.reason === 'model_error' && signInRefused(failure.detail);
-        const errorMessage = `${failure.reason}${failure.detail ? `: ${failure.detail}` : ''}${signIn ? `\n\n${SIGN_IN_FAILED_NOTE}` : ''}`;
+        // Classified before anything is published: a refused sign-in is the note alone, never the provider's words.
+        const errorMessage = failure.reason === 'model_error' && signInRefused(failure.detail)
+          ? SIGN_IN_FAILED_NOTE : `${failure.reason}${failure.detail ? `: ${failure.detail}` : ''}`;
         mirror.appendRunFailure(processed, failure.taskId, errorMessage, { provider: modelRef.provider, id: modelRef.modelId });
         emit('message_end', { message: { role: 'assistant', content: [], stopReason: 'error', errorMessage, provider: modelRef.provider, model: modelRef.modelId, timestamp: Date.now() } });
       }

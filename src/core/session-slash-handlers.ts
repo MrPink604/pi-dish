@@ -2,6 +2,7 @@ import { errorMessage, errorStatus, httpError, requestBody, type RouteHandler } 
 import { BridgeSession } from './bridge-session';
 import { PrimeDaemonSession } from './prime-daemon';
 import { parseModelId, thinkingLevelNamesFor } from './helper-models.js';
+import { shortSessionRef } from './helper-refs.js';
 import { getHarness } from './harnesses';
 import { liveSessionSupports } from './session-ownership';
 import { record as isRecord } from './helper-values';
@@ -13,14 +14,31 @@ import type { HarnessDescriptor, HostBuiltin } from './contracts';
 import type { LiveSession } from './session-ownership';
 import type { RPCSession } from './rpc-session';
 
+/** Where a bot relay's pi reads its sign-in: its HOME and pi agent directory (`auth.json` lives in the latter). */
+export interface SignInProfile {
+  name: string;
+  home: string;
+  agentDir: string;
+}
+
 export interface SlashCommandPorts {
   getLiveSession(sessionId: string): Promise<LiveSession | null>;
   locatePiPane(sessionId: string): Promise<tmux.PaneTarget | null>;
   /**
-   * Starts a pi session on this host, the one a bot's relay makes its model calls from, with the same HOME and agent
-   * directory: a sign-in there is the bot's. Resolves to its route id once it registered.
+   * Starts a pi session on this host with exactly the given HOME and agent directory, so a sign-in there lands in the
+   * credentials the bot's relay reads. Resolves to its route id once it registered.
    */
-  startSignInSession(): Promise<string>;
+  startSignInSession(profile: SignInProfile): Promise<string>;
+}
+
+export const SIGN_IN_SESSION_NAME = 'Sign in for bots';
+
+/** The relay reports both in its claim; without them a sign-in could land in another profile's credentials. */
+function relaySignInProfile(claim: unknown): SignInProfile | null {
+  const { home, piAgentDir } = asRecord(claim);
+  if (typeof home !== 'string' || !home.startsWith('/')) return null;
+  if (typeof piAgentDir !== 'string' || !piAgentDir.startsWith('/')) return null;
+  return { name: SIGN_IN_SESSION_NAME, home, agentDir: piAgentDir };
 }
 
 interface ParsedHostBuiltin {
@@ -62,8 +80,9 @@ function botLoginProvider(model: unknown, args: string): string {
 
 export function createSlashCommandHandler(ports: SlashCommandPorts) {
   /**
-   * A bot holds no sign-in of its own: its relay uses this host's pi credentials. `/login` opens a pi session here and
-   * runs that session's own `/login` (the bot's provider preselected when pi knows it); the browser opens the session.
+   * A bot holds no sign-in of its own: its relay uses this host's pi credentials. `/login` opens a pi session here with
+   * the relay's HOME and agent directory and runs that session's own `/login` (the bot's provider preselected when pi
+   * knows it); the browser opens the session. `info` names it too, for a browser that ignores `openSession`.
    */
   async function botLogin(bot: InstanceType<typeof BridgeSession>, args: string): Promise<{ info: string; openSession?: string }> {
     const provider = botLoginProvider(bot.model, args);
@@ -72,10 +91,15 @@ export function createSlashCommandHandler(ports: SlashCommandPorts) {
     if (provider === 'claude-code') {
       throw httpError(`Claude Code bots use the claude CLI's sign-in on ${hostIdentity.getHostLabel()}: run claude there and sign in with its /login${then}.`, 409);
     }
-    const sessionId = await ports.startSignInSession();
+    const profile = relaySignInProfile(bot.registryClaim);
+    if (!profile) {
+      throw httpError(`This bot's relay does not report where it reads its sign-in, so pi-dish cannot sign it in. Restart the bot (Fleet → Bounce agents), then /login again.`, 409);
+    }
+    const sessionId = await ports.startSignInSession(profile);
+    const opened = `pi session "${profile.name}" on ${hostIdentity.getHostLabel()} (${shortSessionRef(sessionId)})`;
     const pi = await ports.getLiveSession(sessionId);
     if (!(pi instanceof BridgeSession) || !liveSessionSupports(pi, 'login')) {
-      return { info: `Opened a pi session to sign in: send /login there${then}.`, openSession: sessionId };
+      throw httpError(`Opened the ${opened}, but its pi cannot start a sign-in from pi-dish: run /login in its terminal${then}.`, 409);
     }
     try {
       await pi.runCommand(`/login${provider ? ` ${provider}` : ''}`);
@@ -84,7 +108,7 @@ export function createSlashCommandHandler(ports: SlashCommandPorts) {
       if (!provider || !/Unknown login provider/i.test(errorMessage(error))) throw error;
       await pi.runCommand('/login');
     }
-    return { info: `Sign in in the pi session that opened${then}.`, openSession: sessionId };
+    return { info: `Opened the ${opened}: sign in there${then}.`, openSession: sessionId };
   }
 
   /** /reload against a bridge session, with tmux and socket-teardown fallbacks. */

@@ -83,6 +83,8 @@ const sessionRecovery: typeof import('../lib/session-recovery') = require('../li
 const bridgeRegistry: typeof import('../lib/bridge-session') = require('../lib/bridge-session');
 const sessionOwnership: typeof import('../lib/session-ownership') = require('../lib/session-ownership');
 const sessionFiles: typeof import('../lib/session-files') = require('../lib/session-files');
+const sessionLaunch: typeof import('../lib/session-launch') = require('../lib/session-launch');
+const harnesses: typeof import('../lib/harnesses') = require('../lib/harnesses');
 
 // Prime 0.10's TUI is a client of a resident daemon. This fake daemon owns the
 // roster: the fixture's prime mode registers a root over this socket (cwd plus
@@ -236,6 +238,37 @@ test('POST /api/sessions/new with a tmux target spawns and returns the registere
   assert.equal(current, '0', `session's current window unchanged (got ${current})`);
   const panes = tmuxCmd(['list-panes', '-s', '-t', 'work', '-F', '#{pane_id}']).trim().split('\n');
   assert.ok(panes.includes(spawn.paneId), 'pi pane exists in the session');
+});
+
+test('a launch env override replaces the HOME and agent directory a configured pi profile sets (bot sign-in)', { skip: !tmuxOk }, async () => {
+  // The interactive pi profile signs in elsewhere; the bots' relay reads tmpHome and its own agent directory.
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-other-'));
+  const relayAgentDir = path.join(tmpHome, '.pi', 'bots-agent');
+  const saved = process.env.PI_DISH_PI_COMMAND;
+  process.env.PI_DISH_PI_COMMAND = `HOME=${other} PI_CODING_AGENT_DIR=${path.join(other, 'agent')} ${process.execPath} ${FIXTURE}`;
+  try {
+    const pi = harnesses.getHarness('pi');
+    assert.ok(pi);
+    const launch = sessionLaunch.createSessionLaunch({ runHarnessModelCommand: async () => [] });
+    const outcome = await launch.launchNewSession({
+      descriptor: pi, name: 'Sign in for bots', cwd: tmpHome, target: null,
+      env: { HOME: tmpHome, PI_CODING_AGENT_DIR: relayAgentDir },
+    });
+    assert.equal(outcome.kind, 'ready', util.inspect(outcome));
+    const id = outcome.kind === 'ready' ? outcome.id : '';
+    const registry = record(JSON.parse(fs.readFileSync(path.join(tmpHome, '.pi', 'dish', 'sessions', `${id}.json`), 'utf8')));
+    assert.deepEqual(registry.launchEnv, { HOME: tmpHome, PI_CODING_AGENT_DIR: relayAgentDir },
+      'the sign-in session reads the credentials the relay reads, not the profile\u2019s');
+    const headless = path.join(tmuxTmp, 'pi-dish');
+    const pane = execFileSync('tmux', ['-S', headless, 'list-panes', '-a', '-F', '#{pane_pid} #{pane_id}'], { encoding: 'utf8' })
+      .split('\n').find(line => line.startsWith(`${registry.pid} `))?.split(' ')[1];
+    assert.ok(pane, 'the sign-in session runs in a headless pane');
+    execFileSync('tmux', ['-S', headless, 'kill-pane', '-t', pane], { stdio: 'ignore' });
+    fs.rmSync(path.join(tmpHome, '.pi', 'dish', 'sessions', `${id}.json`), { force: true });
+  } finally {
+    process.env.PI_DISH_PI_COMMAND = saved;
+    fs.rmSync(other, { recursive: true, force: true });
+  }
 });
 
 test('POST /api/sessions/new with private:true writes under the private root and lists the row as private', { skip: !tmuxOk }, async () => {

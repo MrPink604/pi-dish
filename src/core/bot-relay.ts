@@ -13,6 +13,7 @@
  * registry. pi-dish creates the mirror before the first launch.
  */
 import fs = require('fs');
+import os = require('os');
 import net = require('net');
 import path = require('path');
 import crypto = require('crypto');
@@ -133,6 +134,9 @@ async function main(): Promise<void> {
   process.on('exit', () => lock.release());
   const relayProcess = processIdentity(process.pid);
   if (!relayProcess) throw new Error('Cannot read this process birth identity; refusing to publish a stale claim');
+  // Where this relay's pi reads its sign-in: a /login from the bot opens its pi session with the same two.
+  const { getAgentDir } = await import('@earendil-works/pi-coding-agent');
+  const signIn = { home: os.homedir(), piAgentDir: path.resolve(getAgentDir()) };
   if (!validSessionId(bot.id)) throw new Error(`invalid bot id ${bot.id}`);
   const routeId = encodeSessionKey('bot', bot.id);
   const mirror = new BotMirror(mirrorFile, { id: bot.id, cwd: header.cwd, name: bot.name });
@@ -185,6 +189,7 @@ async function main(): Promise<void> {
       askPending: false,
       compacting: false,
       spawnToken: SPAWN_TOKEN,
+      ...signIn,
     };
   }
 

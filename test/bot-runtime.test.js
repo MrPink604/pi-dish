@@ -262,18 +262,27 @@ test('retry runs again the request a failed run left unanswered, and is refused 
     assert.equal(bot.mirrorLines().filter(line => line.type === 'message' && line.message.role === 'user').length, 1);
     await assert.rejects(bot.runtime.retry(), /^Error: Nothing to retry/, 'an answered request leaves nothing to retry');
 });
-test('a run the provider refused the sign-in for says to /login and /retry, and runs nothing again by itself', async (t) => {
-    const bot = await openTestBot(t, noSessions);
-    bot.respond(bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: EXPIRED }), bot.faux.fauxAssistantMessage('Back.'));
+test('a run the provider refused the sign-in for publishes only the note, and runs nothing again by itself', async (t) => {
+    // The provider's words stand in for what a credential layer might say: none of it may reach the chat or the logs.
+    const marker = 'SECRET-MARKER-7f3a9c';
+    const logged = [];
+    const bot = await openTestBot(t, noSessions, { log: line => logged.push(line) });
+    bot.respond(bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: `401 Unauthorized: token ${marker} rejected` }), bot.faux.fauxAssistantMessage('Back.'));
     await bot.runtime.prompt('Hi', 'followUp');
-    await until(() => runFailures(bot).length === 1 && !bot.runtime.busy, 'the run fails');
+    const failures = () => bot.events.filter(event => event.event === 'message_end' && event.data.message.stopReason === 'error')
+        .map(event => event.data.message.errorMessage);
+    await until(() => failures().length >= 1 && !bot.runtime.busy, 'the run fails');
     await untilSettled(bot, 'nothing more runs');
-    assert.deepEqual(runFailures(bot), [`model_error: ${EXPIRED}\n\nSign-in failed. /login to sign in again, then /retry.`]);
+    assert.deepEqual(new Set(failures()), new Set([runtimeModule.SIGN_IN_FAILED_NOTE]), 'the live events carry the note alone');
+    const mirrored = bot.mirrorLines().filter(line => line.type === 'message' && line.message.stopReason === 'error')
+        .map(line => line.message.errorMessage);
+    assert.deepEqual(new Set(mirrored), new Set([runtimeModule.SIGN_IN_FAILED_NOTE]), 'the chat holds the note alone');
+    const leaked = () => [JSON.stringify(bot.mirrorLines()), JSON.stringify(bot.events), logged.join('\n')].map(text => text.includes(marker));
+    assert.deepEqual(leaked(), [false, false, false], 'neither the mirror, the live events nor the logs hold the provider error');
     assert.equal(bot.requests.length, 1, 'no automatic retry');
-    const mirrored = bot.mirrorLines().filter(line => line.type === 'message' && String(line.id).includes('-failed-'));
-    assert.deepEqual(mirrored.map(line => line.message.errorMessage), runFailures(bot), 'the chat holds the same');
     await bot.runtime.retry();
     await until(() => answers(bot).includes('Back.') && !bot.runtime.busy, 'the retried request is answered');
+    assert.deepEqual(leaked(), [false, false, false]);
 });
 test('signInRefused takes a refused sign-in, and not a wait that happens to be 401 long', () => {
     for (const detail of [EXPIRED, '401 Unauthorized', 'Request failed with status code 401', 'HTTP 401: {"error":"x"}', 'Invalid access token',

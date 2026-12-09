@@ -44,6 +44,8 @@ export interface CreateSessionOptions {
     private?: boolean;
     /** Optional git worktree to create on this host before launching the session inside it. */
     worktree?: WorktreeRequest;
+    /** Launch environment overrides (server-internal; never taken from HTTP input). */
+    env?: Readonly<Record<string, string>>;
 }
 export interface CreateSessionResult {
     id: string;

@@ -794,7 +794,10 @@ export function startServer(rootDirectory: string): Server {
 
   app.post('/api/sessions/:id/command', createSlashCommandHandler({
     getLiveSession, locatePiPane,
-    startSignInSession: () => sessionOperations.createSession({ harness: 'pi', name: 'Sign in for bots', cwd: os.homedir() }),
+    // The relay's own HOME and agent directory, set explicitly: a configured pi launch may carry other values.
+    startSignInSession: ({ name, home, agentDir }) => sessionOperations.createSession({
+      harness: 'pi', name, cwd: home, env: { HOME: home, PI_CODING_AGENT_DIR: agentDir },
+    }),
   }).command);
 
   app.get('/api/sessions/:id/side-chat', mutationHandlers.sideChat);

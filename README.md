@@ -1376,12 +1376,15 @@ with that reason, whether it is sent, steered or queued. A failed run at the
 context limit keeps its window, so `/retry` sees the request; writing a new
 message instead closes the full window first. A bot has no sign-in of its own:
 it uses the Pi credentials of the host it runs on, so `/login` in a bot chat
-opens a Pi session on that host and starts that session's own `/login` for
-the bot's provider; sign in there, then come back and `/retry`. A
+opens a Pi session on that host, with the relay's own `HOME` and Pi agent
+directory (whatever profile an interactive `pi` there uses), and starts that
+session's own `/login` for the bot's provider; sign in there, then come back
+and `/retry`. A relay started by an older pi-dish does not report that profile,
+so its `/login` is refused until the bot restarts. A
 `claude-code/…` bot uses the Claude Code CLI's sign-in instead, and `/login`
-says so. When the provider refuses a run's sign-in, the failure in the chat
-ends "Sign-in failed. /login to sign in again, then /retry."; the bot does not
-retry by itself.
+says so. When the provider refuses a run's sign-in, the chat shows only
+"Sign-in failed. /login to sign in again, then /retry.", never the provider's
+error; the bot does not retry by itself.
 
 Images you attach to a message for a bot reach its model after the text, in
 the order you sent them, and an image may be sent alone. A bot takes whole PNG

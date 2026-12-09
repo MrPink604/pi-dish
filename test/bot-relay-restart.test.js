@@ -438,7 +438,8 @@ test('a bot lists and takes /retry, refuses other commands, and answers /login w
     assert.match(String(early.body.error), /Nothing to retry/);
     await prompt(server.base, fleet.route, 'Fail once.');
     await until(() => failures().length === 1, 'the run fails on its sign-in');
-    assert.equal(failures()[0], 'model_error: Your authentication token has expired. Please try refreshing it.\n\nSign-in failed. /login to sign in again, then /retry.', 'the failure says what to do, and nothing runs again by itself');
+    assert.equal(failures()[0], 'Sign-in failed. /login to sign in again, then /retry.', 'the failure says what to do and nothing of the provider\u2019s error, and nothing runs again by itself');
+    assert.ok(!fs.readFileSync(path.join(botsDir(home), 'sessions', `${fleet.id}.jsonl`), 'utf8').includes('authentication token'), 'the provider\u2019s words are nowhere in the chat');
     // A Claude Code bot's sign-in is the claude CLI's: no pi session can sign it in.
     assert.deepEqual(await command('/login'), { status: 409, body: {
             error: "Claude Code bots use the claude CLI's sign-in on testhost: run claude there and sign in with its /login, then come back and /retry.",

@@ -53,6 +53,8 @@ export interface NewSessionLaunchOptions {
   target?: HarnessLaunchTarget | null;
   /** Harness private root, outside fleet backups. */
   private?: boolean;
+  /** Variables set over the harness launch environment; such a launch never falls back to an RPC child. */
+  env?: Readonly<Record<string, string>>;
 }
 
 export interface ResumeSessionLaunchOptions extends PilotSelectionOptions {
@@ -95,6 +97,8 @@ export interface SpawnHarnessOptions {
   cuSlice2?: boolean;
   /** When true alongside `restartPane`, transfers the session's active/displaced CU lease in place via `bind_transfer`. */
   cuBindTransfer?: boolean;
+  /** Variables set over the harness launch environment, after its configured ones. */
+  env?: Readonly<Record<string, string>>;
 }
 
 export interface CleanupEvidence extends tmux.PaneTarget {
@@ -567,7 +571,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
     return withPrimeLaunch(() => runTmuxLaunch(options, { daemon, snapshot: new Set() }));
   }
 
-  async function runTmuxLaunch({ descriptor, target, args, cwd, name, hidden, knownSessionId = null, restartPane = null, expectedTmuxServer = null, cuSlice2, cuBindTransfer = false }: SpawnHarnessOptions, prime: PrimeLaunchContext | null): Promise<LaunchOutcome> {
+  async function runTmuxLaunch({ descriptor, target, args, cwd, name, hidden, knownSessionId = null, restartPane = null, expectedTmuxServer = null, cuSlice2, cuBindTransfer = false, env: overrides }: SpawnHarnessOptions, prime: PrimeLaunchContext | null): Promise<LaunchOutcome> {
     if (!tmux.isTmuxAvailable()) throw new LaunchError('tmux is not available on this host', 400);
     const socket = target.socket;
     if (!tmux.isSocketAllowed(socket)) throw new LaunchError('Invalid tmux socket', 400);
@@ -579,6 +583,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
     // A persistent tmux server may carry stale HOME/socket settings; command
     // assignments win, including an explicitly empty socket override.
     if (!Object.hasOwn(env, 'HOME')) env.HOME = os.homedir();
+    if (overrides) Object.assign(env, overrides);
     if (process.env.PI_DISH_URL) env.PI_DISH_URL = process.env.PI_DISH_URL;
     const launchCwd = cwd ? String(cwd) : env.HOME!;
     let spawnToken = '';
@@ -1067,7 +1072,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
     }
   }
 
-  async function launchNewSession({ descriptor, name, model, thinking, cwd, target, private: privateSession = false }: NewSessionLaunchOptions): Promise<LaunchOutcome> {
+  async function launchNewSession({ descriptor, name, model, thinking, cwd, target, private: privateSession = false, env }: NewSessionLaunchOptions): Promise<LaunchOutcome> {
     try {
       cwd = checkedLaunchCwd(cwd);
       const sessionDir = privateSession ? privateRootFor(descriptor) : null;
@@ -1081,7 +1086,9 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
       const args = descriptor.argv.new({
         model: model ?? undefined, thinking: thinking ?? undefined, cwd, ...(sessionDir ? { sessionDir } : {}),
       });
-      return await launchInTmuxOrRpc({ descriptor, target, args, cwd, name }, 'spawn', async () => {
+      return await launchInTmuxOrRpc({ descriptor, target, args, cwd, name, ...(env ? { env } : {}) }, 'spawn', async () => {
+        // An RPC child inherits this server's environment, not the requested one.
+        if (env) throw new LaunchError(`${descriptor.label} could not start in tmux, and only a tmux launch can set ${Object.keys(env).join(' and ')}.`, 409);
         const rpc = await createRPCSession({
           model: model ?? undefined, thinking: thinking ?? undefined, cwd: cwd ?? undefined,
           ...(sessionDir ? { sessionDir } : {}),

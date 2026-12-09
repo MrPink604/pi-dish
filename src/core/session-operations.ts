@@ -76,6 +76,8 @@ export interface CreateSessionOptions {
   private?: boolean;
   /** Optional git worktree to create on this host before launching the session inside it. */
   worktree?: WorktreeRequest;
+  /** Launch environment overrides (server-internal; never taken from HTTP input). */
+  env?: Readonly<Record<string, string>>;
 }
 
 export interface CreateSessionResult {
@@ -269,7 +271,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
     throw cause;
   }
 
-  async function createSessionWithDetails({ harness = 'pi', name, model, thinking, fastMode, cwd, target, private: privateSession = false, worktree }: CreateSessionOptions): Promise<CreateSessionResult> {
+  async function createSessionWithDetails({ harness = 'pi', name, model, thinking, fastMode, cwd, target, private: privateSession = false, worktree, env }: CreateSessionOptions): Promise<CreateSessionResult> {
     const descriptor = getHarness(harness);
     if (!descriptor) throw new SessionOperationError(400, `Unknown harness: ${harness}`);
     if (descriptor.managed) throw new SessionOperationError(400, `${descriptor.label} sessions are started by pi-dish, not as new sessions.`);
@@ -289,7 +291,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
     const launchCwd = preparedWorktree ? preparedWorktree.path : cwd;
     let outcome: LaunchOutcome;
     try {
-      outcome = await launch.launchNewSession({ descriptor, name, model, thinking, cwd: launchCwd, target, private: privateSession });
+      outcome = await launch.launchNewSession({ descriptor, name, model, thinking, cwd: launchCwd, target, private: privateSession, ...(env ? { env } : {}) });
     } catch (error) {
       if (prepared) await rollbackFailedWorktreeLaunch(prepared, error);
       throw error;

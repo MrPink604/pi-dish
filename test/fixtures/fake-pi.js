@@ -405,6 +405,8 @@ function main() {
                     name: 'tmux spawn',
                     model: 'anthropic/claude-opus-4',
                     launchArgs: args,
+                    // Where a real pi would read its credentials.
+                    launchEnv: { HOME: process.env.HOME ?? null, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR ?? null },
                     spawnToken: token,
                 }));
             });
