@@ -11,6 +11,7 @@ import path = require('node:path');
 import os = require('node:os');
 import { execFileSync } from 'node:child_process';
 import { resolveSessionRefAmong, stableSessionRef } from '../../src/core/helper-refs';
+import { bashCallCommand } from '../../src/core/helper-bash-call';
 import { turnEnd } from '../../src/core/session-api';
 
 
@@ -769,8 +770,7 @@ function renderTranscript(input: unknown, options: TranscriptOptions = {}) {
         let args = summarizeToolArgs(block.arguments);
         const code = record(block.arguments ?? {}).code;
         if (block.name === 'ipython' && typeof code === 'string') {
-          const m = /(?:^|[^A-Za-z0-9_])bash\(\s*(['"])((?:\\.|(?!\1).)*)\1/.exec(code);
-          const inner = m ? m[2].replace(/\\(['"\\])/g, '$1') : code.split('\n')[0];
+          const inner = bashCallCommand(code) ?? code.split('\n')[0];
           args = oneLine(inner).slice(0, 120);
         }
         body.push(`⚙ ${block.name || 'tool'}${args ? `: ${args}` : ''}`);

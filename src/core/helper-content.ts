@@ -3,6 +3,7 @@ import { record } from './helper-values';
 import { truncate } from './helper-format';
 import { isVideoMimeType, videoMimeForPath } from './helper-media';
 import { decodeRouteSessionId, SESSION_UUID_TAIL_RE } from './helper-refs';
+import { bashCallCommand } from './helper-bash-call';
 
 function compactToolRef(raw: unknown) {
   if (typeof raw !== 'string') return '';
@@ -46,8 +47,7 @@ export function extractTextBlocks(content: unknown) {
 /** Prime's Python kernel tool wraps shell access in bash('...'): surface that command, else the first code line. */
 export function ipythonCodeSummary(code: unknown) {
   if (typeof code !== 'string' || !code) return '';
-  const m = /(?:^|[^A-Za-z0-9_])bash\(\s*(['"])((?:\\.|(?!\1).)*)\1/.exec(code);
-  const inner = m ? m[2].replace(/\\(['"\\])/g, '$1') : code.split('\n')[0];
+  const inner = bashCallCommand(code) ?? code.split('\n')[0];
   return truncate(inner, 60);
 }
 

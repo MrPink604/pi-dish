@@ -165,6 +165,29 @@ var SESSION_REF_PREAMBLE = [
   "<ref>). Never guess what a referenced session holds \u2014 read it."
 ].join("\n");
 
+// src/core/helper-bash-call.ts
+function quotedCallClose(code, start, quote) {
+  let end = start;
+  while (end < code.length && !"\n\r\u2028\u2029".includes(code[end]) && (code[end] !== quote || code[end - 1] === "\\")) end++;
+  let close = code[end] === quote ? end : -1, closeAfterPair = -1;
+  for (let p = end - 1; p >= start; p--) {
+    const here = code[p] === quote ? p : code[p] === "\\" && closeAfterPair !== -1 ? closeAfterPair : close;
+    closeAfterPair = close;
+    close = here;
+  }
+  return close;
+}
+function bashCallCommand(code) {
+  const head = /(?:^|[^A-Za-z0-9_])bash\(\s*(['"])/g;
+  for (let m = head.exec(code); m; m = head.exec(code)) {
+    const start = m.index + m[0].length;
+    const close = quotedCallClose(code, start, m[1]);
+    if (close !== -1) return code.slice(start, close).replace(/\\(['"\\])/g, "$1");
+    head.lastIndex = m.index + 1;
+  }
+  return null;
+}
+
 // src/core/session-api.ts
 function text(value) {
   return typeof value === "string" && value.length > 0;
@@ -727,8 +750,7 @@ function renderTranscript(input, options = {}) {
         let args = summarizeToolArgs(block.arguments);
         const code = record2(block.arguments ?? {}).code;
         if (block.name === "ipython" && typeof code === "string") {
-          const m = /(?:^|[^A-Za-z0-9_])bash\(\s*(['"])((?:\\.|(?!\1).)*)\1/.exec(code);
-          const inner = m ? m[2].replace(/\\(['"\\])/g, "$1") : code.split("\n")[0];
+          const inner = bashCallCommand(code) ?? code.split("\n")[0];
           args = oneLine(inner).slice(0, 120);
         }
         body.push(`\u2699 ${block.name || "tool"}${args ? `: ${args}` : ""}`);

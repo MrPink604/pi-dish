@@ -12,7 +12,7 @@ const CLIENT_SOURCE = 'skills/lib/pi-dish-client.ts';
 // Imported for strict checking only; the client bundles its runtime subset.
 const PORTABLE_SOURCES = [
     'helper-refs', 'helper-query', 'helper-values', 'helper-identity',
-    'helper-format', 'helper-types', 'session-api',
+    'helper-format', 'helper-types', 'session-api', 'helper-bash-call',
 ].map(name => `src/core/${name}`);
 const check = (0, build_output_js_1.checkRequested)('build-edges.js');
 const sources = (0, build_output_js_1.programFiles)('tsconfig.edges.json');

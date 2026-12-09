@@ -16,6 +16,7 @@ import { assertBrowserApiContext } from './browser-vm.js';
 import { present, record } from './test-types.js';
 import assert = require('node:assert');
 import { pythonReprUnescape } from '../lib/helper-content';
+import { bashCallCommand } from '../lib/helper-bash-call';
 const H: typeof import('../src/browser/shared-helpers.js') = require('../public/helpers.js');
 import fs = require('node:fs');
 import path = require('node:path');
@@ -223,6 +224,41 @@ test('getToolSummary surfaces prime ipython shell work and code lines', () => {
   // Prime 0.10 (Rust) renamed the kernel tool to python_repl with the same {code} args.
   assert.equal(H.getToolSummary('python_repl', { code: "print(6*7)\nx = 1" }), 'print(6*7)');
   assert.equal(H.getToolSummary('python_repl', { code: "await bash('ls -la')" }), 'ls -la');
+});
+
+test('bashCallCommand matches the reference bash() regex on every short shape', () => {
+  const reference = (code: string) => {
+    const m = /(?:^|[^A-Za-z0-9_])bash\(\s*(['"])((?:\\.|(?!\1).)*)\1/.exec(code);
+    return m ? m[2]!.replace(/\\(['"\\])/g, '$1') : null;
+  };
+  const pieces = ['a', ' ', '\\', "'", '"', '\n', '\u2028', 'bash('];
+  let level = [''];
+  const bodies = [''];
+  for (let length = 1; length <= 5; length++) bodies.push(...(level = level.flatMap(body => pieces.map(piece => body + piece))));
+  let checked = 0;
+  for (const prefix of ['', "x = bash('", 'bash( "']) for (const body of bodies) {
+    const code = prefix + body;
+    assert.equal(bashCallCommand(code), reference(code), JSON.stringify(code));
+    checked++;
+  }
+  assert.ok(checked > 100000);
+});
+
+test('bashCallCommand scans pathological escaped calls in linear time', () => {
+  const cases: [string, string | null][] = [
+    ["bash('" + '\\'.repeat(50000) + '\n', null],
+    ['bash("' + '\\'.repeat(50000) + 'x', null],
+    ["bash('" + "\\'".repeat(25000) + '\n', "'".repeat(24999) + '\\'],
+    ["bash('" + '\\'.repeat(50001) + "'", '\\'.repeat(25001)],
+    [("bash('" + '\\'.repeat(100) + '\nbash("' + '\\'.repeat(100) + '\n').repeat(250), null],
+    ['x bash("'.repeat(20000), 'x bash('],
+  ];
+  for (const [code, expected] of cases) {
+    const started = performance.now();
+    assert.equal(bashCallCommand(code), expected);
+    assert.ok(H.getToolSummary('ipython', { code }).startsWith((expected ?? code.split('\n')[0]!).slice(0, 60)));
+    assert.ok(performance.now() - started < 200, `${code.length} chars took ${performance.now() - started}ms`);
+  }
 });
 
 test('getToolSummary surfaces eval cell title or code, not the language', () => {
