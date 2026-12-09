@@ -25,3 +25,9 @@ Round-2 review nits (Astra, on d7e5927c), quoted:
 - "a stale snapshot on hosts without the capability"
 - "quota failure plus a host refusal above 64 KiB leaving no durable copy"
 
+
+## Notes
+
+**2026-12-09T22:15:12Z**
+
+Text-loss case from the B3 landing: a local draft that never reached the host (typed before sync existed, or offline) is replaced silently when the host holds a non-empty draft for that session. Should show the Use it / Keep mine offer instead of replacing silently.
