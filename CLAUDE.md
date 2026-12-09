@@ -3103,12 +3103,15 @@ and outside-click policy remain with the shell.
   storage; it sends only text it showed or committed (`snapshots` in
   `composer-drafts.ts`), never a storage read-back, so a storage miss or quota
   failure cannot clear the host's copy (only an explicit clear, deleting the
-  text or sending it, saves empty). Another device's draft is adopted silently only when the tab
+  text or sending it, saves empty). Text restored from this device's storage
+  at load is never uploaded until an input event edits it; until then the
+  host's draft replaces it, and a host with none clears it only if this
+  device's save had reached the host (a never-synced draft stays local). Another device's draft is adopted silently only when the tab
   has done nothing since its baseline (uncommitted typing and staged or
   preparing attachments count as work); otherwise the composer note offers
   "Use it / Keep mine" (Use it keeps staged files) and saves pause until
   answered. Loads run on select, focus, visibility and a sibling tab's save
-  (`pi-dish-draft-saved-<owner>`, a trigger only); no polling. A history
+  (`pi-dish-draft-saved-<owner>`, never a baseline); no polling. A history
   preview is not the draft until an input event commits it. Attachment tokens
   are stripped from the tab's own text; private sessions are refused (403)
   even unlocked and keep drafts local; spawn drafts sync once they migrate. An

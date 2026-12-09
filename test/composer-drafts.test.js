@@ -14,7 +14,7 @@ const LIVE = '2026-12-09T00-00-00-draft-live';
 const CLOSED = '2026-12-09T00-01-00-draft-closed';
 const PRIVATE = '2026-12-09T00-02-00-draft-private';
 const CLIENT = { 'X-Pi-Dish-Client': '1' };
-let home = '', base = '', child = null;
+let home = '', base = '', child = null, serverLog = '';
 test.before(async () => {
     home = (0, test_env_js_1.createTestTempDir)('pi-dish-drafts-');
     const sessions = path.join(home, '.pi/agent/sessions/project');
@@ -28,8 +28,9 @@ test.before(async () => {
     fs.writeFileSync(path.join(privateDir, `${PRIVATE}.jsonl`), header);
     child = (0, node_child_process_1.fork)(path.join(__dirname, 'fixtures/browser-server.js'), [], {
         env: { ...(0, test_env_js_1.sanitizeTestEnv)(), HOME: home, TMUX_TMPDIR: path.join(home, 'tmux'), PI_DISH_TEST_LIVE_SESSION: LIVE },
-        stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     });
+    child.stderr.on('data', (chunk) => { serverLog += chunk.toString(); });
     base = await new Promise((resolve, reject) => {
         child.once('exit', code => reject(new Error(`fixture server exited (${code})`)));
         child.once('message', message => resolve(String((0, test_types_js_1.record)(message).base)));
@@ -99,19 +100,29 @@ test('private session drafts never reach the host, locked or unlocked', async ()
     assert.equal((await put(PRIVATE, { text: 'secret', baseRev: '' }, unlock)).status, 403);
     assert.deepEqual(draftFiles(), []);
 });
-test('an unreadable store is an error, never an empty draft, and never fails an accepted prompt', async () => {
+test('an unreadable store is a content-free error, never an empty draft, and never fails an accepted prompt', async () => {
     const dir = path.join(home, '.pi/dish/drafts');
     const file = path.join(dir, `${crypto.createHash('sha256').update(LIVE).digest('hex').slice(0, 32)}.json`);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, '{not json');
+    const malformed = ['SECRET-DRAFT not json', JSON.stringify({ sessionId: LIVE, text: 'SECRET-DRAFT', rev: '', updatedAt: 1 })];
     try {
-        assert.equal((await get(LIVE)).status, 500);
-        assert.equal((await put(LIVE, { text: '', baseRev: '' })).status, 500);
-        assert.equal(fs.readFileSync(file, 'utf8'), '{not json');
-        const sent = await fetch(`${base}/api/sessions/${LIVE}/prompt`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'still delivered' }),
-        });
-        assert.equal(sent.status, 200);
+        for (const contents of malformed) {
+            fs.writeFileSync(file, contents);
+            const read = await get(LIVE);
+            assert.equal(read.status, 500);
+            assert.deepEqual(await read.json(), { error: 'draft file unreadable' });
+            assert.equal((await put(LIVE, { text: '', baseRev: '' })).status, 500);
+            assert.equal(fs.readFileSync(file, 'utf8'), contents);
+            const sent = await fetch(`${base}/api/sessions/${LIVE}/prompt`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'still delivered' }),
+            });
+            assert.equal(sent.status, 200);
+        }
+        // The log arrives on the child's stderr pipe; wait for that line rather than a fixed delay.
+        for (let i = 0; i < 200 && !serverLog.includes('send-time clear'); i++)
+            await new Promise(resolve => setImmediate(resolve));
+        assert.match(serverLog, /\[drafts\] send-time clear: draft file unreadable/);
+        assert.doesNotMatch(serverLog, /SECRET-DRAFT/);
     }
     finally {
         fs.rmSync(file, { force: true });

@@ -12,7 +12,7 @@ export interface ComposerDraftPorts {
     sessionKnown(id: string): boolean;
     sessionPrivate(id: string): boolean;
 }
-/** The stored draft; only a missing file is no draft: an unreadable or malformed one throws. */
+/** The stored draft; only a missing file is no draft: an unreadable or malformed one throws `draft file unreadable`. */
 export declare function readDraft(sessionId: string): StoredDraft;
 export declare function createComposerDraftHandlers(ports: ComposerDraftPorts): {
     get: RouteHandler;

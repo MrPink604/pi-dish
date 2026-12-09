@@ -36,17 +36,21 @@ function storeFile(sessionId: string): string {
   return path.join(storeDir(), `${crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 32)}.json`);
 }
 
-/** The stored draft; only a missing file is no draft: an unreadable or malformed one throws. */
+/** The only error a draft read reports: never the file's contents, path or parser output. */
+const UNREADABLE = 'draft file unreadable';
+
+/** The stored draft; only a missing file is no draft: an unreadable or malformed one throws `draft file unreadable`. */
 export function readDraft(sessionId: string): StoredDraft {
-  let source: string;
-  try { source = fs.readFileSync(storeFile(sessionId), 'utf8'); } catch (error) {
+  let data: unknown;
+  try { data = JSON.parse(fs.readFileSync(storeFile(sessionId), 'utf8')); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return NONE;
-    throw error;
+    throw new Error(UNREADABLE);
   }
-  const data: unknown = JSON.parse(source);
   if (record(data) && data.sessionId === sessionId && typeof data.text === 'string' && typeof data.rev === 'string'
-    && typeof data.updatedAt === 'number') return { text: data.text, rev: data.rev, updatedAt: data.updatedAt };
-  throw new Error(`${storeFile(sessionId)} is malformed`);
+    && (data.rev !== '' || data.text === '') && typeof data.updatedAt === 'number') {
+    return { text: data.text, rev: data.rev, updatedAt: data.updatedAt };
+  }
+  throw new Error(UNREADABLE);
 }
 
 function removeDraft(sessionId: string): void {

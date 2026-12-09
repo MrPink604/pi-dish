@@ -6,7 +6,7 @@ import { REVIEW_CLIENT_HEADER, REVIEW_CLIENT_VALUE } from './review-deck-data';
 export interface RemoteDraft { readonly text: string; readonly rev: string; readonly updatedAt: number | null }
 export interface DraftSyncPorts {
   request: ApiRequest;
-  storage: Pick<Storage, 'setItem' | 'removeItem'>;
+  storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
   /** Where an owner's draft syncs; null keeps it on this device (no session yet, private, or an older host). */
   target(owner: string): { host: HostTarget; sessionId: string } | null;
   /**
@@ -14,6 +14,12 @@ export interface DraftSyncPorts {
    * attachment tokens removed (attachments stay on the device); null when it has none.
    */
   text(owner: string): string | null;
+  /**
+   * The owner's text came from this device's storage at load and has no input-event edit since: it is never
+   * uploaded. The host's draft replaces it unless typing or attachments are pending and, when the host has none,
+   * only if this device's save had reached the host (it was sent or cleared elsewhere, not a never-synced draft).
+   */
+  cached(owner: string): boolean;
   /** Typing not yet committed, or attachments staged or preparing: local work another device's draft must not replace silently. */
   pending(owner: string): boolean;
   visible(): string | null;
@@ -35,7 +41,7 @@ export interface DraftSync {
 }
 
 const SAVE_DELAY_MS = 1200;
-/** Written after each save so sibling tabs reconcile; a trigger only, never a baseline. */
+/** Written after each save so sibling tabs reconcile, and set while this device's copy is stored on the host; never a baseline. */
 const SAVED_PREFIX = 'pi-dish-draft-saved-';
 const HEADERS = { 'Content-Type': 'application/json', [REVIEW_CLIENT_HEADER]: REVIEW_CLIENT_VALUE };
 
@@ -76,6 +82,12 @@ export function createDraftSync(ports: DraftSyncPorts): DraftSync {
     if (offered?.owner === owner && offered.rev !== server.rev) retireOffer();
     const text = local(owner), base = baselines.get(owner);
     if (text === null) return;
+    if (ports.cached(owner)) {
+      let reachedHost = false;
+      try { reachedHost = !!ports.storage.getItem(SAVED_PREFIX + owner); } catch {}
+      if (!ports.pending(owner) && (server.rev || reachedHost)) { adopt(owner, server); if (text !== server.text) ports.replace(owner, server.text); }
+      return;
+    }
     if (base && server.rev === base.rev) { if (text !== base.text) schedule(owner); return; }
     if (text === server.text) { adopt(owner, server); return; }
     const untouched = !ports.pending(owner) && (base ? text === base.text : !text);
@@ -99,7 +111,7 @@ export function createDraftSync(ports: DraftSyncPorts): DraftSync {
   }
   async function put(owner: string, keepalive: boolean) {
     const target = ports.target(owner);
-    if (disposed || !target || (offered?.owner === owner && ports.offerShown(offered.id))) return;
+    if (disposed || !target || ports.cached(owner) || (offered?.owner === owner && ports.offerShown(offered.id))) return;
     const base = baselines.get(owner);
     // No revision seen in this tab yet: read it first; reconciling saves if this tab's text is newer.
     if (!base) { await fetchAndReconcile(owner, target); return; }

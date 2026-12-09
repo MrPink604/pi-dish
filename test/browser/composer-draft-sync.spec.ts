@@ -148,3 +148,40 @@ test('a draft that local storage cannot hold still reaches the host when the ses
   await fleet.select(fleet.self);
   await expect(page.locator('#promptInput')).toHaveValue(long);
 });
+
+test("another tab's staged file never strips the same literal text from this tab's draft", async ({ page, fleet }) => {
+  await fleet.select(fleet.self);
+  await page.locator('#promptInput').fill('quote [File #1: a.txt] verbatim');
+  await expect.poll(() => stored(fleet.self)).toBe('quote [File #1: a.txt] verbatim');
+  const tab = await page.context().newPage();
+  await tab.goto(`${fleet.self.base}/?openHost=${fleet.self.hostId}&openSession=${ROOT}`);
+  await expect(tab.locator('#promptInput')).toHaveValue('quote [File #1: a.txt] verbatim');
+  // The other tab's own saves are not the subject here: only its staged file's refs in shared storage are.
+  await tab.route('**/api/sessions/*/draft', route => route.request().method() === 'PUT' ? route.abort() : route.continue());
+  await tab.locator('#attachFileInput').setInputFiles({ name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a') });
+  await expect.poll(() => tab.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('pi-dish-draft-refs-')
+    && (localStorage.getItem(key) || '').includes('[File #1: a.txt]')))).toBe(true);
+  await fleet.select(fleet.self, CHILD);
+  await fleet.select(fleet.self);
+  await expect(page.locator('#promptInput')).toHaveValue('quote [File #1: a.txt] verbatim');
+  await page.waitForTimeout(2000);
+  expect(await stored(fleet.self)).toBe('quote [File #1: a.txt] verbatim');
+  await tab.close();
+});
+
+test('text restored from the device cache is never uploaded; the host clearing it wins until the tab edits', async ({ page, fleet }) => {
+  await fleet.select(fleet.self);
+  await page.locator('#promptInput').fill('Sent from another device');
+  await expect.poll(() => stored(fleet.self)).toBe('Sent from another device');
+  // Another device sends it: the host's draft is cleared while this tab is not looking.
+  const current: unknown = await (await fetch(`${fleet.self.base}/api/sessions/${ROOT}/draft`, { headers: CLIENT })).json();
+  const cleared = await fetch(`${fleet.self.base}/api/sessions/${ROOT}/draft`, {
+    method: 'PUT', headers: { ...CLIENT, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: '', baseRev: record(current) ? current.rev : '' }),
+  });
+  expect(cleared.status).toBe(200);
+  await page.goto(`${fleet.self.base}/?openHost=${fleet.self.hostId}&openSession=${ROOT}`);
+  await expect(page.locator('#promptInput')).toHaveValue('');
+  await page.waitForTimeout(2000);
+  expect(await stored(fleet.self)).toBe('');
+});

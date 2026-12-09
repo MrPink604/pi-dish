@@ -140,3 +140,38 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwM
     await fleet.select(fleet.self);
     await (0, fixtures_js_1.expect)(page.locator('#promptInput')).toHaveValue(long);
 });
+(0, fixtures_js_1.test)("another tab's staged file never strips the same literal text from this tab's draft", async ({ page, fleet }) => {
+    await fleet.select(fleet.self);
+    await page.locator('#promptInput').fill('quote [File #1: a.txt] verbatim');
+    await fixtures_js_1.expect.poll(() => stored(fleet.self)).toBe('quote [File #1: a.txt] verbatim');
+    const tab = await page.context().newPage();
+    await tab.goto(`${fleet.self.base}/?openHost=${fleet.self.hostId}&openSession=${fixtures_js_1.ROOT}`);
+    await (0, fixtures_js_1.expect)(tab.locator('#promptInput')).toHaveValue('quote [File #1: a.txt] verbatim');
+    // The other tab's own saves are not the subject here: only its staged file's refs in shared storage are.
+    await tab.route('**/api/sessions/*/draft', route => route.request().method() === 'PUT' ? route.abort() : route.continue());
+    await tab.locator('#attachFileInput').setInputFiles({ name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a') });
+    await fixtures_js_1.expect.poll(() => tab.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('pi-dish-draft-refs-')
+        && (localStorage.getItem(key) || '').includes('[File #1: a.txt]')))).toBe(true);
+    await fleet.select(fleet.self, fixtures_js_1.CHILD);
+    await fleet.select(fleet.self);
+    await (0, fixtures_js_1.expect)(page.locator('#promptInput')).toHaveValue('quote [File #1: a.txt] verbatim');
+    await page.waitForTimeout(2000);
+    (0, fixtures_js_1.expect)(await stored(fleet.self)).toBe('quote [File #1: a.txt] verbatim');
+    await tab.close();
+});
+(0, fixtures_js_1.test)('text restored from the device cache is never uploaded; the host clearing it wins until the tab edits', async ({ page, fleet }) => {
+    await fleet.select(fleet.self);
+    await page.locator('#promptInput').fill('Sent from another device');
+    await fixtures_js_1.expect.poll(() => stored(fleet.self)).toBe('Sent from another device');
+    // Another device sends it: the host's draft is cleared while this tab is not looking.
+    const current = await (await fetch(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/draft`, { headers: CLIENT })).json();
+    const cleared = await fetch(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/draft`, {
+        method: 'PUT', headers: { ...CLIENT, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '', baseRev: (0, helper_values_js_1.record)(current) ? current.rev : '' }),
+    });
+    (0, fixtures_js_1.expect)(cleared.status).toBe(200);
+    await page.goto(`${fleet.self.base}/?openHost=${fleet.self.hostId}&openSession=${fixtures_js_1.ROOT}`);
+    await (0, fixtures_js_1.expect)(page.locator('#promptInput')).toHaveValue('');
+    await page.waitForTimeout(2000);
+    (0, fixtures_js_1.expect)(await stored(fleet.self)).toBe('');
+});

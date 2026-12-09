@@ -1446,9 +1446,7 @@ const transcriptTree: ReturnType<typeof createTranscriptTree> = createTranscript
   document, storage: localStorage, sessionState, request, host: hostEntryFor,
   status: setStatus, selectSession,
   copyMessageLink: button => sessionInfo.copyMessage(button),
-  saveEditorDraft: (owner, text) => {
-    try { const key = composerDrafts.draftKey(sessionRefKey(owner)); if (!(localStorage.getItem(key) || '').trim()) localStorage.setItem(key, text); } catch {}
-  },
+  saveEditorDraft: (owner, text) => composerDrafts.writeIfEmpty(sessionRefKey(owner), text),
 });
 
 document.addEventListener('keydown', function(e) {

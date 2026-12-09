@@ -33,6 +33,8 @@ export function createComposerDrafts(options: {
   const input = () => document.getElementById('promptInput') as HTMLTextAreaElement;
   /** The text this tab last showed or committed per owner: what a switch, flush or sync uses, never a storage read-back. */
   const snapshots = new Map<string, string>();
+  /** Owners whose shown text came from this device's storage at load, with no input-event edit since: never uploaded. */
+  const cached = new Set<string>();
   /** The composer's own text: a history preview is not the draft until an input event commits it. */
   const committed = () => historyIndex === -1 ? input().value : historyStash;
   function ownerKey(id: string) { return id.startsWith('spawn:') || id.includes(' ') ? id : options.keyForSession(id); }
@@ -142,9 +144,10 @@ export function createComposerDrafts(options: {
   const sync = options.remote ? createDraftSync({
     ...options.remote, storage, visible: () => key,
     text: owner => { const text = snapshots.get(owner); return text === undefined ? null : removeTokensFromText(text, images.tokens(owner)).value; },
+    cached: owner => cached.has(owner),
     pending: owner => (key === owner && dirty) || images.stored(owner).length > 0 || images.isPreparing(owner),
     replace(owner, text) {
-      write(owner, text);
+      cached.delete(owner); write(owner, text);
       if (key !== owner) return;
       cancelTimer(); dirty = false; historyIndex = -1; historyStash = ''; const el = input(); el.value = text; options.autosize(el);
     },
@@ -169,7 +172,7 @@ export function createComposerDrafts(options: {
     sync?.flush();
   }
   function saveSoon() {
-    if (disposed) return; cancelTimer(); const owner = key, version = generation; dirty = true;
+    if (disposed) return; cancelTimer(); const owner = key, version = generation; dirty = true; if (owner) cached.delete(owner);
     timer = setTimeout(() => { timer = null; if (disposed || !owner || key !== owner || generation !== version) return; write(owner, committed()); dirty = false; }, 300);
   }
   function clearDraft(id: string | null = key) {
@@ -177,14 +180,17 @@ export function createComposerDrafts(options: {
     if (key === owner) { cancelTimer(); dirty = false; }
     try { storage.removeItem(draftKey(owner)); storage.removeItem(draftRefsKey(owner)); } catch {}
     // An explicit clear (a send): the one way this tab's empty text reaches the host.
-    snapshots.set(owner, '');
+    snapshots.set(owner, ''); cached.delete(owner);
     sync?.changed(owner);
   }
   function restore(id: string | null = options.currentSessionId()) {
     if (disposed || !id) return; const owner = ownerKey(id);
     if (key && dirty) write(key, committed()); cancelTimer(); key = owner; dirty = false; generation++;
-    let draft = snapshots.get(owner) ?? read(draftKey(owner));
-    const savedRefs = decodeDraftRefs(read(draftRefsKey(owner)));
+    // Persisted refs belong to the persisted text: an in-memory snapshot keeps its literal text.
+    const snapshot = snapshots.get(owner);
+    let draft = snapshot ?? read(draftKey(owner));
+    if (snapshot === undefined && draft.trim()) cached.add(owner);
+    const savedRefs = snapshot === undefined ? decodeDraftRefs(read(draftRefsKey(owner))) : [];
     if (!images.stored(owner).length && !images.isPreparing(owner) && savedRefs.length) {
       draft = removeTokensFromText(draft, savedRefs).value;
       write(owner, draft);
@@ -251,13 +257,23 @@ export function createComposerDrafts(options: {
     write(owner, restored ? mergeComposerText(saved, restored) : saved);
     if (key === owner && restored) { input().value = mergeComposerText(input().value, restored); input().dispatchEvent(new Event('input', { bubbles: true })); input().focus(); }
   }
+  /** Hands text to an owner whose draft is empty (a branch's returned prompt); typing done meanwhile wins. */
+  function writeIfEmpty(id: string, text: string) {
+    if (disposed || !id) return; const owner = ownerKey(id);
+    if (key === owner) {
+      if (committed().trim()) return;
+      cancelTimer(); dirty = false; historyIndex = -1; historyStash = '';
+      input().value = text; options.autosize(input());
+    } else if ((snapshots.get(owner) ?? read(draftKey(owner))).trim()) return;
+    cached.delete(owner); write(owner, text);
+  }
   function navigate(direction: number, target: HTMLTextAreaElement = input()) {
     if (disposed || !key || !history.length || target !== input()) return false;
     if (direction < 0) { if (historyIndex === -1) { historyStash = target.value; historyIndex = history.length - 1; } else if (historyIndex > 0) historyIndex--; else return true; }
     else { historyIndex++; if (historyIndex >= history.length) historyIndex = -1; }
     const value = historyIndex === -1 ? historyStash : history[historyIndex]!; target.value = value; target.setSelectionRange(value.length, value.length); options.autosize(target); return true;
   }
-  return { images, ownerKey, draftKey, draftRefsKey, historyKey, write, stash, flush, clear, waiting, saveSoon, clearDraft, restore, record, unrecord, prompts, clearHistory, migrate, restorePayload, navigate,
+  return { images, ownerKey, draftKey, draftRefsKey, historyKey, write, writeIfEmpty, stash, flush, clear, waiting, saveSoon, clearDraft, restore, record, unrecord, prompts, clearHistory, migrate, restorePayload, navigate,
     exitHistory() { historyIndex = -1; }, get key() { return key; }, get historyIndex() { return historyIndex; },
     /** Reads the shown session's draft again (the page became visible). */
     refresh() { if (!disposed) void sync?.load(key); },

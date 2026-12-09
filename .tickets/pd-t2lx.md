@@ -18,3 +18,10 @@ Deferred from the server-drafts review (feat/server-drafts).
 - A fresh Prime root with no JSONL header yet gets 404 from /api/sessions/:id/draft (sessionKnown in src/core/server-app.ts misses primeLiveSession).
 - Privacy is fixed at launch (the file's root), so there is no transition hook: if a session's file is ever moved into a private root, its stored draft in ~/.pi/dish/drafts stays until deletion or prune (the routes already refuse it).
 
+Round-2 review nits (Astra, on d7e5927c), quoted:
+- "an explicit clear undone before the first GET completes"
+- "removing a staged file commits a history preview"
+- "hidden or stale offers, and the sibling not notified on a send-time clear"
+- "a stale snapshot on hosts without the capability"
+- "quota failure plus a host refusal above 64 KiB leaving no durable copy"
+
