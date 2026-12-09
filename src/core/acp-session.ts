@@ -75,6 +75,24 @@ const STRIPPED_ENV = [
 
 const ACP_ARGS = ['acp', '--dangerously-skip-permissions', '--disable-telemetry'];
 
+/** Status key for a launch thinking level agy's model did not offer. */
+export const AGY_THINKING_STATUS_KEY = 'agy-thinking';
+/** agy's thinking ladder, lowest first: how a requested level maps onto a model's own. */
+const AGY_LEVEL_ORDER: readonly string[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * The offered level closest to `requested`: itself, else the highest offered
+ * below it, else the lowest above it. Null when nothing offered is comparable.
+ */
+export function nearestThinkingLevel(requested: string, offered: readonly string[]): string | null {
+  if (offered.includes(requested)) return requested;
+  const rank = (level: string) => AGY_LEVEL_ORDER.indexOf(level);
+  const target = rank(requested);
+  const ladder = offered.filter(level => rank(level) >= 0).sort((a, b) => rank(a) - rank(b));
+  if (target < 0 || !ladder.length) return null;
+  return ladder.filter(level => rank(level) < target).pop() ?? ladder[0];
+}
+
 /** Quiet period that ends a turn agy started on its own (no prompt response will). */
 const AUTONOMOUS_IDLE_DEFAULT_MS = 15000;
 function autonomousIdleMs(): number {
@@ -336,6 +354,8 @@ export class AcpSession extends TransportSession {
   declare agentVersion: string | null;
   /** The unverified-version notice is on screen; a normal turn clears it. */
   declare private versionNoticeShown: boolean;
+  /** A launch thinking level was remapped or dropped; an explicit level or model change clears it. */
+  declare private thinkingNoticeShown: boolean;
   /** This session already recorded its agent version as working. */
   declare private versionRecorded: boolean;
   /** The current turn's newest prompt was answered `end_turn`; background work may still follow. */
@@ -413,6 +433,7 @@ export class AcpSession extends TransportSession {
     this.alive = true;
     this.agentVersion = null;
     this.versionNoticeShown = false;
+    this.thinkingNoticeShown = false;
     this.versionRecorded = false;
     this.turnAnsweredEndTurn = false;
     this.state = {};
@@ -1363,6 +1384,37 @@ export class AcpSession extends TransportSession {
     this._versionStatus(notice);
   }
 
+  private _thinkingStatus(statusText: string): void {
+    this.thinkingNoticeShown = !!statusText;
+    this._emitUI({
+      type: 'extension_ui_request',
+      id: `agy-thinking-${this.id}`,
+      method: 'setStatus',
+      statusKey: AGY_THINKING_STATUS_KEY,
+      statusText,
+    });
+  }
+
+  /**
+   * A launch level the model does not offer must not fail the start (agy
+   * refuses it): use the nearest offered level, or the model's default when it
+   * offers none, and say so in the status strip.
+   */
+  private async _applyLaunchThinking(requested: string | null | undefined): Promise<void> {
+    if (!requested) return;
+    const offered = this._configValues('thought_level');
+    const level = nearestThinkingLevel(requested, offered);
+    if (level) await this.setThinkingLevel(level);
+    if (level === requested) return;
+    const model = this._currentModelId();
+    const label = (model && this._modelName(model)) || model || 'This model';
+    const notice = level ? `Thinking level ${requested} is not offered by ${label}; using ${level}.`
+      : offered.length ? `Thinking level ${requested} is not offered by ${label}; using its default.`
+        : `${label} has no configurable thinking level; ignoring ${requested}.`;
+    console.error(`[agy] ${notice}`);
+    this._thinkingStatus(notice);
+  }
+
   /** A turn completed normally after `end_turn`: this agent version speaks the protocol pi-dish expects. */
   private _recordVersionWorked(): void {
     const version = this.agentVersion;
@@ -1431,7 +1483,7 @@ export class AcpSession extends TransportSession {
     const sessionFile = path.join(agyMirrorRoot(), `${sessionId}.jsonl`);
     this._adoptSession(result, sessionId, sessionFile);
     if (opts.model) await this.setModel(AGY_PROVIDER, opts.model);
-    if (opts.thinking) await this.setThinkingLevel(opts.thinking);
+    await this._applyLaunchThinking(opts.thinking);
     // The mirror's first model/thinking entries make the transcript self-describing.
     if (!opts.model) {
       const model = this._currentModelId();
@@ -1603,7 +1655,7 @@ export class AcpSession extends TransportSession {
       try {
         await this._replayInto(sessionId, sessionFile, this.cwd, { register: true, allowedCwd: this.cwd });
         if (opts.model) await this.setModel(AGY_PROVIDER, opts.model);
-        if (opts.thinking) await this.setThinkingLevel(opts.thinking);
+        await this._applyLaunchThinking(opts.thinking);
         return;
       } catch (error) {
         console.error(`[agy] re-import failed; keeping the existing mirror: ${errorMessage(error)}`);
@@ -1615,7 +1667,7 @@ export class AcpSession extends TransportSession {
     if (returned && returned !== sessionId) throw new Error(`Antigravity resumed a different session: ${returned}`);
     this._adoptSession(result, sessionId, sessionFile);
     if (opts.model) await this.setModel(AGY_PROVIDER, opts.model);
-    if (opts.thinking) await this.setThinkingLevel(opts.thinking);
+    await this._applyLaunchThinking(opts.thinking);
   }
 
   /** Every conversation agy knows about, across workspaces (`session/list`). */
@@ -1739,14 +1791,22 @@ export class AcpSession extends TransportSession {
     if (offered.length && !offered.includes(id)) throw new Error(`Antigravity did not offer model ${id}`);
     const result = await this._setConfigOption('model', id);
     this.transcript?.appendModelChange(id);
+    if (this.thinkingNoticeShown) this._thinkingStatus('');
     return result;
   }
 
   async setThinkingLevel(level: string): Promise<unknown> {
     const offered = this._configValues('thought_level');
-    if (offered.length && !offered.includes(level)) throw new Error(`Antigravity did not offer thinking level ${level}`);
+    if (!offered.includes(level)) {
+      const model = this._currentModelId();
+      const label = (model && this._modelName(model)) || model || 'this model';
+      throw new Error(offered.length
+        ? `Antigravity did not offer thinking level ${level} for ${label} (offered: ${offered.join(', ')})`
+        : `Antigravity did not offer thinking level ${level}: ${label} has no configurable thinking level`);
+    }
     const result = await this._setConfigOption('thought_level', level);
     this.transcript?.appendThinkingLevel(level);
+    if (this.thinkingNoticeShown) this._thinkingStatus('');
     return result;
   }
 

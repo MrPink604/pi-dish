@@ -171,6 +171,45 @@ test('offers Gemini models only and keeps thinking levels from the config option
   await assert.rejects(session.setName('renamed'), /renaming is not supported/);
 });
 
+test('nearestThinkingLevel keeps an offered level and otherwise steps down, then up', () => {
+  assert.equal(acp.nearestThinkingLevel('xhigh', ['low', 'medium', 'high', 'xhigh']), 'xhigh');
+  assert.equal(acp.nearestThinkingLevel('xhigh', ['low', 'medium', 'high']), 'high');
+  assert.equal(acp.nearestThinkingLevel('max', ['high', 'low']), 'high');
+  assert.equal(acp.nearestThinkingLevel('minimal', ['medium', 'high']), 'medium');
+  assert.equal(acp.nearestThinkingLevel('xhigh', []), null);
+  assert.equal(acp.nearestThinkingLevel('maximum', ['low', 'high']), null);
+});
+
+function thinkingStatus(session: AcpSession): unknown {
+  return asRecord(session.extUIState.statuses.get(acp.AGY_THINKING_STATUS_KEY)).statusText;
+}
+
+test('a launch level the model lacks starts on the nearest offered level with a notice', async (t) => {
+  // Carbon offers low/medium/high; agy refuses xhigh, which used to fail the start.
+  const session = await launch('default', { model: 'gemini-4-carbon', thinking: 'xhigh' });
+  cleanup(t, session);
+  assert.equal(session.state.thinkingLevel, 'high');
+  assert.equal(thinkingStatus(session), 'Thinking level xhigh is not offered by Gemini 4 Carbon; using high.');
+  await session.setThinkingLevel('low');
+  assert.equal(thinkingStatus(session), undefined, 'an explicit level clears the notice');
+  const mirror = mirrorEntries(session.sessionFile).filter(entry => entry.type === 'thinking_level_change');
+  assert.deepEqual(mirror.map(entry => entry.thinkingLevel), ['high', 'low'], 'the mirror records the level in use');
+});
+
+test('a launch level on a model without thinking levels keeps its default instead of failing', async (t) => {
+  const session = await launch('default', { model: 'gemini-pro-orchestrator-neon', thinking: 'xhigh' });
+  cleanup(t, session);
+  assert.equal(asRecord(session.state.model).name, 'Orchestrator (Neon)');
+  assert.equal(session.state.thinkingLevel, null);
+  assert.equal(thinkingStatus(session), 'Orchestrator (Neon) has no configurable thinking level; ignoring xhigh.');
+  await assert.rejects(session.setThinkingLevel('high'),
+    /did not offer thinking level high: Orchestrator \(Neon\) has no configurable thinking level/);
+  await session.setModel('google-antigravity', 'gemini-4-hydrogen');
+  assert.equal(thinkingStatus(session), undefined, 'a model switch clears the notice');
+  await session.setThinkingLevel('xhigh');
+  assert.equal(session.state.thinkingLevel, 'xhigh');
+});
+
 test('prompt resolves once written, before the ACP turn ends', async (t) => {
   const session = await launch('default');
   cleanup(t, session);

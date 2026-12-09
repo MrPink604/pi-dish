@@ -137,6 +137,9 @@ test('Antigravity keeps pre-spawn naming and tmux targets off while offering its
         selector: 'google-antigravity/gemini-4-carbon', reasoning: true, thinking: ['low', 'medium', 'high'] },
       { id: 'gemini-4-hydrogen', provider: 'google-antigravity', name: 'Gemini 4 Hydrogen',
         selector: 'google-antigravity/gemini-4-hydrogen', reasoning: true, thinking: ['low', 'medium', 'high', 'xhigh'] },
+      // `agy models` lists the Orchestrator models without level variants.
+      { id: 'gemini-pro-orchestrator-neon', provider: 'google-antigravity', name: 'Orchestrator (Neon)',
+        selector: 'google-antigravity/gemini-pro-orchestrator-neon', reasoning: false, thinking: null },
     ] });
   });
   await page.evaluate(() => { localStorage.setItem('pi-dish-new-harness', 'agy'); fixtureApp.features.newSessionController.open({ cwd: '/proj' }); });
@@ -154,6 +157,14 @@ test('Antigravity keeps pre-spawn naming and tmux targets off while offering its
   expect(await page.evaluate(() => fixtureApp.features.newSessionController.preferences.selectedModel()))
     .toBe('google-antigravity/gemini-4-hydrogen');
   expect(modelsRequested).toBeGreaterThan(0);
+  // A model without a ladder offers no level: not the union of the others' (xhigh).
+  await page.selectOption('#nsThinkingSelect', 'xhigh');
+  await page.click('#nsModelInput');
+  await page.locator('#nsModelDropdown .cwd-option', { hasText: 'Orchestrator (Neon)' }).click();
+  await expect(page.locator('#nsThinkingSelect')).toBeDisabled();
+  expect(await page.locator('#nsThinkingSelect option').evaluateAll(options =>
+    options.map(option => (option as HTMLOptionElement).value))).toEqual(['']);
+  await expect(page.locator('#nsThinkingNote')).toHaveText('This model has no configurable thinking levels');
   // Switching from agy to pi must reload and reveal tmux targets; switching back hides them.
   await page.selectOption('#nsHarnessSelect', 'pi');
   await expect(page.locator('#newSessionTargetWrap')).toBeVisible();

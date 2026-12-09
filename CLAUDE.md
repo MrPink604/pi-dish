@@ -925,9 +925,14 @@ The design and real frames are in `TASKS/antigravity-acp.md` and
   ladder), keeps suffix-free ids as single entries, and drops Claude/GPT rows.
   `/api/models?harness=agy` feeds the new-session picker, and
   `POST /api/sessions/new` validates model and thinking against it (clear
-  400s). `AGY_THINKING_LEVEL_NAMES` (low…xhigh) is only the union gate;
+  400s). `AGY_THINKING_LEVEL_NAMES` (low…xhigh) is only the union gate; a
+  selected model without level rows (the `gemini-pro-orchestrator*`
+  "Orchestrator (…)" models) shows no levels in the picker.
   `AcpSession.setThinkingLevel` still rejects a level the model's live
-  `thought_level` options don't offer. `/api/usage-limits` runs
+  `thought_level` options don't offer, but a launch level (`--thinking`) maps
+  to the nearest offered one (`nearestThinkingLevel`), or the model's default
+  when it offers none, with an `agy-thinking` status notice instead of failing
+  the relay start; an explicit level or model change clears it. `/api/usage-limits` runs
   `agy -p /usage --output-format json` (zero-turn CLI builtin) and pairs its
   Gemini buckets with the tier name saved in `~/.pi/dish/agy/tier.json` on ACP
   session open. Both commands strip ambient `GEMINI_API_KEY`/`GOOGLE_*`.

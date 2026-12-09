@@ -15,6 +15,13 @@ import { type ProtocolRecord } from './wire-protocol';
 import { TransportSession } from './transport-session';
 import type { NativeSessionId, PromptOptions } from './contracts';
 import { type NormalizedPlanEntry } from './acp-transcript';
+/** Status key for a launch thinking level agy's model did not offer. */
+export declare const AGY_THINKING_STATUS_KEY = "agy-thinking";
+/**
+ * The offered level closest to `requested`: itself, else the highest offered
+ * below it, else the lowest above it. Null when nothing offered is comparable.
+ */
+export declare function nearestThinkingLevel(requested: string, offered: readonly string[]): string | null;
 /**
  * agy persists a conversation slightly after pi-dish closes the mirror entry;
  * a comparison this loose still catches TUI turns, which are minutes apart.
@@ -57,6 +64,8 @@ export declare class AcpSession extends TransportSession {
     agentVersion: string | null;
     /** The unverified-version notice is on screen; a normal turn clears it. */
     private versionNoticeShown;
+    /** A launch thinking level was remapped or dropped; an explicit level or model change clears it. */
+    private thinkingNoticeShown;
     /** This session already recorded its agent version as working. */
     private versionRecorded;
     /** The current turn's newest prompt was answered `end_turn`; background work may still follow. */
@@ -196,6 +205,13 @@ export declare class AcpSession extends TransportSession {
     private _adoptSession;
     private _versionStatus;
     private _warnUnverifiedVersion;
+    private _thinkingStatus;
+    /**
+     * A launch level the model does not offer must not fail the start (agy
+     * refuses it): use the nearest offered level, or the model's default when it
+     * offers none, and say so in the status strip.
+     */
+    private _applyLaunchThinking;
     /** A turn completed normally after `end_turn`: this agent version speaks the protocol pi-dish expects. */
     private _recordVersionWorked;
     _initialize(): Promise<void>;

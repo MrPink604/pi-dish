@@ -121,6 +121,8 @@ let thinking = 'medium';
 let mode = 'default';
 let resumed = false;
 function configOptions() {
+    // agy 1.5.27's Orchestrator models offer no thought_level option at all.
+    const orchestrator = model.includes('orchestrator');
     return [{
             id: 'model',
             name: 'Model',
@@ -131,25 +133,26 @@ function configOptions() {
                 { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
                 { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
                 { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+                { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
                 { value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
                 { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6 (Thinking)' },
                 { value: 'claude-opus-4-6-thinking', name: 'Claude Opus 4.6 (Thinking)' },
                 { value: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
             ],
-        }, {
-            id: 'thought_level',
-            name: 'Thinking Level',
-            category: 'thought_level',
-            type: 'select',
-            currentValue: thinking,
-            options: [
-                { value: 'low', name: 'Low' },
-                { value: 'medium', name: 'Medium' },
-                { value: 'high', name: 'High' },
-                // Hydrogen offers xhigh; Carbon does not, so the per-model ladder is testable.
-                ...(model.includes('hydrogen') ? [{ value: 'xhigh', name: 'XHigh' }] : []),
-            ],
-        }, {
+        }, ...(orchestrator ? [] : [{
+                id: 'thought_level',
+                name: 'Thinking Level',
+                category: 'thought_level',
+                type: 'select',
+                currentValue: thinking,
+                options: [
+                    { value: 'low', name: 'Low' },
+                    { value: 'medium', name: 'Medium' },
+                    { value: 'high', name: 'High' },
+                    // Hydrogen offers xhigh; Carbon does not, so the per-model ladder is testable.
+                    ...(model.includes('hydrogen') ? [{ value: 'xhigh', name: 'XHigh' }] : []),
+                ],
+            }]), {
             id: 'mode',
             name: 'Mode',
             category: 'mode',
@@ -907,8 +910,16 @@ function handleRequest(id, method, params) {
             if (!sideSessions.has(targetSid)) {
                 if (configId === 'model')
                     model = value;
-                else if (configId === 'thought_level')
+                else if (configId === 'thought_level') {
+                    const offered = configOptions().find(option => option.id === 'thought_level');
+                    const levels = Array.isArray(offered?.options) ? offered.options.map(row => row.value) : [];
+                    if (!levels.includes(value)) {
+                        const label = model.includes('orchestrator') ? 'Orchestrator (Neon)' : model;
+                        respondError(id, -32602, `Thinking level "${value}" is not offered for model "${label}"`);
+                        return;
+                    }
                     thinking = value;
+                }
                 else if (configId === 'mode')
                     mode = value;
             }
