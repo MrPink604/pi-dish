@@ -792,7 +792,10 @@ export function startServer(rootDirectory: string): Server {
   app.get('/forms.css', publicationHandlers.formStyles);
   app.get('/forms/:token', publicationHandlers.formView);
 
-  app.post('/api/sessions/:id/command', createSlashCommandHandler({ getLiveSession, locatePiPane }).command);
+  app.post('/api/sessions/:id/command', createSlashCommandHandler({
+    getLiveSession, locatePiPane,
+    startSignInSession: () => sessionOperations.createSession({ harness: 'pi', name: 'Sign in for bots', cwd: os.homedir() }),
+  }).command);
 
   app.get('/api/sessions/:id/side-chat', mutationHandlers.sideChat);
   app.post('/api/sessions/:id/side-chat', mutationHandlers.sideChatAsk);

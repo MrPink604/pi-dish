@@ -436,16 +436,19 @@ test('a bot lists and takes /retry, refuses other commands, and answers /login w
     const early = await command('/retry');
     assert.equal(early.status, 400);
     assert.match(String(early.body.error), /Nothing to retry/);
-    const guidance = "Bots on claude-code use the Claude Code CLI's sign-in on testhost. Run `claude` there and sign in with /login, then /retry.";
     await prompt(server.base, fleet.route, 'Fail once.');
     await until(() => failures().length === 1, 'the run fails on its sign-in');
-    assert.equal(failures()[0], `model_error: Your authentication token has expired. Please try refreshing it.\n\n${guidance}`, 'with nothing to refresh, the failure says how to sign in');
-    assert.deepEqual(await command('/login'), { status: 409, body: { error: guidance } });
+    assert.equal(failures()[0], 'model_error: Your authentication token has expired. Please try refreshing it.\n\nSign-in failed. /login to sign in again, then /retry.', 'the failure says what to do, and nothing runs again by itself');
+    // A Claude Code bot's sign-in is the claude CLI's: no pi session can sign it in.
+    assert.deepEqual(await command('/login'), { status: 409, body: {
+            error: "Claude Code bots use the claude CLI's sign-in on testhost: run claude there and sign in with its /login, then come back and /retry.",
+        } });
     const refused = await command('/compact');
     assert.equal(refused.status, 409);
     const unknown = await command('/model gpt');
     assert.equal(unknown.status, 400);
     assert.match(String(unknown.body.error), /^\/model is not a bot command; bots take \/retry/);
+    assert.deepEqual(await command('/retry now'), { status: 400, body: { error: 'Usage: /retry' } });
     assert.deepEqual(await command('/retry'), { status: 200, body: { success: true, info: 'Retrying the last request' } });
     await until(() => said(home, fleet.id, 'echo 1: Fail once.') === 1, 'the retry answers the failed request');
     assert.equal(chat(home, fleet.id).filter(entry => entry.kind === 'user').length, 1, 'a retry adds no message of its own');

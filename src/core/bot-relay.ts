@@ -255,9 +255,11 @@ async function main(): Promise<void> {
           return respond(sock, cmd, true, { commands: [BOT_RETRY_COMMAND] });
         case 'run_command': {
           const message = typeof cmd.message === 'string' ? cmd.message.trim() : '';
-          if (message !== '/retry') {
-            return respond(sock, cmd, false, undefined, `${message.split(/\s/)[0] || 'That command'} is not a bot command; bots take /retry, which runs the failed or stopped request again.`);
+          const name = message.split(/\s/)[0] || '';
+          if (name !== '/retry') {
+            return respond(sock, cmd, false, undefined, `${name || 'That command'} is not a bot command; bots take /retry, which runs the failed or stopped request again.`);
           }
+          if (message !== '/retry') return respond(sock, cmd, false, undefined, 'Usage: /retry');
           await bot.retry();
           writeClaim();
           return respond(sock, cmd, true, { info: 'Retrying the last request' });
@@ -379,7 +381,6 @@ async function main(): Promise<void> {
     botsDir: path.join(dishDir(), 'bots'),
     mirror,
     models: models.models,
-    refreshLogin: models.refreshLogin,
     sessions: sessionsPort(routeId),
     api: hubApi,
     loadBot,

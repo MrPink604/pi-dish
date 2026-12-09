@@ -8,7 +8,6 @@ import { record as isRecord } from './helper-values';
 import { asRecord } from './wire-protocol';
 import tmux = require('./tmux');
 import { sideChatSupported } from './session-mutation-handlers';
-import { botLoginGuidance } from './session-capabilities';
 import hostIdentity = require('./host-identity');
 import type { HarnessDescriptor, HostBuiltin } from './contracts';
 import type { LiveSession } from './session-ownership';
@@ -17,6 +16,11 @@ import type { RPCSession } from './rpc-session';
 export interface SlashCommandPorts {
   getLiveSession(sessionId: string): Promise<LiveSession | null>;
   locatePiPane(sessionId: string): Promise<tmux.PaneTarget | null>;
+  /**
+   * Starts a pi session on this host, the one a bot's relay makes its model calls from, with the same HOME and agent
+   * directory: a sign-in there is the bot's. Resolves to its route id once it registered.
+   */
+  startSignInSession(): Promise<string>;
 }
 
 interface ParsedHostBuiltin {
@@ -49,7 +53,40 @@ function splitCommand(message: string): { name: string; args: string } {
   };
 }
 
+/** A bot's `/login`: what its own model's provider names, unless the command names one. */
+function botLoginProvider(model: unknown, args: string): string {
+  if (args) return args;
+  const selector = typeof model === 'string' ? model : '';
+  return selector.includes('/') ? selector.slice(0, selector.indexOf('/')) : '';
+}
+
 export function createSlashCommandHandler(ports: SlashCommandPorts) {
+  /**
+   * A bot holds no sign-in of its own: its relay uses this host's pi credentials. `/login` opens a pi session here and
+   * runs that session's own `/login` (the bot's provider preselected when pi knows it); the browser opens the session.
+   */
+  async function botLogin(bot: InstanceType<typeof BridgeSession>, args: string): Promise<{ info: string; openSession?: string }> {
+    const provider = botLoginProvider(bot.model, args);
+    // A relay from before bot commands cannot /retry.
+    const then = liveSessionSupports(bot, 'commands') ? ', then come back and /retry' : '';
+    if (provider === 'claude-code') {
+      throw httpError(`Claude Code bots use the claude CLI's sign-in on ${hostIdentity.getHostLabel()}: run claude there and sign in with its /login${then}.`, 409);
+    }
+    const sessionId = await ports.startSignInSession();
+    const pi = await ports.getLiveSession(sessionId);
+    if (!(pi instanceof BridgeSession) || !liveSessionSupports(pi, 'login')) {
+      return { info: `Opened a pi session to sign in: send /login there${then}.`, openSession: sessionId };
+    }
+    try {
+      await pi.runCommand(`/login${provider ? ` ${provider}` : ''}`);
+    } catch (error) {
+      // pi has no login for that provider by this name: let the user pick one.
+      if (!provider || !/Unknown login provider/i.test(errorMessage(error))) throw error;
+      await pi.runCommand('/login');
+    }
+    return { info: `Sign in in the pi session that opened${then}.`, openSession: sessionId };
+  }
+
   /** /reload against a bridge session, with tmux and socket-teardown fallbacks. */
   async function reloadBridgeSession(sess: InstanceType<typeof BridgeSession>, sessionId: string) {
     let bridgeError: unknown = null;
@@ -295,9 +332,10 @@ export function createSlashCommandHandler(ports: SlashCommandPorts) {
           const data = await sess.sideChatAsk(question);
           return res.json({ success: true, info: 'Asked in side chat', sideChat: asRecord(data).sideChat ?? null });
         }
+        if (/^\/login(\s|$)/.test(message) && sess.harnessId === 'bot') {
+          return res.json({ success: true, ...await botLogin(sess, splitCommand(message.trim()).args) });
+        }
         if (/^\/login(\s|$)/.test(message) && !liveSessionSupports(sess, 'login')) {
-          // A bot signs in with its host's credentials: say where, rather than only that it cannot.
-          if (sess.harnessId === 'bot') return res.status(409).json({ error: botLoginGuidance(sess.model, hostIdentity.getHostLabel()) });
           return res.status(409).json({ error: `This ${descriptor?.label ?? 'harness'} session does not support signing in from pi-dish.` });
         }
         if (!liveSessionSupports(sess, 'commands')) {

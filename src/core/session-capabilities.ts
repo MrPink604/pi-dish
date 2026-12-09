@@ -35,7 +35,7 @@ const AGY_ACP_CAPABILITIES: AdvertisedCapabilities = Object.freeze({
  * is the bot's registry entry), setThinking, compact (a bot rolls its window
  * over instead), rename (the name is the registry's), reload,
  * queue*, tree*, extensionUI, sideChat, fastMode, shareSnapshot,
- * guardedReload, and login (`botLoginGuidance` says what to do instead).
+ * guardedReload, and login (a bot's /login opens a pi session on its host to sign in).
  * Restart is not a relay's to advertise: pi-dish owns the
  * relay's pane, so a bot restarts like any owned pane, from Bounce agents or
  * when its relay runs another build.
@@ -43,20 +43,6 @@ const AGY_ACP_CAPABILITIES: AdvertisedCapabilities = Object.freeze({
 const BOT_CAPABILITIES: AdvertisedCapabilities = Object.freeze({
   prompt: true, steer: true, followUp: true, abort: true, images: true, commands: true,
 });
-
-/**
- * How to sign a bot's model in again: a bot holds no sign-in of its own, it
- * uses the credentials of the host its relay runs on. `model` is the bot's
- * `provider/id` selector; `host` names that machine.
- */
-function botLoginGuidance(model: unknown, host: string): string {
-  const selector = typeof model === 'string' ? model : '';
-  const provider = selector.includes('/') ? selector.slice(0, selector.indexOf('/')) : '';
-  if (provider === 'claude-code') {
-    return `Bots on claude-code use the Claude Code CLI's sign-in on ${host}. Run \`claude\` there and sign in with /login, then /retry.`;
-  }
-  return `Bots use pi's credentials (~/.pi/agent/auth.json) on ${host}. Run \`pi auth login ${provider || '<provider>'}\` there, then /retry.`;
-}
 
 /**
  * Pi permits missing flags; alternative wrappers (known or not) must
@@ -110,4 +96,4 @@ function sessionCapabilities(harnessId: HarnessId, bridgeCapabilities: Advertise
   };
 }
 
-export = { bridgeSupports, sessionCapabilities, botLoginGuidance, PRIME_DAEMON_CAPABILITIES, AGY_ACP_CAPABILITIES, BOT_CAPABILITIES };
+export = { bridgeSupports, sessionCapabilities, PRIME_DAEMON_CAPABILITIES, AGY_ACP_CAPABILITIES, BOT_CAPABILITIES };

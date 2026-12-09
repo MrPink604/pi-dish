@@ -37,7 +37,7 @@ async function until(predicate, message, timeout = 10_000) {
     }
 }
 const noIdleRollover = { settings: () => ({}), cacheRetention: () => ({ revision: 'none', rules: [] }) };
-async function openTestBot(t, sessions, { contextWindow = 200_000, api = noApi, botsDir, row = () => BOT, responses, pollMs = { first: 20, max: 40 }, scriptTimeoutMs, from, idleRollover = noIdleRollover, input, faux2ContextWindow, refreshLogin, log = () => { } } = {}) {
+async function openTestBot(t, sessions, { contextWindow = 200_000, api = noApi, botsDir, row = () => BOT, responses, pollMs = { first: 20, max: 40 }, scriptTimeoutMs, from, idleRollover = noIdleRollover, input, faux2ContextWindow, log = () => { } } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-bot-'));
     const faux = await import('@earendil-works/pi-ai/providers/faux');
     const { createModels } = await import('@earendil-works/pi-ai/models');
@@ -59,7 +59,7 @@ async function openTestBot(t, sessions, { contextWindow = 200_000, api = noApi, 
         bot: row(), storageFile: botsDir ? path.join(botsDir, bot.id, 'durable.sqlite') : path.join(dir, 'durable.sqlite'),
         botsDir: botsDir ?? path.join(dir, 'bots'),
         mirror: new BotMirror(mirrorFile, { id: bot.id, cwd: dir, name: bot.name }),
-        models, refreshLogin, sessions, api, loadBot: row,
+        models, sessions, api, loadBot: row,
         emit: (event, data) => events.push({ event, data }),
         changed: () => { }, log, pollMs, scriptTimeoutMs, idleRollover,
     });
@@ -243,7 +243,6 @@ function answers(bot) {
         .map(line => textOf(line.message)).filter(Boolean);
 }
 const EXPIRED = 'Your authentication token has expired. Please try refreshing it.';
-const SIGN_IN = /Bots use pi's credentials \(~\/\.pi\/agent\/auth\.json\) on .+\. Run `pi auth login faux` there, then \/retry\.$/;
 test('retry runs again the request a failed run left unanswered, and is refused during a run or when nothing failed', async (t) => {
     const bot = await openTestBot(t, noSessions);
     await assert.rejects(bot.runtime.retry(), /^Error: Nothing to retry/);
@@ -263,67 +262,73 @@ test('retry runs again the request a failed run left unanswered, and is refused 
     assert.equal(bot.mirrorLines().filter(line => line.type === 'message' && line.message.role === 'user').length, 1);
     await assert.rejects(bot.runtime.retry(), /^Error: Nothing to retry/, 'an answered request leaves nothing to retry');
 });
-test('a refused sign-in is refreshed and the request retried once; refused again, the failure says how to sign in', async (t) => {
-    const refreshes = [];
-    const bot = await openTestBot(t, noSessions, { refreshLogin: async (provider) => { refreshes.push(provider); return { refreshed: true }; } });
-    const expired = () => bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: EXPIRED });
-    bot.respond(expired(), bot.faux.fauxAssistantMessage('Back.'));
-    await bot.runtime.prompt('Hi', 'followUp');
-    await until(() => answers(bot).includes('Back.') && !bot.runtime.busy, 'the retried request is answered');
-    assert.deepEqual(refreshes, ['faux']);
-    assert.deepEqual(runFailures(bot), [`model_error: ${EXPIRED}\n\nRefreshed the faux sign-in; retrying once.`]);
-    // Each refusal chain refreshes once and retries once, however often the provider refuses.
-    bot.respond(expired(), expired());
-    await bot.runtime.prompt('Again', 'followUp');
-    await until(() => runFailures(bot).length === 3 && !bot.runtime.busy, 'the retry is refused too');
-    await untilSettled(bot, 'nothing more runs');
-    assert.deepEqual(refreshes, ['faux', 'faux']);
-    assert.match(runFailures(bot)[1], /Refreshed the faux sign-in; retrying once\.$/);
-    assert.match(runFailures(bot)[2], SIGN_IN);
-    assert.equal(bot.requests.length, 4, 'Hi and its retry, Again and its retry');
-    const mirrored = bot.mirrorLines().filter(line => line.type === 'message' && String(line.id).includes('-failed-'));
-    assert.deepEqual(mirrored.map(line => line.message.errorMessage), runFailures(bot), 'the chat holds the same');
-});
-test('a refresh that fails, or a sign-in with nothing to refresh, says how to sign in and runs nothing again', async (t) => {
-    let outcome = { refreshed: false, error: 'OAuth refresh failed for faux' };
-    const bot = await openTestBot(t, noSessions, { refreshLogin: async () => outcome });
-    bot.respond(bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: EXPIRED }));
+test('a run the provider refused the sign-in for says to /login and /retry, and runs nothing again by itself', async (t) => {
+    const bot = await openTestBot(t, noSessions);
+    bot.respond(bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: EXPIRED }), bot.faux.fauxAssistantMessage('Back.'));
     await bot.runtime.prompt('Hi', 'followUp');
     await until(() => runFailures(bot).length === 1 && !bot.runtime.busy, 'the run fails');
-    assert.match(runFailures(bot)[0], new RegExp(`^model_error: ${EXPIRED.replace(/\./g, '\\.')}\\n\\nRefreshing the faux sign-in failed \\(OAuth refresh failed for faux\\)\\. Bots use`));
-    assert.match(runFailures(bot)[0], SIGN_IN);
-    outcome = null;
-    bot.respond(bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: '401 Unauthorized' }));
-    await bot.runtime.prompt('Again', 'followUp');
-    await until(() => runFailures(bot).length === 2 && !bot.runtime.busy, 'the second run fails');
     await untilSettled(bot, 'nothing more runs');
-    assert.match(runFailures(bot)[1], /^model_error: 401 Unauthorized\n\nBots use pi's credentials/);
-    assert.equal(bot.requests.length, 2, 'no automatic retry');
+    assert.deepEqual(runFailures(bot), [`model_error: ${EXPIRED}\n\nSign-in failed. /login to sign in again, then /retry.`]);
+    assert.equal(bot.requests.length, 1, 'no automatic retry');
+    const mirrored = bot.mirrorLines().filter(line => line.type === 'message' && String(line.id).includes('-failed-'));
+    assert.deepEqual(mirrored.map(line => line.message.errorMessage), runFailures(bot), 'the chat holds the same');
+    await bot.runtime.retry();
+    await until(() => answers(bot).includes('Back.') && !bot.runtime.busy, 'the retried request is answered');
 });
-test('forceOAuthRefresh asks for more validity than the stored token has, and reads the outcome back from the store', async () => {
-    let stored = { type: 'oauth', access: 'a1', refresh: 'r1', expires: Date.now() + 3_600_000 };
-    const asked = [];
-    let getAuth = async (_provider, overrides) => {
-        asked.push(overrides?.minOAuthValidityMs ?? 0);
-        stored = { ...stored, access: 'a2', expires: Date.now() + 7_200_000 };
-        return undefined;
+test('signInRefused takes a refused sign-in, and not a wait that happens to be 401 long', () => {
+    for (const detail of [EXPIRED, '401 Unauthorized', 'Request failed with status code 401', 'HTTP 401: {"error":"x"}', 'Invalid access token',
+        'Your refresh token has been invalidated', 'invalid api key provided', 'Unauthorized']) {
+        assert.equal(runtimeModule.signInRefused(detail), true, detail);
+    }
+    for (const detail of ['Try again in ~401 min', 'rate limited: retry in 401 seconds', 'provider down', '4010 tokens over', 'context is 401k tokens',
+        'overloaded', undefined]) {
+        assert.equal(runtimeModule.signInRefused(detail), false, String(detail));
+    }
+});
+test('a retry whose failed run a later prompt has answered meanwhile is refused, and starts no run on the answered context', async (t) => {
+    // The bot's end-of-run handling of the failed run is held at its answer to the asking bot, so its view still says
+    // the run failed while a prompt runs and is answered: only the durable check can tell.
+    let release = () => { };
+    const answering = new Promise(resolve => { release = resolve; });
+    let asked = false;
+    const api = async (pathname) => {
+        if (!pathname.endsWith('/answer'))
+            throw new Error(`unexpected API call: ${pathname}`);
+        asked = true;
+        await answering;
+        return {};
     };
-    const models = { getAuth: (...args) => getAuth(...args) };
-    const read = (provider) => { assert.equal(provider, 'openai-codex'); return stored; };
-    assert.deepEqual(await runtimeModule.forceOAuthRefresh(models, 'openai-codex', read), { refreshed: true });
-    assert.ok(asked[0] > 3_590_000 && asked[0] <= 3_600_001, 'just past the stored token\u2019s remaining validity');
-    // pi-ai saves the new token, then refuses it as too short-lived for what was asked: it was still refreshed.
-    getAuth = async () => { stored = { ...stored, access: 'a3' }; throw new Error('OAuth refresh returned a token that expires too soon'); };
-    assert.deepEqual(await runtimeModule.forceOAuthRefresh(models, 'openai-codex', read), { refreshed: true });
-    // A refused refresh changes nothing; its message is kept, its cause (the provider's reply) is not.
-    getAuth = async () => { throw new Error('OAuth refresh failed for openai-codex', { cause: new Error('{"error":"invalid_grant"}') }); };
-    assert.deepEqual(await runtimeModule.forceOAuthRefresh(models, 'openai-codex', read), { refreshed: false, error: 'OAuth refresh failed for openai-codex' });
-    // An API key has nothing to refresh, and pi-ai is not asked.
-    stored = { type: 'api_key', key: 'k' };
-    asked.length = 0;
-    getAuth = async () => { asked.push(0); return undefined; };
-    assert.equal(await runtimeModule.forceOAuthRefresh(models, 'openai-codex', read), null);
-    assert.deepEqual(asked, []);
+    const bot = await openTestBot(t, noSessions, { api });
+    bot.respond(bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'provider down' }), bot.faux.fauxAssistantMessage('Answered B.'));
+    await bot.runtime.deliver({ kind: 'ask', requestId: 'ask-1', text: 'Which host has the GPU?', data: { askId: 'a1', from: 'other', question: 'GPU?', chain: 'c1', hop: 1 } });
+    await until(() => asked, 'the failed run ends, held at its answer');
+    assert.equal(bot.runtime.busy, false);
+    await bot.runtime.prompt('B', 'followUp');
+    await until(() => bot.requests.length === 2, 'B runs');
+    let refusal = 'busy with a run';
+    const deadline = Date.now() + 10_000;
+    // While B runs a retry is refused as busy; once B is answered, only as nothing to retry.
+    while (/busy with a run/.test(refusal)) {
+        if (Date.now() > deadline)
+            throw new Error('timed out: B is answered');
+        await new Promise(resolve => setTimeout(resolve, 10));
+        try {
+            await bot.runtime.retry();
+            refusal = 'admitted';
+        }
+        catch (error) {
+            refusal = String(error);
+        }
+    }
+    assert.match(refusal, /^Error: Nothing to retry/);
+    assert.equal(bot.runtime.busy, false, 'the view still held the failed run');
+    release();
+    await until(() => answers(bot).includes('Answered B.') && !bot.runtime.busy, 'B is shown');
+    await untilSettled(bot, 'nothing more runs');
+    assert.equal(bot.requests.length, 2, 'no run on the answered context');
+    const failures = bot.events.filter(event => event.event === 'message_end' && event.data.message.stopReason === 'error')
+        .map(event => String(event.data.message.errorMessage)).filter(text => /^[a-z_]+: /.test(text));
+    assert.deepEqual(failures, ['model_error: provider down'], 'no run failure past the one retried');
 });
 test('a CI attempt wakes the bot and is mirrored as one notice across relay restarts', async (t) => {
     const bot = await openTestBot(t, noSessions);
@@ -2237,6 +2242,29 @@ test('ignoring the 90% rescue turn force-closes after one turn with an unsaved-n
     assert.equal(customs(hardBot, 'bot-context-limit').length, 0, 'skips rescue turn at >=97%');
     const hardMarker = hardBot.mirrorLines().find(line => line.customType === 'bot-context-window');
     assert.match(textOf(hardMarker), /WARNING: Window 1 was closed at the context limit without saving your notebook in that window\./);
+});
+test('a run that fails at the context limit keeps its window, so /retry runs on the unanswered request; a prompt instead closes it first', async (t) => {
+    // A tool round lands at ~93%, then the model fails: the window stays open over the unanswered request.
+    const bot = await openTestBot(t, noSessions, { contextWindow: 100_000 });
+    bot.respond(toolCall(bot, 'context_notes', { action: 'read' }), bot.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'provider down' }), bot.faux.fauxAssistantMessage('Heavy work done.'));
+    await bot.runtime.prompt(`Heavy work ${'w'.repeat(340_000)}`, 'followUp');
+    await until(() => runFailures(bot).length === 1 && !bot.runtime.busy, 'the run fails');
+    await untilSettled(bot, 'nothing more runs');
+    assert.ok((bot.runtime.contextUsage()?.percent ?? 0) >= 90, 'the window is at the limit');
+    assert.ok(!bot.mirrorLines().some(line => line.customType === 'bot-context-window'), 'no window closed over the unanswered request');
+    await bot.runtime.retry();
+    await until(() => said(bot, 'Heavy work done.') && !bot.runtime.busy, 'the retry answers it');
+    assert.match(textOf(bot.requests[2].filter(message => message.role === 'user').at(0)), /^Heavy work w/, 'the retry ran on the request itself');
+    assert.ok(bot.requests[2].some(message => message.role === 'toolResult'), 'with the failed run\u2019s tool round, not a handoff');
+    // Failed again at the limit, the user writes instead of retrying: the window closes first, with no rescue turn.
+    const moved = await openTestBot(t, noSessions, { contextWindow: 100_000 });
+    moved.respond(toolCall(moved, 'context_notes', { action: 'read' }), moved.faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'provider down' }), moved.faux.fauxAssistantMessage('Fresh start.'));
+    await moved.runtime.prompt(`Heavy work ${'w'.repeat(340_000)}`, 'followUp');
+    await until(() => runFailures(moved).length === 1 && !moved.runtime.busy, 'the run fails');
+    await moved.runtime.prompt('Something else', 'followUp');
+    await until(() => said(moved, 'Fresh start.'), 'the new prompt is answered');
+    assert.ok(moved.mirrorLines().some(line => line.customType === 'bot-context-window'), 'the window closed before the prompt');
+    assert.equal(customs(moved, 'bot-context-limit').length, 0, 'no rescue turn ahead of the unanswered request');
 });
 /** A clock and timer a test moves by hand: `advance` runs each timer that falls due. */
 function fakeClock() {

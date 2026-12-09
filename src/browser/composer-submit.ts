@@ -5,7 +5,7 @@ import { formatByteSize } from '../core/attachment-text';
 import { errorMessage, jsonResponse, sendJson, type ApiRequest, type ApiUpload, type HostEndpoint } from './api-client';
 import { isComposerFile, type ComposerAttachment, type ComposerFile, type ComposerImage } from './composer-images';
 import { appendFileManifest, formatPromptForHistory, resolveAttachmentsForSend, type AttachmentRefDescriptor } from './composer-refs';
-import type { SessionState } from './session-state';
+import type { SelectionOwner, SessionState } from './session-state';
 import type { createComposerDrafts } from './composer-drafts';
 import type { createPromptDelivery } from './prompt-delivery';
 import type { createSessionActivity } from './session-activity';
@@ -20,18 +20,34 @@ export function createComposerSubmit(options: {
   activity: ReturnType<typeof createSessionActivity>; sideChat: SideChatController; request: ApiRequest; upload: ApiUpload; endpoint: (host: string | null) => HostEndpoint;
   spawnId: () => string | null; spawnPending: () => boolean; refs: ReturnType<typeof createSessionReferences>['hints'];
   status: (text: string, type?: string) => void; openTree: () => void; hideAutocomplete: () => void; refresh: () => unknown;
-  /** The dismissable note above the composer; null hides it. A refused command's reason stays there to be read. */
-  note: (text: string | null) => void;
+  /** The dismissable note above the composer: a refused command's reason stays there to be read. `hide` takes the id `show` returned. */
+  note: { show(text: string): number; hide(id: number): void };
+  /** A command answered with a session to open (a bot's /login opens a pi session to sign in): select it. */
+  openSession: (id: string, host: string | null) => unknown;
   openTasks?: () => void; openSubagents?: () => void; openSwarm?: () => void; hasSwarm?: () => boolean;
   /** The prompt resumed a hibernated session: reload the list and attach its live stream. */
   woke: (id: string, host: string | null) => unknown;
   follow: () => void; scroll: (container: HTMLElement) => void; renderUser: (message: RenderMessage, time: string, attrs: string) => string;
 }) {
   const { document, sessionState, delivery, drafts: composerDrafts, activity: sessionActivity, sideChat } = options;
-  let disposed = false, feedbackSequence = 0, commandNoted = false;
+  let disposed = false, feedbackSequence = 0, refusalNote = 0;
   async function send(endpoint: HostEndpoint, path: string, body?: unknown) {
     const value = await sendJson(options.request, endpoint, path, body), data = record(value) ? value : {};
-    return { info: typeof data.info === 'string' ? data.info : '', result: { queued: record(data.result) && data.result.queued === true } };
+    return {
+      info: typeof data.info === 'string' ? data.info : '',
+      openSession: typeof data.openSession === 'string' && data.openSession ? data.openSession : null,
+      result: { queued: record(data.result) && data.result.queued === true },
+    };
+  }
+  /** A refusal of something typed: the status line is the next event's to overwrite, so the reason also stays in the note. */
+  function refuse(text: string) {
+    options.status(text, 'error');
+    refusalNote = options.note.show(text);
+  }
+  /** A command or side-chat ask went through: the refusal note it may have left is out of date, any other note is not. */
+  function accepted() {
+    if (refusalNote) options.note.hide(refusalNote);
+    refusalNote = 0;
   }
   function resolveSubmission(rawMessage: string, attachments: readonly ComposerAttachment[] | null) {
     let imageSeq = 0, fileSeq = 0;
@@ -110,7 +126,7 @@ export function createComposerSubmit(options: {
   }
   async function askInSideChat(route: { question: string; fresh: boolean }, message: string, input: HTMLTextAreaElement, ownerKey: string, owns: () => boolean) {
     if (composerDrafts.images.current().length || composerDrafts.images.isPreparing(composerDrafts.ownerKey(ownerKey))) {
-      options.status('Side chat messages cannot include attachments', 'error');
+      refuse('Side chat messages cannot include attachments');
       return;
     }
     input.value = '';
@@ -121,11 +137,43 @@ export function createComposerSubmit(options: {
     options.status(route.fresh ? 'Asking in side chat...' : 'Sending to side chat...', 'working');
     try {
       await sideChat.ask(route.question, { fresh: route.fresh });
-      if (owns()) options.status('Asked in side chat');
+      if (owns()) { options.status('Asked in side chat'); accepted(); }
     } catch (error) {
       if (disposed) return;
       composerDrafts.restorePayload(ownerKey, message, null);
-      if (owns()) options.status(`Side chat: ${errorMessage(error)}`, 'error');
+      if (owns()) refuse(`Side chat: ${errorMessage(error)}`);
+    }
+  }
+  /**
+   * Runs a slash command through the session's command route; a refusal keeps its reason in the note, and a command
+   * that names a session to open (a bot's /login) selects it.
+   */
+  async function runSlashCommand(message: string, input: HTMLTextAreaElement, owner: SelectionOwner, ownerKey: string, endpoint: HostEndpoint, owns: () => boolean) {
+    // The bridge refuses a concurrent /compact; fail fast so the text survives.
+    if (sessionActivity.compacting && /^\/compact(\s|$)/.test(message)) {
+      options.status('Compaction already in progress', 'error');
+      return;
+    }
+    input.value = '';
+    input.style.height = '';
+    composerDrafts.record(message, ownerKey);
+    composerDrafts.clearDraft(ownerKey);
+    options.hideAutocomplete();
+    const name = message.split(/\s/)[0];
+    options.status('Running ' + name + '...', 'working');
+    try {
+      const data = await send(endpoint, `/api/sessions/${encodeURIComponent(owner.id)}/command`, { message });
+      if (disposed || !sessionState.ownsSelection(owner) || options.endpoint(owner.host).base !== endpoint.base) return;
+      if (owns()) {
+        options.status(data.info || 'Done');
+        accepted();
+      }
+      options.refresh();
+      if (data.openSession) options.openSession(data.openSession, owner.host);
+    } catch (error) {
+      if (disposed) return;
+      composerDrafts.restorePayload(ownerKey, message, null);
+      if (owns()) refuse(`${name}: ${errorMessage(error)}`);
     }
   }
 async function sendPrompt() {
@@ -165,7 +213,7 @@ async function sendPrompt() {
   // The side chat is independent of the main turn: /btw and follow-ups must
   // never be delivered as a prompt, steer, or slash command.
   const route = sideChatQuestion(message);
-  if (route === 'usage') { options.status('usage: /btw <question>', 'error'); return; }
+  if (route === 'usage') { refuse('usage: /btw <question>'); return; }
   if (route) { await askInSideChat(route, message, input, ownerKey, owns); return; }
 
   if (sessionState.currentSession.harnessId === 'omp' && OMP_MODEL_MENTION.test(message) && sessionActivity.compacting) {
@@ -191,37 +239,7 @@ async function sendPrompt() {
   }
   options.hideAutocomplete();
 
-  if (message.startsWith('/')) {
-    // The bridge refuses a concurrent /compact; fail fast so the text survives.
-    if (sessionActivity.compacting && /^\/compact(\s|$)/.test(message)) {
-      options.status('Compaction already in progress', 'error');
-      return;
-    }
-    input.value = '';
-    input.style.height = '';
-    composerDrafts.record(message, ownerKey);
-    composerDrafts.clearDraft(ownerKey);
-    options.status('Running ' + message.split(' ')[0] + '...', 'working');
-    try {
-      const data = await send(endpoint, `/api/sessions/${encodeURIComponent(sessionId)}/command`, { message });
-      if (disposed || !sessionState.ownsSelection(owner) || options.endpoint(owner.host).base !== endpoint.base) return;
-      if (owns()) {
-        options.status(data.info || 'Done');
-        if (commandNoted) { commandNoted = false; options.note(null); }
-      }
-      options.refresh();
-    } catch (error) {
-    if (disposed) return; const e = { message: errorMessage(error) };
-      composerDrafts.restorePayload(ownerKey, message, null);
-      if (owns()) {
-        options.status(`${message.split(' ')[0]}: ${e.message}`, 'error');
-        // The status line is the next event's to overwrite; a refusal often says what to do instead.
-        commandNoted = true;
-        options.note(`${message.split(' ')[0]}: ${e.message}`);
-      }
-    }
-    return;
-  }
+  if (message.startsWith('/')) { await runSlashCommand(message, input, owner, ownerKey, endpoint, owns); return; }
 
   input.value = '';
   input.style.height = '';
@@ -340,8 +358,13 @@ async function sendQueuedMessage(kind: 'steer' | 'followUp') {
   // Both Steer and Follow-up use this path, so an open side chat (or /btw)
   // must claim the text here before it becomes a steer or queued prompt.
   const route = sideChatQuestion(message);
-  if (route === 'usage') { options.status('usage: /btw <question>', 'error'); return; }
+  if (route === 'usage') { refuse('usage: /btw <question>'); return; }
   if (route) { await askInSideChat(route, message, input, ownerKey, owns); return; }
+  // A bot's model never takes slash text: /retry and /login are commands whichever gesture sent them.
+  if (sessionState.currentSession.harnessId === 'bot' && message.startsWith('/')) {
+    await runSlashCommand(message, input, owner, ownerKey, endpoint, owns);
+    return;
+  }
 
   if (sessionState.currentSession.harnessId === 'omp' && OMP_MODEL_MENTION.test(message) && (!steer || sessionActivity.compacting)) {
     options.status(steer ? 'Wait for compaction to finish before mentioning a model'

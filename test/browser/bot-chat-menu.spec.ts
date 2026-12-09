@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import type { BrowserHost } from './fixtures.js';
-import { test, expect, ROOT } from './fixtures.js';
+import { test, expect, ROOT, CHILD } from './fixtures.js';
 
 test.use({ liveSessions: true });
 
@@ -101,21 +101,77 @@ test('a configurable non-bot chip opens its harness settings, not the bot menu',
   await expect(page.getByRole('menu')).toHaveCount(0);
 });
 
-test('a refused bot command keeps its reason above the composer until a command succeeds', async ({ page, fleet }) => {
-  const guidance = "Bots use pi's credentials (~/.pi/agent/auth.json) on tycho. Run `pi auth login openai-codex` there, then /retry.";
-  let answer: { status: number; json: Record<string, unknown> } = { status: 409, json: { error: guidance } };
+test('a refused bot command keeps its reason above the composer until a command succeeds, and never hides another note', async ({ page, fleet }) => {
+  const refusal = '/retry is not a bot command; bots take /retry, which runs the failed or stopped request again.';
+  let answer: { status: number; json: Record<string, unknown> } = { status: 400, json: { error: 'Nothing to retry: the last run neither failed nor was stopped.' } };
   await page.route(`${fleet.self.base}/api/sessions/*/command`, route => route.fulfill(answer));
   await serve(page, fleet.self, 'bot');
   await fleet.select(fleet.self);
   const input = page.locator('#promptInput');
   const note = page.locator('#composerNote');
-  await input.fill('/login');
+  await input.fill('/retry');
   await input.press('Enter');
   await expect(note).toBeVisible();
-  await expect(note).toContainText(`/login: ${guidance}`);
+  await expect(note).toContainText('/retry: Nothing to retry: the last run neither failed nor was stopped.');
   answer = { status: 200, json: { success: true, info: 'Retrying the last request' } };
   await input.fill('/retry');
   await input.press('Enter');
   await expect(note).toBeHidden();
   await expect(page.locator('#status')).toHaveText('Retrying the last request');
+
+  // A note something else shows after a refusal is not the refusal's: a later success leaves it.
+  answer = { status: 400, json: { error: refusal } };
+  await input.fill('/retry');
+  await input.press('Enter');
+  await expect(note).toContainText(refusal);
+  await page.evaluate(() => { fixtureApp.features.composerNotes.show('Microphone access was denied'); });
+  answer = { status: 200, json: { success: true, info: 'Retried' } };
+  await input.fill('/retry');
+  await input.press('Enter');
+  await expect(page.locator('#status')).toHaveText('Retried');
+  await expect(note).toHaveText(/Microphone access was denied/);
+});
+
+test('a bot slash command goes to the command route whichever gesture sends it; a side chat refusal stays in the note', async ({ page, fleet }) => {
+  const sent: string[] = [];
+  await page.route(`${fleet.self.base}/api/sessions/*/command`, async route => {
+    sent.push(`command ${String(route.request().postDataJSON()?.message)}`);
+    await route.fulfill({ json: { success: true, info: 'Retrying the last request' } });
+  });
+  for (const verb of ['steer', 'prompt']) {
+    await page.route(`${fleet.self.base}/api/sessions/*/${verb}`, async route => {
+      sent.push(`${verb} ${String(route.request().postDataJSON()?.message)}`);
+      await route.fulfill({ json: { success: true } });
+    });
+  }
+  await page.route(`${fleet.self.base}/api/sessions/*/side-chat`, route => route.request().method() === 'POST'
+    ? route.fulfill({ status: 409, json: { error: 'This session does not support side chats.' } }) : route.fallback());
+  await serve(page, fleet.self, 'bot');
+  await fleet.select(fleet.self);
+  const input = page.locator('#promptInput');
+  await input.fill('/retry');
+  await input.press('Control+Enter');
+  await expect.poll(() => sent).toEqual(['command /retry']);
+  await input.fill('/retry');
+  await page.evaluate(() => fixtureApp.features.composerSubmit.sendFollowUp());
+  await expect.poll(() => sent).toEqual(['command /retry', 'command /retry']);
+  await input.fill('/retry');
+  await page.evaluate(() => fixtureApp.features.composerSubmit.sendSteer());
+  await expect.poll(() => sent).toEqual(['command /retry', 'command /retry', 'command /retry']);
+
+  await input.fill('/btw what changed?');
+  await input.press('Control+Enter');
+  await expect(page.locator('#composerNote')).toContainText('Side chat: This session does not support side chats.');
+  expect(sent).toEqual(['command /retry', 'command /retry', 'command /retry']);
+});
+
+test('a bot /login that opened a sign-in session selects it', async ({ page, fleet }) => {
+  await page.route(`${fleet.self.base}/api/sessions/*/command`, route => route.fulfill({
+    json: { success: true, info: 'Sign in in the pi session that opened, then come back and /retry.', openSession: CHILD },
+  }));
+  await serve(page, fleet.self, 'bot');
+  await fleet.select(fleet.self);
+  await page.locator('#promptInput').fill('/login');
+  await page.locator('#promptInput').press('Enter');
+  await expect.poll(() => page.evaluate(() => fixtureApp.features.sessionState.currentSession?.id)).toBe(CHILD);
 });
