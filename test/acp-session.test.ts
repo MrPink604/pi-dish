@@ -196,6 +196,15 @@ test('a launch level the model lacks starts on the nearest offered level with a 
   assert.deepEqual(mirror.map(entry => entry.thinkingLevel), ['high', 'low'], 'the mirror records the level in use');
 });
 
+test('an unrecognized launch level keeps the model default and records it in the mirror', async (t) => {
+  const session = await launch('default', { model: 'gemini-4-carbon', thinking: 'maximum' });
+  cleanup(t, session);
+  assert.equal(session.state.thinkingLevel, 'medium');
+  assert.equal(thinkingStatus(session), 'Thinking level maximum is not offered by Gemini 4 Carbon; using its default.');
+  const mirror = mirrorEntries(session.sessionFile).filter(entry => entry.type === 'thinking_level_change');
+  assert.deepEqual(mirror.map(entry => entry.thinkingLevel), ['medium'], 'the default in use is recorded');
+});
+
 test('a launch level on a model without thinking levels keeps its default instead of failing', async (t) => {
   const session = await launch('default', { model: 'gemini-pro-orchestrator-neon', thinking: 'xhigh' });
   cleanup(t, session);
@@ -786,7 +795,8 @@ test('resumes a mirror without replaying or rewriting its header', async (t) => 
   await first.close();
   assert.equal(first.alive, false);
 
-  const options = { command: process.execPath, args: [FIXTURE], env: { ...process.env, FAKE_AGY_SCRIPT: 'default' } };
+  // The resumed child starts on Carbon, which lacks xhigh.
+  const options = { command: process.execPath, args: [FIXTURE], env: { ...process.env, FAKE_AGY_SCRIPT: 'default' }, thinking: 'xhigh' };
   const [left, right] = await Promise.all([
     acp.resumeAcpSession(file, options),
     acp.resumeAcpSession(file, options),
@@ -797,6 +807,8 @@ test('resumes a mirror without replaying or rewriting its header', async (t) => 
   assert.equal(left.sessionFile, file);
   assert.equal(acp.getAcpSession(id), left);
   assert.equal(left.state.sessionName, 'Resumed Fake Session');
+  assert.equal(left.state.thinkingLevel, 'high', 'resume maps the requested level onto the model');
+  assert.equal(thinkingStatus(left), 'Thinking level xhigh is not offered by Gemini 4 Carbon; using high.');
 
   const resumedEvents = capture(left);
   await left.prompt('after restart');

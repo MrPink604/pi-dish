@@ -175,6 +175,8 @@ test('resume of a stale mirror loads the newer agy history instead of resuming',
         sessionId: id, cwd: workDir, title: 'TUI Continued History', updatedAt: new Date().toISOString(),
       }]),
     },
+    // The loading child starts on Carbon, which lacks xhigh.
+    thinking: 'xhigh',
   };
 
   const session = await acp.resumeAcpSession(file, options);
@@ -184,6 +186,9 @@ test('resume of a stale mirror loads the newer agy history instead of resuming',
   });
 
   assert.equal(session.state.sessionName, 'TUI Continued History', 'the load result supplied the title');
+  assert.equal(session.state.thinkingLevel, 'high', 'the replayed session maps the requested level onto the model');
+  const status = session.extUIState.statuses.get(acp.AGY_THINKING_STATUS_KEY) as Record<string, unknown> | undefined;
+  assert.equal(status?.statusText, 'Thinking level xhigh is not offered by Gemini 4 Carbon; using high.');
   assert.equal(transcript.readAcpMirrorHeader(file).imported?.source, 'session/load');
   const messages = mirroredMessages(file);
   assert.ok(messages.some(message => contentText(message).includes('Read README.md')),

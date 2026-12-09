@@ -1405,6 +1405,11 @@ export class AcpSession extends TransportSession {
     const offered = this._configValues('thought_level');
     const level = nearestThinkingLevel(requested, offered);
     if (level) await this.setThinkingLevel(level);
+    else {
+      // The model's own default stays in use; record it as an unrequested launch does.
+      const current = this._configValue('thought_level');
+      if (current) this.transcript?.appendThinkingLevel(current);
+    }
     if (level === requested) return;
     const model = this._currentModelId();
     const label = (model && this._modelName(model)) || model || 'This model';
