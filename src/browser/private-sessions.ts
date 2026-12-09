@@ -8,7 +8,7 @@ const PIN_PATTERN = /^\d{4,12}$/;
 /** The host the PIN was last accepted by (its id, never the PIN), offered first next time. */
 const LAST_HOST_KEY = 'pi-dish-private-host';
 /** A redirect would carry the PIN body to wherever it points; refuse it rather than follow. */
-const PIN_REQUEST: RequestOptions = { redirect: 'error' };
+const PIN_REQUEST: Pick<RequestOptions, 'redirect'> = { redirect: 'error' };
 
 interface PrivateHost extends HostEndpoint { readonly key: string; readonly hostId: string | null; readonly name?: string | null }
 
@@ -59,7 +59,7 @@ export function createPrivateSessions(options: {
     select.replaceChildren(...hosts.map(host => {
       const option = options.document.createElement('option'), label = options.label(host);
       const route = host.name || host.base.replace(/^https?:\/\//i, '').replace(/\/+$/, '') || 'this host';
-      option.value = host.base; option.textContent = route === label ? label : `${label} (${route})`; option.selected = host === chosen;
+      option.value = host.base; option.textContent = `${label} (${route})`; option.selected = host === chosen;
       return option;
     }));
   }
