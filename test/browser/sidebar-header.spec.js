@@ -132,9 +132,10 @@ function pipOf(menu) {
     const fleetMenu = page.locator('.fleet-view .menu-btn');
     await (0, fixtures_js_1.expect)(fleetMenu).toBeVisible();
     await fixtures_js_1.expect.poll(() => pipOf(fleetMenu)).toEqual({ cyan: true, opacity: '1', visibility: 'visible', size: 8, anchored: true, hit: true });
-    // Relocking reloads the page; the pip goes with the unlock.
+    // Relocking reloads the page; the pip goes with the unlock. The peer is still locked, so the eye offers it beside Hide.
     await fleetMenu.click();
-    await Promise.all([page.waitForEvent('load'), privateButton.click()]);
+    await privateButton.click();
+    await Promise.all([page.waitForEvent('load'), page.locator('#privateUnlockHide').click()]);
     await (0, fixtures_js_1.expect)(privateButton).toHaveAttribute('aria-pressed', 'false');
     const menu = page.locator('.menu-btn:visible').first();
     await (0, fixtures_js_1.expect)(menu).toBeVisible();

@@ -739,10 +739,12 @@ async function createDeck(base, sessionId, spec, headers = {}) {
         return out;
     }, privId);
     (0, fixtures_js_1.expect)(leakedBeforeLock).toEqual([]);
-    // Locking private sessions reloads and leaves zero trace in sessionStorage.
+    // Locking private sessions reloads and leaves zero trace in sessionStorage. The peer is still
+    // locked, so the eye offers it beside hiding them all.
+    await page.locator('#btnPrivateSessions').click();
     await Promise.all([
         page.waitForNavigation(),
-        page.locator('#btnPrivateSessions').click(),
+        page.locator('#privateUnlockHide').click(),
     ]);
     const leakedAfterLock = await page.evaluate(id => {
         const out = [];

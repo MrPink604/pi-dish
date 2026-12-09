@@ -649,7 +649,8 @@ const storedHolds = async (page, text) => {
     await notes.fill('typed once private');
     (0, fixtures_js_1.expect)(await storedHolds(page, 'typed while public')).toBe(true);
     await page.unroute(lists);
-    await Promise.all([page.waitForNavigation(), page.locator('#btnPrivateSessions').click()]);
+    await page.locator('#btnPrivateSessions').click();
+    await Promise.all([page.waitForNavigation(), page.locator('#privateUnlockHide').click()]);
     (0, fixtures_js_1.expect)(await page.evaluate(() => Object.values(sessionStorage).some(value => value.includes('typed once private')))).toBe(false);
 });
 (0, fixtures_js_1.test)('a public session created after the last complete list is not missing from it: its draft persists across a reload', async ({ page, fleet }) => {

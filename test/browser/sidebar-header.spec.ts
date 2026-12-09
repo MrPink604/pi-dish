@@ -131,9 +131,10 @@ test('the phone top bar shows Vault while a request waits, and ☰ marks shown p
   await expect(fleetMenu).toBeVisible();
   await expect.poll(() => pipOf(fleetMenu)).toEqual({ cyan: true, opacity: '1', visibility: 'visible', size: 8, anchored: true, hit: true });
 
-  // Relocking reloads the page; the pip goes with the unlock.
+  // Relocking reloads the page; the pip goes with the unlock. The peer is still locked, so the eye offers it beside Hide.
   await fleetMenu.click();
-  await Promise.all([page.waitForEvent('load'), privateButton.click()]);
+  await privateButton.click();
+  await Promise.all([page.waitForEvent('load'), page.locator('#privateUnlockHide').click()]);
   await expect(privateButton).toHaveAttribute('aria-pressed', 'false');
   const menu = page.locator('.menu-btn:visible').first();
   await expect(menu).toBeVisible();

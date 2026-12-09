@@ -690,7 +690,8 @@ test('the inbox stating a session private outranks its stale public sidebar row:
   await notes.fill('typed once private');
   expect(await storedHolds(page, 'typed while public')).toBe(true);
   await page.unroute(lists);
-  await Promise.all([page.waitForNavigation(), page.locator('#btnPrivateSessions').click()]);
+  await page.locator('#btnPrivateSessions').click();
+  await Promise.all([page.waitForNavigation(), page.locator('#privateUnlockHide').click()]);
   expect(await page.evaluate(() => Object.values(sessionStorage).some(value => value.includes('typed once private')))).toBe(false);
 });
 

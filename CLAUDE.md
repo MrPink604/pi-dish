@@ -407,7 +407,11 @@ destination; for older bridges such a reader's widget/status frames are held
 250 ms so a refused switch can drop them (pd-tzro). The browser keeps
 tokens per host base in memory only (`src/browser/private-sessions.ts`): the
 transport adds the `X-Pi-Dish-Private-Unlock` header, EventSource/WebSocket URLs
-add `privateUnlock`, and locking revokes then reloads the page.
+add `privateUnlock`, and locking revokes then reloads the page. The PIN itself
+(unlock, set and change) goes only to the one host the user picks in the prompt
+or Settings, never fanned out across the fleet: a peer that saw it could replay
+it against any host sharing that PIN (pd-0ie1). The picker is built by the
+script, so a cached `index.html` still gets it; the server API is unchanged.
 
 `DELETE /api/sessions/:id` (`src/core/session-delete.ts`) removes a closed
 session's exact-resolved `.jsonl` (lstat regular file, realpath inside one of

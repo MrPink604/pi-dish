@@ -143,7 +143,7 @@ function noteReachability(source: ReachabilitySource, failure: OriginFailure | n
 const upload: ApiUpload = (host, path, body, onProgress) => apiTransport.upload(host, path, body, onProgress);
 // Hosts hide private sessions until this tab enters their PIN; a reload locks again.
 const privateSessions: PrivateSessions = createPrivateSessions({
-  document, request, label: host => hostDisplayLabel(host),
+  document, request, storage: localStorage, label: host => hostDisplayLabel(host),
   hosts: () => effectiveHosts().filter(host => hostSupportsCapability(host, 'privateUnlock', appConfig)),
   refresh: () => refreshPrivateViews(),
   // A PIN change revoked the unlock: a selection not known public may show private views (its inline
@@ -1382,7 +1382,7 @@ const reviewView: ReturnType<typeof createReviewView> = createReviewView({
   selfHostId: () => hostDirectory.self.hostId,
   requester: (hostId, sessionId) => sessionState.findSession(sessionId, hostId)?.name || null,
   unlocked: hostId => !!privateSessions.token(resolveHost(hostId).base),
-  unlock: () => privateSessions.toggle(),
+  unlock: hostId => privateSessions.toggle(resolveHost(hostId).base),
   // The requester's chat replaces the whole takeover, list included.
   openSession: (hostId, sessionId, reviewId) => { reviewInbox.close(); void openSessionTarget(hostId, sessionId, reviewId); },
   // Inline at its session when that is reachable now; otherwise (a cold link, a peer not yet known) the inbox and a note.

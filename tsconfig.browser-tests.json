@@ -135,6 +135,7 @@
     "test/browser/cu-session-panel.spec.ts",
     "test/browser/omp-models.spec.ts",
     "test/browser/vault-approvals.spec.ts",
-    "test/browser/sidebar-header.spec.ts"
+    "test/browser/sidebar-header.spec.ts",
+    "test/browser/private-sessions.spec.ts"
   ]
 }

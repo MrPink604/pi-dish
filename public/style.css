@@ -11468,6 +11468,10 @@ mark.comment-mark {
   border: 1px solid var(--border); border-radius: 4px; font-size: 16px; letter-spacing: 0.2em;
 }
 .private-unlock-status { flex-basis: 100%; color: var(--text-muted); }
+.private-unlock-host {
+  flex-basis: 100%; padding: 6px 8px; color: var(--text); background: var(--bg-card);
+  border: 1px solid var(--border); border-radius: 4px;
+}
 .private-pin-row { flex-wrap: wrap; }
 .private-pin-row > #privatePinStatus { flex-basis: 100%; }
 .private-pin-fields { display: flex; flex-wrap: wrap; gap: 6px; }

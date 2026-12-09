@@ -49,7 +49,8 @@ export function createReviewView(options: {
   requester: (host: string | null, sessionId: string) => string | null;
   /** Whether this tab holds the host's private-session unlock. */
   unlocked: (host: string | null) => boolean;
-  unlock: () => void;
+  /** Ask for the PIN of the host the shown review belongs to. */
+  unlock: (host: string | null) => void;
   openSession: (host: string | null, sessionId: string, reviewId: string) => void;
   /** No takeover stylesheet (a script newer than its CSS): show the review some other way, never nothing. */
   fallback: (target: ReviewOwner) => void;
@@ -223,7 +224,7 @@ export function createReviewView(options: {
     if (action === 'close') close();
     else if (action === 'prev') step(-1);
     else if (action === 'next') step(1);
-    else if (action === 'unlock') options.unlock();
+    else if (action === 'unlock') options.unlock(target?.host ?? null);
     else if (action === 'requester' && target) {
       const shown = target, sessionId = sessionOf(shown);
       if (!sessionId) return;

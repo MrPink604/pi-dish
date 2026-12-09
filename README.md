@@ -366,8 +366,10 @@ unsupported: its RLM artifacts live in the backed-up
 
 Private sessions are hidden until a PIN reveals them. Each host stores only a
 scrypt hash of its PIN in `~/.pi/dish/private-pin.json` (0600); set or change it
-under Settings → Private sessions PIN (saved to every host that advertises the
-`privateUnlock` capability). The sidebar's eye button asks for the PIN and
+under Settings → Private sessions PIN, one host at a time: the PIN goes only to
+the host chosen there. The sidebar's eye button asks for the PIN of one host
+(in a fleet, a host picker names which one receives it; open it again to
+unlock another host or hide them all) and
 `POST /api/private-sessions/unlock` returns an in-memory unlock token. Requests
 without that token (`X-Pi-Dish-Private-Unlock` header, or the
 `privateUnlock` query parameter on the event stream and terminal socket) never
