@@ -22,6 +22,11 @@ declare function ensurePrivateRoot(root: string): void;
 declare function privacySnapshot(descriptors: Iterable<Pick<HarnessDescriptor, 'privateRootPath'>>): (file: unknown) => boolean;
 /** One-off check; an operation classifying several paths shares a `privacySnapshot`. */
 declare function pathMayBePrivate(file: unknown, descriptors: Iterable<Pick<HarnessDescriptor, 'privateRootPath'>>): boolean;
+/**
+ * pi's `--session-dir` for resuming `file`: its private root when the transcript is private. Without one, pi 1.8+
+ * writes the session's /new, /fork and /clone into the ordinary store of its cwd, outside the private root.
+ */
+declare function privateSessionDirArgs(harnessId: HarnessId, file: string | undefined): string[];
 interface SessionRoot {
     readonly root: string;
     readonly singleWorkspace: boolean;
@@ -43,6 +48,7 @@ declare const _default: {
     ensurePrivateRoot: typeof ensurePrivateRoot;
     privacySnapshot: typeof privacySnapshot;
     pathMayBePrivate: typeof pathMayBePrivate;
+    privateSessionDirArgs: typeof privateSessionDirArgs;
     sessionRootsFor: typeof sessionRootsFor;
 };
 export = _default;

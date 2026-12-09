@@ -284,13 +284,15 @@ test('a run the provider refused the sign-in for publishes only the note, and ru
     await until(() => answers(bot).includes('Back.') && !bot.runtime.busy, 'the retried request is answered');
     assert.deepEqual(leaked(), [false, false, false]);
 });
-test('signInRefused takes a refused sign-in, and not a wait that happens to be 401 long', () => {
+test('signInRefused takes a refused sign-in, and not a wait or a quota that happens to say 401', () => {
     for (const detail of [EXPIRED, '401 Unauthorized', 'Request failed with status code 401', 'HTTP 401: {"error":"x"}', 'Invalid access token',
-        'Your refresh token has been invalidated', 'invalid api key provided', 'Unauthorized']) {
+        'Your refresh token has been invalidated', 'invalid api key provided', 'Unauthorized', 'Request had insufficient authentication scopes.',
+        'Google API error (401): Request had invalid authentication credentials']) {
         assert.equal(runtimeModule.signInRefused(detail), true, detail);
     }
     for (const detail of ['Try again in ~401 min', 'rate limited: retry in 401 seconds', 'provider down', '4010 tokens over', 'context is 401k tokens',
-        'overloaded', undefined]) {
+        'overloaded', '429 Too Many Requests: Quota exceeded for metric generate_requests (limit: 401 requests per day)',
+        'error: quota of 401 requests per day used up', undefined]) {
         assert.equal(runtimeModule.signInRefused(detail), false, String(detail));
     }
 });

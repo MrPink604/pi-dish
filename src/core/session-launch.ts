@@ -452,6 +452,18 @@ function stripLaunchWrapperArgs(descriptor: HarnessDescriptor, args: readonly un
   return [...args.slice(0, index - 1), ...args.slice(index + 1)];
 }
 
+/**
+ * A configured pi command whose `--agent-dir` is replaced by `agentDir`. A launch that sets its own agent directory
+ * (bot sign-in, into the relay's) must not keep the profile's: pi applies the flag over PI_CODING_AGENT_DIR.
+ * Arguments after `--` are messages, so the flag goes before them.
+ */
+function withAgentDir(argv: readonly string[], agentDir: string): string[] {
+  const end = argv.indexOf('--');
+  const head = end < 0 ? argv : argv.slice(0, end);
+  const options = head.filter((arg, i) => arg !== '--agent-dir' && head[i - 1] !== '--agent-dir');
+  return [...options, '--agent-dir', agentDir, ...(end < 0 ? [] : argv.slice(end))];
+}
+
 export function cleanupProcesses(error: unknown): ProcessIdentity[] | null {
   if (!record(error) || !Array.isArray(error.remainingProcesses)) return null;
   return error.remainingProcesses.filter((value: unknown): value is ProcessIdentity =>
@@ -601,7 +613,9 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
       env.PI_DISH_SPAWN_TOKEN = spawnToken;
       const discoveryInstalled = discoveryBridgeInstalled(descriptor, { ...process.env, ...env });
       wrapperPath = discoveryInstalled ? null : materializeLaunchWrapper(descriptor, spawnToken);
-      command = [...(descriptor.launchCommand ? descriptor.launchCommand() : spec.argv),
+      const agentDir = descriptor.id === 'pi' ? overrides?.PI_CODING_AGENT_DIR : undefined;
+      const baseArgv = agentDir ? withAgentDir(spec.argv, agentDir) : spec.argv;
+      command = [...(descriptor.launchCommand ? descriptor.launchCommand() : baseArgv),
         ...(discoveryInstalled
           ? stripLaunchWrapperArgs(descriptor, args)
           : injectLaunchWrapper(descriptor, args, wrapperPath))];

@@ -20,6 +20,7 @@ import { promptParams, TransportSession } from './transport-session';
 import type { LaunchOptions, NativeSessionId, PromptOptions } from './contracts';
 import { validSessionId } from './session-key';
 import { getPiLaunchSpec } from './harness-launch-spec';
+import { privateSessionDirArgs } from './private-sessions';
 
 interface RPCLaunchOptions extends LaunchOptions { cwd?: unknown; }
 
@@ -355,7 +356,9 @@ async function resumeRPCSession(sessionPath: string, cwd?: string) {
   if (inFlight) return inFlight;
 
   const procCwd = cwd || process.env.HOME;
-  const promise = _initRPCSession(spawnPi(['--mode', 'rpc', '--session', sessionPath], procCwd), { cwd: procCwd });
+  // A private transcript keeps its /new, /fork and /clone in its private root (as the descriptor's resume argv).
+  const args = ['--mode', 'rpc', '--session', sessionPath, ...privateSessionDirArgs('pi', sessionPath)];
+  const promise = _initRPCSession(spawnPi(args, procCwd), { cwd: procCwd });
   resumingByPath.set(sessionPath, promise);
   try {
     return await promise;

@@ -84,6 +84,16 @@ function pathMayBePrivate(file: unknown, descriptors: Iterable<Pick<HarnessDescr
   return privacySnapshot(descriptors)(file);
 }
 
+/**
+ * pi's `--session-dir` for resuming `file`: its private root when the transcript is private. Without one, pi 1.8+
+ * writes the session's /new, /fork and /clone into the ordinary store of its cwd, outside the private root.
+ */
+function privateSessionDirArgs(harnessId: HarnessId, file: string | undefined): string[] {
+  if (file === undefined) return [];
+  const root = privateRootPath(harnessId);
+  return pathMayBePrivate(file, [{ privateRootPath: () => root }]) ? ['--session-dir', root] : [];
+}
+
 interface SessionRoot {
   readonly root: string;
   readonly singleWorkspace: boolean;
@@ -108,4 +118,4 @@ function sessionRootsFor(descriptor: HarnessDescriptor,
   return roots;
 }
 
-export = { privateRootPath, privateRootFor, ensurePrivateRoot, privacySnapshot, pathMayBePrivate, sessionRootsFor };
+export = { privateRootPath, privateRootFor, ensurePrivateRoot, privacySnapshot, pathMayBePrivate, privateSessionDirArgs, sessionRootsFor };

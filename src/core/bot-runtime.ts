@@ -1105,17 +1105,19 @@ export interface BotModels {
 }
 
 /**
- * The provider refused the sign-in a request carried: an HTTP 401 (never a "401 min" wait), a token, key or
- * credential named expired, invalid, revoked or invalidated, or pi-ai's own verdict that the sign-in must be redone
- * (an expired or revoked Google AI Ultra grant: "sign-in is no longer valid. Run /login to sign in again"). The
- * failure then also says how to sign in again.
+ * The provider refused the sign-in a request carried: an HTTP 401 status (never a 401 inside the provider's text,
+ * such as a "limit: 401 requests per day" quota or a "401 min" wait), a token, key or credential named expired,
+ * invalid, revoked or invalidated, a grant without the scopes the API needs, or pi-ai's own verdict that the sign-in
+ * must be redone (an expired or revoked Google AI Ultra grant: "sign-in is no longer valid. Run /login to sign in
+ * again"). The failure then also says how to sign in again.
  */
 export function signInRefused(detail: unknown): boolean {
   return typeof detail === 'string' && (
-    /(?<![\d.~])\b401\b(?!\s*(?:ms|s|secs?|seconds?|mins?|minutes?|h|hours?)\b)/i.test(detail)
+    /^\s*401\b|\b(?:status(?:\s*code)?|http(?:\/[\d.]+)?|error)\s*[:=]?\s*401\b|\(401\)/i.test(detail)
     || /\bunauthori[sz]ed\b/i.test(detail)
     || /\b(?:access token|refresh token|token|credentials?|api key)\b[^.\n]{0,40}\b(?:expired|invalid|revoked|invalidated)\b/i.test(detail)
     || /\binvalid (?:access token|refresh token|token|api key|credentials?)\b/i.test(detail)
+    || /\binsufficient authentication scopes\b/i.test(detail)
     || /\bsign-in is no longer valid\b/i.test(detail)
     || /\/login\b[^.\n]{0,20}\bto sign in again\b/i.test(detail)
   );
@@ -3016,8 +3018,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   }
   const sandbox = new CappedSandbox({ memoryLimitBytes: SCRIPT_MEMORY_BYTES });
   // Scripts reach only the bot's own tools, and start no model calls of their own.
-  // Raised from the 3000-token default so the sessions load GPU/activity schema stays inline with headroom.
-  registry.install(createCodemodeExtension({ sandbox, models: false, inlineBudget: 3500 }));
+  registry.install(createCodemodeExtension({ sandbox, models: false }));
 
   fs.mkdirSync(path.dirname(options.storageFile), { recursive: true });
   const harness = await durable.Harness.open(await openNodeSqliteStorage(options.storageFile), {

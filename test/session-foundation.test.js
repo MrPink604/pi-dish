@@ -59,6 +59,14 @@ test('harness descriptors keep alternate launches tmux-only and declare their li
         '--model', 'zai/glm-4.7-flash',
     ]);
 });
+test('pi resumes a private transcript with its private root as the session directory (tmux launch and restart)', () => {
+    const privateRoot = harnesses_1.registry.pi.privateRootPath();
+    const privateFile = path.join(privateRoot, '2026-12-09T10-00-00-000Z_abc.jsonl');
+    assert.deepEqual(harnesses_1.registry.pi.argv.resume({ file: privateFile, model: 'provider/model' }), [
+        '--session', privateFile, '--model', 'provider/model', '--session-dir', privateRoot,
+    ]);
+    assert.deepEqual(harnesses_1.registry.pi.argv.resume({ file: '/tmp/session.jsonl' }), ['--session', '/tmp/session.jsonl']);
+});
 test('OMP launches skip the first-run setup wizard unless the configured command overrides it', () => {
     // Default: the wizard would own TUI input a web pilot can never dismiss.
     assert.equal((0, harnesses_1.resolveLaunchSpec)(harnesses_1.registry.omp, {}).env.OMP_SKIP_SETUP, '1');

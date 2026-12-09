@@ -23,6 +23,7 @@ import { errorMessage, nativeId as checkedNativeId, present, record, records, ty
 import test = require('node:test');
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import assert = require('node:assert');
+import crypto = require('node:crypto');
 import fs = require('node:fs');
 import http = require('node:http');
 import net = require('node:net');
@@ -654,6 +655,47 @@ test('compaction: second /compact refused, prompts queue until compaction ends',
     stream.close();
     if (holdRelease) holdRelease();
   }
+});
+
+test('a resumed private session clones into its private root, never the ordinary session store', { skip: !piOk, timeout: 60000 }, async t => {
+  const { resumeRPCSession }: typeof import('../lib/rpc-session') = require('../lib/rpc-session');
+  const { privateRootPath, ensurePrivateRoot }: typeof import('../lib/private-sessions') = require('../lib/private-sessions');
+  const root = privateRootPath('pi');
+  ensurePrivateRoot(root);
+  const id = crypto.randomUUID();
+  const file = path.join(root, `2026-12-09T10-00-00-000Z_${id}.jsonl`);
+  const at = (second: number) => `2026-12-09T10:00:0${second}.000Z`;
+  fs.writeFileSync(file, [
+    { type: 'session', version: 3, id, timestamp: at(0), cwd: projDir },
+    { type: 'message', id: 'p1', parentId: null, timestamp: at(1), message: { role: 'user', content: 'private words', timestamp: 1 } },
+    { type: 'message', id: 'p2', parentId: 'p1', timestamp: at(2), message: {
+      role: 'assistant', content: [{ type: 'text', text: 'kept private' }], provider: 'fakeprov', model: 'fake-model',
+      api: 'anthropic-messages', stopReason: 'stop', timestamp: 2,
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    } },
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n', { mode: 0o600 });
+  const ordinaryStore = path.join(agentDir, 'sessions');
+  const transcripts = (dir: string): string[] => {
+    try { return fs.readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter(name => name.endsWith('.jsonl')).sort(); } catch { return []; }
+  };
+  const ordinaryBefore = transcripts(ordinaryStore);
+
+  // The resume path a pi-dish RPC resume takes; its child must not rename the tmux window running the suite.
+  const saved = { TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
+  process.env.TMUX = ''; process.env.TMUX_PANE = '';
+  const resumed = resumeRPCSession(file, projDir);
+  Object.assign(process.env, saved);
+  for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key];
+  const rpc = await resumed;
+  t.after(() => rpc.kill());
+
+  await rpc.send('clone');
+  const state = record(await rpc.send('get_state'));
+  const cloned = String(state.sessionFile);
+  assert.notEqual(cloned, file, 'clone switched to a new transcript');
+  assert.equal(path.dirname(cloned), root, `the clone lands in the private root: ${cloned}`);
+  assert.ok(fs.readFileSync(cloned, 'utf8').includes('private words'), 'the clone holds the private conversation');
+  assert.deepEqual(transcripts(ordinaryStore), ordinaryBefore, 'nothing is written to the ordinary session store');
 });
 
 test('guarded reload refuses unfinished work and reloads after the agent becomes idle',

@@ -5,7 +5,7 @@ import os = require('os');
 import path = require('path');
 import dishStore = require('./dish-store');
 import { runtimeResourcePath } from './runtime-resources';
-import { privateRootPath } from './private-sessions';
+import { privateRootPath, privateSessionDirArgs } from './private-sessions';
 
 // Data-only: launch/RPC modules consume this registry, never the reverse.
 const repo = path.resolve(__dirname, '..');
@@ -14,7 +14,8 @@ const bridge = (name: string) => runtimeResourcePath(repo, `extensions/pi-dish-b
 function piResume(options: ResumeFileOptions): string[];
 function piResume(options?: ResumeOptions): (string | undefined)[];
 function piResume({ file, model }: ResumeOptions = {}): (string | undefined)[] {
-  return ['--session', file, ...(model ? ['--model', model] : [])];
+  // A private transcript resumes with its root as the session directory, where its /new, /fork and /clone belong.
+  return ['--session', file, ...(model ? ['--model', model] : []), ...privateSessionDirArgs('pi', file)];
 }
 
 function ompResume(options: ResumeFileOptions): string[];
