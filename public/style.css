@@ -11472,6 +11472,8 @@ mark.comment-mark {
   flex-basis: 100%; padding: 6px 8px; color: var(--text); background: var(--bg-card);
   border: 1px solid var(--border); border-radius: 4px;
 }
+/* Its own row: beside the PIN it squeezed the field to nothing on a phone. */
+#privateUnlockHide { flex-basis: 100%; }
 .private-pin-row { flex-wrap: wrap; }
 .private-pin-row > #privatePinStatus { flex-basis: 100%; }
 .private-pin-fields { display: flex; flex-wrap: wrap; gap: 6px; }

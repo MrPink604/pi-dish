@@ -104,8 +104,8 @@ export async function jsonResponse(response: Response, fallback?: string): Promi
 }
 
 /** Generic mutations accept successful empty or non-JSON replies as `{}`. */
-export async function sendJson(request: ApiRequest, host: HostTarget, path: string, body: unknown, method = 'POST'): Promise<unknown> {
-  const response = await request(host, path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+export async function sendJson(request: ApiRequest, host: HostTarget, path: string, body: unknown, method = 'POST', init: RequestOptions = {}): Promise<unknown> {
+  const response = await request(host, path, { ...init, method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
   return await jsonResponse(response, `request failed (${response.status})`) ?? {};
 }
 

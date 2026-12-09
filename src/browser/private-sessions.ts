@@ -1,4 +1,4 @@
-import { errorMessage, jsonResponse, sendJson, type ApiRequest, type HostEndpoint } from './api-client';
+import { errorMessage, jsonResponse, sendJson, type ApiRequest, type HostEndpoint, type RequestOptions } from './api-client';
 import { requiredElement } from './dom';
 import { record } from '../core/helper-values';
 
@@ -7,16 +7,20 @@ const PRIVATE_UNLOCK_QUERY = 'privateUnlock';
 const PIN_PATTERN = /^\d{4,12}$/;
 /** The host the PIN was last accepted by (its id, never the PIN), offered first next time. */
 const LAST_HOST_KEY = 'pi-dish-private-host';
+/** A redirect would carry the PIN body to wherever it points; refuse it rather than follow. */
+const PIN_REQUEST: RequestOptions = { redirect: 'error' };
 
-interface PrivateHost extends HostEndpoint { readonly key: string; readonly hostId: string | null }
+interface PrivateHost extends HostEndpoint { readonly key: string; readonly hostId: string | null; readonly name?: string | null }
 
 export interface PrivateSessions {
   /** This host's unlock token; memory only, so a reload locks every host again. */
   token(base: string): string | null;
   /** `url` plus the unlock query parameter, for EventSource/WebSocket URLs that cannot carry headers. */
   withUnlock(url: string, base: string): string;
-  /** Prompt for the PIN of one locked host (`base` first when given); with every host unlocked, revoke and reload. */
-  toggle(base?: string): void;
+  /** Sidebar eye: prompt for a locked host, the last one unlocked first; with every host unlocked, revoke and reload. */
+  toggle(): void;
+  /** Prompt for exactly this host's PIN. False, opening nothing, when it is not listed or takes no PIN. */
+  unlockHost(hostId: string | null): boolean;
   close(): void;
   isOpen(): boolean;
   renderSettings(container: HTMLElement, signal: AbortSignal): void;
@@ -50,20 +54,21 @@ export function createPrivateSessions(options: {
   let busy = false;
 
   const lockedHosts = () => options.hosts().filter(host => !tokens.has(host.base));
+  // Labels are host-reported and need not be unique: the configured route says which host this is.
   function hostOptions(select: HTMLSelectElement, hosts: readonly Readonly<PrivateHost>[], chosen: Readonly<PrivateHost> | undefined): void {
     select.replaceChildren(...hosts.map(host => {
-      const option = options.document.createElement('option');
-      option.value = host.base; option.textContent = options.label(host); option.selected = host === chosen;
+      const option = options.document.createElement('option'), label = options.label(host);
+      const route = host.name || host.base.replace(/^https?:\/\//i, '').replace(/\/+$/, '') || 'this host';
+      option.value = host.base; option.textContent = route === label ? label : `${label} (${route})`; option.selected = host === chosen;
       return option;
     }));
   }
   function isOpen() { return modal.style.display !== 'none'; }
   function close() { modal.style.display = 'none'; input.value = ''; status.textContent = ''; }
-  function open(prefer?: string) {
-    const locked = lockedHosts(), last = options.storage.getItem(LAST_HOST_KEY);
-    hostOptions(hostSelect, locked, locked.find(host => host.base === prefer) ?? locked.find(host => (host.hostId ?? host.base) === last) ?? locked[0]);
-    // Even one remaining candidate is named in a fleet: the user sees which host receives the PIN.
-    hostSelect.style.display = options.hosts().length > 1 ? '' : 'none';
+  function open(candidates: readonly Readonly<PrivateHost>[], chosen: Readonly<PrivateHost> | undefined) {
+    hostOptions(hostSelect, candidates, chosen);
+    // Named whenever another host could be the one receiving the PIN.
+    hostSelect.style.display = options.hosts().some(host => host.base) ? '' : 'none';
     hide.style.display = tokens.size ? '' : 'none';
     input.value = ''; status.textContent = ''; modal.style.display = 'flex'; input.focus();
   }
@@ -77,7 +82,7 @@ export function createPrivateSessions(options: {
 
   async function unlock(host: Readonly<PrivateHost>, pin: string): Promise<void> {
     try {
-      const data = await sendJson(options.request, host, '/api/private-sessions/unlock', { pin });
+      const data = await sendJson(options.request, host, '/api/private-sessions/unlock', { pin }, 'POST', PIN_REQUEST);
       if (!record(data) || typeof data.token !== 'string' || !data.token) throw new Error('Invalid unlock response');
       tokens.set(host.base, data.token);
     } catch (error) { status.textContent = errorMessage(error); return; }
@@ -95,6 +100,8 @@ export function createPrivateSessions(options: {
     busy = true; status.textContent = 'Unlocking…';
     void unlock(host, pin).finally(() => { busy = false; });
   });
+  // A PIN typed for one host must never be sent to another.
+  hostSelect.addEventListener('change', () => { input.value = ''; status.textContent = ''; });
   hide.addEventListener('click', () => { close(); void lock(); });
 
   // Locking reloads: retained private views, streams and drafts must not outlive the gate.
@@ -121,7 +128,7 @@ export function createPrivateSessions(options: {
     const current = container.querySelector<HTMLInputElement>('#privatePinCurrent')!, next = container.querySelector<HTMLInputElement>('#privatePinNew')!;
     const save = container.querySelector<HTMLButtonElement>('#privatePinSave')!, pinStatus = container.querySelector<HTMLElement>('#privatePinStatus')!;
     hostOptions(hostPick, hosts, hosts[0]);
-    if (hosts.length > 1) hostPick.style.display = '';
+    if (hosts.some(host => host.base)) hostPick.style.display = '';
     const pinSet = new Map<string, boolean>();
     let saved = false;
     const selected = () => hosts.find(host => host.base === hostPick.value) ?? hosts[0];
@@ -146,7 +153,7 @@ export function createPrivateSessions(options: {
       saved = true;
       save.disabled = true; pinStatus.textContent = 'Saving…';
       let failure: string | null = null;
-      try { await sendJson(options.request, host, '/api/private-sessions/pin', { pin, currentPin }, 'PUT'); } catch (error) { failure = errorMessage(error); }
+      try { await sendJson(options.request, host, '/api/private-sessions/pin', { pin, currentPin }, 'PUT', PIN_REQUEST); } catch (error) { failure = errorMessage(error); }
       // A host that accepted the PIN revoked this tab's unlock there whether or not Settings is still open:
       // drop its token and revoke private views regardless; only the Settings DOM updates need the modal.
       if (!failure && tokens.delete(host.base)) { renderButton(); options.revoked(); }
@@ -164,7 +171,18 @@ export function createPrivateSessions(options: {
       const token = tokens.get(base);
       return token ? `${url}${url.includes('?') ? '&' : '?'}${PRIVATE_UNLOCK_QUERY}=${encodeURIComponent(token)}` : url;
     },
-    toggle(base) { if (tokens.size && !lockedHosts().length) void lock(); else open(base); },
+    toggle() {
+      const locked = lockedHosts(), last = options.storage.getItem(LAST_HOST_KEY);
+      if (tokens.size && !locked.length) void lock();
+      else open(locked, locked.find(host => (host.hostId ?? host.base) === last) ?? locked[0]);
+    },
+    // Never another host in its place: that host would receive a PIN meant for this one.
+    unlockHost(hostId) {
+      const host = hostId ? options.hosts().find(candidate => candidate.hostId === hostId) : undefined;
+      if (!host) return false;
+      if (!tokens.has(host.base)) open([host], host);
+      return true;
+    },
     close, isOpen, renderSettings,
   };
 }

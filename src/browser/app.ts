@@ -1382,7 +1382,13 @@ const reviewView: ReturnType<typeof createReviewView> = createReviewView({
   selfHostId: () => hostDirectory.self.hostId,
   requester: (hostId, sessionId) => sessionState.findSession(sessionId, hostId)?.name || null,
   unlocked: hostId => !!privateSessions.token(resolveHost(hostId).base),
-  unlock: hostId => privateSessions.toggle(resolveHost(hostId).base),
+  // Exactly the review's own host: a gone or PIN-less owner opens no prompt rather than another host's.
+  unlock: hostId => {
+    const owner = hostId ?? hostDirectory.self.hostId;
+    if (privateSessions.unlockHost(owner)) return;
+    const known = effectiveHosts().find(host => host.hostId === owner);
+    extensionUI.toast(`${known ? hostDisplayLabel(known) : owner || 'This review\u2019s host'} unavailable`, 'warning');
+  },
   // The requester's chat replaces the whole takeover, list included.
   openSession: (hostId, sessionId, reviewId) => { reviewInbox.close(); void openSessionTarget(hostId, sessionId, reviewId); },
   // Inline at its session when that is reachable now; otherwise (a cold link, a peer not yet known) the inbox and a note.
