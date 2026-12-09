@@ -36,18 +36,21 @@ function storeFile(sessionId: string): string {
   return path.join(storeDir(), `${crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 32)}.json`);
 }
 
-/** The stored draft; an unreadable or foreign file reads as none (a draft is a convenience, never authority). */
+/** The stored draft; only a missing file is no draft: an unreadable or malformed one throws. */
 export function readDraft(sessionId: string): StoredDraft {
-  try {
-    const data: unknown = JSON.parse(fs.readFileSync(storeFile(sessionId), 'utf8'));
-    if (record(data) && data.sessionId === sessionId && typeof data.text === 'string' && typeof data.rev === 'string'
-      && typeof data.updatedAt === 'number') return { text: data.text, rev: data.rev, updatedAt: data.updatedAt };
-  } catch {}
-  return NONE;
+  let source: string;
+  try { source = fs.readFileSync(storeFile(sessionId), 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return NONE;
+    throw error;
+  }
+  const data: unknown = JSON.parse(source);
+  if (record(data) && data.sessionId === sessionId && typeof data.text === 'string' && typeof data.rev === 'string'
+    && typeof data.updatedAt === 'number') return { text: data.text, rev: data.rev, updatedAt: data.updatedAt };
+  throw new Error(`${storeFile(sessionId)} is malformed`);
 }
 
 function removeDraft(sessionId: string): void {
-  try { fs.unlinkSync(storeFile(sessionId)); } catch {}
+  try { fs.unlinkSync(storeFile(sessionId)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
 }
 
 export function createComposerDraftHandlers(ports: ComposerDraftPorts): {
@@ -80,7 +83,8 @@ export function createComposerDraftHandlers(ports: ComposerDraftPorts): {
 
   const get: RouteHandler = (req, res) => {
     const sessionId = admit(req, res);
-    if (sessionId) res.json(readDraft(sessionId));
+    if (!sessionId) return;
+    try { res.json(readDraft(sessionId)); } catch (error) { res.status(500).json({ error: errorMessage(error) }); }
   };
 
   const put: RouteHandler = (req, res) => {
@@ -95,12 +99,12 @@ export function createComposerDraftHandlers(ports: ComposerDraftPorts): {
       res.status(413).json({ error: `Drafts are limited to ${MAX_DRAFT_BYTES} bytes` });
       return;
     }
-    const current = readDraft(sessionId);
-    if (current.rev !== baseRev) {
-      res.status(409).json({ error: 'The draft changed on another device', conflict: true, draft: current });
-      return;
-    }
     try {
+      const current = readDraft(sessionId);
+      if (current.rev !== baseRev) {
+        res.status(409).json({ error: 'The draft changed on another device', conflict: true, draft: current });
+        return;
+      }
       if (!text.trim()) {
         removeDraft(sessionId);
         res.json(NONE);
@@ -115,16 +119,19 @@ export function createComposerDraftHandlers(ports: ComposerDraftPorts): {
     }
   };
 
+  // Never fails the accepted prompt it follows: a store it cannot read or change is logged and left.
   function clearIfSent(sessionId: string, message: unknown): void {
     if (typeof message !== 'string' || !message.trim()) return;
-    let id: string;
-    try { id = canonicalSessionId(sessionId); } catch { return; }
-    const stored = readDraft(id);
-    if (stored.rev && stored.text.trim() === message.trim()) removeDraft(id);
+    try {
+      const id = canonicalSessionId(sessionId);
+      const stored = readDraft(id);
+      if (stored.rev && stored.text.trim() === message.trim()) removeDraft(id);
+    } catch (error) { console.error(`[drafts] send-time clear: ${errorMessage(error)}`); }
   }
 
+  // The transcript is already gone, so a draft that cannot be removed is logged rather than failing the delete.
   function removeSession(sessionId: string): void {
-    try { removeDraft(canonicalSessionId(sessionId)); } catch {}
+    try { removeDraft(canonicalSessionId(sessionId)); } catch (error) { console.error(`[drafts] remove: ${errorMessage(error)}`); }
   }
 
   function prune(now = Date.now()): void {

@@ -31,6 +31,10 @@ export function createComposerDrafts(options: {
   const { document, storage } = options;
   let key: string | null = null, dirty = false, waitPending = false, history: string[] = [], historyIndex = -1, historyStash = '', timer: ReturnType<typeof setTimeout> | null = null, generation = 0, disposed = false;
   const input = () => document.getElementById('promptInput') as HTMLTextAreaElement;
+  /** The text this tab last showed or committed per owner: what a switch, flush or sync uses, never a storage read-back. */
+  const snapshots = new Map<string, string>();
+  /** The composer's own text: a history preview is not the draft until an input event commits it. */
+  const committed = () => historyIndex === -1 ? input().value : historyStash;
   function ownerKey(id: string) { return id.startsWith('spawn:') || id.includes(' ') ? id : options.keyForSession(id); }
   function draftKey(id: string) { return 'pi-dish-draft-' + ownerKey(id); }
   function draftRefsKey(id: string) { return DRAFT_REFS_PREFIX + ownerKey(id); }
@@ -48,10 +52,11 @@ export function createComposerDrafts(options: {
   function changed() { if (!disposed) options.historyChanged?.(); }
   function cancelTimer() { if (timer !== null) clearTimeout(timer); timer = null; }
   function write(id: string | null | undefined, value: string) {
-    if (disposed || !id) return;
-    try { if (value.trim() && value.length < 50000) storage.setItem(draftKey(id), value); else storage.removeItem(draftKey(id)); } catch {}
-    writeRefs(id, images.tokens(ownerKey(id)));
-    sync?.schedule(ownerKey(id));
+    if (disposed || !id) return; const owner = ownerKey(id);
+    try { if (value.trim()) storage.setItem(draftKey(owner), value); else storage.removeItem(draftKey(owner)); } catch {}
+    snapshots.set(owner, value);
+    writeRefs(owner, images.tokens(owner));
+    sync?.changed(owner);
   }
   function syncSendDisabled() {
     if (disposed) return;
@@ -98,7 +103,7 @@ export function createComposerDrafts(options: {
           return;
         }
       } else {
-        const saved = read(draftKey(owner));
+        const saved = snapshots.get(owner) ?? read(draftKey(owner));
         const result = insertTokensAtSelection(saved, saved.length, saved.length, tokens);
         write(owner, result.value);
         return;
@@ -121,7 +126,7 @@ export function createComposerDrafts(options: {
           return;
         }
       } else if (token) {
-        const saved = read(draftKey(owner));
+        const saved = snapshots.get(owner) ?? read(draftKey(owner));
         const result = removeTokensFromText(saved, [token]);
         write(owner, result.value);
         return;
@@ -136,16 +141,17 @@ export function createComposerDrafts(options: {
   });
   const sync = options.remote ? createDraftSync({
     ...options.remote, storage, visible: () => key,
-    local: owner => removeTokensFromText(key === owner ? input().value : read(draftKey(owner)), images.tokens(owner)).value.trim(),
+    text: owner => { const text = snapshots.get(owner); return text === undefined ? null : removeTokensFromText(text, images.tokens(owner)).value; },
+    pending: owner => (key === owner && dirty) || images.stored(owner).length > 0 || images.isPreparing(owner),
     replace(owner, text) {
       write(owner, text);
       if (key !== owner) return;
-      cancelTimer(); dirty = false; const el = input(); el.value = text; options.autosize(el);
+      cancelTimer(); dirty = false; historyIndex = -1; historyStash = ''; const el = input(); el.value = text; options.autosize(el);
     },
   }) : null;
   function stash() {
     cancelTimer(); generation++; if (!key) return;
-    if (dirty) write(key, input().value); key = null; dirty = false; images.render(); syncSendDisabled(); changed();
+    if (dirty) write(key, committed()); key = null; dirty = false; images.render(); syncSendDisabled(); changed();
   }
   function clear() {
     cancelTimer(); generation++;
@@ -159,30 +165,32 @@ export function createComposerDrafts(options: {
   }
   function flush() {
     if (disposed) return;
-    if (key && dirty) { cancelTimer(); write(key, input().value); dirty = false; }
+    if (key && dirty) { cancelTimer(); write(key, committed()); dirty = false; }
     sync?.flush();
   }
   function saveSoon() {
     if (disposed) return; cancelTimer(); const owner = key, version = generation; dirty = true;
-    timer = setTimeout(() => { timer = null; if (disposed || !owner || key !== owner || generation !== version) return; write(owner, input().value); dirty = false; }, 300);
+    timer = setTimeout(() => { timer = null; if (disposed || !owner || key !== owner || generation !== version) return; write(owner, committed()); dirty = false; }, 300);
   }
   function clearDraft(id: string | null = key) {
     if (disposed || !id) return; const owner = ownerKey(id);
     if (key === owner) { cancelTimer(); dirty = false; }
     try { storage.removeItem(draftKey(owner)); storage.removeItem(draftRefsKey(owner)); } catch {}
-    sync?.schedule(owner);
+    // An explicit clear (a send): the one way this tab's empty text reaches the host.
+    snapshots.set(owner, '');
+    sync?.changed(owner);
   }
   function restore(id: string | null = options.currentSessionId()) {
     if (disposed || !id) return; const owner = ownerKey(id);
-    if (key && dirty) write(key, input().value); cancelTimer(); key = owner; dirty = false; generation++;
-    let draft = read(draftKey(owner));
+    if (key && dirty) write(key, committed()); cancelTimer(); key = owner; dirty = false; generation++;
+    let draft = snapshots.get(owner) ?? read(draftKey(owner));
     const savedRefs = decodeDraftRefs(read(draftRefsKey(owner)));
     if (!images.stored(owner).length && !images.isPreparing(owner) && savedRefs.length) {
       draft = removeTokensFromText(draft, savedRefs).value;
       write(owner, draft);
       options.showNote?.('Attachments were cleared on reload; re-attach if needed.');
     }
-    input().value = draft; images.render(); syncSendDisabled(); options.autosize(input()); historyIndex = -1; historyStash = ''; history = readHistory(owner); changed();
+    input().value = draft; snapshots.set(owner, draft); images.render(); syncSendDisabled(); options.autosize(input()); historyIndex = -1; historyStash = ''; history = readHistory(owner); changed();
     void sync?.load(owner);
   }
   function record(message: string, id: string | null = key, opts?: { replaceLast?: string }): boolean {
@@ -218,8 +226,9 @@ export function createComposerDrafts(options: {
   }
   function migrate(from: string, to: string) {
     if (disposed) return; from = ownerKey(from); to = ownerKey(to); if (from === to) return;
-    if (key === from && dirty) { cancelTimer(); write(from, input().value); dirty = false; }
-    const rawSource = read(draftKey(from)), destination = read(draftKey(to));
+    if (key === from && dirty) { cancelTimer(); write(from, committed()); dirty = false; }
+    const rawSource = snapshots.get(from) ?? read(draftKey(from)), destination = snapshots.get(to) ?? read(draftKey(to));
+    snapshots.delete(from);
     const fromRefs = decodeDraftRefs(read(draftRefsKey(from))), toRefs = decodeDraftRefs(read(draftRefsKey(to)));
     try { storage.removeItem(draftKey(from)); storage.removeItem(draftRefsKey(from)); } catch {}
     const remapped = images.migrate(from, to);
@@ -238,7 +247,7 @@ export function createComposerDrafts(options: {
       const { remapped } = images.append(owner, attachments);
       if (restored && remapped.size) restored = rewriteTokensInText(restored, remapped).value;
     }
-    const saved = read(draftKey(owner));
+    const saved = snapshots.get(owner) ?? read(draftKey(owner));
     write(owner, restored ? mergeComposerText(saved, restored) : saved);
     if (key === owner && restored) { input().value = mergeComposerText(input().value, restored); input().dispatchEvent(new Event('input', { bubbles: true })); input().focus(); }
   }
@@ -252,6 +261,8 @@ export function createComposerDrafts(options: {
     exitHistory() { historyIndex = -1; }, get key() { return key; }, get historyIndex() { return historyIndex; },
     /** Reads the shown session's draft again (the page became visible). */
     refresh() { if (!disposed) void sync?.load(key); },
+    /** A `storage` event from a sibling tab. */
+    storageChanged(storageKey: string | null) { if (!disposed) sync?.storageChanged(storageKey); },
     dispose() { stash(); disposed = true; sync?.dispose(); images.dispose(); },
   };
 }

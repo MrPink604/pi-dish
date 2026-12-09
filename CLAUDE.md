@@ -3097,14 +3097,23 @@ and outside-click policy remain with the shell.
   session under `~/.pi/dish/drafts/`, 64 KiB, pruned after 30 days), so another
   device or pi-dish UI continues it (`src/browser/composer-draft-sync.ts`). A
   PUT names the revision it replaces (`baseRev`, an opaque token; 409 returns
-  the stored draft). Another device's draft is adopted silently only when this
-  device has nothing of its own since the revision it last synced
-  (`pi-dish-draft-sync-<owner>`); otherwise the composer note offers "Use it /
-  Keep mine" and saves pause until answered. Loads run on select, focus and
-  visibility; no polling. Attachment tokens are stripped (attachments stay on
-  the device); private sessions are refused (403) even unlocked and keep drafts
-  local; spawn drafts sync once they migrate. An accepted prompt equal to the
-  stored draft clears it server-side, for pages that predate sync.
+  the stored draft; only a missing file is "no draft", any other store error is
+  a 500). Each tab keeps in memory the revision and text it adopted (its
+  baseline) and saves only against it, never a revision read from shared
+  storage; it sends only text it showed or committed (`snapshots` in
+  `composer-drafts.ts`), never a storage read-back, so a storage miss or quota
+  failure cannot clear the host's copy (only an explicit clear, deleting the
+  text or sending it, saves empty). Another device's draft is adopted silently only when the tab
+  has done nothing since its baseline (uncommitted typing and staged or
+  preparing attachments count as work); otherwise the composer note offers
+  "Use it / Keep mine" (Use it keeps staged files) and saves pause until
+  answered. Loads run on select, focus, visibility and a sibling tab's save
+  (`pi-dish-draft-saved-<owner>`, a trigger only); no polling. A history
+  preview is not the draft until an input event commits it. Attachment tokens
+  are stripped from the tab's own text; private sessions are refused (403)
+  even unlocked and keep drafts local; spawn drafts sync once they migrate. An
+  accepted prompt equal to the stored draft clears it server-side, for pages
+  that predate sync. Follow-ups: pd-t2lx.
 - **History**: sent prompts (incl. slash commands, steer, follow-up) append
   to `pi-dish-history-<id>` via `pushPromptHistory()` (helpers.js — trims,
   dedupes consecutive, caps at 50). ArrowUp with the caret at position 0

@@ -1,4 +1,5 @@
 import test = require('node:test');
+import crypto = require('node:crypto');
 import assert = require('node:assert/strict');
 import type { ChildProcess } from 'node:child_process';
 import { fork } from 'node:child_process';
@@ -100,6 +101,22 @@ test('private session drafts never reach the host, locked or unlocked', async ()
   assert.equal((await get(PRIVATE, { ...CLIENT, ...unlock })).status, 403);
   assert.equal((await put(PRIVATE, { text: 'secret', baseRev: '' }, unlock)).status, 403);
   assert.deepEqual(draftFiles(), []);
+});
+
+test('an unreadable store is an error, never an empty draft, and never fails an accepted prompt', async () => {
+  const dir = path.join(home, '.pi/dish/drafts');
+  const file = path.join(dir, `${crypto.createHash('sha256').update(LIVE).digest('hex').slice(0, 32)}.json`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, '{not json');
+  try {
+    assert.equal((await get(LIVE)).status, 500);
+    assert.equal((await put(LIVE, { text: '', baseRev: '' })).status, 500);
+    assert.equal(fs.readFileSync(file, 'utf8'), '{not json');
+    const sent = await fetch(`${base}/api/sessions/${LIVE}/prompt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'still delivered' }),
+    });
+    assert.equal(sent.status, 200);
+  } finally { fs.rmSync(file, { force: true }); }
 });
 
 test('deleting a session deletes its draft', async () => {

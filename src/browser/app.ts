@@ -615,6 +615,7 @@ async function startApp(): Promise<void> {
     sidebarLists.refresh();
   });
   window.addEventListener('focus', () => composerDrafts.refresh());
+  window.addEventListener('storage', event => composerDrafts.storageChanged(event.key));
   document.addEventListener('resume', messageStreamController.resume);
   window.addEventListener('pagehide', () => {
     composerDrafts.flush();

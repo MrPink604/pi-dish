@@ -1,5 +1,5 @@
 import type { Browser, Page } from '@playwright/test';
-import { test, expect, ROOT, type BrowserHost } from './fixtures.js';
+import { test, expect, ROOT, CHILD, heldRoute, type BrowserHost } from './fixtures.js';
 import { record } from '../../lib/helper-values.js';
 test.use({ liveSessions: true });
 
@@ -76,4 +76,75 @@ test('a host without the draft route keeps drafts on the device', async ({ fleet
   expect(requests).toBe(0);
   expect(await stored(fleet.self)).toBe('');
   await mobile.context().close();
+});
+
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1kAAAAASUVORK5CYII=';
+
+test('tabs sharing localStorage each save only against the revision they adopted', async ({ page, fleet }) => {
+  await fleet.select(fleet.self);
+  const tab = await page.context().newPage();
+  await tab.goto(`${fleet.self.base}/?openHost=${fleet.self.hostId}&openSession=${ROOT}`);
+  await expect(tab.locator('#promptInput')).toHaveValue('');
+
+  // A saves; the untouched tab adopts it on focus and never sends its own empty textarea against A's revision.
+  await page.locator('#promptInput').fill('Tab A draft');
+  await expect.poll(() => stored(fleet.self)).toBe('Tab A draft');
+  await tab.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(tab.locator('#promptInput')).toHaveValue('Tab A draft');
+  await page.waitForTimeout(2000);
+  expect(await stored(fleet.self)).toBe('Tab A draft');
+
+  // A's edit is held in flight while the other tab saves: A's stale revision gets the offer, not the host.
+  const held = heldRoute();
+  await page.route('**/api/sessions/*/draft', route => route.request().method() === 'PUT' ? held.hold(route) : route.continue());
+  await page.locator('#promptInput').fill('Tab A edit');
+  const pending = await held.received;
+  await tab.locator('#promptInput').fill('Other tab edit');
+  await expect.poll(() => stored(fleet.self)).toBe('Other tab edit');
+  await pending.continue();
+  await page.unroute('**/api/sessions/*/draft');
+  const note = page.locator('#composerNote');
+  await expect(note).toContainText('A newer draft was saved from another device');
+  await expect(page.locator('#promptInput')).toHaveValue('Tab A edit');
+  expect(await stored(fleet.self)).toBe('Other tab edit');
+  await note.getByRole('button', { name: 'Use it' }).click();
+  await expect(page.locator('#promptInput')).toHaveValue('Other tab edit');
+
+  // A staged attachment is local work: the next draft from elsewhere is offered, and Use it keeps the file staged.
+  await page.evaluate(png => {
+    const owner = fixtureElement(fixtureApp.features.composerDrafts.key, 'composer owner');
+    fixtureApp.features.composerDrafts.images.replace(owner, [{ data: png, mimeType: 'image/png' }]);
+  }, PNG);
+  await expect(page.locator('.attachment-thumb')).toHaveCount(1);
+  await tab.locator('#promptInput').fill('Other tab, second edit');
+  await expect.poll(() => stored(fleet.self)).toBe('Other tab, second edit');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(note).toContainText('A newer draft was saved from another device');
+  await note.getByRole('button', { name: 'Use it' }).click();
+  await expect(page.locator('#promptInput')).toHaveValue('Other tab, second edit');
+  await expect(page.locator('.attachment-thumb')).toHaveCount(1);
+  await tab.close();
+});
+
+test('a draft that local storage cannot hold still reaches the host when the session switches mid-debounce', async ({ page, fleet }) => {
+  await fleet.select(fleet.self);
+  await page.locator('#promptInput').fill('Short draft');
+  await expect.poll(() => stored(fleet.self)).toBe('Short draft');
+  // The device copy goes missing and cannot be rewritten (quota): only the tab's own text is left.
+  await page.evaluate(() => {
+    const owner = fixtureElement(fixtureApp.features.composerDrafts.key, 'composer owner');
+    const draftKey = fixtureApp.features.composerDrafts.draftKey(owner);
+    localStorage.removeItem(draftKey);
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name: string, value: string) {
+      if (name === draftKey) throw new DOMException('quota', 'QuotaExceededError');
+      setItem.call(this, name, value);
+    };
+  });
+  const long = 'x'.repeat(50_001);
+  await page.locator('#promptInput').fill(long);
+  await fleet.select(fleet.self, CHILD);
+  await expect.poll(() => stored(fleet.self), { timeout: 10_000 }).toBe(long);
+  await fleet.select(fleet.self);
+  await expect(page.locator('#promptInput')).toHaveValue(long);
 });
