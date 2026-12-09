@@ -46,6 +46,8 @@ fs.mkdirSync(tmpHome, { recursive: true });
 // Existing private overrides are valid and must not be mutated by bridge init.
 fs.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
 process.env.HOME = tmpHome;
+// Private roots resolve from it: keep them inside the temp root, whatever the developer's environment sets.
+process.env.XDG_STATE_HOME = path.join(tmpRoot, 'state');
 process.env.PORT = '0';
 process.env.PI_DISH_SOCKET_DIR = socketDir;
 // Pi 1.5+ normalizes queued images when they are delivered. This PNG must be
@@ -634,17 +636,22 @@ test('compaction: second /compact refused, prompts queue until compaction ends',
             holdRelease();
     }
 });
-test('a resumed private session clones into its private root, never the ordinary session store', { skip: !piOk, timeout: 60000 }, async (t) => {
+test('a resumed private session clones into its private root, never the ordinary session store', { skip: !piOk, timeout: 90000 }, async (t) => {
     const { resumeRPCSession } = require('../lib/rpc-session');
-    const { privateRootPath, ensurePrivateRoot } = require('../lib/private-sessions');
-    const root = privateRootPath('pi');
-    ensurePrivateRoot(root);
-    const id = crypto.randomUUID();
-    const file = path.join(root, `2026-12-09T10-00-00-000Z_${id}.jsonl`);
+    const { privateRootPath, ensurePrivateRoot, resumeTarget } = require('../lib/private-sessions');
+    const { getHarness, listHarnesses } = require('../lib/harnesses');
+    const piDescriptor = getHarness('pi');
+    assert.ok(piDescriptor);
+    const piRoot = privateRootPath('pi');
+    const ompRoot = privateRootPath('omp');
+    const outside = path.join(tmpRoot, 'outside');
+    for (const dir of [piRoot, ompRoot])
+        ensurePrivateRoot(dir);
+    fs.mkdirSync(outside, { recursive: true });
     const at = (second) => `2026-12-09T10:00:0${second}.000Z`;
-    fs.writeFileSync(file, [
+    const writeTranscript = (file, id) => fs.writeFileSync(file, [
         { type: 'session', version: 3, id, timestamp: at(0), cwd: projDir },
-        { type: 'message', id: 'p1', parentId: null, timestamp: at(1), message: { role: 'user', content: 'private words', timestamp: 1 } },
+        { type: 'message', id: 'p1', parentId: null, timestamp: at(1), message: { role: 'user', content: `private words ${id}`, timestamp: 1 } },
         { type: 'message', id: 'p2', parentId: 'p1', timestamp: at(2), message: {
                 role: 'assistant', content: [{ type: 'text', text: 'kept private' }], provider: 'fakeprov', model: 'fake-model',
                 api: 'anthropic-messages', stopReason: 'stop', timestamp: 2,
@@ -661,24 +668,41 @@ test('a resumed private session clones into its private root, never the ordinary
         }
     };
     const ordinaryBefore = transcripts(ordinaryStore);
-    // The resume path a pi-dish RPC resume takes; its child must not rename the tmux window running the suite.
-    const saved = { TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
-    process.env.TMUX = '';
-    process.env.TMUX_PANE = '';
-    const resumed = resumeRPCSession(file, projDir);
-    Object.assign(process.env, saved);
-    for (const [key, value] of Object.entries(saved))
-        if (value === undefined)
-            delete process.env[key];
-    const rpc = await resumed;
-    t.after(() => rpc.kill());
-    await rpc.send('clone');
-    const state = (0, test_types_js_1.record)(await rpc.send('get_state'));
-    const cloned = String(state.sessionFile);
-    assert.notEqual(cloned, file, 'clone switched to a new transcript');
-    assert.equal(path.dirname(cloned), root, `the clone lands in the private root: ${cloned}`);
-    assert.ok(fs.readFileSync(cloned, 'utf8').includes('private words'), 'the clone holds the private conversation');
-    assert.deepEqual(transcripts(ordinaryStore), ordinaryBefore, 'nothing is written to the ordinary session store');
+    const placements = {
+        'in pi\u2019s private root': (name, id) => { const file = path.join(piRoot, name); writeTranscript(file, id); return file; },
+        'a pi transcript in OMP\u2019s private root': (name, id) => { const file = path.join(ompRoot, name); writeTranscript(file, id); return file; },
+        'a link in pi\u2019s private root to a transcript outside every root': (name, id) => {
+            const target = path.join(outside, name);
+            writeTranscript(target, id);
+            const link = path.join(piRoot, `link-${name}`);
+            fs.symlinkSync(target, link);
+            return link;
+        },
+    };
+    for (const [placement, place] of Object.entries(placements)) {
+        const id = crypto.randomUUID();
+        const named = place(`2026-12-09T10-00-00-000Z_${id}.jsonl`, id);
+        // The decision the resume and restart operations make: on the path as found, canonical path for the writer.
+        const { file, sessionDir } = resumeTarget(piDescriptor, named, listHarnesses());
+        // Its child must not rename the tmux window running the suite.
+        const saved = { TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
+        process.env.TMUX = '';
+        process.env.TMUX_PANE = '';
+        const resumed = resumeRPCSession(file, projDir, sessionDir);
+        Object.assign(process.env, saved);
+        for (const [key, value] of Object.entries(saved))
+            if (value === undefined)
+                delete process.env[key];
+        const rpc = await resumed;
+        t.after(() => rpc.kill());
+        await rpc.send('clone');
+        const state = (0, test_types_js_1.record)(await rpc.send('get_state'));
+        const cloned = String(state.sessionFile);
+        assert.notEqual(cloned, file, `${placement}: clone switched to a new transcript`);
+        assert.equal(path.dirname(cloned), piRoot, `${placement}: the clone lands in pi's private root: ${cloned}`);
+        assert.ok(fs.readFileSync(cloned, 'utf8').includes(`private words ${id}`), `${placement}: the clone holds the private conversation`);
+        assert.deepEqual(transcripts(ordinaryStore), ordinaryBefore, `${placement}: nothing is written to the ordinary session store`);
+    }
 });
 test('guarded reload refuses unfinished work and reloads after the agent becomes idle', { skip: !piOk, timeout: 60000 }, async () => {
     const bridge = await getBridgeSession((0, test_types_js_1.nativeId)(sessionId));

@@ -10,6 +10,7 @@ const session_key_1 = require("../lib/session-key");
 const harnesses_1 = require("../lib/harnesses");
 const session_discovery_1 = require("../lib/session-discovery");
 const session_files_1 = require("../lib/session-files");
+const private_sessions_1 = require("../lib/private-sessions");
 test('harness descriptors keep alternate launches tmux-only and declare their live transport', () => {
     assert.equal(harnesses_1.registry.pi.rpcFallback, true);
     assert.equal(harnesses_1.registry.pi.closeMode, 'logical');
@@ -59,13 +60,37 @@ test('harness descriptors keep alternate launches tmux-only and declare their li
         '--model', 'zai/glm-4.7-flash',
     ]);
 });
-test('pi resumes a private transcript with its private root as the session directory (tmux launch and restart)', () => {
-    const privateRoot = harnesses_1.registry.pi.privateRootPath();
-    const privateFile = path.join(privateRoot, '2026-12-09T10-00-00-000Z_abc.jsonl');
-    assert.deepEqual(harnesses_1.registry.pi.argv.resume({ file: privateFile, model: 'provider/model' }), [
-        '--session', privateFile, '--model', 'provider/model', '--session-dir', privateRoot,
-    ]);
-    assert.deepEqual(harnesses_1.registry.pi.argv.resume({ file: '/tmp/session.jsonl' }), ['--session', '/tmp/session.jsonl']);
+test('a pi resume keeps a private transcript\u2019s new sessions in pi\u2019s private root, decided before canonicalizing (tmux launch and restart)', t => {
+    const state = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-private-'));
+    const saved = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = state;
+    t.after(() => {
+        if (saved === undefined)
+            delete process.env.XDG_STATE_HOME;
+        else
+            process.env.XDG_STATE_HOME = saved;
+        fs.rmSync(state, { recursive: true, force: true });
+    });
+    const piRoot = harnesses_1.registry.pi.privateRootPath();
+    const ompRoot = harnesses_1.registry.omp.privateRootPath();
+    const outside = path.join(state, 'outside');
+    for (const dir of [piRoot, ompRoot, outside])
+        fs.mkdirSync(dir, { recursive: true });
+    const name = '2026-12-09T10-00-00-000Z_abc.jsonl';
+    for (const dir of [piRoot, ompRoot, outside])
+        fs.writeFileSync(path.join(dir, name), '{}\n');
+    fs.symlinkSync(path.join(outside, name), path.join(piRoot, `link-${name}`));
+    const descriptors = Object.values(harnesses_1.registry);
+    for (const file of [path.join(piRoot, name), path.join(ompRoot, name), path.join(piRoot, `link-${name}`)]) {
+        const target = (0, private_sessions_1.resumeTarget)(harnesses_1.registry.pi, file, descriptors);
+        assert.deepEqual(target, { file: fs.realpathSync(file), sessionDir: piRoot }, file);
+        assert.deepEqual(harnesses_1.registry.pi.argv.resume({ file: target.file, model: 'provider/model', sessionDir: target.sessionDir }), [
+            '--session', target.file, '--model', 'provider/model', '--session-dir', piRoot,
+        ]);
+    }
+    const ordinary = (0, private_sessions_1.resumeTarget)(harnesses_1.registry.pi, path.join(outside, name), descriptors);
+    assert.equal(ordinary.sessionDir, null, 'a transcript outside every private root resumes as before');
+    assert.deepEqual(harnesses_1.registry.pi.argv.resume({ file: ordinary.file, sessionDir: ordinary.sessionDir }), ['--session', ordinary.file]);
 });
 test('OMP launches skip the first-run setup wizard unless the configured command overrides it', () => {
     // Default: the wizard would own TUI input a web pilot can never dismiss.

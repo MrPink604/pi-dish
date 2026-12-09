@@ -62,6 +62,8 @@ export interface ResumeSessionLaunchOptions extends PilotSelectionOptions {
   name?: string | null;
   target?: HarnessLaunchTarget | null;
   sessionFile: string;
+  /** The private root this transcript's new sessions belong in (`resumeTarget`), or null. */
+  sessionDir?: string | null;
   /** Canonical pi-dish route id when already known. */
   sessionId?: string | null;
   /** Bind headless tmux launch to one exact already-running server (-N, no server creation, no RPC fallback). */
@@ -72,6 +74,8 @@ export interface ResumeSessionLaunchOptions extends PilotSelectionOptions {
 
 export interface RpcResumeOptions extends PilotSelectionOptions {
   sessionFile: string;
+  /** The private root this transcript's new sessions belong in (`resumeTarget`), or null. */
+  sessionDir?: string | null;
 }
 
 export interface RestartPaneOptions {
@@ -452,18 +456,6 @@ function stripLaunchWrapperArgs(descriptor: HarnessDescriptor, args: readonly un
   return [...args.slice(0, index - 1), ...args.slice(index + 1)];
 }
 
-/**
- * A configured pi command whose `--agent-dir` is replaced by `agentDir`. A launch that sets its own agent directory
- * (bot sign-in, into the relay's) must not keep the profile's: pi applies the flag over PI_CODING_AGENT_DIR.
- * Arguments after `--` are messages, so the flag goes before them.
- */
-function withAgentDir(argv: readonly string[], agentDir: string): string[] {
-  const end = argv.indexOf('--');
-  const head = end < 0 ? argv : argv.slice(0, end);
-  const options = head.filter((arg, i) => arg !== '--agent-dir' && head[i - 1] !== '--agent-dir');
-  return [...options, '--agent-dir', agentDir, ...(end < 0 ? [] : argv.slice(end))];
-}
-
 export function cleanupProcesses(error: unknown): ProcessIdentity[] | null {
   if (!record(error) || !Array.isArray(error.remainingProcesses)) return null;
   return error.remainingProcesses.filter((value: unknown): value is ProcessIdentity =>
@@ -613,12 +605,17 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
       env.PI_DISH_SPAWN_TOKEN = spawnToken;
       const discoveryInstalled = discoveryBridgeInstalled(descriptor, { ...process.env, ...env });
       wrapperPath = discoveryInstalled ? null : materializeLaunchWrapper(descriptor, spawnToken);
+      // A launch that sets its own agent directory (bot sign-in, into the relay's) must not keep a configured profile's:
+      // pi applies `--agent-dir` over PI_CODING_AGENT_DIR, and the last one it is given. The configured command loses its
+      // own `--agent-dir` words and the relay's goes last, among the arguments a wrapper forwards to pi (in
+      // `sh -c 'exec pi "$@"' --` the `--` is the shell's $0, not pi's option terminator).
       const agentDir = descriptor.id === 'pi' ? overrides?.PI_CODING_AGENT_DIR : undefined;
-      const baseArgv = agentDir ? withAgentDir(spec.argv, agentDir) : spec.argv;
+      const baseArgv = agentDir ? spec.argv.filter((arg, i) => arg !== '--agent-dir' && spec.argv[i - 1] !== '--agent-dir') : spec.argv;
       command = [...(descriptor.launchCommand ? descriptor.launchCommand() : baseArgv),
         ...(discoveryInstalled
           ? stripLaunchWrapperArgs(descriptor, args)
-          : injectLaunchWrapper(descriptor, args, wrapperPath))];
+          : injectLaunchWrapper(descriptor, args, wrapperPath)),
+        ...(agentDir ? ['--agent-dir', agentDir] : [])];
       // A relay hosts the bridge in this pane and spawns the harness itself, so
       // it needs the configured command, which its own env cannot imply.
       const configuredCommand = descriptor.commandEnv ? process.env[descriptor.commandEnv] : undefined;
@@ -1112,9 +1109,9 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
     } catch (error) { return forbidden(error); }
   }
 
-  async function resumeRpcSession({ sessionFile, cwd, model, thinking }: RpcResumeOptions): Promise<LaunchOutcome> {
+  async function resumeRpcSession({ sessionFile, sessionDir = null, cwd, model, thinking }: RpcResumeOptions): Promise<LaunchOutcome> {
     try {
-      const rpc = await resumeRPCSession(sessionFile, cwd || process.env.HOME);
+      const rpc = await resumeRPCSession(sessionFile, cwd || process.env.HOME, sessionDir);
       if (model && rpcModelRef(rpc.state?.model) !== model) {
         const parsed = parseModelId(model);
         if (!parsed.provider || !parsed.id) throw new Error('Saved model must include its provider');
@@ -1125,12 +1122,12 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
     } catch (error) { return forbidden(error); }
   }
 
-  async function launchResumedSession({ descriptor, sessionFile, sessionId, cwd, name, target, model, thinking, expectedTmuxServer, cuSlice2 }: ResumeSessionLaunchOptions): Promise<LaunchOutcome> {
+  async function launchResumedSession({ descriptor, sessionFile, sessionDir = null, sessionId, cwd, name, target, model, thinking, expectedTmuxServer, cuSlice2 }: ResumeSessionLaunchOptions): Promise<LaunchOutcome> {
     try {
-      const args = descriptor.argv.resume({ file: sessionFile, model: model ?? undefined });
+      const args = descriptor.argv.resume({ file: sessionFile, model: model ?? undefined, sessionDir });
       if (thinking && (descriptor.id === 'pi' || descriptor.id === 'omp')) args.push('--thinking', thinking);
       return await launchInTmuxOrRpc({ descriptor, target, args, cwd, name, knownSessionId: sessionId ?? null, expectedTmuxServer, cuSlice2 }, 'resume',
-        () => resumeRpcSession({ sessionFile, cwd, model, thinking }));
+        () => resumeRpcSession({ sessionFile, sessionDir, cwd, model, thinking }));
     } catch (error) { return forbidden(error); }
   }
 

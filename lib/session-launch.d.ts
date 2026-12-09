@@ -39,6 +39,8 @@ export interface ResumeSessionLaunchOptions extends PilotSelectionOptions {
     name?: string | null;
     target?: HarnessLaunchTarget | null;
     sessionFile: string;
+    /** The private root this transcript's new sessions belong in (`resumeTarget`), or null. */
+    sessionDir?: string | null;
     /** Canonical pi-dish route id when already known. */
     sessionId?: string | null;
     /** Bind headless tmux launch to one exact already-running server (-N, no server creation, no RPC fallback). */
@@ -48,6 +50,8 @@ export interface ResumeSessionLaunchOptions extends PilotSelectionOptions {
 }
 export interface RpcResumeOptions extends PilotSelectionOptions {
     sessionFile: string;
+    /** The private root this transcript's new sessions belong in (`resumeTarget`), or null. */
+    sessionDir?: string | null;
 }
 export interface RestartPaneOptions {
     sessionId: string;

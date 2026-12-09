@@ -4,7 +4,8 @@ import crypto = require('crypto');
 import { setTimeout as delay } from 'timers/promises';
 import type { BridgeRegistryEntry, ProcessIdentity } from './contracts';
 import { BridgeSession, invalidateRegistryCache, listRegisteredSessions, pruneRegisteredSession } from './bridge-session';
-import { getHarness } from './harnesses';
+import { getHarness, registry as harnessRegistry } from './harnesses';
+import { resumeTarget } from './private-sessions';
 import { formatModelRef } from './helper-models';
 import { record } from './helper-values';
 import { carryLogSummary, errorMessage, errorStatus } from './http-boundary';
@@ -689,7 +690,9 @@ export function createSessionOperations(observations: SessionOperationObservatio
       throw new SessionOperationError(400, 'Resume model overrides are currently supported only for Oh My Pi sessions.');
     }
     let sessionFile: string;
-    try { sessionFile = fs.realpathSync(sessionSource.file); }
+    let sessionDir: string | null;
+    // Privacy is decided on the path as found, before canonicalizing it; the canonical path names the writer.
+    try { ({ file: sessionFile, sessionDir } = resumeTarget(descriptor, sessionSource.file, Object.values(harnessRegistry))); }
     catch { throw new SessionOperationError(404, 'Session file not found'); }
     const sessionId = routeSessionId(sessionSource.harnessId, sessionSource.nativeSessionId);
     if (restartFlights.has(sessionId)) throw new SessionOperationError(409, 'The session is being restarted.');
@@ -821,7 +824,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
         throw new SessionOperationError(409, 'The session is being closed; retry after close completes.');
       }
       const outcome = await launch.launchResumedSession({
-        descriptor, sessionFile, sessionId, cwd, name: recovery?.name || null, target, model, thinking, expectedTmuxServer,
+        descriptor, sessionFile, sessionDir, sessionId, cwd, name: recovery?.name || null, target, model, thinking, expectedTmuxServer,
       });
       if (outcome.kind !== 'ready') {
         if (outcome.error instanceof tmux.TmuxServerLostError) {
@@ -882,14 +885,15 @@ export function createSessionOperations(observations: SessionOperationObservatio
       if (rpc?.alive) {
         const sourceFile = rpc.sessionFile || rpc.state?.sessionFile;
         let sessionFile: string;
-        try { sessionFile = fs.realpathSync(filePath(sourceFile)); }
+        let sessionDir: string | null;
+        try { ({ file: sessionFile, sessionDir } = resumeTarget(descriptor, filePath(sourceFile), Object.values(harnessRegistry))); }
         catch { return noAction(409, 'The active RPC session has no resumable session file.'); }
         const cwd = rpc.cwd && fs.existsSync(rpc.cwd) ? rpc.cwd : process.env.HOME;
         // A restart never retires recovery intent and must retain its original backend.
         const closed = await performSessionClose(sessionId, { beforeAction });
         if (closed.kind !== 'stopped') return closed;
         try {
-          const replacement = await launch.resumeRpcSession({ sessionFile, cwd });
+          const replacement = await launch.resumeRpcSession({ sessionFile, sessionDir, cwd });
           if (replacement.kind !== 'ready') throw replacement.error;
           return { kind: 'stopped', replacement: { id: replacement.id, placement: 'rpc' } };
         } catch (error) {
@@ -907,6 +911,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
       const spawn = restartCapture.placement;
       let registry: BridgeRegistryEntry | null = restartCapture.kind === 'pane-restart' ? restartCapture.registry : null;
       let sessionFile: string;
+      let sessionDir: string | null = null;
       let cwd: string | undefined;
       let resumeModel: string | undefined;
       let windowName: string | null;
@@ -924,7 +929,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
             ? sourceForIdentity(route.harnessId, route.nativeSessionId, filePath(bridgeRegistry.sessionFile))
             : findSessionSource(sessionId);
         } catch {}
-        try { sessionFile = fs.realpathSync(filePath(sessionSource?.file || bridgeRegistry.sessionFile)); }
+        try { ({ file: sessionFile, sessionDir } = resumeTarget(descriptor, filePath(sessionSource?.file || bridgeRegistry.sessionFile), Object.values(harnessRegistry))); }
         catch { return noAction(409, 'The active agent has no resumable session file.'); }
         cwd = observedCwd(observations.readSessionCwd(sourceForIdentity(route.harnessId, route.nativeSessionId, sessionFile)));
         if (!cwd || !fs.existsSync(cwd)) cwd = process.env.HOME;
@@ -993,6 +998,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
         const outcome = await launch.launchResumedSession({
           descriptor,
           sessionFile,
+          sessionDir,
           sessionId,
           cwd,
           name: windowName,
@@ -1027,7 +1033,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
           const outcome = await launch.spawnHarnessInTmux({
             descriptor,
             target: { socket: spawn.socket },
-            args: descriptor.argv.resume({ file: sessionFile, model: resumeModel }),
+            args: descriptor.argv.resume({ file: sessionFile, model: resumeModel, sessionDir }),
             cwd,
             name: windowName,
             hidden: path.resolve(spawn.socket) === path.resolve(tmux.headlessTmuxSocket()),
@@ -1070,7 +1076,7 @@ export function createSessionOperations(observations: SessionOperationObservatio
         const outcome = await launch.spawnHarnessInTmux({
           descriptor,
           target: { socket: spawn.socket },
-          args: descriptor.argv.resume({ file: sessionFile, model: resumeModel }),
+          args: descriptor.argv.resume({ file: sessionFile, model: resumeModel, sessionDir }),
           cwd,
           name: windowName,
           hidden: path.resolve(spawn.socket) === path.resolve(tmux.headlessTmuxSocket()),

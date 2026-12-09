@@ -49,7 +49,7 @@ declare class RPCSession extends TransportSession {
     kill(): void;
 }
 declare function createRPCSession(opts?: RPCLaunchOptions): Promise<RPCSession>;
-declare function resumeRPCSession(sessionPath: string, cwd?: string): Promise<RPCSession>;
+declare function resumeRPCSession(sessionPath: string, cwd?: string, sessionDir?: string | null): Promise<RPCSession>;
 declare function getRPCSession(id: NativeSessionId): RPCSession | undefined;
 declare function getAllRPCSessions(): RPCSession[];
 declare const _default: {

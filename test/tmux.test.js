@@ -256,28 +256,44 @@ test('a launch env override replaces the HOME and agent directory a configured p
     // The interactive pi profile signs in elsewhere; the bots' relay reads tmpHome and its own agent directory.
     const other = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-other-'));
     const relayAgentDir = path.join(tmpHome, '.pi', 'bots-agent');
+    const profile = `HOME=${other} PI_CODING_AGENT_DIR=${path.join(other, 'agent')}`;
+    const flagDir = path.join(other, 'flag-agent');
+    // pi's own rule (pi-coding-agent cli/agent-dir-arg): the last `--agent-dir <dir>` before a `--` wins.
+    const piAgentDir = (args) => {
+        let dir;
+        for (let i = 0; i < args.length && args[i] !== '--'; i++)
+            if (args[i] === '--agent-dir')
+                dir = args[++i];
+        return dir;
+    };
     const saved = process.env.PI_DISH_PI_COMMAND;
-    process.env.PI_DISH_PI_COMMAND = `HOME=${other} PI_CODING_AGENT_DIR=${path.join(other, 'agent')} ${process.execPath} ${FIXTURE} --agent-dir ${path.join(other, 'flag-agent')}`;
     try {
-        const pi = harnesses.getHarness('pi');
-        assert.ok(pi);
-        const launch = sessionLaunch.createSessionLaunch({ runHarnessModelCommand: async () => [] });
-        const outcome = await launch.launchNewSession({
-            descriptor: pi, name: 'Sign in for bots', cwd: tmpHome, target: null,
-            env: { HOME: tmpHome, PI_CODING_AGENT_DIR: relayAgentDir },
-        });
-        assert.equal(outcome.kind, 'ready', util.inspect(outcome));
-        const id = outcome.kind === 'ready' ? outcome.id : '';
-        const registry = (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(path.join(tmpHome, '.pi', 'dish', 'sessions', `${id}.json`), 'utf8')));
-        assert.deepEqual(registry.launchEnv, { HOME: tmpHome, PI_CODING_AGENT_DIR: relayAgentDir }, 'the sign-in session reads the credentials the relay reads, not the profile\u2019s');
-        const args = Array.isArray(registry.launchArgs) ? registry.launchArgs : [];
-        assert.deepEqual(args.filter((arg, i) => arg === '--agent-dir' || args[i - 1] === '--agent-dir'), ['--agent-dir', relayAgentDir], 'the profile\u2019s --agent-dir, which pi applies over PI_CODING_AGENT_DIR, is replaced by the relay\u2019s');
-        const headless = path.join(tmuxTmp, 'pi-dish');
-        const pane = (0, node_child_process_1.execFileSync)('tmux', ['-S', headless, 'list-panes', '-a', '-F', '#{pane_pid} #{pane_id}'], { encoding: 'utf8' })
-            .split('\n').find(line => line.startsWith(`${registry.pid} `))?.split(' ')[1];
-        assert.ok(pane, 'the sign-in session runs in a headless pane');
-        (0, node_child_process_1.execFileSync)('tmux', ['-S', headless, 'kill-pane', '-t', pane], { stdio: 'ignore' });
-        fs.rmSync(path.join(tmpHome, '.pi', 'dish', 'sessions', `${id}.json`), { force: true });
+        for (const command of [
+            `${profile} ${process.execPath} ${FIXTURE} --agent-dir ${flagDir}`,
+            // A wrapper: its `--` is the shell's $0, and pi receives what follows it.
+            `${profile} sh -c 'exec ${process.execPath} ${FIXTURE} --agent-dir ${flagDir} "$@"' --`,
+        ]) {
+            process.env.PI_DISH_PI_COMMAND = command;
+            const pi = harnesses.getHarness('pi');
+            assert.ok(pi);
+            const launch = sessionLaunch.createSessionLaunch({ runHarnessModelCommand: async () => [] });
+            const outcome = await launch.launchNewSession({
+                descriptor: pi, name: 'Sign in for bots', cwd: tmpHome, target: null,
+                env: { HOME: tmpHome, PI_CODING_AGENT_DIR: relayAgentDir },
+            });
+            assert.equal(outcome.kind, 'ready', util.inspect(outcome));
+            const id = outcome.kind === 'ready' ? outcome.id : '';
+            const registry = (0, test_types_js_1.record)(JSON.parse(fs.readFileSync(path.join(tmpHome, '.pi', 'dish', 'sessions', `${id}.json`), 'utf8')));
+            assert.deepEqual(registry.launchEnv, { HOME: tmpHome, PI_CODING_AGENT_DIR: relayAgentDir }, 'the sign-in session reads the credentials the relay reads, not the profile\u2019s');
+            // The arguments the pi process received: the profile's --agent-dir, which pi applies over PI_CODING_AGENT_DIR, loses.
+            assert.equal(piAgentDir(Array.isArray(registry.launchArgs) ? registry.launchArgs : []), relayAgentDir, command);
+            const headless = path.join(tmuxTmp, 'pi-dish');
+            const pane = (0, node_child_process_1.execFileSync)('tmux', ['-S', headless, 'list-panes', '-a', '-F', '#{pane_pid} #{pane_id}'], { encoding: 'utf8' })
+                .split('\n').find(line => line.startsWith(`${registry.pid} `))?.split(' ')[1];
+            assert.ok(pane, 'the sign-in session runs in a headless pane');
+            (0, node_child_process_1.execFileSync)('tmux', ['-S', headless, 'kill-pane', '-t', pane], { stdio: 'ignore' });
+            fs.rmSync(path.join(tmpHome, '.pi', 'dish', 'sessions', `${id}.json`), { force: true });
+        }
     }
     finally {
         process.env.PI_DISH_PI_COMMAND = saved;

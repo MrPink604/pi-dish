@@ -23,10 +23,16 @@ declare function privacySnapshot(descriptors: Iterable<Pick<HarnessDescriptor, '
 /** One-off check; an operation classifying several paths shares a `privacySnapshot`. */
 declare function pathMayBePrivate(file: unknown, descriptors: Iterable<Pick<HarnessDescriptor, 'privateRootPath'>>): boolean;
 /**
- * pi's `--session-dir` for resuming `file`: its private root when the transcript is private. Without one, pi 1.8+
- * writes the session's /new, /fork and /clone into the ordinary store of its cwd, outside the private root.
+ * A transcript to resume: its canonical path (the writer's identity) and the private root its new sessions belong
+ * in, or null. Privacy is decided on the path as named, before canonicalizing it, against every registered private
+ * root: a symlink in a private root may lead out of it, and a transcript may sit in another harness's root. pi 1.8+
+ * writes /new, /fork and /clone of a session resumed without `--session-dir` into the ordinary store of its cwd.
+ * Throws when the path does not resolve.
  */
-declare function privateSessionDirArgs(harnessId: HarnessId, file: string | undefined): string[];
+declare function resumeTarget(descriptor: Pick<HarnessDescriptor, 'privateRootPath'>, file: string, descriptors: Iterable<Pick<HarnessDescriptor, 'privateRootPath'>>): {
+    file: string;
+    sessionDir: string | null;
+};
 interface SessionRoot {
     readonly root: string;
     readonly singleWorkspace: boolean;
@@ -48,7 +54,7 @@ declare const _default: {
     ensurePrivateRoot: typeof ensurePrivateRoot;
     privacySnapshot: typeof privacySnapshot;
     pathMayBePrivate: typeof pathMayBePrivate;
-    privateSessionDirArgs: typeof privateSessionDirArgs;
+    resumeTarget: typeof resumeTarget;
     sessionRootsFor: typeof sessionRootsFor;
 };
 export = _default;

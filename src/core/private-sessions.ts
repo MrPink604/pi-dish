@@ -85,13 +85,17 @@ function pathMayBePrivate(file: unknown, descriptors: Iterable<Pick<HarnessDescr
 }
 
 /**
- * pi's `--session-dir` for resuming `file`: its private root when the transcript is private. Without one, pi 1.8+
- * writes the session's /new, /fork and /clone into the ordinary store of its cwd, outside the private root.
+ * A transcript to resume: its canonical path (the writer's identity) and the private root its new sessions belong
+ * in, or null. Privacy is decided on the path as named, before canonicalizing it, against every registered private
+ * root: a symlink in a private root may lead out of it, and a transcript may sit in another harness's root. pi 1.8+
+ * writes /new, /fork and /clone of a session resumed without `--session-dir` into the ordinary store of its cwd.
+ * Throws when the path does not resolve.
  */
-function privateSessionDirArgs(harnessId: HarnessId, file: string | undefined): string[] {
-  if (file === undefined) return [];
-  const root = privateRootPath(harnessId);
-  return pathMayBePrivate(file, [{ privateRootPath: () => root }]) ? ['--session-dir', root] : [];
+function resumeTarget(descriptor: Pick<HarnessDescriptor, 'privateRootPath'>, file: string,
+  descriptors: Iterable<Pick<HarnessDescriptor, 'privateRootPath'>>): { file: string; sessionDir: string | null } {
+  const root = privateRootFor(descriptor);
+  const sessionDir = root && pathMayBePrivate(file, descriptors) ? root : null;
+  return { file: fs.realpathSync(file), sessionDir };
 }
 
 interface SessionRoot {
@@ -118,4 +122,4 @@ function sessionRootsFor(descriptor: HarnessDescriptor,
   return roots;
 }
 
-export = { privateRootPath, privateRootFor, ensurePrivateRoot, privacySnapshot, pathMayBePrivate, privateSessionDirArgs, sessionRootsFor };
+export = { privateRootPath, privateRootFor, ensurePrivateRoot, privacySnapshot, pathMayBePrivate, resumeTarget, sessionRootsFor };

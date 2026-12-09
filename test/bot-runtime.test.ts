@@ -368,7 +368,7 @@ test('signInRefused takes a refused sign-in, and not a wait or a quota that happ
   }
   for (const detail of ['Try again in ~401 min', 'rate limited: retry in 401 seconds', 'provider down', '4010 tokens over', 'context is 401k tokens',
     'overloaded', '429 Too Many Requests: Quota exceeded for metric generate_requests (limit: 401 requests per day)',
-    'error: quota of 401 requests per day used up', undefined]) {
+    'error: quota of 401 requests per day used up', '401 seconds until retry', 'Daily quota reached: requests used (401)', undefined]) {
     assert.equal(runtimeModule.signInRefused(detail), false, String(detail));
   }
 });

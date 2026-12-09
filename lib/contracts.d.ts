@@ -88,6 +88,11 @@ export interface PromptOptions {
 export interface ResumeOptions {
     file?: string;
     model?: string;
+    /**
+     * pi's `--session-dir` for the resumed session's /new, /fork and /clone: a private transcript's private root, as
+     * `resumeTarget` decided it. pi 1.8+ otherwise writes them into the ordinary store of the session's cwd.
+     */
+    sessionDir?: string | null;
 }
 export interface ResumeFileOptions extends ResumeOptions {
     file: string;

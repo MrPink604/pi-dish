@@ -20,7 +20,6 @@ import { promptParams, TransportSession } from './transport-session';
 import type { LaunchOptions, NativeSessionId, PromptOptions } from './contracts';
 import { validSessionId } from './session-key';
 import { getPiLaunchSpec } from './harness-launch-spec';
-import { privateSessionDirArgs } from './private-sessions';
 
 interface RPCLaunchOptions extends LaunchOptions { cwd?: unknown; }
 
@@ -351,13 +350,13 @@ async function createRPCSession(opts: RPCLaunchOptions = {}) {
 // Resume takes up to 20s before registering; dedupe so two resumes don't spawn two pis on one JSONL.
 const resumingByPath = new Map<string, Promise<RPCSession>>();
 
-async function resumeRPCSession(sessionPath: string, cwd?: string) {
+async function resumeRPCSession(sessionPath: string, cwd?: string, sessionDir: string | null = null) {
   const inFlight = resumingByPath.get(sessionPath);
   if (inFlight) return inFlight;
 
   const procCwd = cwd || process.env.HOME;
   // A private transcript keeps its /new, /fork and /clone in its private root (as the descriptor's resume argv).
-  const args = ['--mode', 'rpc', '--session', sessionPath, ...privateSessionDirArgs('pi', sessionPath)];
+  const args = ['--mode', 'rpc', '--session', sessionPath, ...(sessionDir ? ['--session-dir', sessionDir] : [])];
   const promise = _initRPCSession(spawnPi(args, procCwd), { cwd: procCwd });
   resumingByPath.set(sessionPath, promise);
   try {
