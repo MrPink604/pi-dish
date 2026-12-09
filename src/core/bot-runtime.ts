@@ -39,6 +39,8 @@ import {
   type KnowledgeWriteResult,
 } from './knowledge';
 import { sessionRefAliases } from './helper-refs';
+import { botLoginGuidance } from './session-capabilities';
+import hostIdentity = require('./host-identity');
 import type { ProtocolRecord } from './wire-protocol';
 import { loadCacheRetentionConfig, type CacheRetentionConfig } from './cache-retention';
 import { readDishSettings } from './dish-store';
@@ -1099,9 +1101,50 @@ function loadClaudeCode(): Promise<ClaudeCode> {
   return claudeCode;
 }
 
+/** One forced refresh of a provider's stored OAuth sign-in: null when it has none stored (an API key, or nothing). */
+export type LoginRefreshResult = { refreshed: true } | { refreshed: false; error: string } | null;
+export type LoginRefresh = (provider: string) => Promise<LoginRefreshResult>;
+
 export interface BotModels {
   models: Models;
+  /** Absent for Claude Code, whose CLI keeps its own sign-in. */
+  refreshLogin?: LoginRefresh;
   close(): Promise<void>;
+}
+
+/**
+ * The provider refused the sign-in a request carried. pi-ai refreshes a stored OAuth token only once its local expiry
+ * passes, so a token the provider revoked early keeps failing until something forces the refresh.
+ */
+export function loginRefused(detail: unknown): boolean {
+  return typeof detail === 'string'
+    && /\b401\b|unauthori[sz]ed|\b(?:token|credentials?|api key)\b[^.\n]{0,40}\b(?:expired|invalid|revoked)\b/i.test(detail);
+}
+
+/**
+ * Refreshes `provider`'s stored OAuth sign-in once, through pi-ai's own locked refresh: asking for one millisecond more
+ * validity than the stored token has left refreshes it, and leaves alone a token another process replaced meanwhile.
+ * Whether it changed is read back from the store, since pi-ai may also refuse the new token as expiring too soon.
+ * `read` is the store's one-off read (`readStoredCredential`); no token is ever returned or logged.
+ */
+export async function forceOAuthRefresh(models: Pick<Models, 'getAuth'>, provider: string, read: (provider: string) => unknown): Promise<LoginRefreshResult> {
+  const stored = (): { access: unknown; expires: number } | null => {
+    const credential = read(provider);
+    return isRecord(credential) && credential.type === 'oauth' && typeof credential.expires === 'number'
+      ? { access: credential.access, expires: credential.expires } : null;
+  };
+  const before = stored();
+  if (!before) return null;
+  let failure: unknown = null;
+  try {
+    await models.getAuth(provider, { minOAuthValidityMs: Math.max(0, before.expires - Date.now()) + 1, signal: AbortSignal.timeout(30_000) });
+  } catch (error) {
+    failure = error;
+  }
+  const after = stored();
+  if (after && (after.access !== before.access || after.expires !== before.expires)) return { refreshed: true };
+  // The message only: its cause holds the provider's reply.
+  return { refreshed: false, error: failure instanceof Error ? failure.message : 'the stored sign-in did not change' };
 }
 
 /**
@@ -1120,8 +1163,14 @@ export async function openBotModels(selector: string): Promise<BotModels> {
     models.setProvider(pcc.createClaudeCodeProvider());
     return { models, close: () => pcc.closeClaudeProcesses() };
   }
-  const { ModelRuntime } = await import('@earendil-works/pi-coding-agent');
-  return { models: await ModelRuntime.create(), close: async () => {} };
+  const { ModelRuntime, readStoredCredential } = await import('@earendil-works/pi-coding-agent');
+  const models = await ModelRuntime.create();
+  return {
+    models,
+    refreshLogin: id => forceOAuthRefresh(models, id, readStoredCredential),
+    // A refresh may have spent the single-use refresh token: its replacement must reach auth.json before exit.
+    close: () => models.settleCredentialWrites(),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,6 +1182,8 @@ export interface BotRuntimeOptions {
   storageFile: string;
   mirror: BotMirror;
   models: Models;
+  /** Forces a refresh of the stored sign-in once the provider refuses it; without it, the failure says how to sign in. */
+  refreshLogin?: LoginRefresh;
   sessions: SessionsPort;
   /** The knowledge routes are reached through this. */
   api: HubApi;
@@ -1194,6 +1245,8 @@ export interface BotRuntime {
   prompt(message: string, mode: 'followUp' | 'steer', images?: readonly BotImage[]): Promise<void>;
   /** A room message, a question from another family or the answer to one, posted once per request id. */
   deliver(input: BotInput): Promise<void>;
+  /** Runs the request the last run failed or stopped on again; refused while a run is in progress, or when none failed. */
+  retry(): Promise<void>;
   /** Plans the idle rollover again: settings or the bot's registry row changed. */
   reconsiderIdle(): void;
   abort(): Promise<void>;
@@ -3096,6 +3149,10 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   let lastUsage = await restoredUsage(processed);
   let lastModel = mirror.lastModel;
   let lastFailure = -1;
+  /** The last run failed or was stopped, and nothing has run since: /retry has a request to run again. */
+  let failedRun = false;
+  /** A run continued after a forced refresh of the sign-in: if the provider refuses that one too, the user signs in. */
+  let loginRetried = false;
   let rescueSubmittedIn: number | null = null;
   const calls = new Map<string, { name: string; args: unknown }>();
   const running = new Map<string, { output: string; startedAt: number }>();
@@ -3707,9 +3764,44 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     }
   }
 
+  /** A run on the context as it stands, answering the request the last run left unanswered. */
+  async function continueRun(): Promise<void> {
+    ingress++;
+    if (draft) endDraft('input arrived during the draft');
+    try {
+      await conversation().submit({ type: 'continue' }, ctx);
+    } catch (error) {
+      if (error instanceof durable.ConversationBusy) throw new Error('The bot is busy with a run: wait for it to end, or stop it, then /retry.');
+      throw error;
+    }
+  }
+
+  /**
+   * The provider refused the stored sign-in: refresh it once and say so, or say how to sign in. A refused retry after
+   * a refresh is not refreshed again, so this never loops.
+   */
+  async function recoverLogin(): Promise<{ note: string; retry: boolean }> {
+    const guidance = botLoginGuidance(bot.model, hostIdentity.getHostLabel());
+    const provider = modelRef.provider;
+    if (loginRetried || !options.refreshLogin) {
+      loginRetried = false;
+      return { note: guidance, retry: false };
+    }
+    let outcome: LoginRefreshResult;
+    try { outcome = await options.refreshLogin(provider); } catch (error) { outcome = { refreshed: false, error: describe(error) }; }
+    if (outcome === null) return { note: guidance, retry: false };
+    if (outcome.refreshed) {
+      log(`${provider} refused the stored sign-in; refreshed it, retrying once`);
+      return { note: `Refreshed the ${provider} sign-in; retrying once.`, retry: true };
+    }
+    log(`${provider} refused the stored sign-in, and refreshing it failed: ${outcome.error}`);
+    return { note: `Refreshing the ${provider} sign-in failed (${outcome.error}). ${guidance}`, retry: false };
+  }
+
   async function onView(view: Durable.ConversationView): Promise<void> {
     const live = liveOf(view);
     const busyNow = live.run !== undefined;
+    failedRun = !busyNow && live.runFailure !== undefined;
     if (busyNow && !busy) {
       busy = true;
       disarmIdle();
@@ -3727,9 +3819,13 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       running.clear();
       rescueSubmittedIn = null;
       const failure = live.runFailure;
-      if (failure && failure.taskId !== lastFailure) {
+      let recovery: { note: string; retry: boolean } | null = null;
+      if (!failure) loginRetried = false;
+      else if (failure.taskId !== lastFailure) {
         lastFailure = failure.taskId;
-        const errorMessage = `${failure.reason}${failure.detail ? `: ${failure.detail}` : ''}`;
+        if (failure.reason === 'model_error' && loginRefused(failure.detail)) recovery = await recoverLogin();
+        else loginRetried = false;
+        const errorMessage = `${failure.reason}${failure.detail ? `: ${failure.detail}` : ''}${recovery ? `\n\n${recovery.note}` : ''}`;
         mirror.appendRunFailure(processed, failure.taskId, errorMessage, { provider: modelRef.provider, id: modelRef.modelId });
         emit('message_end', { message: { role: 'assistant', content: [], stopReason: 'error', errorMessage, provider: modelRef.provider, model: modelRef.modelId, timestamp: Date.now() } });
       }
@@ -3738,6 +3834,13 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       const through = processed;
       try { await forceRolloverIfFull({ failed: Boolean(failure) }); } catch (error) { log(`forced rollover failed: ${describe(error)}`); }
       try { await answerAsks(through); } catch (error) { log(`answer to another bot failed: ${describe(error)}`); }
+      if (recovery?.retry) {
+        loginRetried = true;
+        try { await continueRun(); } catch (error) {
+          loginRetried = false;
+          log(`retry after the sign-in refresh failed: ${describe(error)}`);
+        }
+      }
       idleSince = clock.now();
       considerIdleRollover('run-end').catch((error: unknown) => log(`idle rollover failed: ${describe(error)}`));
     }
@@ -3789,6 +3892,11 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         admission = admitted.catch(() => {});
         await admitted;
       } finally { taking--; }
+    },
+    async retry() {
+      if (busy) throw new Error('The bot is busy with a run: wait for it to end, or stop it, then /retry.');
+      if (!failedRun) throw new Error('Nothing to retry: the last run neither failed nor was stopped.');
+      await continueRun();
     },
     async deliver(input) {
       ingress++;

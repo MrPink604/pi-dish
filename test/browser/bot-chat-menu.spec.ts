@@ -100,3 +100,22 @@ test('a configurable non-bot chip opens its harness settings, not the bot menu',
   await expect(page.locator('#harnessSettingsModal')).toBeVisible();
   await expect(page.getByRole('menu')).toHaveCount(0);
 });
+
+test('a refused bot command keeps its reason above the composer until a command succeeds', async ({ page, fleet }) => {
+  const guidance = "Bots use pi's credentials (~/.pi/agent/auth.json) on tycho. Run `pi auth login openai-codex` there, then /retry.";
+  let answer: { status: number; json: Record<string, unknown> } = { status: 409, json: { error: guidance } };
+  await page.route(`${fleet.self.base}/api/sessions/*/command`, route => route.fulfill(answer));
+  await serve(page, fleet.self, 'bot');
+  await fleet.select(fleet.self);
+  const input = page.locator('#promptInput');
+  const note = page.locator('#composerNote');
+  await input.fill('/login');
+  await input.press('Enter');
+  await expect(note).toBeVisible();
+  await expect(note).toContainText(`/login: ${guidance}`);
+  answer = { status: 200, json: { success: true, info: 'Retrying the last request' } };
+  await input.fill('/retry');
+  await input.press('Enter');
+  await expect(note).toBeHidden();
+  await expect(page.locator('#status')).toHaveText('Retrying the last request');
+});

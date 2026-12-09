@@ -45,6 +45,10 @@ const SPAWN_TOKEN = takeSpawnToken();
 const CLAIM_BOUNDARIES: Readonly<Record<string, true>> = {
   agent_start: true, turn_start: true, message_end: true, turn_end: true, agent_end: true,
 };
+/** The one command a bot takes; the command list keeps rows marked `supported`. */
+const BOT_RETRY_COMMAND = Object.freeze({
+  name: 'retry', description: 'Run the failed or stopped request again', source: 'bot', supported: true,
+});
 
 process.stdout.on('error', () => {});
 process.stderr.on('error', () => {});
@@ -248,7 +252,16 @@ async function main(): Promise<void> {
         case 'get_state':
           return respond(sock, cmd, true, { ...claim(), lifecycle: await lifecycle() });
         case 'get_commands':
-          return respond(sock, cmd, true, { commands: [] });
+          return respond(sock, cmd, true, { commands: [BOT_RETRY_COMMAND] });
+        case 'run_command': {
+          const message = typeof cmd.message === 'string' ? cmd.message.trim() : '';
+          if (message !== '/retry') {
+            return respond(sock, cmd, false, undefined, `${message.split(/\s/)[0] || 'That command'} is not a bot command; bots take /retry, which runs the failed or stopped request again.`);
+          }
+          await bot.retry();
+          writeClaim();
+          return respond(sock, cmd, true, { info: 'Retrying the last request' });
+        }
         case 'prompt':
         case 'steer': {
           const message = typeof cmd.message === 'string' ? cmd.message : '';
@@ -366,6 +379,7 @@ async function main(): Promise<void> {
     botsDir: path.join(dishDir(), 'bots'),
     mirror,
     models: models.models,
+    refreshLogin: models.refreshLogin,
     sessions: sessionsPort(routeId),
     api: hubApi,
     loadBot,

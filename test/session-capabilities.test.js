@@ -96,3 +96,10 @@ test('a registry conflict denies every projected operation, including history an
             expectEnabled((0, session_capabilities_js_1.sessionCapabilities)(harness, flags, { active, conflicted: true, closeAllowed: true, restartAllowed: true }), []);
         }
 });
+test('a live bot takes /retry through commands, and its /login refusal says where to sign in', () => {
+    expectEnabled((0, session_capabilities_js_1.sessionCapabilities)('bot', { ...session_capabilities_js_1.BOT_CAPABILITIES }, { active: true }), ['prompt', 'steer', 'followUp', 'abort', 'commands']);
+    assert.equal((0, session_capabilities_js_1.bridgeSupports)('bot', session_capabilities_js_1.BOT_CAPABILITIES, 'login'), false, 'a bot has no sign-in of its own');
+    assert.equal((0, session_capabilities_js_1.botLoginGuidance)('openai-codex/gpt-5.5', 'tycho'), "Bots use pi's credentials (~/.pi/agent/auth.json) on tycho. Run `pi auth login openai-codex` there, then /retry.");
+    assert.match((0, session_capabilities_js_1.botLoginGuidance)('claude-code/claude-opus-5-5', 'tycho'), /Claude Code CLI's sign-in on tycho\. Run `claude` there .*then \/retry\.$/);
+    assert.match((0, session_capabilities_js_1.botLoginGuidance)(null, 'tycho'), /`pi auth login <provider>`/, 'an unknown model still says what to run');
+});

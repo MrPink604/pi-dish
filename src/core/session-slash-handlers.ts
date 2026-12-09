@@ -8,6 +8,8 @@ import { record as isRecord } from './helper-values';
 import { asRecord } from './wire-protocol';
 import tmux = require('./tmux');
 import { sideChatSupported } from './session-mutation-handlers';
+import { botLoginGuidance } from './session-capabilities';
+import hostIdentity = require('./host-identity');
 import type { HarnessDescriptor, HostBuiltin } from './contracts';
 import type { LiveSession } from './session-ownership';
 import type { RPCSession } from './rpc-session';
@@ -294,6 +296,8 @@ export function createSlashCommandHandler(ports: SlashCommandPorts) {
           return res.json({ success: true, info: 'Asked in side chat', sideChat: asRecord(data).sideChat ?? null });
         }
         if (/^\/login(\s|$)/.test(message) && !liveSessionSupports(sess, 'login')) {
+          // A bot signs in with its host's credentials: say where, rather than only that it cannot.
+          if (sess.harnessId === 'bot') return res.status(409).json({ error: botLoginGuidance(sess.model, hostIdentity.getHostLabel()) });
           return res.status(409).json({ error: `This ${descriptor?.label ?? 'harness'} session does not support signing in from pi-dish.` });
         }
         if (!liveSessionSupports(sess, 'commands')) {

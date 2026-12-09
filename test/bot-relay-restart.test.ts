@@ -423,6 +423,48 @@ test('prompt and steer to a busy bot report queued: false so the UI does not ent
   await server.stop();
 });
 
+test('a bot lists and takes /retry, refuses other commands, and answers /login with where to sign in', { timeout: 180_000 }, async () => {
+  const home = makeHome();
+  fs.writeFileSync(path.join(home, '.pi', 'dish', 'settings.json'), JSON.stringify({ bots: true, hostLabel: 'testhost' }));
+  const port = await freePort();
+  const server = await boot(home, port);
+  const fleet = await liveFleet(server, home);
+  const route = encodeURIComponent(fleet.route);
+  const command = async (message: string) => {
+    const response = await fetch(`${server.base}/api/sessions/${route}/command`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message }),
+    });
+    return { status: response.status, body: record(await response.json()) };
+  };
+  // The run's failure, after the failed answer it ends on.
+  const failures = () => fs.readFileSync(path.join(botsDir(home), 'sessions', `${fleet.id}.jsonl`), 'utf8').split('\n').filter(Boolean)
+    .map(line => record(JSON.parse(line))).filter(entry => entry.type === 'message' && String(entry.id).includes('-failed-'))
+    .map(entry => String(record(entry.message).errorMessage));
+
+  const listed: unknown = await (await fetch(`${server.base}/api/commands?sessionId=${route}`)).json();
+  assert.deepEqual(records(listed).map(row => row.name), ['retry'], 'the slash menu offers /retry');
+  const early = await command('/retry');
+  assert.equal(early.status, 400);
+  assert.match(String(early.body.error), /Nothing to retry/);
+
+  const guidance = "Bots on claude-code use the Claude Code CLI's sign-in on testhost. Run `claude` there and sign in with /login, then /retry.";
+  await prompt(server.base, fleet.route, 'Fail once.');
+  await until(() => failures().length === 1, 'the run fails on its sign-in');
+  assert.equal(failures()[0], `model_error: Your authentication token has expired. Please try refreshing it.\n\n${guidance}`,
+    'with nothing to refresh, the failure says how to sign in');
+  assert.deepEqual(await command('/login'), { status: 409, body: { error: guidance } });
+  const refused = await command('/compact');
+  assert.equal(refused.status, 409);
+  const unknown = await command('/model gpt');
+  assert.equal(unknown.status, 400);
+  assert.match(String(unknown.body.error), /^\/model is not a bot command; bots take \/retry/);
+
+  assert.deepEqual(await command('/retry'), { status: 200, body: { success: true, info: 'Retrying the last request' } });
+  await until(() => said(home, fleet.id, 'echo 1: Fail once.') === 1, 'the retry answers the failed request');
+  assert.equal(chat(home, fleet.id).filter(entry => entry.kind === 'user').length, 1, 'a retry adds no message of its own');
+  await server.stop();
+});
+
 test('a bot relay decodes multi-byte UTF-8 frames split across chunks and recreates an externally deleted claim', { timeout: 180_000 }, async () => {
   const home = makeHome();
   const port = await freePort();

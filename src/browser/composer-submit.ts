@@ -20,13 +20,15 @@ export function createComposerSubmit(options: {
   activity: ReturnType<typeof createSessionActivity>; sideChat: SideChatController; request: ApiRequest; upload: ApiUpload; endpoint: (host: string | null) => HostEndpoint;
   spawnId: () => string | null; spawnPending: () => boolean; refs: ReturnType<typeof createSessionReferences>['hints'];
   status: (text: string, type?: string) => void; openTree: () => void; hideAutocomplete: () => void; refresh: () => unknown;
+  /** The dismissable note above the composer; null hides it. A refused command's reason stays there to be read. */
+  note: (text: string | null) => void;
   openTasks?: () => void; openSubagents?: () => void; openSwarm?: () => void; hasSwarm?: () => boolean;
   /** The prompt resumed a hibernated session: reload the list and attach its live stream. */
   woke: (id: string, host: string | null) => unknown;
   follow: () => void; scroll: (container: HTMLElement) => void; renderUser: (message: RenderMessage, time: string, attrs: string) => string;
 }) {
   const { document, sessionState, delivery, drafts: composerDrafts, activity: sessionActivity, sideChat } = options;
-  let disposed = false, feedbackSequence = 0;
+  let disposed = false, feedbackSequence = 0, commandNoted = false;
   async function send(endpoint: HostEndpoint, path: string, body?: unknown) {
     const value = await sendJson(options.request, endpoint, path, body), data = record(value) ? value : {};
     return { info: typeof data.info === 'string' ? data.info : '', result: { queued: record(data.result) && data.result.queued === true } };
@@ -203,13 +205,19 @@ async function sendPrompt() {
     try {
       const data = await send(endpoint, `/api/sessions/${encodeURIComponent(sessionId)}/command`, { message });
       if (disposed || !sessionState.ownsSelection(owner) || options.endpoint(owner.host).base !== endpoint.base) return;
-      if (owns()) options.status(data.info || 'Done');
+      if (owns()) {
+        options.status(data.info || 'Done');
+        if (commandNoted) { commandNoted = false; options.note(null); }
+      }
       options.refresh();
     } catch (error) {
     if (disposed) return; const e = { message: errorMessage(error) };
       composerDrafts.restorePayload(ownerKey, message, null);
       if (owns()) {
         options.status(`${message.split(' ')[0]}: ${e.message}`, 'error');
+        // The status line is the next event's to overwrite; a refusal often says what to do instead.
+        commandNoted = true;
+        options.note(`${message.split(' ')[0]}: ${e.message}`);
       }
     }
     return;

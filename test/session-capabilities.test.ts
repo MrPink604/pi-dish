@@ -1,6 +1,6 @@
 import test = require('node:test');
 import assert = require('node:assert/strict');
-import { bridgeSupports, sessionCapabilities, PRIME_DAEMON_CAPABILITIES } from '../lib/session-capabilities.js';
+import { bridgeSupports, sessionCapabilities, botLoginGuidance, PRIME_DAEMON_CAPABILITIES, BOT_CAPABILITIES } from '../lib/session-capabilities.js';
 import type { AdvertisedCapabilities, SessionCapabilities, SessionCapability } from '../lib/contracts.js';
 
 const keys: SessionCapability[] = ['prompt', 'steer', 'followUp', 'abort', 'compact', 'models', 'setModel',
@@ -98,4 +98,13 @@ test('a registry conflict denies every projected operation, including history an
   for (const harness of ['pi', 'omp', 'prime'] as const) for (const active of [true, false]) {
     expectEnabled(sessionCapabilities(harness, flags, { active, conflicted: true, closeAllowed: true, restartAllowed: true }), []);
   }
+});
+
+test('a live bot takes /retry through commands, and its /login refusal says where to sign in', () => {
+  expectEnabled(sessionCapabilities('bot', { ...BOT_CAPABILITIES }, { active: true }), ['prompt', 'steer', 'followUp', 'abort', 'commands']);
+  assert.equal(bridgeSupports('bot', BOT_CAPABILITIES, 'login'), false, 'a bot has no sign-in of its own');
+  assert.equal(botLoginGuidance('openai-codex/gpt-5.5', 'tycho'),
+    "Bots use pi's credentials (~/.pi/agent/auth.json) on tycho. Run `pi auth login openai-codex` there, then /retry.");
+  assert.match(botLoginGuidance('claude-code/claude-opus-5-5', 'tycho'), /Claude Code CLI's sign-in on tycho\. Run `claude` there .*then \/retry\.$/);
+  assert.match(botLoginGuidance(null, 'tycho'), /`pi auth login <provider>`/, 'an unknown model still says what to run');
 });

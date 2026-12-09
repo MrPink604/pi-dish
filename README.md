@@ -1370,6 +1370,16 @@ old code. A message, routine run or room post that arrives while a relay is
 down starts the bot and is delivered once it is back. Bounce agents restarts a
 bot by hand in the same way.
 
+A bot takes one slash command, `/retry`, which runs the request its last
+failed or stopped run left unanswered again; any other command is refused
+with that reason. A bot has no sign-in of its own: it uses the credentials of
+the host it runs on (Pi's `~/.pi/agent/auth.json`, or the Claude Code CLI for
+`claude-code/…`), so `/login` answers with the command to run on that host.
+When the provider refuses a stored Pi OAuth sign-in as expired or invalid
+before its local expiry, the bot refreshes it once and retries the request
+once; if the refresh fails, or the retry is refused too, the failure in its
+chat says how to sign in again.
+
 Images you attach to a message for a bot reach its model after the text, in
 the order you sent them, and an image may be sent alone. A bot takes whole PNG
 and JPEG images, recognized by their content (GIF, WebP and SVG are refused),

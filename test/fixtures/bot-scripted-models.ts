@@ -6,7 +6,8 @@
  * for it to go, and `holding` says one is waiting: a run a test keeps in progress. pi-dish's idle-rollover draft
  * request is answered as a bot should: `Summary: <line>`, then the notebook between its markers. `Probe a child.`
  * is answered `child token: <state>`: whether a shell the relay's child shell starts finds `PI_DISH_SPAWN_TOKEN`
- * absent, empty or present (never its value).
+ * absent, empty or present (never its value). `Fail once.` is refused as an expired sign-in the first time, while
+ * `failed-once` does not exist in that directory, and answered as usual after that.
  */
 import fs = require('node:fs');
 import { execFileSync } from 'node:child_process';
@@ -48,6 +49,10 @@ export async function openBotModels(selector: string): Promise<{ models: Models;
       // `; :` keeps the outer shell from exec'ing the inner one, so the probe runs in a grandchild of the relay.
       const state = execFileSync('/bin/sh', ['-c', `/bin/sh -c '${TOKEN_PROBE}'; :`], { encoding: 'utf8' }).trim();
       return faux.fauxAssistantMessage(`child token: ${state}`);
+    }
+    if (text(latest) === 'Fail once.' && dir && !fs.existsSync(path.join(dir, 'failed-once'))) {
+      fs.writeFileSync(path.join(dir, 'failed-once'), '');
+      return faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'Your authentication token has expired. Please try refreshing it.' });
     }
     const images = Array.isArray(latest?.content) ? latest.content.filter(part => part.type === 'image').length : 0;
     const note = images ? `[${images} image${images === 1 ? '' : 's'}]` : '';

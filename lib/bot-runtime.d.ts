@@ -331,10 +331,32 @@ export interface BotInput {
 export declare function composePurpose(parent: string, child: string, purpose: string): string;
 /** A fresh sub-bot's first message: its purpose, with nothing of its parent's conversation before it. */
 export declare function composeFreshPurpose(parent: string, child: string, purpose: string): string;
+/** One forced refresh of a provider's stored OAuth sign-in: null when it has none stored (an API key, or nothing). */
+export type LoginRefreshResult = {
+    refreshed: true;
+} | {
+    refreshed: false;
+    error: string;
+} | null;
+export type LoginRefresh = (provider: string) => Promise<LoginRefreshResult>;
 export interface BotModels {
     models: Models;
+    /** Absent for Claude Code, whose CLI keeps its own sign-in. */
+    refreshLogin?: LoginRefresh;
     close(): Promise<void>;
 }
+/**
+ * The provider refused the sign-in a request carried. pi-ai refreshes a stored OAuth token only once its local expiry
+ * passes, so a token the provider revoked early keeps failing until something forces the refresh.
+ */
+export declare function loginRefused(detail: unknown): boolean;
+/**
+ * Refreshes `provider`'s stored OAuth sign-in once, through pi-ai's own locked refresh: asking for one millisecond more
+ * validity than the stored token has left refreshes it, and leaves alone a token another process replaced meanwhile.
+ * Whether it changed is read back from the store, since pi-ai may also refuse the new token as expiring too soon.
+ * `read` is the store's one-off read (`readStoredCredential`); no token is ever returned or logged.
+ */
+export declare function forceOAuthRefresh(models: Pick<Models, 'getAuth'>, provider: string, read: (provider: string) => unknown): Promise<LoginRefreshResult>;
 /**
  * `claude-code/<id>` runs on the Claude subscription through the Claude Code
  * CLI; anything else goes through Pi's model runtime and its credentials.
@@ -346,6 +368,8 @@ export interface BotRuntimeOptions {
     storageFile: string;
     mirror: BotMirror;
     models: Models;
+    /** Forces a refresh of the stored sign-in once the provider refuses it; without it, the failure says how to sign in. */
+    refreshLogin?: LoginRefresh;
     sessions: SessionsPort;
     /** The knowledge routes are reached through this. */
     api: HubApi;
@@ -410,6 +434,8 @@ export interface BotRuntime {
     prompt(message: string, mode: 'followUp' | 'steer', images?: readonly BotImage[]): Promise<void>;
     /** A room message, a question from another family or the answer to one, posted once per request id. */
     deliver(input: BotInput): Promise<void>;
+    /** Runs the request the last run failed or stopped on again; refused while a run is in progress, or when none failed. */
+    retry(): Promise<void>;
     /** Plans the idle rollover again: settings or the bot's registry row changed. */
     reconsiderIdle(): void;
     abort(): Promise<void>;
