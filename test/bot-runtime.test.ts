@@ -371,6 +371,32 @@ test('signInRefused takes a refused sign-in, and not a wait that happens to be 4
   }
 });
 
+test('signInRefused takes an expired or revoked Google AI Ultra sign-in, and not a plan or allowance refusal', async () => {
+  // pi-ai 1.9.0's own shapes: its classifier for the plan endpoint, and the ModelsError a refused token refresh becomes.
+  // Dynamic: pi-ai is ESM-only and this test compiles to CommonJS.
+  const { classifyGoogleInteractionsError } = await import('@earendil-works/pi-ai/api/google-interactions-errors');
+  const { ModelsError } = await import('@earendil-works/pi-ai/models');
+  const google = (status: number, message: string, extra: Record<string, unknown> = {}) => classifyGoogleInteractionsError({
+    status, headers: new Headers(), modelId: 'gemini-4-neon',
+    body: JSON.stringify([{ error: { code: status, message, ...extra } }]),
+  }).message;
+  // An invalid_grant or unauthorized_client refresh answer (the grant expired or was revoked) throws this text.
+  const refreshRefused = new ModelsError('oauth', 'OAuth refresh failed for google-ai-ultra', {
+    cause: new Error('Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.'),
+  }).message;
+  for (const detail of [
+    refreshRefused,
+    google(401, 'Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.'),
+    google(403, 'Request had insufficient authentication scopes.', { status: 'PERMISSION_DENIED' }),
+  ]) assert.equal(runtimeModule.signInRefused(detail), true, detail);
+  for (const detail of [
+    google(403, 'The caller does not have permission'),
+    google(429, "You've reached your monthly Google AI Ultra allowance in third-party apps."),
+    google(400, 'gemini-4-carbon is not supported for per-user quota'),
+    new ModelsError('oauth', 'OAuth refresh failed for google-ai-ultra', { cause: new Error('Google token refresh failed: 503') }).message,
+  ]) assert.equal(runtimeModule.signInRefused(detail), false, detail);
+});
+
 test('a retry whose failed run a later prompt has answered meanwhile is refused, and starts no run on the answered context', async t => {
   // The bot's end-of-run handling of the failed run is held at its answer to the asking bot, so its view still says
   // the run failed while a prompt runs and is answered: only the durable check can tell.
@@ -2113,7 +2139,7 @@ test('a bot stored before code mode opens with the tool and the preamble of the 
   await until(() => said(bot, 'Still here, and beelink is the hub.'), 'the bot answers');
   const request = bot.requests[0];
   assert.ok(request.some(message => textOf(message) === 'Remember that beelink is the hub.'), 'its earlier conversation is in the request');
-  assert.match(systemText(request), /<codemode>[^]*declare const tools: \{ sessions\(/, 'the code mode section lists its tools');
+  assert.match(systemText(request), /<codemode>[^]*`tools\.sessions\(\)` to /, 'the code mode section says what its tools resolve to');
   // The preamble is a section rendered for each request: a changed one is sent as a later system message at the
   // first request after a restart, and is the one in effect from then on.
   const rules = request.filter(message => (message.role as string) === 'system')
@@ -3393,7 +3419,8 @@ test('idle rollover regression 11: above 75% the draft\u2019s prefix is the live
   const records: IdleRolloverRecord[] = [];
   const bot = await openTestBot(t, noSessions, { contextWindow: 30_000, idleRollover: idlePorts(time, records) });
   bot.respond(bot.faux.fauxAssistantMessage('Noted.'), bot.faux.fauxAssistantMessage('Good.'), bot.faux.fauxAssistantMessage(DRAFT));
-  await bot.runtime.prompt(`Remember that tycho runs the backups. ${'w'.repeat(64_000)}`, 'followUp');
+  // Sized against the system prompt as well: with pi-durable 1.9 the codemode section no longer inlines declarations.
+  await bot.runtime.prompt(`Remember that tycho runs the backups. ${'w'.repeat(72_000)}`, 'followUp');
   await until(() => decided(records, 'plan', 'armed').length === 1, 'armed');
   await bot.runtime.prompt('That is all for now.', 'followUp');
   await until(() => decided(records, 'plan', 'armed').length === 2, 'armed after the last turn');
@@ -3839,6 +3866,15 @@ test('the notebook reader returns the latest saved context notes without startin
   await bot.reopen(() => assert.equal(readBotNotebook(BOT.id, dir), '## Tasks\n- first\n- second'));
 });
 
+test('the notebook reader reads a store an earlier pi-durable wrote, before its relay reopens and migrates it', t => {
+  // The fixture predates pi-durable 1.8's schema 3: its document kinds are JSON string literals.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-bot-notebook-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'bots', BOT.id), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, 'fixtures', 'bot-before-codemode', 'durable.sqlite'), path.join(dir, 'bots', BOT.id, 'durable.sqlite'));
+  assert.equal(readBotNotebook(BOT.id, dir), 'beelink is the hub.');
+});
+
 test('context_notes supports atomic patch, section read, and over-cap byte-deficit breakdowns while preserving read/write', async t => {
   const bot = await openTestBot(t, noSessions);
   const initial = '## Status\nGreen.\n\n## Tasks\n- one\n- two\n\n## Scratch\nold stuff';
@@ -3940,7 +3976,7 @@ test('context_notes supports atomic patch, section read, and over-cap byte-defic
   assert.equal(r2[3].isError, false, 'successful patch satisfies new_context');
 });
 
-test('context_notes tool description and codemode declaration advertise patch and work from codemode scripts', async t => {
+test('context_notes tool description and parameters advertise patch and work from codemode scripts', async t => {
   const bot = await openTestBot(t, noSessions);
   bot.respond(
     script(bot, [
@@ -3962,14 +3998,12 @@ test('context_notes tool description and codemode declaration advertise patch an
   assert.match(toolDef.description, /Prefer "patch"/);
   assert.match(toolDef.description, /read-replace-write/);
 
-  const cmBlock = systemMsgs.map(message => message.sections?.codemode).find((section): section is string => typeof section === 'string') ?? '';
-  assert.doesNotMatch(cmBlock, /Some tools are not listed/, 'all built-in bot tools remain inline in codemode');
-  assert.match(cmBlock, /sessions\(args:/, 'sessions stays inline alongside context_notes');
-  assert.match(cmBlock, /context_notes\(args:/, 'codemode section declares context_notes');
-  assert.match(cmBlock, /"patch"/);
-  assert.match(cmBlock, /section\?: string/);
+  // The model is offered context_notes itself, so its declaration is the tool definition, not the codemode section.
+  const parameters = JSON.stringify(toolDef.parameters);
+  assert.match(parameters, /"patch"/);
+  assert.match(parameters, /"section"/);
   for (const opName of ['replace_section', 'append_section', 'add_section', 'delete_section', 'replace_text']) {
-    assert.ok(cmBlock.includes(opName), `codemode declaration includes ${opName}`);
+    assert.ok(parameters.includes(opName), `context_notes parameters include ${opName}`);
   }
 
   const result = toolResults(bot)[0];
@@ -4064,7 +4098,7 @@ test('worker close cleans only the owning local checkout across restart; remote,
   }
 });
 
-test('spawn_worker worktree passes CLI flags, preserves result prefix with path/branch/warnings, stays within codemode budget, and refuses missing cwd or old peer', async t => {
+test('spawn_worker worktree passes CLI flags, preserves result prefix with path/branch/warnings, declares worktree, and refuses missing cwd or old peer', async t => {
   const spawnCalls: string[][] = [];
   let failOldPeer = false;
   const port: SessionsPort = async args => {
@@ -4119,15 +4153,14 @@ test('spawn_worker worktree passes CLI flags, preserves result prefix with path/
   const systemMsgs = bot.requests[0].filter(
     (message): message is import('@earendil-works/pi-ai').SystemMessage => message.role === 'system',
   );
+  // The model is offered spawn_worker itself: its definition declares worktree, and the codemode section names what a
+  // script call resolves to.
+  const spawnDef = systemMsgs.flatMap(message => message.toolsAdded ?? []).find(tool => tool.name === 'spawn_worker');
+  assert.ok(spawnDef, 'spawn_worker tool is registered');
+  const worktree = JSON.stringify(spawnDef.parameters).match(/"worktree":(\{.*?"required":\[[^\]]*\])/)?.[1] ?? '';
+  for (const field of ['"branch":', '"base":', '"path":', '"required":["branch"]']) assert.ok(worktree.includes(field), `${field} in ${worktree}`);
   const cmBlock = systemMsgs.map(message => message.sections?.codemode).find((section): section is string => typeof section === 'string') ?? '';
-  assert.doesNotMatch(cmBlock, /Some tools are not listed/, 'all built-in bot tools remain inline in codemode');
-  // pi-durable charges each rendered ### tool section separately at four characters/token.
-  const sections = cmBlock.split(/\n\n(?=#{2,3} )/).filter(section => section.startsWith('### '));
-  assert.ok(sections.length > 0, 'found rendered tool declarations');
-  const catalogTokens = sections.reduce((n, section) => n + Math.ceil(section.length / 4), 0);
-  assert.ok(catalogTokens <= 3050, `inline catalog uses ${catalogTokens}/3500 tokens; reserve at least 450`);
-  t.diagnostic(`Inline tool catalog: ${catalogTokens}/3500 estimated tokens`);
-  assert.match(cmBlock, /worktree\?: \{ base\?: string; branch: string; path\?: string; \};/);
+  assert.ok(cmBlock.includes('`tools.spawn_worker()` to `{ ref, name, host, report?, worktree?: { path, branch, warnings? } }`'), cmBlock);
 
   // 1. Direct call argv and result text keep exact "Started worker ... Ref: ..." prefix + append worktree & warning.
   assert.equal(spawnCalls.length, 2, 'only the two valid worktree spawns called sessions CLI');
@@ -4281,7 +4314,7 @@ test('sessions load exposes GPUs, privacy-minimal activity, and ownerBusy in str
   };
   const bot = await openTestBot(t, port, { pollMs: { first: 60_000, max: 60_000 } });
   bot.respond(
-    script(bot, 'return { self: await tools.sessions({ action: "load" }), tycho: await tools.sessions({ action: "load", host: "tycho" }) };'),
+    script(bot, 'return { self: await tools.sessions({ action: "load" }), tycho: await tools.sessions({ action: "load", host: "tycho" }), api: await api("sessions") };'),
     bot.faux.fauxAssistantMessage('Checked host load.'),
   );
   await bot.runtime.prompt('Check desktop and tycho load', 'followUp');
@@ -4291,14 +4324,14 @@ test('sessions load exposes GPUs, privacy-minimal activity, and ownerBusy in str
     (message): message is import('@earendil-works/pi-ai').SystemMessage => message.role === 'system',
   );
   const cmBlock = systemMsgs.map(message => message.sections?.codemode).find((section): section is string => typeof section === 'string') ?? '';
-  assert.doesNotMatch(cmBlock, /Some tools are not listed/, 'codemode still inlines all tools');
-  assert.match(cmBlock, /ownerBusy\?: boolean/);
-  assert.match(cmBlock, /vramUsedMiB\?: number/);
-  assert.match(cmBlock, /fullscreenOrGame\?: boolean/);
+  assert.match(cmBlock, /\{ action: "load", host\?, [^}]*gpus\?, activity\?, ownerBusy\? \}/, 'a script call resolves to the load fields');
 
   const res = toolResults(bot)[0];
   assert.equal(res.isError, false);
   const parsed = returned(res) as Record<string, Record<string, unknown>>;
+  // Nested result fields are left out of the section; a script looks them up with api().
+  const declared = String(parsed.api);
+  for (const field of ['ownerBusy?: boolean', 'vramUsedMiB?: number', 'fullscreenOrGame?: boolean']) assert.ok(declared.includes(field), field);
   assert.deepEqual(parsed.self, {
     action: 'load',
     live: 3, working: 1, cpuPercent: 25, load1: 1.5, cores: 32, memoryUsedPercent: 50, diskUsedPercent: 40,

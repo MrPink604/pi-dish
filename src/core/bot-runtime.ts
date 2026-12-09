@@ -1105,8 +1105,10 @@ export interface BotModels {
 }
 
 /**
- * The provider refused the sign-in a request carried: an HTTP 401 (never a "401 min" wait), or a token, key or
- * credential named expired, invalid, revoked or invalidated. The failure then also says how to sign in again.
+ * The provider refused the sign-in a request carried: an HTTP 401 (never a "401 min" wait), a token, key or
+ * credential named expired, invalid, revoked or invalidated, or pi-ai's own verdict that the sign-in must be redone
+ * (an expired or revoked Google AI Ultra grant: "sign-in is no longer valid. Run /login to sign in again"). The
+ * failure then also says how to sign in again.
  */
 export function signInRefused(detail: unknown): boolean {
   return typeof detail === 'string' && (
@@ -1114,6 +1116,8 @@ export function signInRefused(detail: unknown): boolean {
     || /\bunauthori[sz]ed\b/i.test(detail)
     || /\b(?:access token|refresh token|token|credentials?|api key)\b[^.\n]{0,40}\b(?:expired|invalid|revoked|invalidated)\b/i.test(detail)
     || /\binvalid (?:access token|refresh token|token|api key|credentials?)\b/i.test(detail)
+    || /\bsign-in is no longer valid\b/i.test(detail)
+    || /\/login\b[^.\n]{0,20}\bto sign in again\b/i.test(detail)
   );
 }
 
@@ -3296,7 +3300,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       const queued = (await tx.doc(durable.InboxDoc, conversationId)).items;
       if (queued.some(item => item.mode === 'write' && isRecord(item.entry) && item.entry.kind === 'pi.reset')) return false;
       await rollover(tx, conversationId, 'Closed at the context limit.', true, window, knowledgeIndex, {
-        place: async (handoff) => { await conversation().submit(tx, resetWrite(handoff)); },
+        place: async (handoff) => { await conversation().admit(tx, resetWrite(handoff)); },
       });
       return true;
     }, ctx);
@@ -3674,7 +3678,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           const write = resetWrite(handoff, {
             idleRollover: true, expiresAt: settledAttempt.expiresAt, ...(previous.trim() ? { notebookBefore: previous } : {}),
           });
-          await conversation().submit(tx, { ...write, requestId: `idle-rollover:${settledAttempt.head}` });
+          await conversation().admit(tx, { ...write, requestId: `idle-rollover:${settledAttempt.head}` });
         },
       });
       memory.idleAttempt = settledAttempt;
@@ -3748,7 +3752,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       if (live.run !== undefined) return 'busy' as const;
       if (live.runFailure === undefined || Number(live.runFailure.taskId) !== expected) return 'answered' as const;
       try {
-        await conversation().submit(tx, { type: 'continue' });
+        await conversation().admit(tx, { type: 'continue' });
       } catch (error) {
         if (error instanceof durable.ConversationBusy) return 'busy' as const;
         throw error;

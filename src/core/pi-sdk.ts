@@ -457,7 +457,8 @@ export async function branchSession(sessionPath: string, entryId: string, option
   let summaryText: string | undefined;
   let summaryDetails: { readFiles: string[]; modifiedFiles: string[] } | undefined;
   if (options.summarize) {
-    const { entries } = sdk.collectEntriesForBranchSummary(sm, sm.getLeafId(), entryId);
+    // From the old leaf to the new one, as navigateTree: a selected user or custom message leaves the context too.
+    const { entries } = sdk.collectEntriesForBranchSummary(sm, sm.getLeafId(), newLeafId);
     if (entries.length) {
       const ref = findSessionModelRef(sm.getEntries());
       if (!ref) throw new Error('cannot summarize: no model recorded in this session');

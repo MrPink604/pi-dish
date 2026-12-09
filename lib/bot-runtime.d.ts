@@ -336,8 +336,10 @@ export interface BotModels {
     close(): Promise<void>;
 }
 /**
- * The provider refused the sign-in a request carried: an HTTP 401 (never a "401 min" wait), or a token, key or
- * credential named expired, invalid, revoked or invalidated. The failure then also says how to sign in again.
+ * The provider refused the sign-in a request carried: an HTTP 401 (never a "401 min" wait), a token, key or
+ * credential named expired, invalid, revoked or invalidated, or pi-ai's own verdict that the sign-in must be redone
+ * (an expired or revoked Google AI Ultra grant: "sign-in is no longer valid. Run /login to sign in again"). The
+ * failure then also says how to sign in again.
  */
 export declare function signInRefused(detail: unknown): boolean;
 /** Appended to a run failure that `signInRefused`: the one thing to do, never the credential layer's own words. */
