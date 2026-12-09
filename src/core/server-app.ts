@@ -83,6 +83,7 @@ import { createPrivateSessionHandlers } from './private-session-handlers';
 import { pathMayBePrivate as pathInAnyPrivateRoot, privacySnapshot } from './private-sessions';
 import { createSessionDelete } from './session-delete';
 import { createUploadHandlers, uploadMaxBytes } from './upload-handlers';
+import { createComposerDraftHandlers } from './composer-drafts';
 import { createOmpModelsHandlers } from './omp-models';
 import { errorMessage, errorStatus, logSafeErrorMessage, requestBody, type ApplicationRequest, type ApplicationResponse } from './http-boundary';
 import type { NextFunction } from 'express';
@@ -678,7 +679,13 @@ export function startServer(rootDirectory: string): Server {
     };
   }
 
+  // Unsent composer text, shared by every device and UI reaching this host's session.
+  const composerDrafts = createComposerDraftHandlers({ sessionKnown, sessionPrivate: id => sessionIsPrivate(id) });
+  composerDrafts.prune();
+  app.get('/api/sessions/:id/draft', composerDrafts.get);
+  app.put('/api/sessions/:id/draft', composerDrafts.put);
   const sessionCommandHandlers = createSessionCommandHandlers({
+    accepted: (id, message) => composerDrafts.clearIfSent(id, message),
     // A bot whose relay just went down (restarting, or crashed) can leave a claim that no longer answers; it is
     // woken like a bot with none.
     getLiveSession: id => getLiveSession(id).catch((error: unknown) => {
@@ -857,6 +864,7 @@ export function startServer(rootDirectory: string): Server {
     try {
       const result = deleteSession(req.params.id);
       uploadHandlers.removeSession(req.params.id);
+      composerDrafts.removeSession(req.params.id);
       reviewHandlers.removeSession(req.params.id);
       hibernation.forget(req.params.id);
       res.json({ success: true, ...result });

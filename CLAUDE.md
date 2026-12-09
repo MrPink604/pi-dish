@@ -3090,8 +3090,21 @@ and outside-click policy remain with the shell.
   (`acceptAutocomplete` dispatches on the row's `data-file` / `data-session-ref`
   / `data-name`); see the `#ref` mentions paragraph for what a ref becomes.
 - **Drafts**: the in-progress prompt persists per session
-  (`pi-dish-draft-<id>` in localStorage, debounced from the input listener),
-  restored by `restorePromptState()` on session select, cleared on send.
+  (`pi-dish-draft-<host>\0<id>` in localStorage, debounced from the input
+  listener), restored on session select, cleared on send. Hosts advertising
+  `composerDraftsV1` also hold it (`src/core/composer-drafts.ts`,
+  `GET`/`PUT /api/sessions/:id/draft`, `X-Pi-Dish-Client: 1`; one 0600 file per
+  session under `~/.pi/dish/drafts/`, 64 KiB, pruned after 30 days), so another
+  device or pi-dish UI continues it (`src/browser/composer-draft-sync.ts`). A
+  PUT names the revision it replaces (`baseRev`, an opaque token; 409 returns
+  the stored draft). Another device's draft is adopted silently only when this
+  device has nothing of its own since the revision it last synced
+  (`pi-dish-draft-sync-<owner>`); otherwise the composer note offers "Use it /
+  Keep mine" and saves pause until answered. Loads run on select, focus and
+  visibility; no polling. Attachment tokens are stripped (attachments stay on
+  the device); private sessions are refused (403) even unlocked and keep drafts
+  local; spawn drafts sync once they migrate. An accepted prompt equal to the
+  stored draft clears it server-side, for pages that predate sync.
 - **History**: sent prompts (incl. slash commands, steer, follow-up) append
   to `pi-dish-history-<id>` via `pushPromptHistory()` (helpers.js — trims,
   dedupes consecutive, caps at 50). ArrowUp with the caret at position 0

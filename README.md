@@ -74,7 +74,10 @@ Rules of thumb:
   client-side, phone photos are huge), and everything else is uploaded to the
   session's host and named in the prompt by path (see
   [File attachments](#file-attachments)). Per-session
-  drafts and prompt history (ArrowUp, or the composer's history button on
+  drafts, kept by the session's host so a prompt started on one device or
+  pi-dish UI continues on another (a newer draft from another device is
+  offered, never typed over; private sessions keep drafts on the device), and
+  prompt history (ArrowUp, or the composer's history button on
   touch; Settings → Sent prompts copies or clears it per session), `@file`
   fuzzy autocomplete, and `#` fuzzy autocomplete over your sessions — picking one inserts its ref, and the
   agent receives it as a resolved handle it can read or message rather than an

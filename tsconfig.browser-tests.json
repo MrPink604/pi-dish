@@ -91,6 +91,7 @@
     "test/browser/thinking-selector.spec.ts",
     "test/browser/composer-speech.spec.ts",
     "test/browser/composer-drafts.spec.ts",
+    "test/browser/composer-draft-sync.spec.ts",
     "test/browser/prompt-history.spec.ts",
     "test/browser/composer-ownership.spec.ts",
     "test/browser/composer-refs.spec.ts",

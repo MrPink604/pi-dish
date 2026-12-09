@@ -6509,6 +6509,20 @@ button.badge-context {
 
 .composer-note-dismiss:hover { color: var(--text); }
 
+/* A note that asks (a newer draft from another device): plain text buttons. */
+.composer-note-action {
+  flex: none;
+  padding: 0 6px;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.composer-note-action:hover { color: var(--text); }
+
 /* Sent-prompt sheet: anchored above the composer like the control panel.
    Desktop keeps it beside Send; a phone spans the input area. Rows show a
    few lines of each prompt; the whole row inserts, Copy stays separate. */

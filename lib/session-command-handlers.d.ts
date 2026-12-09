@@ -13,6 +13,8 @@ interface SessionCommandPorts {
     sessionExists(id: string): boolean;
     /** Resumes a hibernated session and returns it live; null when it was not hibernated. */
     wake(id: string): Promise<LiveSession | null>;
+    /** Text input the session (or the peer hold) accepted from the composer. */
+    accepted?(id: string, message: unknown): void;
 }
 /** HTTP admission plus server-originated text input; lifecycle, routine and recovery delivery keep their owners. */
 export declare function createSessionCommandHandlers(ports: SessionCommandPorts): {

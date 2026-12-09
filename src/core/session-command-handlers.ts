@@ -19,6 +19,8 @@ interface SessionCommandPorts {
   sessionExists(id: string): boolean;
   /** Resumes a hibernated session and returns it live; null when it was not hibernated. */
   wake(id: string): Promise<LiveSession | null>;
+  /** Text input the session (or the peer hold) accepted from the composer. */
+  accepted?(id: string, message: unknown): void;
 }
 
 interface CommandBody {
@@ -97,7 +99,9 @@ export function createSessionCommandHandlers(ports: SessionCommandPorts): {
       if (hold) {
         const text = ports.expandRefs(message, body.refs);
         const delivery = operation === 'followUp' || deliverAs === 'followUp' ? 'followUp' : 'prompt';
-        return res.json({ success: true, ...ports.hold.enqueue(req.params.id, delivery, text, sender) });
+        const held = ports.hold.enqueue(req.params.id, delivery, text, sender);
+        ports.accepted?.(req.params.id, message);
+        return res.json({ success: true, ...held });
       }
       if (!session) return res.status(404).json({ error: 'Session not active' });
       const opts: NonNullable<Parameters<LiveSession['prompt']>[1]> = deliverAs ? { deliverAs } : {};
@@ -105,6 +109,7 @@ export function createSessionCommandHandlers(ports: SessionCommandPorts): {
       const text = ports.expandRefs(message, body.refs);
       // Explicit steer is not prompt(deliverAs: steer), even when admission matches.
       const result = operation === 'steer' ? await session.steer(text, opts) : await session.prompt(text, opts);
+      ports.accepted?.(req.params.id, message);
       res.json({ success: true, result });
     } catch (error) {
       if (error instanceof CuSeatBusyError) {

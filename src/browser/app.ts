@@ -610,9 +610,11 @@ async function startApp(): Promise<void> {
   // transition. The stream owner coalesces these signals for the same wake.
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    composerDrafts.refresh();
     messageStreamController.resume();
     sidebarLists.refresh();
   });
+  window.addEventListener('focus', () => composerDrafts.refresh());
   document.addEventListener('resume', messageStreamController.resume);
   window.addEventListener('pagehide', () => {
     composerDrafts.flush();
@@ -1154,6 +1156,21 @@ const composerDrafts: ReturnType<typeof createComposerDrafts> = createComposerDr
   autosize: input => autosizePromptInput(input), status: setStatus,
   historyChanged: () => promptHistory.update(),
   showNote: text => composerNotes.show(text),
+  // Text syncs with the session's own host (through the hub's proxy for a peer); private sessions, sessions this
+  // page has no row for and hosts without the route keep drafts on this device.
+  remote: {
+    request,
+    target: owner => {
+      if (owner.startsWith('spawn:')) return null;
+      const { hostId, sessionId } = parseSessionKey(owner);
+      const session = sessionState.findSession(sessionId, hostId);
+      if (!session || session.private || !hostSupportsCapability(hostEntryFor(hostId), 'composerDraftsV1', appConfig)) return null;
+      return { host: hostId, sessionId };
+    },
+    offer: (text, actions) => composerNotes.show(text, actions),
+    hideOffer: id => composerNotes.hide(id),
+    offerShown: id => composerNotes.shown(id),
+  },
 });
 
 const promptHistory: PromptHistoryController = createPromptHistory({

@@ -1,6 +1,7 @@
 import type { ComposerAttachment } from './composer-images';
 import { createComposerImages } from './composer-images';
 import { decodeDraftRefs, insertTokensAtSelection, removeTokensFromText, rewriteTokensInText } from './composer-refs';
+import { createDraftSync, type DraftSyncPorts } from './composer-draft-sync';
 import { pushPromptHistory } from './helper-format';
 export function mergeComposerText(existing: string, restored: string) { const current = existing.trim(); return !current || current === restored ? restored : `${existing}\n\n${restored}`; }
 const HISTORY_PREFIX = 'pi-dish-history-', HISTORY_LIMIT = 50;
@@ -24,6 +25,8 @@ export function createComposerDrafts(options: {
   document: Document; storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>; keyForSession: (id: string) => string;
   currentSessionId: () => string | null; autosize: (input: HTMLTextAreaElement) => void; status: (text: string, type?: string) => void;
   isBotTarget?: (owner: string) => boolean; historyChanged?: () => void; showNote?: (text: string) => void;
+  /** Syncs drafts with the session's host; omitted, drafts stay on this device. */
+  remote?: Pick<DraftSyncPorts, 'request' | 'target' | 'offer' | 'hideOffer' | 'offerShown'>;
 }) {
   const { document, storage } = options;
   let key: string | null = null, dirty = false, waitPending = false, history: string[] = [], historyIndex = -1, historyStash = '', timer: ReturnType<typeof setTimeout> | null = null, generation = 0, disposed = false;
@@ -48,6 +51,7 @@ export function createComposerDrafts(options: {
     if (disposed || !id) return;
     try { if (value.trim() && value.length < 50000) storage.setItem(draftKey(id), value); else storage.removeItem(draftKey(id)); } catch {}
     writeRefs(id, images.tokens(ownerKey(id)));
+    sync?.schedule(ownerKey(id));
   }
   function syncSendDisabled() {
     if (disposed) return;
@@ -130,6 +134,15 @@ export function createComposerDrafts(options: {
       syncSendDisabled();
     },
   });
+  const sync = options.remote ? createDraftSync({
+    ...options.remote, storage, visible: () => key,
+    local: owner => removeTokensFromText(key === owner ? input().value : read(draftKey(owner)), images.tokens(owner)).value.trim(),
+    replace(owner, text) {
+      write(owner, text);
+      if (key !== owner) return;
+      cancelTimer(); dirty = false; const el = input(); el.value = text; options.autosize(el);
+    },
+  }) : null;
   function stash() {
     cancelTimer(); generation++; if (!key) return;
     if (dirty) write(key, input().value); key = null; dirty = false; images.render(); syncSendDisabled(); changed();
@@ -145,10 +158,9 @@ export function createComposerDrafts(options: {
     syncSendDisabled();
   }
   function flush() {
-    if (disposed || !key || !dirty) return;
-    cancelTimer();
-    write(key, input().value);
-    dirty = false;
+    if (disposed) return;
+    if (key && dirty) { cancelTimer(); write(key, input().value); dirty = false; }
+    sync?.flush();
   }
   function saveSoon() {
     if (disposed) return; cancelTimer(); const owner = key, version = generation; dirty = true;
@@ -158,6 +170,7 @@ export function createComposerDrafts(options: {
     if (disposed || !id) return; const owner = ownerKey(id);
     if (key === owner) { cancelTimer(); dirty = false; }
     try { storage.removeItem(draftKey(owner)); storage.removeItem(draftRefsKey(owner)); } catch {}
+    sync?.schedule(owner);
   }
   function restore(id: string | null = options.currentSessionId()) {
     if (disposed || !id) return; const owner = ownerKey(id);
@@ -170,6 +183,7 @@ export function createComposerDrafts(options: {
       options.showNote?.('Attachments were cleared on reload; re-attach if needed.');
     }
     input().value = draft; images.render(); syncSendDisabled(); options.autosize(input()); historyIndex = -1; historyStash = ''; history = readHistory(owner); changed();
+    void sync?.load(owner);
   }
   function record(message: string, id: string | null = key, opts?: { replaceLast?: string }): boolean {
     if (disposed || !id) return false; const owner = ownerKey(id);
@@ -236,6 +250,8 @@ export function createComposerDrafts(options: {
   }
   return { images, ownerKey, draftKey, draftRefsKey, historyKey, write, stash, flush, clear, waiting, saveSoon, clearDraft, restore, record, unrecord, prompts, clearHistory, migrate, restorePayload, navigate,
     exitHistory() { historyIndex = -1; }, get key() { return key; }, get historyIndex() { return historyIndex; },
-    dispose() { stash(); disposed = true; images.dispose(); },
+    /** Reads the shown session's draft again (the page became visible). */
+    refresh() { if (!disposed) void sync?.load(key); },
+    dispose() { stash(); disposed = true; sync?.dispose(); images.dispose(); },
   };
 }

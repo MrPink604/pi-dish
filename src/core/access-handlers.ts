@@ -14,6 +14,7 @@ import * as tmux from './tmux';
 import { PRIVATE_UNLOCK_HEADER } from './private-access';
 import { FORM_CLIENT_HEADER, PAGE_FORMS_CAPABILITY } from './page-forms';
 import { REVIEW_CLIENT_HEADER, REVIEW_INBOX_CAPABILITY, REVIEWS_CAPABILITY, REVIEWS_DISMISS_CAPABILITY, REVIEWS_FULL_CAPABILITY } from './reviews';
+import { COMPOSER_DRAFTS_CAPABILITY } from './composer-drafts';
 import { SPAWN_WORKTREE_CAPABILITY } from './session-worktree';
 import { record as isRecord } from './helper-values';
 
@@ -250,6 +251,8 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
       [REVIEWS_DISMISS_CAPABILITY]: true,
       [REVIEW_INBOX_CAPABILITY]: true,
       [REVIEWS_FULL_CAPABILITY]: true,
+      // Server-held composer drafts under /api/sessions/:id/draft (src/core/composer-drafts.ts).
+      [COMPOSER_DRAFTS_CAPABILITY]: true,
     };
     if (isPlanLimitsHub(remoteHosts.listRemotes().length, settings)) capabilities.planLimitsHub = true;
     if (terminal.isTerminalEnabled()) capabilities.terminal = true;
