@@ -39,7 +39,7 @@ Following the `pd-pqtw` redesign rule, there is **no parallel watch, no report p
 5. Leading header block (stripping only leading newlines, stopping at the first blank line or EOF) contains **exactly** the three keys `STATUS`, `BRANCH`, and `COMMIT`, each once, at column 0, with no extra/unknown lines (preventing `EXTRA:` or `VERDICT:` smuggling) and values trimmed including U+00A0:
    - `STATUS` is `ready-for-review` (case-insensitive).
    - `COMMIT` is a 7–40 char hex SHA (optional matching single backticks unwrapped).
-   - `BRANCH` contains no whitespace and is never a default branch (`main`, `master`, `HEAD`, `origin/main`, `origin/master`). If the author has `worktree.branch`, `BRANCH` must match it exactly.
+   - `BRANCH` matches `^[A-Za-z0-9._/-]+$` (no whitespace) and is never a default branch (`main`, `master`, `HEAD`, `origin/main`, `origin/master`). If the author has `worktree.branch`, `BRANCH` must match it exactly.
 
 Anything else leaves the report on the normal wake path (handoffs show "review gate pending" only while `reports === 0`).
 

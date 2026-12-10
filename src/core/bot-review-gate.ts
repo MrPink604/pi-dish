@@ -61,6 +61,7 @@ export interface ReviewBriefValues {
 
 const HEADER_LINE_RE = /^(STATUS|BRANCH|COMMIT):[ \t]+(.+)$/i;
 const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const BRANCH_CHARSET_RE = /^[A-Za-z0-9._/-]+$/;
 const CARET_MENTION_RE = /(^|\s)\^/;
 const DEFAULT_BRANCHES = new Set(['main', 'master', 'head', 'origin/main', 'origin/master']);
 const PLACEHOLDER_RE = /\{\{(sha|branch|report|author|worktree)\}\}/g;
@@ -124,7 +125,7 @@ function unwrapBackticks(value: string): string {
 }
 
 function validFeatureBranch(branch: string): boolean {
-  return !!branch && !/\s/.test(branch) && !DEFAULT_BRANCHES.has(branch.toLowerCase());
+  return !!branch && !/\s/.test(branch) && BRANCH_CHARSET_RE.test(branch) && !DEFAULT_BRANCHES.has(branch.toLowerCase());
 }
 
 /**
