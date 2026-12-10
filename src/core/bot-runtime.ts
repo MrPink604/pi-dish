@@ -62,6 +62,19 @@ import {
   readNotebookSection,
   type NotebookPatchOp,
 } from './bot-notebook';
+import {
+  classifyAuthorReport,
+  formatReviewGateQuietNote,
+  formatReviewOfContext,
+  lastMessageStopReason,
+  renderReviewBrief,
+  reviewGateContract,
+  reviewerNameFor,
+  validateReviewGateSpec,
+  type ReviewGateSpec,
+  type ReviewGateState,
+  type ReviewOfRecord,
+} from './bot-review-gate';
 
 /** The notebook's cap, in UTF-8 bytes. */
 export const NOTEBOOK_MAX_BYTES = 16 * 1024;
@@ -316,6 +329,10 @@ export interface WorkerRecord {
   closedAt?: string;
   /** When the watch ended: the session stopped, or 24 hours passed. */
   watchEndedAt?: string;
+  /** Optional automatic review step attached when spawning an author worker. */
+  reviewGate?: ReviewGateState;
+  /** Present on a reviewer worker spawned by an author's review gate. */
+  reviewOf?: ReviewOfRecord;
 }
 
 /** Full refs are durable handles; old records may still contain a short ref. */
@@ -934,7 +951,10 @@ export function composeHandoff({ windowNumber, closed, tail, request, workers, f
   lines.push('', workers.length ? 'Workers you started that are still open (each new answer arrives as a report unless noted):' : 'No workers are open.');
   for (const worker of workers) {
     const modeNote = worker.reportMode === 'none' ? ', reports: none' : '';
-    lines.push(`- ${worker.name}: ${worker.ref} (${worker.harness}${worker.host ? ` on ${worker.host}` : ''}, started ${worker.startedAt}${modeNote}${worker.watchEndedAt ? ', no longer watched' : ''})`);
+    const gateNote = worker.reviewGate?.state === 'pending' ? ', review gate pending'
+      : worker.reviewGate?.state === 'spawned' && worker.reviewGate.reviewerRef ? `, reviewer: ${worker.reviewGate.reviewerRef}` : '';
+    const reviewNote = worker.reviewOf ? `, reviewing ${worker.reviewOf.authorRef} (${worker.reviewOf.branch}@${worker.reviewOf.commit.slice(0, 12)})` : '';
+    lines.push(`- ${worker.name}: ${worker.ref} (${worker.harness}${worker.host ? ` on ${worker.host}` : ''}, started ${worker.startedAt}${modeNote}${gateNote}${reviewNote}${worker.watchEndedAt ? ', no longer watched' : ''})`);
   }
   return lines.join('\n');
 }
@@ -1005,7 +1025,10 @@ const PREAMBLE = [
   'each time the worker ends a turn with something new, that answer is delivered to you once, as a message starting',
   '"[worker report]"; do not poll for it. A worker may end a turn while background work runs and report again when it',
   'finishes. It is watched until it is closed or 24 hours pass, and the last report says so. Set report to "none" to',
-  'suppress automatic reports and use sessions wait/read yourself. Tell the user the ref when you start one',
+  'suppress automatic reports and use sessions wait/read yourself. Pass review on spawn_worker to attach a review gate:',
+  'when the author\'s first report begins with STATUS: ready-for-review, BRANCH, and COMMIT, pi-dish spawns the reviewer',
+  'with its brief template filled ({{sha}}, {{branch}}, {{report}}, {{author}}, {{worktree}}) and records a short note',
+  'without waking you; any error, missing/mismatched header, second report, or reviewer verdict wakes you normally. Tell the user the ref when you start one',
   'and the outcome when it reports. Once you have what you need from a worker, close it with the sessions tool',
   '(action close); you can close workers you started and idle sessions descended from them. A spawn whose outcome is unknown is never retried for you:',
   'look for the session with the sessions tool before starting another. The sessions tool lists, reads, searches,',
@@ -1332,6 +1355,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     checkpointWhen: () => true,
   });
   const ReportEntry = 'bot.report';
+  const ReviewGateEntry = 'bot.review-gate';
   const WorkerWatchTask = 'bot.worker-watch';
   /** Entries that start a run: what a change made in the run is attributed to. */
   const INPUT_KINDS: Readonly<Record<string, true>> = {
@@ -1341,7 +1365,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   const CHAINED_KINDS: Readonly<Record<string, true>> = { 'bot.room': true, 'bot.ask': true, 'bot.answer': true };
   /** Entries the transcript shows as notices rather than as the user's words. */
   const CUSTOM_TYPES: Readonly<Record<string, string>> = {
-    [ReportEntry]: 'bot-worker-report', 'pi.reset': 'bot-context-window', 'bot.room': 'bot-room', 'bot.ask': 'bot-question',
+    [ReportEntry]: 'bot-worker-report', [ReviewGateEntry]: 'bot-worker-report', 'pi.reset': 'bot-context-window', 'bot.room': 'bot-room', 'bot.ask': 'bot-question',
     'bot.answer': 'bot-answer', 'bot.purpose': 'bot-purpose', 'bot.routine': 'bot-routine', 'bot.ci': 'bot-ci', 'bot.alert': 'bot-alert', 'bot.limit': 'bot-context-limit',
   };
   const roleOf = (kind: string) => kind === 'pi.assistant' ? 'assistant' : kind === 'pi.user' ? 'user' : kind === 'pi.reset' ? 'handoff' : kind.replace(/^bot\./, '');
@@ -1413,7 +1437,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   }
 
   function isWork(entry: Durable.EntryRecord): boolean {
-    if (Object.hasOwn(INPUT_KINDS, entry.kind)) return true;
+    if (Object.hasOwn(INPUT_KINDS, entry.kind) || entry.kind === ReviewGateEntry) return true;
     const message = entryMessage(entry);
     return entry.kind === 'pi.tool-result' && !!message && !Object.hasOwn(MEMORY_TOOLS, String(message.toolName));
   }
@@ -1480,7 +1504,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     // An idle handoff quotes the latest request once, as the latest request (its start, if long), not in the tail too.
     const quotedBelow = close.idle && requestText !== null;
     const tail = window
-      .filter(entry => isHandoffInput(entry.kind) || entry.kind === 'pi.assistant')
+      .filter(entry => isHandoffInput(entry.kind) || entry.kind === ReviewGateEntry || entry.kind === 'pi.assistant')
       .map(entry => ({
         role: roleOf(entry.kind),
         text: quotedBelow && entry === request ? '(the latest request, quoted below)' : messageTextNotingImages(entryMessage(entry)).trim(),
@@ -1519,6 +1543,11 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     /** The last report: the session stopped, or 24 hours passed. */
     final: boolean;
     stopped: boolean;
+    /** Raw answer text and explicit stopReason from the settled message, for wake-time review-gate classification. */
+    answerText?: string;
+    stopReason?: string;
+    failed?: 'error' | 'aborted';
+    expired?: boolean;
   };
   type WatchState = PollState | ReportState;
   const WorkerWatch = durable.defineTask<WatchInput, WatchState, null>({
@@ -1540,6 +1569,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         const { dispatchId, ref, name, startedAt, silent } = task.input;
         const { delayMs, since, reports } = task.state.checkpoint as PollState;
         let settled: SettledWorker | null = null;
+        let stopReason: string | undefined;
         let active: boolean | null = null;
         let localCheckout: string | undefined;
         try {
@@ -1552,6 +1582,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           if (!silent) {
             const window: unknown = JSON.parse(await sessions(['show', ref, '--limit', '1', '--json'], runtime.signal));
             settled = settledWorker(row, window, since);
+            stopReason = lastMessageStopReason(window);
           }
           active = row.isActive;
         } catch (error) {
@@ -1604,6 +1635,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
             : stopped ? (number === 1 && !taken ? 'stopped without a final answer' : 'has stopped')
             : 'is still working after 24 hours';
           const parts = [`[worker report] "${name}" (${ref}) ${heading}.`];
+          if (worker?.reviewOf) parts.push(formatReviewOfContext(worker.reviewOf));
           if (answered) {
             parts.push(answered.text.length > REPORT_CHARS
               ? `${answered.text.slice(0, REPORT_CHARS)}\n[cut at ${REPORT_CHARS} characters; read the rest with sessions read ${ref}]`
@@ -1617,26 +1649,28 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
               phase: 'report', report: parts.join('\n\n'), state: settled?.state ?? 'working',
               requestId: `worker-report:${dispatchId}:${number}`, since: settled?.totalMessages ?? since, reports: number,
               final: stopped || expired, stopped,
+              ...(answered ? { answerText: answered.text } : {}),
+              ...(answered && stopReason !== undefined ? { stopReason } : {}),
+              ...(answered?.failed ? { failed: answered.failed } : {}),
+              ...(expired ? { expired: true } : {}),
             },
           };
         }, taskContext);
       },
       report: async (task, runtime, taskContext) => {
         const { dispatchId, ref, name } = task.input;
-        const { report, state, requestId, since, reports, final, stopped } = task.state.checkpoint as ReportState;
+        const {
+          report, state, requestId, since, reports, final, stopped, answerText, stopReason, failed, expired,
+        } = task.state.checkpoint as ReportState;
         const handle = (await runtime.conversation(runtime.conversationId, taskContext))!;
-        // A report may start a run: on the model in force now, never on a key whose hold has ended.
-        if (hold !== null) await syncModel();
-        // The request id makes each report post once, also when a crash reruns the phase.
-        await handle.submit({
-          type: 'input', content: report, whenBusy: 'followUp', requestId,
-          entry: { kind: ReportEntry, data: { dispatchId, ref, name, state, report: reports } },
-        }, taskContext);
-        await runtime.commit(async (tx) => {
+        const finishWatch = async (tx: Durable.Tx, degradeGate = false): Promise<Durable.NextTaskState<WatchState, null>> => {
           const worker = (await tx.doc(MemoryDoc, runtime.conversationId)).workers[dispatchId];
           const now = new Date().toISOString();
           if (worker) {
             worker.reports = reports;
+            if (degradeGate && worker.reviewGate && worker.reviewGate.state !== 'spawned') {
+              worker.reviewGate.state = 'degraded';
+            }
             if (stopped) worker.closedAt ??= now;
             if (final) worker.watchEndedAt = now;
             if (final && !stopped && worker.worktree) await watchWorker(tx, dispatchId, worker, runtime.now(), true);
@@ -1644,7 +1678,190 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           if (final) return { status: 'terminal', outcome: { status: 'completed', result: null } };
           // Back to watching: a later turn that adds messages is the next report.
           return { status: 'sleeping', until: runtime.now() + pollMs.first, checkpoint: { phase: 'poll', delayMs: pollMs.first, since, reports } };
+        };
+
+        type GatePlan =
+          | { kind: 'wake'; degradeNote?: string; degradeOnFinish?: boolean }
+          | { kind: 'spawn'; reviewerDispatchId: string; reviewerName: string; spec: ReviewGateSpec; branch: string; commit: string; authorWorktreePath: string }
+          | { kind: 'notify'; reviewerDispatchId: string; reviewerRef: string; reviewerName: string; branch: string; commit: string };
+        const gateBox: { plan: GatePlan; reviewOf?: ReviewOfRecord } = { plan: { kind: 'wake' } };
+
+        await runtime.commit(async (tx) => {
+          const worker = (await tx.doc(MemoryDoc, runtime.conversationId)).workers[dispatchId];
+          if (worker?.reviewOf) gateBox.reviewOf = { ...worker.reviewOf };
+          const gate = worker?.reviewGate;
+          if (!gate) return undefined;
+          if (gate.state === 'spawned' && gate.reportRequestId === requestId
+              && gate.reviewerDispatchId && gate.reviewerRef && gate.reviewerName && gate.branch && gate.commit) {
+            gateBox.plan = {
+              kind: 'notify', reviewerDispatchId: gate.reviewerDispatchId, reviewerRef: gate.reviewerRef,
+              reviewerName: gate.reviewerName, branch: gate.branch, commit: gate.commit,
+            };
+            return undefined;
+          }
+          if (gate.state === 'spawning' && gate.reportRequestId === requestId && gate.reviewerDispatchId) {
+            const reviewerName = gate.reviewerName || reviewerNameFor(name, gate.spec);
+            gateBox.plan = {
+              kind: 'wake',
+              degradeOnFinish: true,
+              degradeNote: `[review gate: spawning reviewer "${reviewerName}" (dispatch ${gate.reviewerDispatchId.slice(0, 8)}) was interrupted by a restart and its outcome is unknown, so it was not started again. Look for "${reviewerName} · ${gate.reviewerDispatchId.slice(0, 8)}" with the sessions tool before starting another.]`,
+            };
+            return undefined;
+          }
+          if (gate.state === 'degraded' && gate.reportRequestId === requestId && gate.degradeNote) {
+            gateBox.plan = { kind: 'wake', degradeNote: gate.degradeNote };
+            return undefined;
+          }
+          if (gate.state !== 'pending') return undefined;
+          const ready = classifyAuthorReport({ reports, state, stopReason, failed, expired, stopped, answerText }, worker.worktree?.branch);
+          if (!ready) {
+            gateBox.plan = { kind: 'wake', degradeOnFinish: true };
+            return undefined;
+          }
+          const reviewerDispatchId = crypto.randomUUID();
+          const reviewerName = reviewerNameFor(name, gate.spec);
+          gate.state = 'spawning';
+          gate.reportRequestId = requestId;
+          gate.reviewerDispatchId = reviewerDispatchId;
+          gate.reviewerName = reviewerName;
+          gate.branch = ready.branch;
+          gate.commit = ready.commit;
+          gateBox.plan = {
+            kind: 'spawn', reviewerDispatchId, reviewerName, spec: { ...gate.spec },
+            branch: ready.branch, commit: ready.commit, authorWorktreePath: worker.worktree?.path ?? '',
+          };
+          return undefined;
         }, taskContext);
+
+        const { plan, reviewOf: reviewOfData } = gateBox;
+        let notify: Extract<GatePlan, { kind: 'notify' }> | null = plan.kind === 'notify' ? plan : null;
+        let wakeText = report;
+        const degradeOnFinish = plan.kind === 'wake' && plan.degradeOnFinish === true;
+        if (plan.kind === 'wake' && plan.degradeNote) wakeText = `${report}\n\n${plan.degradeNote}`;
+
+        if (plan.kind === 'spawn') {
+          const spawnPlan = plan;
+          const rawAnswer = answerText ?? '';
+          const boundedAnswer = rawAnswer.length > REPORT_CHARS
+            ? `${rawAnswer.slice(0, REPORT_CHARS)}\n[cut at ${REPORT_CHARS} characters; read the rest with sessions read ${ref}]`
+            : rawAnswer;
+          const filledBrief = renderReviewBrief(spawnPlan.spec.brief, {
+            sha: spawnPlan.commit, branch: spawnPlan.branch, report: boundedAnswer, author: ref, worktree: spawnPlan.authorWorktreePath,
+          });
+          const argv = ['spawn', '--json', '--name', `${spawnPlan.reviewerName} · ${spawnPlan.reviewerDispatchId.slice(0, 8)}`,
+            '--harness', spawnPlan.spec.harness || 'pi', '--cwd', spawnPlan.spec.cwd || '~', '--prompt', filledBrief];
+          if (spawnPlan.spec.host) argv.push('--host', spawnPlan.spec.host);
+          if (spawnPlan.spec.model) argv.push('--model', spawnPlan.spec.model);
+          if (spawnPlan.spec.thinking) argv.push('--thinking-level', spawnPlan.spec.thinking);
+          let spawnedReviewer: { sessionId: string; harness: string } | null = null;
+          let spawnError: string | null = null;
+          try {
+            const result: unknown = JSON.parse(await sessions(argv, runtime.signal));
+            if (!isRecord(result) || typeof result.sessionId !== 'string' || !result.sessionId) {
+              throw new Error('spawn returned no session id');
+            }
+            spawnedReviewer = { sessionId: result.sessionId, harness: String(result.harness ?? spawnPlan.spec.harness ?? 'pi') };
+          } catch (error) {
+            if (runtime.signal.aborted) throw error;
+            spawnError = error instanceof Error ? error.message : String(error);
+            log(`review gate for ${name} (${ref}): reviewer spawn failed: ${spawnError}`);
+          }
+          if (spawnedReviewer) {
+            const reviewer = spawnedReviewer;
+            const reviewerRef = fullWorkerRef(reviewer.sessionId, spawnPlan.spec.host ?? null);
+            await runtime.commit(async (tx) => {
+              const memory = await tx.doc(MemoryDoc, runtime.conversationId);
+              if (!memory.workers[spawnPlan.reviewerDispatchId]) {
+                memory.workers[spawnPlan.reviewerDispatchId] = {
+                  name: spawnPlan.reviewerName, ref: reviewerRef, sessionId: reviewer.sessionId,
+                  harness: reviewer.harness, host: spawnPlan.spec.host ?? null, startedAt: new Date().toISOString(), reports: 0,
+                  reviewOf: { authorDispatchId: dispatchId, authorRef: ref, authorName: name, branch: spawnPlan.branch, commit: spawnPlan.commit },
+                };
+                await watchWorker(tx, spawnPlan.reviewerDispatchId, memory.workers[spawnPlan.reviewerDispatchId], runtime.now(), false);
+              }
+              const author = memory.workers[dispatchId];
+              if (author?.reviewGate) {
+                author.reviewGate.state = 'spawned';
+                author.reviewGate.reviewerRef = reviewerRef;
+                author.reviewGate.reviewerName = spawnPlan.reviewerName;
+              }
+              return undefined;
+            }, taskContext);
+            notify = {
+              kind: 'notify', reviewerDispatchId: spawnPlan.reviewerDispatchId, reviewerRef,
+              reviewerName: spawnPlan.reviewerName, branch: spawnPlan.branch, commit: spawnPlan.commit,
+            };
+          } else {
+            const note = `[review gate: failed to spawn reviewer "${spawnPlan.reviewerName}" (${spawnError || 'unknown error'}). Waking you with the author's report instead.]`;
+            await runtime.commit(async (tx) => {
+              const author = (await tx.doc(MemoryDoc, runtime.conversationId)).workers[dispatchId];
+              if (author?.reviewGate) {
+                author.reviewGate.state = 'degraded';
+                author.reviewGate.degradeNote = note;
+              }
+              return undefined;
+            }, taskContext);
+            wakeText = `${report}\n\n${note}`;
+          }
+        }
+
+        if (notify) {
+          const quietNote = formatReviewGateQuietNote({
+            authorName: name, authorRef: ref, reviewerName: notify.reviewerName, reviewerRef: notify.reviewerRef,
+            branch: notify.branch, commit: notify.commit,
+          });
+          const gateData: Durable.JsonObject = {
+            dispatchId, ref, name, state, report: reports,
+            reviewGate: {
+              reviewerDispatchId: notify.reviewerDispatchId, reviewerRef: notify.reviewerRef,
+              reviewerName: notify.reviewerName, branch: notify.branch, commit: notify.commit,
+            },
+          };
+          let fellBackToWake = false;
+          await runtime.commit(async (tx) => {
+            const existing = await tx.submissionByRequest(runtime.conversationId, requestId);
+            if (existing) return finishWatch(tx);
+            const live = await tx.doc(durable.LiveDoc, runtime.conversationId);
+            const inbox = await tx.doc(durable.InboxDoc, runtime.conversationId);
+            if (live.run !== undefined || inbox.items.length === 0) {
+              await handle.admit(tx, {
+                type: 'write', requestId,
+                entry: {
+                  kind: ReviewGateEntry,
+                  model: [{ role: 'user', content: quietNote, timestamp: runtime.now() }],
+                  data: gateData,
+                },
+              });
+              return finishWatch(tx);
+            }
+            fellBackToWake = true;
+            return undefined;
+          }, taskContext);
+          if (!fellBackToWake) {
+            considerIdleRollover('change').catch((error: unknown) => log(`idle rollover failed: ${describe(error)}`));
+            return;
+          }
+          if (hold !== null) await syncModel();
+          await handle.submit({
+            type: 'input', content: quietNote, whenBusy: 'followUp', requestId,
+            entry: { kind: ReportEntry, data: gateData },
+          }, taskContext);
+          await runtime.commit(tx => finishWatch(tx), taskContext);
+          return;
+        }
+
+        // A report may start a run: on the model in force now, never on a key whose hold has ended.
+        if (hold !== null) await syncModel();
+        const reportData: Durable.JsonObject = {
+          dispatchId, ref, name, state, report: reports,
+          ...(reviewOfData ? { reviewOf: { ...reviewOfData } } : {}),
+        };
+        // The request id makes each report post once, also when a crash reruns the phase.
+        await handle.submit({
+          type: 'input', content: wakeText, whenBusy: 'followUp', requestId,
+          entry: { kind: ReportEntry, data: reportData },
+        }, taskContext);
+        await runtime.commit(tx => finishWatch(tx, degradeOnFinish), taskContext);
       },
     },
     abort: (_task, runtime, taskContext) =>
@@ -1684,6 +1901,15 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         base: opt(str()),
         path: opt(str()),
       }, { description: 'Git worktree (base origin/main)' })),
+      review: opt(obj({
+        name: opt(str()),
+        brief: str(),
+        host: opt(str()),
+        cwd: opt(str()),
+        harness: opt(str()),
+        model: opt(str()),
+        thinking: opt(str()),
+      }, { description: 'Auto-spawn reviewer on ready-for-review report ({{sha}}, {{branch}}, {{report}}, {{author}}, {{worktree}})' })),
     }),
     structuredOutputSchema: obj({
       ref: str({ description: 'Worker ref (sessions read/wait/close)' }),
@@ -1706,8 +1932,14 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           return refusal('Refused: worktree.branch must be a non-empty string.');
         }
       }
-      const dispatchId = await api.memo('dispatch', crypto.randomUUID(), callContext);
       const reportMode = normalizeWorkerReportMode(args.report);
+      let reviewSpec: ReviewGateSpec | undefined;
+      if (args.review) {
+        const checked = validateReviewGateSpec(args.review, reportMode);
+        if (!checked.ok) return refusal(checked.error);
+        reviewSpec = checked.spec;
+      }
+      const dispatchId = await api.memo('dispatch', crypto.randomUUID(), callContext);
       type SpawnedWorktree = { path: string; branch: string; warnings?: string[] };
       type Spawned = { sessionId: string; harness: string; worktree?: SpawnedWorktree }
         & Omit<NonNullable<WorkerRecord['worktree']>, 'path' | 'branch'>;
@@ -1720,8 +1952,9 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           return refusal(`The launch of "${args.name}" (dispatch ${dispatchId.slice(0, 8)}) was cut off and its outcome is unknown, so it was not started again. Look for a session named "${args.name} · ${dispatchId.slice(0, 8)}" with the sessions tool before starting another.${wtHint}`);
         }
         await api.memo('attempted', true, callContext);
+        const prompt = reviewSpec ? `${args.brief.trimEnd()}\n\n${reviewGateContract(args.worktree?.branch)}` : args.brief;
         const argv = ['spawn', '--json', '--name', `${args.name} · ${dispatchId.slice(0, 8)}`, '--harness', args.harness || 'pi',
-          '--cwd', args.cwd || '~', '--prompt', args.brief];
+          '--cwd', args.cwd || '~', '--prompt', prompt];
         if (args.host) argv.push('--host', args.host);
         if (args.model) argv.push('--model', args.model);
         if (args.thinking) argv.push('--thinking-level', args.thinking);
@@ -1772,6 +2005,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           name: args.name, ref, sessionId, harness, host: args.host ?? null, startedAt: new Date().toISOString(), reports: 0,
           ...(reportMode !== 'all' ? { reportMode } : {}),
           ...(args.worktree && worktree ? { worktree: { path: worktree.path, branch: worktree.branch, ...custody } } : {}),
+          ...(reviewSpec ? { reviewGate: { spec: reviewSpec, state: 'pending' as const } } : {}),
         };
         await watchWorker(tx, dispatchId, memory.workers[dispatchId], api.now(), reportMode === 'none');
       }, callContext);
@@ -1782,8 +2016,11 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         ? ` Worktree: ${worktree.path} (branch ${worktree.branch}).`
           + (worktree.warnings?.length ? ` Warnings: ${worktree.warnings.join('; ')}.` : '')
         : '';
+      const reviewNote = reviewSpec
+        ? ` Review gate attached: reviewer "${reviewerNameFor(args.name, reviewSpec)}" will spawn automatically on ready-for-review.`
+        : '';
       return both(
-        `Started worker "${args.name}" (${harness}${args.host ? ` on ${args.host}` : ''}). Ref: ${ref}. ${reportNote}${worktreeNote}`,
+        `Started worker "${args.name}" (${harness}${args.host ? ` on ${args.host}` : ''}). Ref: ${ref}. ${reportNote}${worktreeNote}${reviewNote}`,
         { ref, name: args.name, host: args.host ?? null, report: reportMode, ...(worktree ? { worktree } : {}) },
       );
     },
@@ -3223,6 +3460,10 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     const message = entryMessage(entry);
     if (!message) return;
     if (Object.hasOwn(INPUT_KINDS, entry.kind)) noteInput(entry);
+    else if (entry.kind === ReviewGateEntry) {
+      ingress++;
+      if (draft) endDraft('a review-gate note arrived during the draft');
+    }
     if (entry.kind === 'pi.user') {
       mirror.appendMessage(entry.id, message);
       emit('message_start', { message });
@@ -3359,6 +3600,8 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       if (await contextHead(tx) !== decision.head) return false;
       const queued = (await tx.doc(durable.InboxDoc, conversationId)).items;
       if (queued.some(item => item.mode === 'write' && isRecord(item.entry) && item.entry.kind === 'pi.reset')) return false;
+      // An entry (such as a quiet review-gate note) written since the window was read must not be cut off.
+      if (((await tx.latestEntryId(conversationId)) ?? 0) !== (window[0]?.id ?? 0)) return false;
       await rollover(tx, conversationId, 'Closed at the context limit.', true, window, knowledgeIndex, {
         place: async (handoff) => { await conversation().admit(tx, resetWrite(handoff)); },
       });

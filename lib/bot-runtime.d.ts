@@ -6,6 +6,7 @@ import type { BotMirror } from './bot-mirror';
 import { type KnowledgeScope } from './knowledge';
 import type { ProtocolRecord } from './wire-protocol';
 import { type CacheRetentionConfig } from './cache-retention';
+import { type ReviewGateState, type ReviewOfRecord } from './bot-review-gate';
 /** The notebook's cap, in UTF-8 bytes. */
 export declare const NOTEBOOK_MAX_BYTES: number;
 /** Total UTF-8 byte cap for injected `<knowledge-index>` content (shared + bot combined). */
@@ -126,6 +127,10 @@ export interface WorkerRecord {
     closedAt?: string;
     /** When the watch ended: the session stopped, or 24 hours passed. */
     watchEndedAt?: string;
+    /** Optional automatic review step attached when spawning an author worker. */
+    reviewGate?: ReviewGateState;
+    /** Present on a reviewer worker spawned by an author's review gate. */
+    reviewOf?: ReviewOfRecord;
 }
 /** Whether a ref names this worker through any of the CLI's equivalent forms. */
 export declare function workerRefMatches(worker: WorkerRecord, wanted: string): boolean;

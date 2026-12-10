@@ -4030,3 +4030,254 @@ test('sessions load exposes GPUs, privacy-minimal activity, and ownerBusy in str
     assert.equal('gpus' in parsed.tycho, false, 'absent/empty GPUs omitted');
     assert.equal('ownerBusy' in parsed.tycho, false, 'unknown activity omits ownerBusy');
 });
+/** Multi-worker sessions fixture for review-gate chain tests. */
+function reviewGatePool(opts = {}) {
+    const byRef = new Map();
+    const spawned = [];
+    const closed = [];
+    const port = async (args, signal) => {
+        if (args[0] === 'spawn') {
+            const idx = spawned.length;
+            const custom = await opts.onSpawn?.(args, idx, signal);
+            const id = `2026-12-10T09-00-0${idx}-000Z_01a25f0${idx}-1111-4222-8333-444455556666`;
+            const hostIdx = args.indexOf('--host');
+            const host = hostIdx >= 0 ? args[hostIdx + 1] : null;
+            const ref = host ? `${host}/${id}` : id;
+            const harnessIdx = args.indexOf('--harness');
+            const harness = harnessIdx >= 0 ? args[harnessIdx + 1] : 'pi';
+            const wtIdx = args.indexOf('--worktree-branch');
+            const slot = { id, host, ref, active: true, busy: true, ask: false, messages: [{ role: 'user', content: 'brief' }] };
+            byRef.set(ref, slot);
+            byRef.set(id, slot);
+            spawned.push({ args, slot });
+            return JSON.stringify({
+                sessionId: id, harness,
+                ...(wtIdx >= 0 ? { worktree: { path: `/tmp/wt-${idx}`, branch: args[wtIdx + 1] } } : {}),
+                ...(custom ?? {}),
+            });
+        }
+        const slot = byRef.get(args[1]);
+        if (args[0] === 'resolve') {
+            if (!slot)
+                throw new Error(`Session not found: ${args[1]}`);
+            return JSON.stringify({ host: slot.host, session: { id: slot.id, isActive: slot.active, turnInProgress: slot.busy, askPending: slot.ask } });
+        }
+        if (args[0] === 'show') {
+            if (!slot)
+                throw new Error(`Session not found: ${args[1]}`);
+            return JSON.stringify({ totalMessages: slot.messages.length, messages: slot.messages.slice(-1) });
+        }
+        if (args[0] === 'close') {
+            if (slot) {
+                slot.active = false;
+                slot.busy = false;
+            }
+            closed.push(args[1]);
+            return '{"ok":true}';
+        }
+        throw new Error(`unexpected ${args.join(' ')}`);
+    };
+    return {
+        port, spawned, closed,
+        answer(slot, text, extra = { stopReason: 'stop' }) {
+            slot.messages.push({ role: 'assistant', content: [{ type: 'text', text }], ...extra });
+            slot.busy = false;
+        },
+    };
+}
+test('review-gate chain spawns reviewer without waking bot, wakes on verdict with context, owns reviewer, and wakes on 2nd author report', async (t) => {
+    const pool = reviewGatePool();
+    const bot = await openTestBot(t, pool.port);
+    let verdictContext = [];
+    bot.respond(toolCall(bot, 'spawn_worker', {
+        name: 'feat-author',
+        brief: 'Implement the feature and push to feat/gate.',
+        host: 'desktop',
+        cwd: '/repo/pi-dish',
+        harness: 'omp',
+        worktree: { branch: 'feat/gate' },
+        review: {
+            name: 'opus-rev',
+            harness: 'omp',
+            model: 'anthropic/claude-opus-5-5',
+            host: 'desktop',
+            cwd: '/repo/pi-dish',
+            thinking: 'high',
+            brief: 'Review {{branch}} @ {{sha}} (author {{author}}, wt {{worktree}}):\n{{report}}',
+        },
+    }), bot.faux.fauxAssistantMessage('Started author with review gate.'), (context) => {
+        verdictContext = [...context.messages];
+        const reviewerRef = pool.spawned[1].slot.ref;
+        return bot.faux.fauxAssistantMessage([bot.faux.fauxToolCall('sessions', { action: 'close', ref: reviewerRef })], { stopReason: 'toolUse' });
+    }, bot.faux.fauxAssistantMessage('Closed reviewer after BLOCK.'), relay(bot));
+    await bot.runtime.prompt('Build feature with review gate', 'followUp');
+    await until(() => said(bot, 'Started author with review gate.'), 'author spawn turn completes');
+    assert.equal(pool.spawned.length, 1);
+    const authorArgs = pool.spawned[0].args;
+    const authorPrompt = authorArgs[authorArgs.indexOf('--prompt') + 1];
+    assert.match(authorPrompt, /STATUS: ready-for-review\nBRANCH: feat\/gate\nCOMMIT:/);
+    assert.match(textOf(toolResults(bot)[0]), /^Started worker "feat-author" \(omp on desktop\)\. Ref: desktop\/.*Review gate attached: reviewer "opus-rev"/);
+    const runsBeforeAuthorReport = bot.events.filter(event => event.event === 'agent_start').length;
+    const requestsBeforeAuthorReport = bot.requests.length;
+    // Author commits and stops cleanly with valid header (and tricky $& / {{sha}} text).
+    pool.answer(pool.spawned[0].slot, 'STATUS: ready-for-review\nBRANCH: feat/gate\nCOMMIT: DeadBeef1234\n\nCost $19-$29 ($&) literal {{sha}}.');
+    await until(() => pool.spawned.length === 2, 'review gate spawns reviewer');
+    await until(() => reportsOf(bot).length === 1, 'quiet review-gate note lands in mirror');
+    await severalPolls();
+    // Zero bot turn started for the author's ready-for-review report!
+    assert.equal(bot.events.filter(event => event.event === 'agent_start').length, runsBeforeAuthorReport, 'no bot turn on author ready-for-review');
+    assert.equal(bot.requests.length, requestsBeforeAuthorReport, 'no LLM request on author ready-for-review');
+    // Verify reviewer spawn flags and single-pass filled brief.
+    const revArgs = pool.spawned[1].args;
+    assert.match(revArgs[revArgs.indexOf('--name') + 1], /^opus-rev · [0-9a-f]{8}$/);
+    assert.equal(revArgs[revArgs.indexOf('--harness') + 1], 'omp');
+    assert.equal(revArgs[revArgs.indexOf('--model') + 1], 'anthropic/claude-opus-5-5');
+    assert.equal(revArgs[revArgs.indexOf('--host') + 1], 'desktop');
+    assert.equal(revArgs[revArgs.indexOf('--cwd') + 1], '/repo/pi-dish');
+    assert.equal(revArgs[revArgs.indexOf('--thinking-level') + 1], 'high');
+    assert.equal(revArgs[revArgs.indexOf('--prompt') + 1], `Review feat/gate @ deadbeef1234 (author ${pool.spawned[0].slot.ref}, wt /tmp/wt-0):\nSTATUS: ready-for-review\nBRANCH: feat/gate\nCOMMIT: DeadBeef1234\n\nCost $19-$29 ($&) literal {{sha}}.`);
+    // Quiet note carries reviewGate metadata in the mirror.
+    const noteLine = bot.mirrorLines().find(line => line.customType === 'bot-worker-report');
+    const noteDetails = (noteLine?.details ?? {});
+    const rgDetails = (noteDetails.reviewGate ?? {});
+    assert.equal(rgDetails.reviewerRef, pool.spawned[1].slot.ref);
+    assert.equal(rgDetails.branch, 'feat/gate');
+    assert.equal(rgDetails.commit, 'deadbeef1234');
+    // Reviewer returns BLOCK -> MUST wake the bot, with context + quiet note already in model context.
+    pool.answer(pool.spawned[1].slot, 'VERDICT: BLOCK\n\nFound a race.');
+    await until(() => said(bot, 'Closed reviewer after BLOCK.'), 'bot wakes on reviewer verdict and closes reviewer');
+    assert.equal(bot.events.filter(event => event.event === 'agent_start').length, runsBeforeAuthorReport + 1, 'reviewer verdict wakes bot');
+    assert.ok(verdictContext.some(message => textOf(message).includes('Review gate spawned reviewer "opus-rev"')), 'quiet note is in bot context on next wake');
+    assert.match(textOf(verdictContext.at(-1)), new RegExp(`Review gate for "feat-author" \\(${pool.spawned[0].slot.ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}, branch \`feat/gate\` @ \`deadbeef1234\`\\):[\\s\\S]*VERDICT: BLOCK`));
+    assert.deepEqual(pool.closed, [pool.spawned[1].slot.ref], 'bot owns the auto-spawned reviewer and can close it');
+    // Second report from author MUST wake the bot and never spawn a second reviewer.
+    pool.answer(pool.spawned[0].slot, 'STATUS: ready-for-review\nBRANCH: feat/gate\nCOMMIT: cafebabe5678\n\nSecond push.');
+    await until(() => bot.mirrorLines().some(line => line.type === 'message' && textOf(line.message).includes('Second push.')), 'second report wakes bot');
+    assert.equal(pool.spawned.length, 2, 'second author report never spawns another reviewer');
+});
+test('review-gate validation and ambiguous/error/closed/missing-stopReason author reports wake the bot', async (t) => {
+    const pool = reviewGatePool();
+    const bot = await openTestBot(t, pool.port);
+    bot.respond(toolCall(bot, 'spawn_worker', { name: 'bad-none', brief: 'x', report: 'none', review: { brief: 'Review {{sha}}' } }), toolCall(bot, 'spawn_worker', { name: 'bad-empty', brief: 'x', review: { brief: '   ' } }), toolCall(bot, 'spawn_worker', { name: 'missing-sha', brief: 'x', review: { brief: 'Review {{sha}}' } }), toolCall(bot, 'spawn_worker', { name: 'missing-stop', brief: 'x', review: { brief: 'Review {{sha}}' } }), toolCall(bot, 'spawn_worker', { name: 'closed-author', brief: 'x', review: { brief: 'Review {{sha}}' } }), toolCall(bot, 'spawn_worker', { name: 'wrong-branch', brief: 'x', cwd: '/repo', worktree: { branch: 'feat/expected' }, review: { brief: 'Review {{sha}}' } }), bot.faux.fauxAssistantMessage('Spawned 4 gated authors.'), relay(bot), relay(bot), relay(bot), relay(bot));
+    await bot.runtime.prompt('Test refusals and ambiguous reports', 'followUp');
+    await until(() => said(bot, 'Spawned 4 gated authors.'), 'initial spawn turn finishes');
+    const results = toolResults(bot);
+    assert.equal(results[0].isError, true);
+    assert.match(textOf(results[0]), /review requires report: "all"/);
+    assert.equal(results[1].isError, true);
+    assert.match(textOf(results[1]), /review\.brief must be a non-empty template/);
+    assert.equal(pool.spawned.length, 4, 'only the 4 valid authors spawned');
+    // 1. Missing SHA.
+    pool.answer(pool.spawned[0].slot, 'Committed on feat/a, forgot the SHA.');
+    // 2. Valid header text, but missing raw stopReason (turnEnd synthesizes stop).
+    pool.answer(pool.spawned[1].slot, 'STATUS: ready-for-review\nBRANCH: feat/b\nCOMMIT: deadbeef\n\nNo stopReason.', {});
+    // 3. Valid header, but session closed/exited before report.
+    pool.spawned[2].slot.active = false;
+    pool.answer(pool.spawned[2].slot, 'STATUS: ready-for-review\nBRANCH: feat/c\nCOMMIT: deadbeef\n\nExited.');
+    // 4. Branch does not match worktree branch.
+    pool.answer(pool.spawned[3].slot, 'STATUS: ready-for-review\nBRANCH: feat/other\nCOMMIT: deadbeef\n\nWrong branch.');
+    await until(() => bot.mirrorLines().filter(line => line.type === 'message' && textOf(line.message).startsWith('Relayed:')).length === 4, 'all 4 ambiguous reports wake the bot');
+    await severalPolls();
+    assert.equal(pool.spawned.length, 4, 'none of the ambiguous reports spawned a reviewer');
+});
+test('review-gate survives restart while author runs, and degrades cleanly to wake if interrupted mid-reviewer-spawn', async (t) => {
+    // Part 1: restart while author runs -> still chains cleanly without waking bot.
+    const pool1 = reviewGatePool();
+    const bot1 = await openTestBot(t, pool1.port);
+    bot1.respond(toolCall(bot1, 'spawn_worker', { name: 'survives', brief: 'Work.', review: { brief: 'Review {{branch}} @ {{sha}}' } }), bot1.faux.fauxAssistantMessage('Started survives.'));
+    await bot1.runtime.prompt('Start survives', 'followUp');
+    await until(() => said(bot1, 'Started survives.'), 'author started');
+    await bot1.reopen(() => {
+        pool1.answer(pool1.spawned[0].slot, 'STATUS: ready-for-review\nBRANCH: feat/survive\nCOMMIT: 1234abcd\n\nPushed while down.');
+    });
+    await until(() => pool1.spawned.length === 2, 'reviewer spawns after restart');
+    await until(() => reportsOf(bot1).length === 1, 'quiet note written after restart');
+    await severalPolls();
+    assert.equal(bot1.requests.length, 2, 'no extra bot turn after restart');
+    // Part 2: restart right while reviewer spawn CLI is in flight -> never duplicates, wakes bot with warning.
+    let releaseHang;
+    let spawnEntered;
+    const entered = new Promise(resolve => { spawnEntered = resolve; });
+    let reviewSpawnAttempts = 0;
+    const pool2 = reviewGatePool({
+        onSpawn: (_args, idx, signal) => {
+            if (idx === 1) {
+                reviewSpawnAttempts++;
+                spawnEntered();
+                return new Promise((_resolve, reject) => {
+                    releaseHang = reject;
+                    signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+                });
+            }
+            return undefined;
+        },
+    });
+    const bot2 = await openTestBot(t, pool2.port);
+    bot2.respond(toolCall(bot2, 'spawn_worker', { name: 'mid-spawn', brief: 'Work.', review: { name: 'rev-mid', brief: 'Review {{sha}}' } }), bot2.faux.fauxAssistantMessage('Started mid-spawn.'));
+    await bot2.runtime.prompt('Start mid-spawn', 'followUp');
+    await until(() => said(bot2, 'Started mid-spawn.'), 'author started');
+    pool2.answer(pool2.spawned[0].slot, 'STATUS: ready-for-review\nBRANCH: feat/mid\nCOMMIT: faceb00c\n\nPushed.');
+    await entered;
+    const reopening = bot2.reopen(() => { bot2.respond(relay(bot2)); });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    releaseHang(new Error('aborted'));
+    await reopening;
+    await until(() => bot2.mirrorLines().some(line => line.type === 'message' && textOf(line.message).includes('was interrupted by a restart')), 'interrupted spawn wakes bot with warning');
+    await severalPolls();
+    assert.equal(reviewSpawnAttempts, 1, 'interrupted reviewer spawn is never retried automatically');
+});
+test('review-gate degrades to a normal wake with error detail when reviewer spawn fails', async (t) => {
+    const pool = reviewGatePool({
+        onSpawn: (_args, idx) => {
+            if (idx === 1)
+                throw new Error('host unreachable');
+            return undefined;
+        },
+    });
+    const bot = await openTestBot(t, pool.port);
+    bot.respond(toolCall(bot, 'spawn_worker', { name: 'fail-rev', brief: 'Work.', review: { name: 'broken-rev', brief: 'Review {{sha}}' } }), bot.faux.fauxAssistantMessage('Started fail-rev.'), relay(bot));
+    await bot.runtime.prompt('Start fail-rev', 'followUp');
+    await until(() => said(bot, 'Started fail-rev.'), 'author started');
+    pool.answer(pool.spawned[0].slot, 'STATUS: ready-for-review\nBRANCH: feat/fail\nCOMMIT: 9999aaaa\n\nCommitted.');
+    await until(() => bot.mirrorLines().some(line => line.type === 'message' && textOf(line.message).includes('failed to spawn reviewer "broken-rev" (host unreachable)')), 'failed reviewer spawn wakes bot with detail');
+    assert.equal(pool.spawned.length, 1, 'only author exists');
+});
+test('review-gate quiet note during a busy bot turn starts no extra turn, and handoff lists gate links', async (t) => {
+    const pool = reviewGatePool();
+    let releaseBusy;
+    const busyHold = new Promise(resolve => { releaseBusy = resolve; });
+    const waitingPort = async (args, signal) => {
+        if (args[0] === 'hosts') {
+            await busyHold;
+            return JSON.stringify({ hosts: [{ self: true, label: 'self', reachable: true, capabilities: {} }] });
+        }
+        return pool.port(args, signal);
+    };
+    const busyBot = await openTestBot(t, waitingPort);
+    busyBot.respond(toolCall(busyBot, 'spawn_worker', { name: 'busy-auth', brief: 'Work.', review: { name: 'busy-rev', brief: 'Review {{sha}}' } }), busyBot.faux.fauxAssistantMessage('Started busy-auth.'), 
+    // Second user prompt stays mid-run while author finishes ready-for-review.
+    toolCall(busyBot, 'sessions', { action: 'hosts' }), busyBot.faux.fauxAssistantMessage('Listed hosts.'));
+    await busyBot.runtime.prompt('Start busy-auth', 'followUp');
+    await until(() => said(busyBot, 'Started busy-auth.'), 'author started');
+    await busyBot.runtime.prompt('Check hosts', 'followUp');
+    await until(() => busyBot.runtime.busy, 'bot is busy running hosts');
+    pool.answer(pool.spawned[0].slot, 'STATUS: ready-for-review\nBRANCH: feat/busy\nCOMMIT: abcd1234\n\nReady mid-turn.');
+    await until(() => pool.spawned.length === 2, 'reviewer spawns while bot is busy');
+    releaseBusy();
+    await until(() => said(busyBot, 'Listed hosts.'), 'busy turn completes');
+    await until(() => reportsOf(busyBot).length === 1, 'quiet note placed cleanly into transcript');
+    await severalPolls();
+    assert.equal(busyBot.events.filter(event => event.event === 'agent_start').length, 2, 'quiet note during busy turn starts no 3rd turn');
+    // Verify handoff renders pending gate, spawned gate, and reviewOf links cleanly.
+    const handoff = composeHandoff({
+        windowNumber: 2, closed: [], tail: [], request: null, forced: false,
+        workers: [
+            { ...workerRecord('a1', null), name: 'pending-auth', reviewGate: { spec: { brief: 'x' }, state: 'pending' } },
+            { ...workerRecord('a2', null), name: 'done-auth', reviewGate: { spec: { brief: 'x' }, state: 'spawned', reviewerRef: 'r2' } },
+            { ...workerRecord('r2', null), name: 'rev', reviewOf: { authorDispatchId: 'd', authorRef: 'a2', authorName: 'done-auth', branch: 'feat/x', commit: 'deadbeef123456' } },
+        ],
+    });
+    assert.match(handoff, /pending-auth: a1 \(.*, review gate pending\)/);
+    assert.match(handoff, /done-auth: a2 \(.*, reviewer: r2\)/);
+    assert.match(handoff, /rev: r2 \(.*, reviewing a2 \(feat\/x@deadbeef1234\)\)/);
+});
