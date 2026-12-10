@@ -458,7 +458,9 @@ test('ultraFailure takes a used-up pool or a refused sign-in, and never a plan d
     [google(429, 'Rate limit exceeded for model gemini-4-neon (limit: 0 requests per day)'), null],
     ['Rate limit exceeded for model gemini-4-neon (limit: 0 requests per day)', null],
     [google(403, 'Unauthorized'), null], [google(402, 'Payment required'), null],
-    ['Unauthorized: your Google account does not have an eligible Google AI Ultra plan.', null],
+    ['Unauthorized: your Google account does not have an eligible Google AI Ultra plan.', null], ['Unauthorized: no eligible Google AI Ultra plan.', null],
+    // pi-ai reads a Retry-After of 300 s as the allowance; Google's words say it is the per-minute limit.
+    [google(429, 'Quota exceeded for metric generate_content_requests per minute.', { 'retry-after': '300' }), null],
     [google(429, 'Quota exceeded'), null], [google(400, 'gemini-4-neon is not supported for per-user quota'), null],
     [new ModelsError('oauth', 'OAuth refresh failed for google-ai-ultra', { cause: new Error('Google token refresh failed: 429 Too Many Requests') }).message, null],
     ['provider down', null], [undefined, null],
@@ -493,6 +495,36 @@ test('a used-up Ultra pool holds the Gemini API key with one note: /retry and la
     notes: [poolNote(start + 51 * 3_600_000), BACK_NOTE], answers: ['google: Key one.', 'google: Key two.', 'google-ai-ultra: Ultra again.'], failures: [],
   });
   assert.equal(bot.requests.length, 4);
+});
+
+test('a pool hold counts from the failure, and one that ended during the key check is never installed', async t => {
+  const time = fakeClock();
+  const detail = "429 You've reached your monthly Google AI Ultra allowance in third-party apps. Resets in 1m.";
+  const slowCheck = async () => { time.advance(2 * 60_000); return true; };
+  const bot = await openTestBot(t, noSessions, {
+    row: () => ULTRA_BOT, ultra: { googleKey: slowCheck }, idleRollover: { ...noIdleRollover, clock: time.clock }, responses: faux => [failed(detail)(faux)],
+  });
+  await bot.runtime.prompt('Hi', 'followUp');
+  await until(() => ultraView(bot).failures.length === 1 && !bot.runtime.busy, 'the run fails');
+  assert.deepEqual([ultraView(bot).notes, ultraView(bot).failures, bot.runtime.model], [[], [`model_error: ${detail}`], ULTRA_BOT.model]);
+});
+
+test('a request on the key resumed after a model edit never reaches the old key model', async t => {
+  let row = ULTRA_BOT;
+  const bot = await openTestBot(t, noSessions, { row: () => row, ultra: { googleKey: true }, responses: faux => [failed(POOL)(faux)] });
+  await bot.runtime.prompt('Hi', 'followUp');
+  await until(() => ultraView(bot).notes.length === 1 && !bot.runtime.busy, 'the switch is noted');
+  let started = false;
+  bot.respondGoogle((_context, options) => new Promise((_resolve, reject) => {
+    started = true;
+    options?.signal?.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+  }), bot.faux.fauxAssistantMessage('Old key.'));
+  await bot.runtime.retry();
+  await until(() => started, 'the request on the key is in flight');
+  row = { ...ULTRA_BOT, model: 'google-ai-ultra/gemini-4-argon' };
+  await bot.reopen();
+  await untilSettled(bot, 'the resumed run ends');
+  assert.deepEqual([bot.requests.length, ultraView(bot).answers], [2, []], 'google/gemini-4-neon is not asked again');
 });
 
 test('a hold ends when pi loses the key, and with a model edit: the bot runs on its own model, never a key twin', async t => {

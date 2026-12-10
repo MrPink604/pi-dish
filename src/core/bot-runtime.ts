@@ -1145,7 +1145,8 @@ function publicAnswer(message: ProtocolRecord): ProtocolRecord {
  */
 export function ultraFailure(detail: unknown): 'pool' | 'sign-in' | null {
   if (typeof detail !== 'string') return null;
-  if (/is not available on the Google AI Ultra plan|does not have an eligible Google AI Ultra plan|\blimit:\s*0\b/i.test(detail)) return null;
+  // Google's own words win over pi-ai's hint: a 429 per minute with a long Retry-After still reads as the allowance.
+  if (/is not available on the Google AI Ultra plan|eligible Google AI Ultra plan|\blimit:\s*0\b|\bper.?minute\b/i.test(detail)) return null;
   if (/reached (?:your monthly|today's) .*?(?:allowance|limit)|Monthly Google AI Ultra allowance reached/i.test(detail)) return 'pool';
   return signInRefused(detail) ? 'sign-in' : null;
 }
@@ -3062,14 +3063,13 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   registry.install(createCodemodeExtension({ sandbox, models: false }));
 
   fs.mkdirSync(path.dirname(options.storageFile), { recursive: true });
-  // The API-key twin exists for this conversation only while its hold does: no run, a successor or fork's included,
-  // starts on the key after the hold ends (it fails as no_model instead). Before the relay reads the hold, a run it
-  // resumes keeps the model it started on.
+  // A bot on the Ultra plan reaches a `google` model only while a hold applies, and only its own model's twin: no run,
+  // a successor, fork or one resumed after a model edit included, starts on the key otherwise (it fails as no_model).
   const models = new Proxy(options.models, {
     get(target, key) {
       if (key === 'getModel') {
-        return (provider: string, modelId: string) => provider === fallbackRef?.provider && modelId === fallbackRef.modelId
-          && hold !== null && !holds(hold) ? undefined : target.getModel(provider, modelId);
+        return (provider: string, modelId: string) => provider === fallbackRef?.provider
+          && !(modelId === fallbackRef.modelId && hold && holds(hold)) ? undefined : target.getModel(provider, modelId);
       }
       const value: unknown = Reflect.get(target, key);
       return typeof value === 'function' ? value.bind(target) : value;
@@ -3595,8 +3595,10 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
    * the notebook; the live conversation is not touched. Returns why not, or null.
    */
   async function startDraft(snapshot: IdleSnapshot, plan: IdleRolloverPlan): Promise<string | null> {
-    // The fork runs on the conversation's model: the one in force now.
+    // The fork runs on the conversation's model; a hold that ended since the plan voids it (its cache was the key's).
+    const planned = `${current.provider}/${current.modelId}`;
     await syncModel();
+    if (`${current.provider}/${current.modelId}` !== planned) return 'the model changed since the plan';
     const conversationId = conversation().id;
     /** The plan still holds: the same window and newest entry, nothing running, queued, reporting or arriving. */
     const stale = async (tx: Durable.Tx): Promise<string | null> => {
@@ -3863,8 +3865,9 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   async function fallBack(taskId: number, detail: unknown, failedIdentity: string): Promise<boolean> {
     const kind = ultraFailure(detail);
     if (!fallbackRef || !kind || current.provider !== modelRef.provider || current.modelId !== modelRef.modelId) return false;
-    if (!await twinUsable()) return false;
+    // The reset counts from the failure, not from the key check after it.
     const until = kind === 'pool' ? ultraPoolResetsAt(String(detail), clock.now()) : undefined;
+    if (!await twinUsable()) return false;
     const held: UltraFallback = until === undefined
       ? { reason: 'sign-in', identity: failedIdentity } : { reason: 'pool', until };
     const text = until === undefined
@@ -3873,6 +3876,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     const installed = await conversation().commit(async (tx) => {
       const live = await tx.doc(durable.LiveDoc, conversation().id);
       if (live.run !== undefined || Number(live.runFailure?.taskId) !== taskId || ultraIdentity() !== failedIdentity) return false;
+      if (until !== undefined && clock.now() >= until) return false;
       await durable.configure(tx, conversation().id, { model: fallbackRef });
       (await tx.doc(MemoryDoc, conversation().id)).ultraFallback = { ...held };
       return true;
