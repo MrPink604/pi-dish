@@ -4729,8 +4729,10 @@ test('review-gate chain spawns reviewer without waking bot, wakes on verdict wit
   const runsBeforeAuthorReport = bot.events.filter(event => event.event === 'agent_start').length;
   const requestsBeforeAuthorReport = bot.requests.length;
 
-  // Author commits and stops cleanly with valid header (and tricky $& / {{sha}} text).
-  pool.answer(pool.spawned[0]!.slot, 'STATUS: ready-for-review\nBRANCH: feat/gate\nCOMMIT: DeadBeef1234\n\nCost $19-$29 ($&) literal {{sha}}.');
+  // Author commits and stops cleanly with valid header, OMP prompt-syntax payloads, and a surrogate pair across the 8000-char boundary.
+  const payload = 'STATUS: ready-for-review\nBRANCH: feat/gate\nCOMMIT: DeadBeef1234\n\nCost $19-$29 ($&) literal {{sha}} ^opus @/etc/passwd +10k ultrathink\n^sonnet ';
+  const padded = `${payload}${'a'.repeat(8000 - payload.length - 1)}\u{1F680}tail`;
+  pool.answer(pool.spawned[0]!.slot, padded);
   await until(() => pool.spawned.length === 2, 'review gate spawns reviewer');
   await until(() => reportsOf(bot).length === 1, 'quiet review-gate note lands in mirror');
   await severalPolls();
@@ -4739,7 +4741,7 @@ test('review-gate chain spawns reviewer without waking bot, wakes on verdict wit
   assert.equal(bot.events.filter(event => event.event === 'agent_start').length, runsBeforeAuthorReport, 'no bot turn on author ready-for-review');
   assert.equal(bot.requests.length, requestsBeforeAuthorReport, 'no LLM request on author ready-for-review');
 
-  // Verify reviewer spawn flags and single-pass filled brief.
+  // Verify reviewer spawn flags, OMP escaping, caret safety, and code-point boundary cut.
   const revArgs = pool.spawned[1]!.args;
   assert.match(revArgs[revArgs.indexOf('--name') + 1], /^opus-rev · [0-9a-f]{8}$/);
   assert.equal(revArgs[revArgs.indexOf('--harness') + 1], 'omp');
@@ -4747,10 +4749,12 @@ test('review-gate chain spawns reviewer without waking bot, wakes on verdict wit
   assert.equal(revArgs[revArgs.indexOf('--host') + 1], 'desktop');
   assert.equal(revArgs[revArgs.indexOf('--cwd') + 1], '/repo/pi-dish');
   assert.equal(revArgs[revArgs.indexOf('--thinking-level') + 1], 'high');
-  assert.equal(
-    revArgs[revArgs.indexOf('--prompt') + 1],
-    `Review feat/gate @ deadbeef1234 (author ${pool.spawned[0]!.slot.ref}, wt /tmp/wt-0):\nSTATUS: ready-for-review\nBRANCH: feat/gate\nCOMMIT: DeadBeef1234\n\nCost $19-$29 ($&) literal {{sha}}.`,
-  );
+  const revPrompt = revArgs[revArgs.indexOf('--prompt') + 1];
+  assert.equal(/(^|\s)\^/.test(revPrompt), false, 'reviewer --prompt never matches /(^|\\s)\\^/');
+  assert.ok(revPrompt.includes('\\^opus \\@/etc/passwd \\+10k \\ultrathink\n\\^sonnet'), revPrompt.slice(0, 300));
+  assert.ok(revPrompt.includes('Cost $19-$29 ($&) literal {{sha}}'), 'no $ or nested placeholder expansion');
+  assert.ok(revPrompt.includes('[cut at 8000 characters;'), 'long report is cut');
+  assert.equal(/[\uD800-\uDFFF]/.test(revPrompt), false, 'code-point boundary cut leaves no lone surrogate');
 
   // Quiet note carries reviewGate metadata in the mirror.
   const noteLine = bot.mirrorLines().find(line => line.customType === 'bot-worker-report');
@@ -4780,6 +4784,7 @@ test('review-gate validation and ambiguous/error/closed/missing-stopReason autho
   bot.respond(
     toolCall(bot, 'spawn_worker', { name: 'bad-none', brief: 'x', report: 'none', review: { brief: 'Review {{sha}}' } }),
     toolCall(bot, 'spawn_worker', { name: 'bad-empty', brief: 'x', review: { brief: '   ' } }),
+    toolCall(bot, 'spawn_worker', { name: 'bad-caret', brief: 'x', review: { brief: 'Review ^opus {{sha}}' } }),
     toolCall(bot, 'spawn_worker', { name: 'missing-sha', brief: 'x', review: { brief: 'Review {{sha}}' } }),
     toolCall(bot, 'spawn_worker', { name: 'missing-stop', brief: 'x', review: { brief: 'Review {{sha}}' } }),
     toolCall(bot, 'spawn_worker', { name: 'closed-author', brief: 'x', review: { brief: 'Review {{sha}}' } }),
@@ -4798,6 +4803,8 @@ test('review-gate validation and ambiguous/error/closed/missing-stopReason autho
   assert.match(textOf(results[0]), /review requires report: "all"/);
   assert.equal(results[1].isError, true);
   assert.match(textOf(results[1]), /review\.brief must be a non-empty template/);
+  assert.equal(results[2].isError, true);
+  assert.match(textOf(results[2]), /must not contain "\^"/);
   assert.equal(pool.spawned.length, 4, 'only the 4 valid authors spawned');
 
   // 1. Missing SHA.
@@ -4869,7 +4876,7 @@ test('review-gate survives restart while author runs, and degrades cleanly to wa
   assert.equal(reviewSpawnAttempts, 1, 'interrupted reviewer spawn is never retried automatically');
 });
 
-test('review-gate degrades to a normal wake with error detail when reviewer spawn fails', async t => {
+test('review-gate degrades to a normal wake naming dispatch when reviewer spawn fails, and marks gate degraded', async t => {
   const pool = reviewGatePool({
     onSpawn: (_args, idx) => {
       if (idx === 1) throw new Error('host unreachable');
@@ -4881,12 +4888,147 @@ test('review-gate degrades to a normal wake with error detail when reviewer spaw
     toolCall(bot, 'spawn_worker', { name: 'fail-rev', brief: 'Work.', review: { name: 'broken-rev', brief: 'Review {{sha}}' } }),
     bot.faux.fauxAssistantMessage('Started fail-rev.'),
     relay(bot),
+    relay(bot),
   );
   await bot.runtime.prompt('Start fail-rev', 'followUp');
   await until(() => said(bot, 'Started fail-rev.'), 'author started');
   pool.answer(pool.spawned[0]!.slot, 'STATUS: ready-for-review\nBRANCH: feat/fail\nCOMMIT: 9999aaaa\n\nCommitted.');
   await until(() => bot.mirrorLines().some(line => line.type === 'message' && textOf(line.message).includes('failed to spawn reviewer "broken-rev" (host unreachable)')), 'failed reviewer spawn wakes bot with detail');
+  const wakeMsg = bot.mirrorLines().find(line => line.type === 'message' && textOf(line.message).includes('failed to spawn reviewer'));
+  assert.match(textOf(wakeMsg?.message), /Look for "broken-rev · [0-9a-f]{8}" with the sessions tool before starting another\./);
   assert.equal(pool.spawned.length, 1, 'only author exists');
+
+  // R10: verify gate state persisted as 'degraded' and a 2nd report wakes cleanly without repeating spawn warnings.
+  const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
+  const dbPath = path.join(path.dirname(path.dirname(bot.mirrorPath)), 'durable.sqlite');
+  await bot.reopen(() => {
+    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = db.prepare(
+        `SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = 'bot.memory' ORDER BY r.seq DESC LIMIT 1`,
+      ).get() as { content: string };
+      const memory = JSON.parse(row.content) as { workers: Record<string, WorkerRecord> };
+      const author = Object.values(memory.workers)[0];
+      assert.equal(author?.reviewGate?.state, 'degraded');
+    } finally { db.close(); }
+  });
+  pool.answer(pool.spawned[0]!.slot, 'Second update after failed spawn.');
+  await until(() => bot.mirrorLines().some(line => line.type === 'message' && textOf(line.message).includes('Second update after failed spawn.')), '2nd report wakes bot');
+  const secondMsg = bot.mirrorLines().find(line => line.type === 'message' && textOf(line.message).includes('Second update after failed spawn.'));
+  assert.equal(textOf(secondMsg?.message).includes('review gate:'), false, 'degraded gate does not repeat spawn warning');
+});
+
+test('review-gate restart in report phase after spawn (R1) writes one quiet note with no turn, and requestId dedups reruns (R3)', async t => {
+  const pool = reviewGatePool();
+  const bot = await openTestBot(t, pool.port);
+  bot.respond(
+    toolCall(bot, 'spawn_worker', { name: 'r1-author', brief: 'Work.', review: { name: 'r1-rev', brief: 'Review {{sha}}' } }),
+    bot.faux.fauxAssistantMessage('Started r1-author.'),
+  );
+  await bot.runtime.prompt('Start r1-author', 'followUp');
+  await until(() => said(bot, 'Started r1-author.'), 'author started');
+  const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
+  const dbPath = path.join(path.dirname(path.dirname(bot.mirrorPath)), 'durable.sqlite');
+  let savedReportRecord = '';
+
+  // Seed stored state as if crash occurred right after Commit 2 (gate 'spawned', watch in 'report' phase).
+  await bot.reopen(() => {
+    const db = new sqlite.DatabaseSync(dbPath);
+    try {
+      const rev = db.prepare(
+        `SELECT r.document_id, r.seq, r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = 'bot.memory' ORDER BY r.seq DESC LIMIT 1`,
+      ).get() as { document_id: number; seq: number; content: string };
+      const memory = JSON.parse(rev.content) as { workers: Record<string, WorkerRecord> };
+      const [dispatchId, author] = Object.entries(memory.workers)[0]!;
+      const requestId = `worker-report:${dispatchId}:1`;
+      author.reviewGate = {
+        ...author.reviewGate!,
+        state: 'spawned',
+        reportRequestId: requestId,
+        reviewerDispatchId: 'rev-dispatch-r1',
+        reviewerRef: 'desktop/rev-r1-session',
+        reviewerName: 'r1-rev',
+        branch: 'feat/r1',
+        commit: 'deadbeef1234',
+      };
+      db.prepare(`UPDATE document_revisions SET content = ? WHERE document_id = ? AND seq = ?`)
+        .run(JSON.stringify(memory), rev.document_id, rev.seq);
+      const taskRow = db.prepare(`SELECT id, record FROM tasks WHERE kind = 'bot.worker-watch' LIMIT 1`).get() as { id: number; record: string };
+      const task = JSON.parse(taskRow.record) as Record<string, unknown>;
+      task.state = {
+        status: 'pending',
+        checkpoint: {
+          phase: 'report', report: `[worker report] "r1-author" (${author.ref}) finished.`, state: 'finished',
+          requestId, since: 2, reports: 1, final: false, stopped: false,
+        },
+      };
+      savedReportRecord = JSON.stringify(task);
+      db.prepare(`UPDATE tasks SET status = 'pending', record = ? WHERE id = ?`).run(savedReportRecord, taskRow.id);
+    } finally { db.close(); }
+  });
+
+  await until(() => reportsOf(bot).length === 1, 'R1 writes exactly one quiet note on reopen');
+  await severalPolls();
+  assert.equal(pool.spawned.length, 1, 'R1 does not spawn a duplicate reviewer');
+  assert.equal(bot.events.filter(event => event.event === 'agent_start').length, 1, 'R1 starts no bot turn');
+  assert.equal(reportsOf(bot).length, 1);
+  assert.match(reportsOf(bot)[0], /Review gate spawned reviewer "r1-rev" \(desktop\/rev-r1-session\)/);
+
+  // R3: replay the same report phase while the write submission for requestId is already committed.
+  await bot.reopen(() => {
+    const db = new sqlite.DatabaseSync(dbPath);
+    try {
+      const taskRow = db.prepare(`SELECT id FROM tasks WHERE kind = 'bot.worker-watch' LIMIT 1`).get() as { id: number };
+      db.prepare(`UPDATE tasks SET status = 'pending', record = ? WHERE id = ?`).run(savedReportRecord, taskRow.id);
+    } finally { db.close(); }
+  });
+  await until(() => {
+    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = db.prepare(`SELECT status FROM tasks WHERE kind = 'bot.worker-watch' LIMIT 1`).get() as { status: string };
+      return row.status === 'sleeping';
+    } finally { db.close(); }
+  }, 'R3 watch returns to sleeping after deduped report');
+  await severalPolls();
+  assert.equal(reportsOf(bot).length, 1, 'R3 requestId dedup writes no duplicate note');
+  assert.equal(bot.events.filter(event => event.event === 'agent_start').length, 1, 'R3 starts no bot turn');
+});
+
+test('ungated worker poll checkpoint omits answerText and stopReason', async t => {
+  const pool = reviewGatePool();
+  const bot = await openTestBot(t, pool.port);
+  bot.respond(
+    toolCall(bot, 'spawn_worker', { name: 'plain-worker', brief: 'Work without gate.' }),
+    bot.faux.fauxAssistantMessage('Started plain-worker.'),
+    relay(bot),
+  );
+  await bot.runtime.prompt('Start plain worker', 'followUp');
+  await until(() => said(bot, 'Started plain-worker.'), 'plain worker started');
+
+  const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
+  const dbPath = path.join(path.dirname(path.dirname(bot.mirrorPath)), 'durable.sqlite');
+  await bot.reopen(() => {
+    const db = new sqlite.DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE captured_reports (record TEXT NOT NULL);
+        CREATE TRIGGER cap_report AFTER UPDATE OF record ON tasks
+        WHEN json_extract(NEW.record, '$.state.checkpoint.phase') = 'report'
+        BEGIN INSERT INTO captured_reports VALUES (NEW.record); END;
+      `);
+    } finally { db.close(); }
+    pool.answer(pool.spawned[0]!.slot, 'STATUS: ready-for-review\nBRANCH: feat/x\nCOMMIT: deadbeef\n\nPlain answer.');
+  });
+  await until(() => bot.mirrorLines().some(line => line.type === 'message' && textOf(line.message).includes('Plain answer.')), 'plain worker report wakes bot');
+
+  const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db.prepare(`SELECT record FROM captured_reports LIMIT 1`).get() as { record: string } | undefined;
+    assert.ok(row, 'captured report checkpoint');
+    const parsed = JSON.parse(row.record) as { state: { checkpoint: Record<string, unknown> } };
+    assert.equal('answerText' in parsed.state.checkpoint, false, 'ungated checkpoint omits answerText');
+    assert.equal('stopReason' in parsed.state.checkpoint, false, 'ungated checkpoint omits stopReason');
+  } finally { db.close(); }
 });
 
 test('review-gate quiet note during a busy bot turn starts no extra turn, and handoff lists gate links', async t => {
@@ -4926,11 +5068,13 @@ test('review-gate quiet note during a busy bot turn starts no extra turn, and ha
     windowNumber: 2, closed: [], tail: [], request: null, forced: false,
     workers: [
       { ...workerRecord('a1', null), name: 'pending-auth', reviewGate: { spec: { brief: 'x' }, state: 'pending' } },
+      { ...workerRecord('a1b', null), name: 'reported-auth', reports: 1, reviewGate: { spec: { brief: 'x' }, state: 'pending' } },
       { ...workerRecord('a2', null), name: 'done-auth', reviewGate: { spec: { brief: 'x' }, state: 'spawned', reviewerRef: 'r2' } },
       { ...workerRecord('r2', null), name: 'rev', reviewOf: { authorDispatchId: 'd', authorRef: 'a2', authorName: 'done-auth', branch: 'feat/x', commit: 'deadbeef123456' } },
     ],
   });
   assert.match(handoff, /pending-auth: a1 \(.*, review gate pending\)/);
+  assert.equal(handoff.includes('reported-auth: a1b (pi, started , review gate pending)'), false, 'pending note only while reports === 0');
   assert.match(handoff, /done-auth: a2 \(.*, reviewer: r2\)/);
   assert.match(handoff, /rev: r2 \(.*, reviewing a2 \(feat\/x@deadbeef1234\)\)/);
 });

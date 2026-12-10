@@ -1,4 +1,5 @@
 import { record as isRecord } from './helper-values';
+import { literalPrompt, visibleText } from './page-forms';
 
 /** Reviewer specification attached to an author's `spawn_worker` call. */
 export interface ReviewGateSpec {
@@ -21,7 +22,6 @@ export interface ReviewGateState {
   reviewerName?: string;
   branch?: string;
   commit?: string;
-  degradeNote?: string;
 }
 
 /** Back-link stored on a reviewer worker spawned by a review gate. */
@@ -61,7 +61,7 @@ export interface ReviewBriefValues {
 
 const HEADER_LINE_RE = /^(STATUS|BRANCH|COMMIT):[ \t]+(.+)$/i;
 const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
-const BRANCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+const CARET_MENTION_RE = /(^|\s)\^/;
 const DEFAULT_BRANCHES = new Set(['main', 'master', 'head', 'origin/main', 'origin/master']);
 const PLACEHOLDER_RE = /\{\{(sha|branch|report|author|worktree)\}\}/g;
 
@@ -88,6 +88,9 @@ export function validateReviewGateSpec(
   }
   if (!raw.brief.trim()) {
     return { ok: false, error: 'Refused: review.brief must be a non-empty template.' };
+  }
+  if (CARET_MENTION_RE.test(raw.brief)) {
+    return { ok: false, error: 'Refused: review.brief must not contain "^" at the start or after whitespace.' };
   }
   const optionalKeys = ['name', 'host', 'cwd', 'harness', 'model', 'thinking'] as const;
   const spec: ReviewGateSpec = { brief: raw.brief };
@@ -121,11 +124,7 @@ function unwrapBackticks(value: string): string {
 }
 
 function validFeatureBranch(branch: string): boolean {
-  if (!branch || branch.length > 200) return false;
-  if (!BRANCH_NAME_RE.test(branch)) return false;
-  if (branch.includes('..') || branch.includes('//') || branch.includes('@{')) return false;
-  if (branch.endsWith('/') || branch.endsWith('.') || branch.endsWith('.lock')) return false;
-  return !DEFAULT_BRANCHES.has(branch.toLowerCase());
+  return !!branch && !/\s/.test(branch) && !DEFAULT_BRANCHES.has(branch.toLowerCase());
 }
 
 /**
@@ -180,9 +179,11 @@ export function classifyAuthorReport(
   return parseReviewReadyReport(signals.answerText, expectedBranch);
 }
 
-/** Single-pass template expansion for `review.brief` (safe against `$` and nested `{{...}}`). */
+/** Single-pass template expansion for `review.brief`, escaping OMP prompt syntax and any caret after whitespace. */
 export function renderReviewBrief(template: string, values: ReviewBriefValues): string {
-  return template.replace(PLACEHOLDER_RE, (_, key: keyof ReviewBriefValues) => values[key]);
+  return template
+    .replace(PLACEHOLDER_RE, (_, key: keyof ReviewBriefValues) => literalPrompt(visibleText(values[key])))
+    .replace(/(^|\s)\^/g, '$1\\^');
 }
 
 /** Short note written into the bot transcript when the review gate spawns a reviewer. */

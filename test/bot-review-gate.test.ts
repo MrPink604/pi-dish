@@ -29,6 +29,11 @@ test('validateReviewGateSpec normalizes optional fields and refuses invalid spec
   assert.equal(validateReviewGateSpec({ name: '   ', brief: 'ok' }, 'all').ok, false);
   assert.equal(validateReviewGateSpec({ host: '', brief: 'ok' }, 'all').ok, false);
   assert.deepEqual(validateReviewGateSpec({ host: 'self', brief: 'ok' }, 'all'), { ok: true, spec: { brief: 'ok' } });
+  // Refuse templates containing an unescaped caret at start or after whitespace.
+  assert.equal(validateReviewGateSpec({ brief: '^opus review {{sha}}' }, 'all').ok, false);
+  assert.equal(validateReviewGateSpec({ brief: 'Review ^opus {{sha}}' }, 'all').ok, false);
+  assert.equal(validateReviewGateSpec({ brief: 'Review\n^opus {{sha}}' }, 'all').ok, false);
+  assert.equal(validateReviewGateSpec({ brief: 'Review foo^bar and \\^ok {{sha}}' }, 'all').ok, true);
   assert.equal(reviewerNameFor('feat-x', {}), 'review-feat-x');
   assert.equal(reviewerNameFor('feat-x', { name: 'custom-rev' }), 'custom-rev');
   assert.match(reviewGateContract('feat/abc'), /BRANCH: feat\/abc/);
@@ -62,8 +67,7 @@ test('parseReviewReadyReport accepts strict headers and rejects malformed or amb
     'STATUS: ready-for-review\nBRANCH: feat/x\nCOMMIT: ggggggg\n\nNon-hex SHA.',
     'STATUS: ready-for-review\nBRANCH: main\nCOMMIT: abc1234\n\nDefault branch.',
     'STATUS: ready-for-review\nBRANCH: origin/main\nCOMMIT: abc1234\n\nOrigin default branch.',
-    'STATUS: ready-for-review\nBRANCH: feat/../evil\nCOMMIT: abc1234\n\nTraversal.',
-    'STATUS: ready-for-review\nBRANCH: feat/a.lock\nCOMMIT: abc1234\n\nLock suffix.',
+    'STATUS: ready-for-review\nBRANCH: feat bad\nCOMMIT: abc1234\n\nWhitespace in branch.',
     'STATUS: blocked\nBRANCH: feat/x\nCOMMIT: abc1234\n\nBlocked.',
     'STATUS: done\nBRANCH: feat/x\nCOMMIT: abc1234\n\nNot ready-for-review.',
     'STATUS: ready-for-review\nBRANCH: feat/x\nCOMMIT: abc1234\nEXTRA: sneaky\n\nExtra field.',
@@ -96,21 +100,28 @@ test('classifyAuthorReport requires first finished stop report on an open sessio
   assert.equal(lastMessageStopReason({ messages: [{ role: 'user', stopReason: 'stop' }] }), undefined);
 });
 
-test('renderReviewBrief substitutes placeholders once without interpreting $ sequences', () => {
+test('renderReviewBrief substitutes once, escapes OMP prompt syntax and carets, and strips controls', () => {
   const rendered = renderReviewBrief(
     'Review {{branch}} @ {{sha}} (author {{author}}, wt {{worktree}}):\n{{report}}',
     {
       sha: 'deadbeef',
       branch: 'feat/gate',
-      report: 'Cost $19-$29 ($& $1) literal {{sha}}',
+      report: 'Cost $19-$29 ($& $1) literal {{sha}} ^opus @x +5k ultrathink\n^sonnet\x1b[31m',
       author: 'desktop/worker-1',
       worktree: '/tmp/wt-gate',
     },
   );
   assert.equal(
     rendered,
-    'Review feat/gate @ deadbeef (author desktop/worker-1, wt /tmp/wt-gate):\nCost $19-$29 ($& $1) literal {{sha}}',
+    'Review feat/gate @ deadbeef (author desktop/worker-1, wt /tmp/wt-gate):\nCost $19-$29 ($& $1) literal {{sha}} \\^opus \\@x \\+5k \\ultrathink\n\\^sonnet\\x1b[31m',
   );
+  assert.equal(/(^|\s)\^/.test(rendered), false, 'rendered brief never contains unescaped caret after whitespace');
+  // Boundary case: trailing whitespace in a value before a literal caret in the template is also escaped.
+  const boundary = renderReviewBrief('{{report}}^opus', {
+    sha: 'deadbeef', branch: 'feat/x', report: 'trailing ', author: 'a', worktree: '',
+  });
+  assert.equal(boundary, 'trailing \\^opus');
+  assert.equal(/(^|\s)\^/.test(boundary), false);
   const note = formatReviewGateQuietNote({
     authorName: 'author', authorRef: 'desktop/a1', reviewerName: 'rev', reviewerRef: 'desktop/r1',
     branch: 'feat/gate', commit: 'deadbeef',

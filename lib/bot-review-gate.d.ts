@@ -19,7 +19,6 @@ export interface ReviewGateState {
     reviewerName?: string;
     branch?: string;
     commit?: string;
-    degradeNote?: string;
 }
 /** Back-link stored on a reviewer worker spawned by a review gate. */
 export interface ReviewOfRecord {
@@ -80,7 +79,7 @@ export declare function parseReviewReadyReport(text: string, expectedBranch?: st
  * a valid feature branch, and a commit SHA. Anything ambiguous returns null.
  */
 export declare function classifyAuthorReport(signals: AuthorReportSignals, expectedBranch?: string): ReviewReadyReport | null;
-/** Single-pass template expansion for `review.brief` (safe against `$` and nested `{{...}}`). */
+/** Single-pass template expansion for `review.brief`, escaping OMP prompt syntax and any caret after whitespace. */
 export declare function renderReviewBrief(template: string, values: ReviewBriefValues): string;
 /** Short note written into the bot transcript when the review gate spawns a reviewer. */
 export declare function formatReviewGateQuietNote(opts: {
