@@ -183,6 +183,7 @@ async function main(): Promise<void> {
       socketPath,
       name: mirror.name,
       model: runtime?.model ?? bot.model,
+      configuredModel: bot.model,
       thinkingLevel: bot.thinking,
       contextUsage: runtime?.contextUsage() ?? null,
       turnInProgress: runtime?.busy === true,

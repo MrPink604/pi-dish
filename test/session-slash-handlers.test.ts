@@ -75,6 +75,16 @@ test('a provider pi has no login for falls back to the picker, and a relay witho
   assert.deepEqual(pi.sent, ['/login faux', '/login']);
 });
 
+test('a bot on its Ultra fallback signs in to the plan it returns to, not the Gemini API key it runs on', async () => {
+  const bot = bridge({
+    harnessId: 'bot', model: 'google/gemini-4-neon', capabilities: { ...BOT_CAPABILITIES },
+    registryClaim: { ...RELAY, configuredModel: 'google-ai-ultra/gemini-4-neon' },
+  });
+  const pi = bridge({ harnessId: 'pi', capabilities: { login: true, commands: true } });
+  await run(ports({ 'bot-route': bot.session, [SIGN_IN_ID]: pi.session }, []), '/login');
+  assert.deepEqual(pi.sent, ['/login google-ai-ultra']);
+});
+
 test('a pi session that cannot start a sign-in is an error naming it, not a success', async () => {
   const bot = bridge({ harnessId: 'bot', model: 'openai-codex/gpt-5.5', capabilities: { ...BOT_CAPABILITIES }, registryClaim: { ...RELAY } });
   const pi = bridge({ harnessId: 'pi', capabilities: { login: false, commands: true } });

@@ -1389,14 +1389,16 @@ says so. When the provider refuses a run's sign-in, the chat shows only
 "Sign-in failed. /login to sign in again, then /retry.", never the provider's
 error; the bot does not retry by itself.
 
-A bot on the Google AI Ultra plan (`google-ai-ultra/<id>`) falls back to the
+A bot on the Google AI Ultra plan (`google-ai-ultra/<id>`) switches to the
 same model through a Gemini API key (`google/<id>`) when the host's Pi has that
-model and a `google` key: when the plan's monthly pool is used up (until the
-reset Google names, else a day), when the Ultra sign-in expired (until a fresh
-`/login` changes it), and, for that request only, when the per-minute limit
-outlasts the retries. The failed request runs again on the key once, the chat
-shows one note per switch and one on the return, and those answers are priced
-as `google`. A model the plan does not include never falls back.
+model and a `google` key, and a run fails because the plan's monthly allowance
+is used up (until the reset Google names, else a day) or the Ultra sign-in
+expired (until `/login google-ai-ultra` brings a new sign-in). Nothing runs
+again by itself: the chat shows one note, and `/retry` answers the failed
+request on the key. Later runs stay on the key until then, and the chat notes
+the return. A rate limit, a plan without the model or a zero limit is an
+ordinary failure. In the bot's chat, `/login` signs in to the Ultra plan, never
+the key, and answers on the key are priced as `google`.
 
 Images you attach to a message for a bot reach its model after the text, in
 the order you sent them, and an image may be sent alone. A bot takes whole PNG

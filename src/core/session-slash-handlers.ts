@@ -85,7 +85,9 @@ export function createSlashCommandHandler(ports: SlashCommandPorts) {
    * knows it); the browser opens the session. `info` names it too, for a browser that ignores `openSession`.
    */
   async function botLogin(bot: InstanceType<typeof BridgeSession>, args: string): Promise<{ info: string; openSession?: string }> {
-    const provider = botLoginProvider(bot.model, args);
+    // The model the user configured, not the one a fallback runs on: /login signs in what the bot returns to.
+    const { configuredModel } = asRecord(bot.registryClaim);
+    const provider = botLoginProvider(typeof configuredModel === 'string' ? configuredModel : bot.model, args);
     // A relay from before bot commands cannot /retry.
     const then = liveSessionSupports(bot, 'commands') ? ', then come back and /retry' : '';
     if (provider === 'claude-code') {
