@@ -83,3 +83,25 @@ const fixtures_js_1 = require("./fixtures.js");
     await (0, fixtures_js_1.expect)(page.locator('#promptInput')).toHaveValue('later draft');
     (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureElement(document.getElementById('status'), "document.getElementById('status')").textContent)).toBe('Asking in side chat...');
 });
+fixtures_js_1.test.describe('a live session', () => {
+    fixtures_js_1.test.use({ liveSessions: true });
+    (0, fixtures_js_1.test)('a refused prompt keeps its reason on the status line and above the composer at phone width until a prompt is accepted', async ({ page, fleet }) => {
+        const refusal = 'Oh My Pi did not accept the message: not signed in to google';
+        let answer = { status: 409, json: { error: refusal } };
+        await page.route(`${fleet.self.base}/api/sessions/*/prompt`, route => route.fulfill(answer));
+        await page.setViewportSize({ width: 390, height: 844 });
+        await fleet.select(fleet.self);
+        const input = page.locator('#promptInput');
+        const note = page.locator('#composerNote');
+        await input.fill('hello');
+        await page.evaluate(() => fixtureApp.features.composerSubmit.sendPrompt());
+        await (0, fixtures_js_1.expect)(note).toContainText(`Error: ${refusal}`);
+        await (0, fixtures_js_1.expect)(note).toBeInViewport();
+        await (0, fixtures_js_1.expect)(page.locator('#status')).toHaveText(`Error: ${refusal}`);
+        await (0, fixtures_js_1.expect)(input).toHaveValue('hello');
+        (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureApp.features.sessionActivity.turn)).toBe(false);
+        answer = { status: 200, json: { success: true } };
+        await page.evaluate(() => fixtureApp.features.composerSubmit.sendPrompt());
+        await (0, fixtures_js_1.expect)(note).toBeHidden();
+    });
+});

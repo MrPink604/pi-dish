@@ -2069,6 +2069,40 @@ test('a launched session gets its spawn token and command env, which no tmux or 
   }
 });
 
+test('an OMP launch forwards the server\'s auth broker and config env, set after the tmux server started, without argv', { skip: !tmuxOk }, async () => {
+  const registryDir = path.join(tmpHome, '.pi', 'dish', 'sessions');
+  const brokerToken = crypto.randomBytes(16).toString('hex');
+  const forwarded = {
+    OMP_AUTH_BROKER_URL: 'http://broker.invalid:4801',
+    OMP_AUTH_BROKER_TOKEN: brokerToken,
+    PI_CONFIG_FILES: path.join(tmpHome, 'omp-scope.yml'),
+  };
+  // The headless server must predate the variables, as pi-dish's long-lived one did in the incident.
+  assert.equal((await post('/api/sessions/new', { harness: 'omp' })).status, 200);
+  const saved = Object.fromEntries(Object.keys(forwarded).map(key => [key, process.env[key]]));
+  Object.assign(process.env, forwarded);
+  try {
+    const { status, body } = await post('/api/sessions/new', { harness: 'omp' });
+    assert.equal(status, 200, JSON.stringify(body));
+    const spawn = present(tmux.getSpawn(text(body.id)));
+    const claim = fs.readdirSync(registryDir).map(name => record(JSON.parse(fs.readFileSync(path.join(registryDir, name), 'utf8'))))
+      .find(entry => entry.spawnToken === spawn.spawnToken);
+    assert.ok(claim, 'omp bridge registered');
+    assertNoSecretInArgv(spawn.socket, spawn.paneId, brokerToken);
+    const globalEnv = execFileSync('tmux', ['-S', spawn.socket, 'show-environment', '-g'], { encoding: 'utf8' });
+    assert.ok(!globalEnv.includes(brokerToken), 'the tmux server never held the token, so the pane got it from its env file');
+    if (process.platform === 'linux') {
+      const environ = fs.readFileSync(`/proc/${claim.pid}/environ`, 'utf8').split('\0');
+      for (const [key, value] of Object.entries(forwarded)) assert.ok(environ.includes(`${key}=${value}`), `omp receives ${key}`);
+    }
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('a second headless spawn creates a separate independent session on the pi-dish server', { skip: !tmuxOk }, async () => {
   const { status, body } = await post('/api/sessions/new', {});
   assert.equal(status, 200, JSON.stringify(body));

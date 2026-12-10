@@ -627,6 +627,13 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           if (!Object.hasOwn(env, key) && process.env[key]) env[key] = process.env[key];
         }
       }
+      // The tmux server keeps the environment it started with, so credentials and config scope added to pi-dish's own
+      // environment later (an auth broker, its token, PI_CONFIG_FILES) reach a new OMP pane only through its env file.
+      if (descriptor.id === 'omp') {
+        for (const [key, value] of Object.entries(process.env)) {
+          if ((key === 'PI_CONFIG_FILES' || key.startsWith('OMP_AUTH_BROKER_')) && value && !Object.hasOwn(env, key)) env[key] = value;
+        }
+      }
     }
     let cuLeaseHandle: CuAgentSpawnHandle | null = null;
     let cuLeaseAttached = false;

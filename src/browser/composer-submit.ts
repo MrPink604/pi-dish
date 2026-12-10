@@ -301,6 +301,7 @@ async function sendPrompt() {
     const resp = await send(endpoint, `/api/sessions/${encodeURIComponent(sessionId)}/prompt`, body);
     if (!disposed) delivery.acknowledge(clientPromptId, !!resp.result?.queued);
     if (!owns()) return;
+    accepted();
     if (hibernated) options.woke(owner.id, owner.host);
     if (resp?.result?.queued) {
       // Raise compacting before clearing the turn so the strip/status don't blank.
@@ -314,8 +315,9 @@ async function sendPrompt() {
     delivery.discard(clientPromptId);
     composerDrafts.restorePayload(ownerKey, message, attachments);
     if (owns()) {
-      options.status(`Error: ${e.message}`, 'error');
+      // Ending the turn clears the status line, so the reason goes up after it and stays in the note.
       sessionActivity.setTurn(false);
+      refuse(`Error: ${e.message}`);
     }
   }
 }
