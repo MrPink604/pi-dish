@@ -182,7 +182,7 @@ async function main(): Promise<void> {
       startTime: relayProcess!.startTime,
       socketPath,
       name: mirror.name,
-      model: bot.model,
+      model: runtime?.model ?? bot.model,
       thinkingLevel: bot.thinking,
       contextUsage: runtime?.contextUsage() ?? null,
       turnInProgress: runtime?.busy === true,
@@ -392,6 +392,7 @@ async function main(): Promise<void> {
     emit: broadcast,
     changed: writeClaim,
     log,
+    authFile: path.join(signIn.piAgentDir, 'auth.json'),
     // Settings and cache TTL overrides are read from ~/.pi/dish/settings.json at each decision (the defaults).
     idleRollover: {
       nextRoutineAt: from => nextRoutineRun(bot.id, from),

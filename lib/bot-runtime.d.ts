@@ -237,6 +237,8 @@ export interface BotMemory {
     /** Window index (`windows.length`) that already received its one 90%-limit rescue turn. */
     limitRescueIn?: number;
     idleAttempt?: IdleAttempt;
+    /** Runs answer through the Gemini API key instead of the Ultra plan; see `UltraFallback`. */
+    ultraFallback?: UltraFallback;
     windows: ClosedWindow[];
     silentWatchesInstalled?: true;
     workers: Record<string, WorkerRecord>;
@@ -347,6 +349,21 @@ export declare function signInRefused(detail: unknown): boolean;
 /** Appended to a run failure that `signInRefused`: the one thing to do, never the credential layer's own words. */
 export declare const SIGN_IN_FAILED_NOTE = "Sign-in failed. /login to sign in again, then /retry.";
 /**
+ * Why a run on the Google AI Ultra plan failed in a way the same model through a Gemini API key can answer: the monthly
+ * pool is used up, the sign-in expired or was revoked, or the per-minute limit outlasted the retries. A model the plan
+ * does not include never falls back. pi-ai 1.9.0's own patterns (utils/retry, api/google-interactions-errors), which it
+ * does not export; its Retry-After of 300 s or more is reported as the allowance text.
+ */
+export declare function ultraFailure(detail: unknown): 'pool' | 'sign-in' | 'burst' | null;
+/** When a used-up pool resets: pi-ai's "resets in 12d 4h" ("5h 18m", "7m") after `now`, else a day after it. */
+export declare function ultraPoolResetsAt(detail: string, now: number): number;
+/** A pool fallback holds until `until`; a sign-in fallback until the Ultra entry of auth.json no longer hashes to `auth`. */
+export interface UltraFallback {
+    reason: 'pool' | 'sign-in';
+    until?: number;
+    auth?: string;
+}
+/**
  * `claude-code/<id>` runs on the Claude subscription through the Claude Code
  * CLI; anything else goes through Pi's model runtime and its credentials.
  */
@@ -377,6 +394,10 @@ export interface BotRuntimeOptions {
     botsDir: string;
     /** The pre-expiry idle rollover's inputs and its decision log; each has a default but `record`. */
     idleRollover?: IdleRolloverPorts;
+    /** pi's auth.json: a change of its Google AI Ultra entry (a fresh /login) ends a sign-in fallback. */
+    authFile?: string;
+    /** pi-durable's first retry delay of a failed model call; its default unless given. */
+    retryDelayMs?: number;
 }
 /** One line of the idle-rollover decision log. */
 export type IdleRolloverRecord = Record<string, string | number | boolean | null>;

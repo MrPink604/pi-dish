@@ -37,14 +37,22 @@ async function until(predicate, message, timeout = 10_000) {
     }
 }
 const noIdleRollover = { settings: () => ({}), cacheRetention: () => ({ revision: 'none', rules: [] }) };
-async function openTestBot(t, sessions, { contextWindow = 200_000, api = noApi, botsDir, row = () => BOT, responses, pollMs = { first: 20, max: 40 }, scriptTimeoutMs, from, idleRollover = noIdleRollover, input, faux2ContextWindow, log = () => { } } = {}) {
+async function openTestBot(t, sessions, { contextWindow = 200_000, api = noApi, botsDir, row = () => BOT, responses, pollMs = { first: 20, max: 40 }, scriptTimeoutMs, from, idleRollover = noIdleRollover, input, faux2ContextWindow, log = () => { }, ultra } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-bot-'));
     const faux = await import('@earendil-works/pi-ai/providers/faux');
     const { createModels } = await import('@earendil-works/pi-ai/models');
     // faux-2 is a second model for a bot told to run on another one.
-    const provider = faux.fauxProvider({ models: [{ id: 'faux-1', contextWindow, input }, { id: 'faux-2', contextWindow: faux2ContextWindow ?? contextWindow, input }] });
+    const provider = ultra
+        ? faux.fauxProvider({ provider: 'google-ai-ultra', api: 'faux-ultra', models: [{ id: 'gemini-4-neon', contextWindow, input }] })
+        : faux.fauxProvider({ models: [{ id: 'faux-1', contextWindow, input }, { id: 'faux-2', contextWindow: faux2ContextWindow ?? contextWindow, input }] });
+    const google = faux.fauxProvider({ provider: 'google', api: 'faux-google', models: [{ id: ultra?.googleModel ?? 'gemini-4-neon', contextWindow, input }] });
     const models = createModels();
     models.setProvider(provider.provider);
+    if (ultra) {
+        models.setProvider(google.provider);
+        const checkAuth = models.checkAuth.bind(models);
+        models.checkAuth = async (id, options) => id === 'google' && !await (typeof ultra.googleKey === 'function' ? ultra.googleKey() : ultra.googleKey) ? undefined : checkAuth(id, options);
+    }
     const requests = [];
     const contexts = [];
     const events = [];
@@ -61,7 +69,7 @@ async function openTestBot(t, sessions, { contextWindow = 200_000, api = noApi, 
         mirror: new BotMirror(mirrorFile, { id: bot.id, cwd: dir, name: bot.name }),
         models, sessions, api, loadBot: row,
         emit: (event, data) => events.push({ event, data }),
-        changed: () => { }, log, pollMs, scriptTimeoutMs, idleRollover,
+        changed: () => { }, log, pollMs, scriptTimeoutMs, idleRollover, authFile: ultra?.authFile, retryDelayMs: ultra?.retryDelayMs,
     });
     const recorded = (step) => (context, ...rest) => {
         requests.push([...context.messages]);
@@ -75,6 +83,7 @@ async function openTestBot(t, sessions, { contextWindow = 200_000, api = noApi, 
         mirrorPath: mirrorFile,
         mirrorLines: () => fs.readFileSync(mirrorFile, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
         respond: (...steps) => provider.appendResponses(steps.map(recorded)),
+        respondGoogle: (...steps) => google.appendResponses(steps.map(recorded)),
         async reopen(between) { await harness.runtime.close(); between?.(); harness.runtime = await open(); },
     };
     t.after(async () => { await harness.runtime.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -322,6 +331,131 @@ test('signInRefused takes an expired or revoked Google AI Ultra sign-in, and not
         new ModelsError('oauth', 'OAuth refresh failed for google-ai-ultra', { cause: new Error('Google token refresh failed: 503') }).message,
     ])
         assert.equal(runtimeModule.signInRefused(detail), false, detail);
+});
+const ULTRA_BOT = { ...BOT, model: 'google-ai-ultra/gemini-4-neon' };
+const POOL = "429 You've reached your monthly Google AI Ultra allowance in third-party apps. Resets in 2d 3h. Learn more: https://ai.dev/connect";
+const BURST = '429 Resource has been exhausted (e.g. check quota).';
+const ULTRA_SIGN_IN = 'OAuth refresh failed for google-ai-ultra: Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.';
+const failed = (text) => (faux) => faux.fauxAssistantMessage('', { stopReason: 'error', errorMessage: text });
+/** The model-switch notes, the answers as `provider: text`, and the run failures the chat shows. */
+function ultraView(bot) {
+    const lines = bot.mirrorLines();
+    const messages = lines.filter(line => line.type === 'message').map(line => line.message);
+    return {
+        notes: lines.filter(line => line.customType === 'model-switch').map(line => line.content[0].text),
+        answers: messages.filter(message => message.role === 'assistant' && textOf(message)).map(message => `${String(message.provider)}: ${textOf(message)}`),
+        failures: lines.filter(line => /-failed-\d+$/.test(String(line.id))).map(line => line.message.errorMessage),
+    };
+}
+test('ultraFailure tells a used-up pool, a refused sign-in and a rate limit apart, and never a model off the plan', async () => {
+    // Dynamic: pi-ai is ESM-only and this test compiles to CommonJS.
+    const { classifyGoogleInteractionsError } = await import('@earendil-works/pi-ai/api/google-interactions-errors');
+    const google = (status, message, headers = {}) => classifyGoogleInteractionsError({
+        status, headers: new Headers(headers), modelId: 'gemini-4-neon', body: JSON.stringify({ error: { code: status, message } }),
+    }).message;
+    const longWait = google(429, 'Resource has been exhausted (e.g. check quota).', { 'retry-after': '3600' });
+    for (const [detail, kind] of [
+        [google(429, "You've reached your monthly Google AI Ultra allowance in third-party apps."), 'pool'], [longWait, 'pool'], [POOL, 'pool'],
+        [ULTRA_SIGN_IN, 'sign-in'], [google(401, 'Request had invalid authentication credentials.'), 'sign-in'],
+        [google(429, 'Resource has been exhausted (e.g. check quota).', { 'retry-after': '30' }), 'burst'],
+        [google(429, 'Rate limit exceeded for model gemini-4-neon (limit: 0 requests per day)'), null],
+        [google(400, 'gemini-4-neon is not supported for per-user quota'), null], ['provider down', null], [undefined, null],
+    ])
+        assert.equal(runtimeModule.ultraFailure(detail), kind, String(detail));
+    assert.equal(runtimeModule.ultraPoolResetsAt(longWait, 0), 3_600_000);
+    assert.equal(runtimeModule.ultraPoolResetsAt(POOL, 0), (2 * 24 + 3) * 3_600_000);
+    assert.equal(runtimeModule.ultraPoolResetsAt('429 no reset given', 0), 24 * 3_600_000);
+});
+test('a used-up Ultra pool answers through the Gemini API key once, holds the switch across a restart, and returns after the reset', async (t) => {
+    let now = Date.parse('2026-12-09T12:00:00Z');
+    const clock = { now: () => now, setTimeout: (callback, ms) => setTimeout(callback, ms).unref(), clearTimeout: (handle) => clearTimeout(handle) };
+    const bot = await openTestBot(t, noSessions, { row: () => ULTRA_BOT, ultra: { googleKey: true }, idleRollover: { ...noIdleRollover, clock } });
+    bot.respond(failed(POOL)(bot.faux));
+    bot.respondGoogle(bot.faux.fauxAssistantMessage('Key one.'), bot.faux.fauxAssistantMessage('Key two.'));
+    await bot.runtime.prompt('Hi', 'followUp');
+    await until(() => ultraView(bot).answers.length === 1 && !bot.runtime.busy, 'the key answers');
+    await bot.reopen();
+    await bot.runtime.prompt('Again', 'followUp');
+    await until(() => ultraView(bot).answers.length === 2 && !bot.runtime.busy, 'the key answers again');
+    assert.equal(bot.runtime.model, 'google/gemini-4-neon');
+    now += 3 * 24 * 3_600_000;
+    bot.respond(bot.faux.fauxAssistantMessage('Ultra again.'));
+    await bot.runtime.prompt('Later', 'followUp');
+    await until(() => ultraView(bot).answers.length === 3 && !bot.runtime.busy, 'Ultra answers');
+    assert.deepEqual(ultraView(bot), {
+        notes: ['Ultra pool used up — using the Gemini API key until 2026-12-11 15:00 UTC.', 'Back on the Google AI Ultra plan.'],
+        answers: ['google: Key one.', 'google: Key two.', 'google-ai-ultra: Ultra again.'],
+        failures: [],
+    });
+    assert.equal(bot.requests.length, 4, 'the request ran once more, on the key; nothing looped');
+});
+test('an expired Ultra sign-in holds the key until auth.json\u2019s Ultra entry changes', async (t) => {
+    const authFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-auth-')), 'auth.json');
+    t.after(() => fs.rmSync(path.dirname(authFile), { recursive: true, force: true }));
+    fs.writeFileSync(authFile, JSON.stringify({ 'google-ai-ultra': { type: 'oauth', refresh: 'old' }, google: { type: 'api_key', key: 'k' } }));
+    const bot = await openTestBot(t, noSessions, { row: () => ULTRA_BOT, ultra: { googleKey: true, authFile }, responses: faux => [failed(ULTRA_SIGN_IN)(faux)] });
+    bot.respondGoogle(bot.faux.fauxAssistantMessage('Key one.'), bot.faux.fauxAssistantMessage('Key two.'));
+    await bot.runtime.prompt('Hi', 'followUp');
+    await until(() => ultraView(bot).answers.length === 1 && !bot.runtime.busy, 'the key answers');
+    await bot.runtime.prompt('Again', 'followUp');
+    await until(() => ultraView(bot).answers.length === 2 && !bot.runtime.busy, 'the key answers again');
+    fs.writeFileSync(authFile, JSON.stringify({ 'google-ai-ultra': { type: 'oauth', refresh: 'new' }, google: { type: 'api_key', key: 'k' } }));
+    bot.respond(bot.faux.fauxAssistantMessage('Ultra again.'));
+    await bot.runtime.prompt('Signed in', 'followUp');
+    await until(() => ultraView(bot).answers.length === 3 && !bot.runtime.busy, 'Ultra answers');
+    assert.deepEqual(ultraView(bot).notes, ['Ultra sign-in expired — using the Gemini API key; /login to switch back.', 'Back on the Google AI Ultra plan.']);
+    assert.deepEqual(ultraView(bot).answers, ['google: Key one.', 'google: Key two.', 'google-ai-ultra: Ultra again.']);
+    assert.ok(!JSON.stringify(bot.mirrorLines()).includes('"new"'), 'no credential reaches the chat');
+});
+test('a rate limit that outlasts the retries is answered through the key for that request only', async (t) => {
+    const bot = await openTestBot(t, noSessions, { row: () => ULTRA_BOT, ultra: { googleKey: true, retryDelayMs: 1 } });
+    bot.respond(...[1, 2, 3, 4].map(() => failed(BURST)(bot.faux)));
+    bot.respondGoogle(bot.faux.fauxAssistantMessage('Key one.'));
+    await bot.runtime.prompt('Hi', 'followUp');
+    await until(() => ultraView(bot).notes.length === 2 && !bot.runtime.busy, 'the key answers and Ultra is back');
+    bot.respond(bot.faux.fauxAssistantMessage('Ultra again.'));
+    await bot.runtime.prompt('Again', 'followUp');
+    await until(() => ultraView(bot).answers.length === 2 && !bot.runtime.busy, 'Ultra answers');
+    assert.deepEqual(ultraView(bot), {
+        notes: ['Ultra rate limit — the Gemini API key answers this request.', 'Back on the Google AI Ultra plan.'],
+        answers: ['google: Key one.', 'google-ai-ultra: Ultra again.'], failures: [],
+    });
+});
+test('without a Gemini API key or model, off the plan, or failing on the key too, a run fails as it did', async (t) => {
+    const notOnPlan = '429 Rate limit exceeded (limit: 0 requests per day) gemini-4-neon is not available on the Google AI Ultra plan. Choose another model.';
+    for (const [googleKey, detail, shown, googleModel] of [
+        [false, POOL, `model_error: ${POOL}`, undefined], [false, ULTRA_SIGN_IN, runtimeModule.SIGN_IN_FAILED_NOTE, undefined],
+        [true, notOnPlan, `model_error: ${notOnPlan}`, undefined], [true, POOL, `model_error: ${POOL}`, 'gemini-4-argon'],
+    ]) {
+        const bot = await openTestBot(t, noSessions, { row: () => ULTRA_BOT, ultra: { googleKey, googleModel }, responses: faux => [failed(detail)(faux)] });
+        await bot.runtime.prompt('Hi', 'followUp');
+        await until(() => ultraView(bot).failures.length === 1 && !bot.runtime.busy, 'the run fails');
+        await untilSettled(bot, 'nothing more runs');
+        assert.deepEqual([ultraView(bot).notes, ultraView(bot).failures, bot.requests.length], [[], [shown], 1], detail);
+    }
+    const bot = await openTestBot(t, noSessions, { row: () => ULTRA_BOT, ultra: { googleKey: true }, responses: faux => [failed(POOL)(faux)] });
+    bot.respondGoogle(failed('401 Unauthorized')(bot.faux));
+    await bot.runtime.prompt('Hi', 'followUp');
+    await until(() => ultraView(bot).failures.length === 1 && !bot.runtime.busy, 'the key fails too');
+    await untilSettled(bot, 'nothing more runs');
+    assert.deepEqual([ultraView(bot).failures, bot.requests.length], [[runtimeModule.SIGN_IN_FAILED_NOTE], 2], 'one switch, no loop');
+});
+test('a fallback whose failed run a later prompt has answered meanwhile runs nothing again', async (t) => {
+    let release = () => { };
+    const gate = new Promise(resolve => { release = resolve; });
+    let asked = false;
+    const googleKey = async () => { asked = true; await gate; return true; };
+    const bot = await openTestBot(t, noSessions, { row: () => ULTRA_BOT, ultra: { googleKey }, responses: faux => [failed(POOL)(faux), faux.fauxAssistantMessage('Answered B.')] });
+    await bot.runtime.prompt('A', 'followUp');
+    await until(() => asked, 'the fallback checks for a key');
+    await bot.runtime.prompt('B', 'followUp');
+    await until(() => bot.requests.length === 2, 'B runs');
+    while ((await bot.runtime.activity()).running)
+        await new Promise(resolve => setTimeout(resolve, 10));
+    release();
+    await until(() => ultraView(bot).answers.includes('google-ai-ultra: Answered B.') && !bot.runtime.busy, 'B is shown');
+    await untilSettled(bot, 'nothing more runs');
+    assert.deepEqual([ultraView(bot).notes, bot.requests.length], [[], 2]);
 });
 test('a retry whose failed run a later prompt has answered meanwhile is refused, and starts no run on the answered context', async (t) => {
     // The bot's end-of-run handling of the failed run is held at its answer to the asking bot, so its view still says

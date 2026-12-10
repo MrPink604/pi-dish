@@ -743,6 +743,8 @@ export interface BotMemory {
   /** Window index (`windows.length`) that already received its one 90%-limit rescue turn. */
   limitRescueIn?: number;
   idleAttempt?: IdleAttempt;
+  /** Runs answer through the Gemini API key instead of the Ultra plan; see `UltraFallback`. */
+  ultraFallback?: UltraFallback;
   windows: ClosedWindow[];
   silentWatchesInstalled?: true;
   workers: Record<string, WorkerRecord>;
@@ -1135,6 +1137,30 @@ function publicAnswer(message: ProtocolRecord): ProtocolRecord {
 }
 
 /**
+ * Why a run on the Google AI Ultra plan failed in a way the same model through a Gemini API key can answer: the monthly
+ * pool is used up, the sign-in expired or was revoked, or the per-minute limit outlasted the retries. A model the plan
+ * does not include never falls back. pi-ai 1.9.0's own patterns (utils/retry, api/google-interactions-errors), which it
+ * does not export; its Retry-After of 300 s or more is reported as the allowance text.
+ */
+export function ultraFailure(detail: unknown): 'pool' | 'sign-in' | 'burst' | null {
+  if (typeof detail !== 'string' || /is not available on the Google AI Ultra plan/i.test(detail)) return null;
+  if (/reached (?:your monthly|today's) .*?(?:allowance|limit)|Monthly Google AI Ultra allowance reached/i.test(detail)) return 'pool';
+  if (signInRefused(detail)) return 'sign-in';
+  return /(?<![a-z0-9])429(?![a-z0-9])|rate.?limit|too many requests/i.test(detail) ? 'burst' : null;
+}
+
+/** When a used-up pool resets: pi-ai's "resets in 12d 4h" ("5h 18m", "7m") after `now`, else a day after it. */
+export function ultraPoolResetsAt(detail: string, now: number): number {
+  const span = /resets in ((?:\d+[dhm]\s*)+)/i.exec(detail)?.[1];
+  if (!span) return now + 24 * 60 * 60_000;
+  const unit: Record<string, number> = { d: 24 * 60 * 60_000, h: 60 * 60_000, m: 60_000 };
+  return now + [...span.matchAll(/(\d+)([dhm])/g)].reduce((ms, [, count, u]) => ms + Number(count) * unit[u], 0);
+}
+
+/** A pool fallback holds until `until`; a sign-in fallback until the Ultra entry of auth.json no longer hashes to `auth`. */
+export interface UltraFallback { reason: 'pool' | 'sign-in'; until?: number; auth?: string }
+
+/**
  * `claude-code/<id>` runs on the Claude subscription through the Claude Code
  * CLI; anything else goes through Pi's model runtime and its credentials.
  */
@@ -1180,6 +1206,10 @@ export interface BotRuntimeOptions {
   botsDir: string;
   /** The pre-expiry idle rollover's inputs and its decision log; each has a default but `record`. */
   idleRollover?: IdleRolloverPorts;
+  /** pi's auth.json: a change of its Google AI Ultra entry (a fresh /login) ends a sign-in fallback. */
+  authFile?: string;
+  /** pi-durable's first retry delay of a failed model call; its default unless given. */
+  retryDelayMs?: number;
 }
 
 /** One line of the idle-rollover decision log. */
@@ -1274,6 +1304,8 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   const slash = bot.model.indexOf('/');
   const modelRef = { provider: bot.model.slice(0, slash), modelId: bot.model.slice(slash + 1) };
   const modelInfo = options.models.getModel(modelRef.provider, modelRef.modelId);
+  /** The same model through the Gemini API key, for a bot on the Google AI Ultra plan. */
+  const fallbackRef = modelRef.provider === 'google-ai-ultra' ? { provider: 'google', modelId: modelRef.modelId } : null;
   const windowLimit = Math.min(modelInfo?.contextWindow || WINDOW_TOKEN_CAP, WINDOW_TOKEN_CAP);
 
   const MemoryDoc = durable.defineDoc<BotMemory & Durable.JsonObject>({
@@ -3026,7 +3058,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     models: options.models,
     registry,
     // Nothing is summarised: a bot rolls its window over instead.
-    settings: { compaction: { enabled: false } },
+    settings: { compaction: { enabled: false }, ...(options.retryDelayMs === undefined ? {} : { retry: { baseDelayMs: options.retryDelayMs } }) },
     onReport: (report) => log(`durable ${report.kind}: ${report.error instanceof Error ? report.error.message : String(report.error)}`),
   }, ctx);
   // A sub-bot's first start: its parent wrote where it starts from into its directory. A fresh one starts from its own
@@ -3070,11 +3102,18 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         { parentId: fork.parentId, parentName: fork.parentName });
     }
   }
-  // The model is the user's choice in the registry; the instructions stay those of the open window.
+  const idlePorts = options.idleRollover ?? {};
+  const clock = idlePorts.clock ?? {
+    now: () => Date.now(),
+    setTimeout: (callback: () => void, ms: number) => setTimeout(callback, ms).unref(),
+    clearTimeout: (handle: unknown) => clearTimeout(handle as NodeJS.Timeout),
+  };
+  // The model is the user's choice in the registry, or its API-key twin while an Ultra fallback holds; the instructions
+  // stay those of the open window.
   const agent = await root.agent(ctx);
-  if (agent.model?.provider !== modelRef.provider || agent.model?.modelId !== modelRef.modelId) {
-    await root.configure({ model: modelRef }, ctx);
-  }
+  /** The model the conversation is configured for. */
+  let current = { provider: agent.model?.provider ?? '', modelId: agent.model?.modelId ?? '' };
+  await syncModel(true);
   // A draft the last relay left running is abandoned as this one opens: only the relay that started a draft applies it.
   const abandoned = await root.commit(async (tx) => {
     const memory = await tx.doc(MemoryDoc, root!.id);
@@ -3133,12 +3172,6 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
   const calls = new Map<string, { name: string; args: unknown }>();
   const running = new Map<string, { output: string; startedAt: number }>();
   // Idle rollover: the timer, when the bot went idle, input arriving, the attempt of the current window and its draft.
-  const idlePorts = options.idleRollover ?? {};
-  const clock = idlePorts.clock ?? {
-    now: () => Date.now(),
-    setTimeout: (callback: () => void, ms: number) => setTimeout(callback, ms).unref(),
-    clearTimeout: (handle: unknown) => clearTimeout(handle as NodeJS.Timeout),
-  };
   let idleTimer: unknown = null;
   /** Bumped by each plan and each disarm, so a plan that finishes after a newer one or a new run does nothing. */
   let idleGeneration = 0;
@@ -3519,11 +3552,11 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       log(`idle rollover: routines unreadable: ${describe(error)}`);
     }
     // The next request reads this model's cache: an answer from another model anchors nothing.
-    const anchored = !isRecord(last) || (last.provider === modelRef.provider && last.model === modelRef.modelId);
+    const anchored = !isRecord(last) || (last.provider === current.provider && last.model === current.modelId);
     const lastAt = isRecord(last) && typeof last.timestamp === 'number' ? last.timestamp : now;
     return snapshot(planIdleRollover({
       ...base,
-      ineligible: anchored ? null : `the last answer is from ${String(last?.provider)}/${String(last?.model)}, not ${bot.model}`,
+      ineligible: anchored ? null : `the last answer is from ${String(last?.provider)}/${String(last?.model)}, not ${current.provider}/${current.modelId}`,
       cache: windowCacheExpiry(messages, idlePorts.cacheRetention ? idlePorts.cacheRetention() : loadCacheRetentionConfig()),
       tokens: usageTokens(last), idleSince: idleSince ?? lastAt,
       busy: work.running || taking > 0 || draft !== null, queued: work.queued, reportPending: work.reportPending,
@@ -3742,6 +3775,74 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     }
   }
 
+  /** A hash of the Ultra sign-in in auth.json, never the credential: a fresh /login changes it. */
+  function authStamp(): string {
+    let entry: unknown = null;
+    try { entry = (JSON.parse(fs.readFileSync(options.authFile ?? '', 'utf8')) as Record<string, unknown>)['google-ai-ultra']; } catch {}
+    return crypto.createHash('sha256').update(JSON.stringify(entry ?? null)).digest('hex').slice(0, 16);
+  }
+
+  /**
+   * Points the conversation at the model it runs on now: the fallback while one holds, else the bot's own. Between
+   * runs only, unless the relay is opening (nothing runs before it resumes the harness).
+   */
+  async function syncModel(opening = false): Promise<void> {
+    if (!fallbackRef && !opening) return;
+    const now = clock.now();
+    const auth = fallbackRef ? authStamp() : '';
+    const want = await conversation().commit(async (tx) => {
+      if (!opening && (await tx.doc(durable.LiveDoc, conversation().id)).run !== undefined) return null;
+      const memory = await tx.doc(MemoryDoc, conversation().id);
+      const held = memory.ultraFallback;
+      if (held && !(held.reason === 'pool' ? now < (held.until ?? 0) : held.auth === auth)) delete memory.ultraFallback;
+      const want = fallbackRef && memory.ultraFallback ? fallbackRef : modelRef;
+      if (want.provider === current.provider && want.modelId === current.modelId) return null;
+      await durable.configure(tx, conversation().id, { model: want });
+      return want;
+    }, ctx);
+    if (!want) return;
+    if (want === modelRef && current.provider === fallbackRef?.provider && current.modelId === fallbackRef.modelId) {
+      mirror.appendCustom(mirror.lastEntryId, 'model-switch', 'Back on the Google AI Ultra plan.', { to: bot.model }, `ultra-back-${now.toString(36)}`);
+    }
+    current = want;
+  }
+
+  /**
+   * A run on the Ultra plan failed for its pool, sign-in or rate limit: if pi has the model and a key for `google`, the
+   * conversation switches to it and the request runs again, once, in the commit that checks the failure is the
+   * latest. A used-up pool or refused sign-in holds the switch for later runs; a rate limit only for this request.
+   */
+  async function fallBack(taskId: number, detail: unknown): Promise<boolean> {
+    const kind = ultraFailure(detail);
+    if (!fallbackRef || !kind || current.provider !== modelRef.provider || current.modelId !== modelRef.modelId) return false;
+    if (!options.models.getModel(fallbackRef.provider, fallbackRef.modelId)) return false;
+    if (!await options.models.checkAuth(fallbackRef.provider).catch(() => undefined)) return false;
+    const now = clock.now();
+    const held: UltraFallback | null = kind === 'pool' ? { reason: 'pool', until: ultraPoolResetsAt(String(detail), now) }
+      : kind === 'sign-in' ? { reason: 'sign-in', auth: authStamp() } : null;
+    const admitted = await conversation().commit(async (tx) => {
+      const live = await tx.doc(durable.LiveDoc, conversation().id);
+      if (live.run !== undefined || Number(live.runFailure?.taskId) !== taskId) return false;
+      try {
+        await conversation().admit(tx, { type: 'continue' });
+      } catch (error) {
+        if (error instanceof durable.ConversationBusy) return false;
+        throw error;
+      }
+      await durable.configure(tx, conversation().id, { model: fallbackRef });
+      if (held) (await tx.doc(MemoryDoc, conversation().id)).ultraFallback = held;
+      return true;
+    }, ctx);
+    if (!admitted) return false;
+    current = fallbackRef;
+    const until = held?.until === undefined ? '' : new Date(held.until).toISOString().slice(0, 16).replace('T', ' ');
+    const text = kind === 'pool' ? `Ultra pool used up — using the Gemini API key until ${until} UTC.`
+      : kind === 'sign-in' ? 'Ultra sign-in expired — using the Gemini API key; /login to switch back.'
+      : 'Ultra rate limit — the Gemini API key answers this request.';
+    mirror.appendCustom(mirror.lastEntryId, 'model-switch', text, { reason: kind, to: `${fallbackRef.provider}/${fallbackRef.modelId}` }, `ultra-${taskId}`);
+    return true;
+  }
+
   /**
    * A run on the context as it stands, answering the request the failed run `expected` left unanswered. The check and
    * the admission are one commit: a prompt that ran and answered meanwhile leaves no failure, and nothing is retried.
@@ -3786,16 +3887,22 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       running.clear();
       rescueSubmittedIn = null;
       const failure = live.runFailure;
+      let fellBack = false;
       if (failure && failure.taskId !== lastFailure) {
         lastFailure = failure.taskId;
+        fellBack = failure.reason === 'model_error' && await fallBack(failure.taskId, failure.detail);
         // Classified before anything is published: a refused sign-in is the note alone, never the provider's words.
         const errorMessage = failure.reason === 'model_error' && signInRefused(failure.detail)
           ? SIGN_IN_FAILED_NOTE : `${failure.reason}${failure.detail ? `: ${failure.detail}` : ''}`;
-        mirror.appendRunFailure(processed, failure.taskId, errorMessage, { provider: modelRef.provider, id: modelRef.modelId });
-        emit('message_end', { message: { role: 'assistant', content: [], stopReason: 'error', errorMessage, provider: modelRef.provider, model: modelRef.modelId, timestamp: Date.now() } });
+        if (!fellBack) {
+          mirror.appendRunFailure(processed, failure.taskId, errorMessage, { provider: current.provider, id: current.modelId });
+          emit('message_end', { message: { role: 'assistant', content: [], stopReason: 'error', errorMessage, provider: current.provider, model: current.modelId, timestamp: Date.now() } });
+        }
       }
       emit('turn_end', {});
       emit('agent_end', {});
+      // The request runs again on the fallback: its asks and the idle plan wait for that run's end.
+      if (fellBack) return options.changed();
       const through = processed;
       // A failed run's request is unanswered: closing its window now would leave /retry a handoff that calls it
       // answered. The next prompt rolls a full window over before it is admitted.
@@ -3803,6 +3910,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         try { await forceRolloverIfFull(); } catch (error) { log(`forced rollover failed: ${describe(error)}`); }
       }
       try { await answerAsks(through); } catch (error) { log(`answer to another bot failed: ${describe(error)}`); }
+      try { await syncModel(); } catch (error) { log(`model switch failed: ${describe(error)}`); }
       idleSince = clock.now();
       considerIdleRollover('run-end').catch((error: unknown) => log(`idle rollover failed: ${describe(error)}`));
     }
@@ -3822,7 +3930,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
 
   return {
     get busy() { return busy; },
-    get model() { return bot.model; },
+    get model() { return `${current.provider}/${current.modelId}`; },
     contextUsage() {
       if (!lastUsage) return null;
       return { tokens: lastUsage, contextWindow: windowLimit, percent: Math.round(lastUsage / windowLimit * 1000) / 10 };
@@ -3846,6 +3954,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         const admitted = admission.then(async () => {
           // After a failed run the user moved on rather than /retry: a full window closes straight away, as no rescue
           // turn can run ahead of an unanswered request.
+          if (!busy) await syncModel();
           if (!busy) await forceRolloverIfFull({ failed: failedTask !== undefined });
           if (images.length) {
             const full = botImageRefusal(images, await heldImages(), modelInfo?.input, bot.model);
@@ -3860,6 +3969,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
     async retry() {
       if (busy) throw new Error(RETRY_BUSY);
       if (failedTask === undefined) throw new Error(NOTHING_TO_RETRY);
+      await syncModel();
       await retryFailedRun(failedTask);
     },
     async deliver(input) {
@@ -3867,6 +3977,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       taking++;
       if (draft) endDraft('input arrived during the draft');
       try {
+        if (!busy) await syncModel();
         await conversation().submit({
           type: 'input', content: input.text, whenBusy: 'followUp', requestId: input.requestId,
           entry: { kind: `bot.${input.kind}`, data: input.data },
