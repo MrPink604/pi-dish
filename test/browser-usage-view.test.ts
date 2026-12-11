@@ -127,14 +127,39 @@ test('plan-limit breakdown renders weekly bars only, handover share, external re
   assert.ok(html.includes('incl. 1.5% handover'));
   assert.ok(html.includes('External / unattributed'));
   assert.ok(html.includes('phone sleeping'));
+  assert.ok(!html.includes('plan-limit-fast') && !html.includes('fast ~$'), 'an older server without tier fields shows no fast spend');
   assert.equal(formatCostPlanLimits(planLimits.rates, 'claude-code', 'claude-opus-5-5', 2.5), '~0.25% of Claude 7 Day');
   const clamped = present(estimateSessionPlanLimitsFromRates(
-    [{ provider: 'claude-code', model: 'claude-opus-5-5', totalCostUsd: 2500, currentWeekCostUsd: 800, handoverCostUsd: 500, currentWeekHandoverCostUsd: 400 }],
+    [{ provider: 'claude-code', model: 'claude-opus-5-5', totalCostUsd: 2500, currentWeekCostUsd: 800, handoverCostUsd: 500, currentWeekHandoverCostUsd: 400, totalQuotaCostUsd: 2500, currentWeekQuotaCostUsd: 800 }],
     10,
     planLimits.rates,
   ));
   assert.equal(clamped[0].currentWeekFraction, 0.31, 'browser helper clamps currentWeekFraction to window usedFraction');
   assert.equal(clamped[0].handoverFraction, 0.31, 'browser helper clamps handoverFraction to currentWeekFraction');
+  const quota = present(estimateSessionPlanLimitsFromRates(
+    [{ provider: 'claude-code', model: 'claude-opus-5-5', totalCostUsd: 10, currentWeekCostUsd: 10, handoverCostUsd: 0, currentWeekHandoverCostUsd: 0, totalQuotaCostUsd: 20, currentWeekQuotaCostUsd: 20 }],
+    1,
+    planLimits.rates,
+  ));
+  assert.equal(quota[0].currentWeekFraction, 0.02, 'rates apply to quota-equivalent $');
+
+  const codexWindow = {
+    account: 'default', provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', planType: null,
+    sliding: false, usedFraction: 0.4, resetsAt: reset, sampledAt: now,
+    calibration: { status: 'calibrated', fractionPerUsd: 0.001, usdPerPercent: 10, intervals: 8, needIntervals: 5, scaled: false },
+    observedSpendUsd: 100, attributedFraction: 0.15, externalFraction: 0.25, fastSpendUsd: 60, fastUsdPerPercent: 5,
+    rows: [
+      { id: 'f', name: 'Astra fast', hostId: 'beelink', hostLabel: 'Beelink', harnessId: 'omp', isBot: false, spendUsd: 50, shareOfObserved: 0.67, estFraction: 0.1, handoverSpendUsd: 0, handoverFraction: null, calls: 9, fastSpendUsd: 50 },
+      { id: 'm', name: 'Mixed', hostId: 'beelink', hostLabel: 'Beelink', harnessId: 'omp', isBot: false, spendUsd: 50, shareOfObserved: 0.33, estFraction: 0.06, handoverSpendUsd: 0, handoverFraction: null, calls: 9, fastSpendUsd: 10 },
+    ],
+    otherRow: null,
+  };
+  const codexHtml = context.PiDishHelpers.usageLimitsHtml([{ hostLabel: 'Beelink', payload: { harnesses: [{ harness: 'omp', reports: [{
+    provider: 'openai-codex', limits: [{ id: 'openai-codex:primary', label: '7 days', windowLabel: '7 days', usedFraction: 0.4, resetsAt: reset }],
+  }] }] } }], { now, planLimits: present(decodePlanLimits({ generatedAt: now, indexing: false, unattributedHosts: [], rates: [], windows: [codexWindow] })) });
+  assert.ok(codexHtml.includes('~$10.00/1% · fast ~$5.00/1% · 8 intervals'), 'normal and fast $/% are labelled apart');
+  assert.ok(codexHtml.includes('<span class="plan-limit-fast">fast</span>'), 'an all-Fast session is tagged');
+  assert.ok(codexHtml.includes('<span class="plan-limit-fast">fast ~$10.00</span>'), 'a mixed session names its Fast spend');
 });
 
 test('a provider with a passive weekly window from another host is not also listed as "no usage data"', () => {

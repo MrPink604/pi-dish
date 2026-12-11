@@ -312,8 +312,11 @@ test('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and sur
         account: 'default', provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', planType: 'pro',
         sliding: false, usedFraction: 0.86, resetsAt: reset, sampledAt: now,
         calibration: { status: 'calibrated', fractionPerUsd: 0.003, usdPerPercent: 3.33, intervals: 8, needIntervals: 5, scaled: false },
-        observedSpendUsd: 110, attributedFraction: 0.33, externalFraction: 0.53,
-        rows: [{ id: ROOT, name: 'Codex refactor session', hostId: fleet.self.hostId, hostLabel: 'Self', harnessId: 'omp', isBot: false, spendUsd: 110, shareOfObserved: 1, estFraction: 0.33, handoverSpendUsd: 0, handoverFraction: null, calls: 52 }],
+        observedSpendUsd: 150, attributedFraction: 0.33, externalFraction: 0.53, fastSpendUsd: 70, fastUsdPerPercent: 1.67,
+        rows: [
+          { id: ROOT, name: 'Codex refactor session', hostId: fleet.self.hostId, hostLabel: 'Self', harnessId: 'omp', isBot: false, spendUsd: 110, shareOfObserved: 0.6, estFraction: 0.2, handoverSpendUsd: 0, handoverFraction: null, calls: 52, fastSpendUsd: 30 },
+          { id: CHILD, name: 'Astra fast-mode worker with a long descriptive name', hostId: fleet.peer.hostId, hostLabel: 'Peer', harnessId: 'bot', isBot: true, spendUsd: 40, shareOfObserved: 0.4, estFraction: 0.13, handoverSpendUsd: 6, handoverFraction: 0.01, calls: 20, fastSpendUsd: 40 },
+        ],
         otherRow: null,
       },
       {
@@ -347,7 +350,14 @@ test('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and sur
   await expect(first).toContainText('phone sleeping');
   await expect(first).toContainText('~14.5%');
   await expect(page.locator('.plan-limit-breakdown').nth(2)).toContainText('Learning… (2/5 intervals)');
+  const codexBreakdown = page.locator('.plan-limit-breakdown').nth(1);
+  await codexBreakdown.locator('.plan-limit-summary').click();
+  await expect(codexBreakdown.locator('.plan-limit-meta')).toHaveText('~$3.33/1% · fast ~$1.67/1% · 8 intervals');
+  await expect(codexBreakdown.locator('.plan-limit-fast')).toHaveText(['fast ~$30.00', 'fast']);
+  await expect(codexBreakdown.locator('.plan-limit-row-sub').nth(1)).toHaveText('fast · Peer · bot · incl. 1.0% handover');
+  expect(await codexBreakdown.locator('.plan-limit-row-btn').evaluateAll(rows => rows.every(row => row.scrollWidth <= row.clientWidth))).toBe(true);
   expect(await page.locator('#usageViewBody').evaluate(body => body.scrollWidth <= body.clientWidth)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath('plan-limits-fast-390.png') });
 
   // Click a session row from the breakdown -> closes Usage and opens that session; check stats leads with this-week figure (S3)
   await first.locator('[data-pl-session-id]').nth(1).click();

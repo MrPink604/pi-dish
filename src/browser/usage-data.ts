@@ -91,6 +91,8 @@ export interface PlanLimitRowView {
   readonly harnessId: string; readonly isBot: boolean; readonly isPrivateAggregate?: boolean;
   readonly spendUsd: number; readonly shareOfObserved: number; readonly estFraction: number | null;
   readonly handoverSpendUsd: number; readonly handoverFraction: number | null; readonly calls: number;
+  /** Standard-rate $ of Fast/Ultrafast turns; 0 from older servers. */
+  readonly fastSpendUsd: number;
 }
 export interface PlanLimitWindowView {
   readonly account: string; readonly provider: string; readonly limitId: string; readonly label: string;
@@ -104,7 +106,9 @@ export interface PlanLimitWindowView {
   };
   readonly observedSpendUsd: number; readonly attributedFraction: number | null; readonly externalFraction: number | null;
   readonly rows: readonly PlanLimitRowView[];
-  readonly otherRow: { readonly count: number; readonly spendUsd: number; readonly shareOfObserved: number; readonly estFraction: number | null } | null;
+  readonly otherRow: { readonly count: number; readonly spendUsd: number; readonly shareOfObserved: number; readonly estFraction: number | null; readonly fastSpendUsd: number } | null;
+  /** Standard-rate $ per 1% for Fast/Ultrafast turns; null when absent (older server or no such spend). */
+  readonly fastUsdPerPercent: number | null;
 }
 export interface PlanLimitRateView {
   readonly provider: string; readonly limitId: string; readonly label: string;
@@ -115,6 +119,8 @@ export interface SessionPlanModelSpendView {
   readonly provider: string; readonly model: string; readonly totalCostUsd: number;
   readonly currentWeekCostUsd: number; readonly handoverCostUsd: number;
   readonly currentWeekHandoverCostUsd: number;
+  /** Allowance-equivalent $ (Fast/Ultrafast turns scaled), what rates apply to. */
+  readonly totalQuotaCostUsd: number; readonly currentWeekQuotaCostUsd: number;
 }
 export interface SessionPlanLimitEstimateView {
   readonly provider: string; readonly limitId: string; readonly label: string; readonly calibrated: boolean;
@@ -162,6 +168,7 @@ export function decodePlanLimits(value: unknown): PlanLimitsView | null {
         spendUsd: row.spendUsd, shareOfObserved: finite(row.shareOfObserved) ? row.shareOfObserved : 0,
         estFraction: num(row.estFraction), handoverSpendUsd: finite(row.handoverSpendUsd) ? row.handoverSpendUsd : 0,
         handoverFraction: num(row.handoverFraction), calls: count(row.calls),
+        fastSpendUsd: finite(row.fastSpendUsd) && row.fastSpendUsd > 0 ? row.fastSpendUsd : 0,
       }];
     }) : [];
     return [{
@@ -171,7 +178,8 @@ export function decodePlanLimits(value: unknown): PlanLimitsView | null {
       calibration: { status: cal.status === 'calibrated' ? 'calibrated' : 'learning', fractionPerUsd: num(cal.fractionPerUsd), usdPerPercent: num(cal.usdPerPercent), intervals: count(cal.intervals), needIntervals: count(cal.needIntervals) || 5, scaled: cal.scaled === true, resetAt: finite(cal.resetAt) && cal.resetAt > 0 ? cal.resetAt : null },
       observedSpendUsd: finite(raw.observedSpendUsd) ? raw.observedSpendUsd : 0,
       attributedFraction: num(raw.attributedFraction), externalFraction: num(raw.externalFraction), rows,
-      otherRow: other && finite(other.spendUsd) ? { count: count(other.count), spendUsd: other.spendUsd, shareOfObserved: finite(other.shareOfObserved) ? other.shareOfObserved : 0, estFraction: num(other.estFraction) } : null,
+      otherRow: other && finite(other.spendUsd) ? { count: count(other.count), spendUsd: other.spendUsd, shareOfObserved: finite(other.shareOfObserved) ? other.shareOfObserved : 0, estFraction: num(other.estFraction), fastSpendUsd: finite(other.fastSpendUsd) && other.fastSpendUsd > 0 ? other.fastSpendUsd : 0 } : null,
+      fastUsdPerPercent: finite(raw.fastUsdPerPercent) && raw.fastUsdPerPercent > 0 ? raw.fastUsdPerPercent : null,
     }];
   });
   const rates: PlanLimitRateView[] = Array.isArray(value.rates) ? value.rates.flatMap((raw: unknown): PlanLimitRateView[] =>
@@ -212,8 +220,8 @@ export function estimateSessionPlanLimitsFromRates(
     for (const m of models) {
       if (!rateMatchesModel(rate, siblings, m.provider, m.model)) continue;
       matched = true;
-      totalCost += m.totalCostUsd;
-      weekCost += m.currentWeekCostUsd;
+      totalCost += m.totalQuotaCostUsd;
+      weekCost += m.currentWeekQuotaCostUsd;
       weekHandover += m.currentWeekHandoverCostUsd;
     }
     if (!matched) continue;

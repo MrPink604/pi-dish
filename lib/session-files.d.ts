@@ -3,13 +3,16 @@ import fs from 'node:fs';
 import type { CacheExpiry, SessionEntries, SessionInfo } from './session-metadata.js';
 import type { IndexedUsage, UsageCosts, UsageTokens } from './session-index-data.js';
 import type { UsageCostEstimator } from './harness-pricing.js';
-import type { PlanProvider, UsageSlotBucket } from './plan-limits.js';
+import type { PlanProvider, PlanServiceTier, UsageSlotBucket } from './plan-limits.js';
 export declare const ROLLOVER_DRAFT_ENTRY_TYPE = "pi-dish-rollover-draft";
 export interface SessionPlanModelSpend {
     readonly provider: PlanProvider;
     readonly model: string;
     readonly totalCostUsd: number;
     readonly handoverCostUsd: number;
+    /** Standard-rate $ of Fast / Ultrafast turns (parts of `totalCostUsd`). */
+    readonly fastCostUsd: number;
+    readonly ultrafastCostUsd: number;
     readonly slots: Readonly<Record<string, UsageSlotBucket>>;
 }
 export interface SessionFileProfile {
@@ -95,6 +98,13 @@ export declare function readSessionFileEntries(file: string, stats?: fs.Stats, p
 };
 export declare function getSessionInfo(filePath: string | SessionFileSource): SessionInfo;
 export declare function parseSessionEntries(content: string): SessionEntries;
+type ServiceTierFamily = 'openai' | 'anthropic' | 'google';
+type ServiceTierContinuity = Partial<Record<ServiceTierFamily, string>> | null;
+/**
+ * The tier an assistant turn was served at. OMP records the served `serviceTier` on each response; entries without
+ * it fall back to the /fast continuity (`service_tier_change`); unknown is normal.
+ */
+export declare function assistantPlanTier(message: Record<string, unknown>, provider: unknown, tiers: ServiceTierContinuity): PlanServiceTier;
 export declare function sanitizeUsage(usage: unknown): SanitizedUsage | undefined;
 export declare function readSessionMessages(filePath: string | SessionFileSource): readonly SessionMessage[];
 export declare function readSessionMessagesAtLeaf(filePath: string | SessionFileSource, leafId: unknown): readonly SessionMessage[];
@@ -126,3 +136,4 @@ export declare function readSessionCwd(filePath: string | SessionFileSource): un
 export declare function readSessionTailEntry(input: string | SessionFileSource): unknown;
 /** Test hook: fixtures rewritten in place are re-read. */
 export declare function resetCaches(): void;
+export {};

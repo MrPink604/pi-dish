@@ -57,7 +57,10 @@ export function decodeSessionStats(value: unknown): SessionStats {
       const handoverCostUsd = finite(raw.handoverCostUsd) && raw.handoverCostUsd >= 0 ? raw.handoverCostUsd : 0;
       const currentWeekHandoverCostUsd = finite(raw.currentWeekHandoverCostUsd) && raw.currentWeekHandoverCostUsd >= 0
         ? raw.currentWeekHandoverCostUsd : Math.min(handoverCostUsd, currentWeekCostUsd);
-      return [{ provider: raw.provider, model: raw.model, totalCostUsd, currentWeekCostUsd, handoverCostUsd, currentWeekHandoverCostUsd }];
+      // Older servers send no quota-equivalent cost; their spend is treated as normal tier.
+      const totalQuotaCostUsd = finite(raw.totalQuotaCostUsd) && raw.totalQuotaCostUsd >= 0 ? raw.totalQuotaCostUsd : totalCostUsd;
+      const currentWeekQuotaCostUsd = finite(raw.currentWeekQuotaCostUsd) && raw.currentWeekQuotaCostUsd >= 0 ? raw.currentWeekQuotaCostUsd : currentWeekCostUsd;
+      return [{ provider: raw.provider, model: raw.model, totalCostUsd, currentWeekCostUsd, handoverCostUsd, currentWeekHandoverCostUsd, totalQuotaCostUsd, currentWeekQuotaCostUsd }];
     }) : undefined;
   return { model: text(value.model), thinkingLevel: text(value.thinkingLevel), cwd: text(value.cwd), sessionFile: text(value.sessionFile),
     userMessages: count(value.userMessages), assistantMessages: count(value.assistantMessages), toolCalls: count(value.toolCalls), compactions: count(value.compactions), hardCacheMisses: count(value.hardCacheMisses),

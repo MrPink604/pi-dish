@@ -834,3 +834,90 @@ test('reset markers older than the sample horizon expire at load and in the fit'
             process.env.HOME = prevHome;
     }
 });
+test('assistant turns record their served tier; Fast/Ultrafast spend lands in its slot share at the standard rate', () => {
+    const none = null;
+    assert.equal(SF.assistantPlanTier({ serviceTier: 'priority' }, 'openai-codex', none), 'fast');
+    assert.equal(SF.assistantPlanTier({ serviceTier: 'ultrafast' }, 'openai-codex', none), 'ultrafast');
+    assert.equal(SF.assistantPlanTier({ serviceTier: 'default' }, 'openai-codex', { openai: 'priority' }), 'normal', 'the served tier outranks the requested /fast setting');
+    assert.equal(SF.assistantPlanTier({}, 'openai-codex', { openai: 'ultrafast' }), 'ultrafast', 'older entries use /fast continuity');
+    assert.equal(SF.assistantPlanTier({}, 'anthropic', { anthropic: 'ultrafast' }), 'normal', 'ultrafast is OpenAI-only');
+    assert.equal(SF.assistantPlanTier({}, 'openai-codex', { anthropic: 'priority' }), 'normal');
+    assert.equal(SF.assistantPlanTier({}, 'openai-codex', none), 'normal', 'unknown is normal');
+    const ts = NOW - HOUR;
+    const turn = (serviceTier, total) => ({
+        type: 'message', timestamp: new Date(ts).toISOString(),
+        message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.3-astra', content: [], ...(serviceTier ? { serviceTier } : {}),
+            usage: { input: 1000, output: 10, cost: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total } } },
+    });
+    const content = [
+        turn('default', 1), turn('priority', 2),
+        { type: 'service_tier_change', timestamp: new Date(ts).toISOString(), serviceTier: { openai: 'ultrafast' } },
+        turn(undefined, 4),
+    ].map(e => JSON.stringify(e)).join('\n') + '\n';
+    const usage = SF.buildIndexedUsageFromContent(content);
+    assert.deepEqual(usage.models['openai-codex/gpt-6.3-astra'].slots?.[(0, plan_limits_js_1.utcSlotKey)(ts)], { cost: 7, calls: 3, fastCost: 2, ultrafastCost: 4 });
+});
+test('Fast spend is converted to quota-equivalent $, so mixing it in leaves the normal-mode $/% unchanged', () => {
+    // True normal budget $10 per 1%; Codex Fast on gpt-6.3-astra draws 2x the allowance per standard $.
+    const t0 = NOW - 10 * HOUR;
+    const run = (fastPerInterval, fastModel = 'gpt-6.3-astra') => {
+        const samples = [];
+        const normalSlots = {};
+        const fastSlots = {};
+        let u = 0.1;
+        samples.push(codex({ t: t0, u }));
+        fastPerInterval.forEach((fast, i) => {
+            const normal = 30 + 7 * i;
+            const slot = (0, plan_limits_js_1.utcSlotKey)(t0 + i * HOUR + 15 * 60_000);
+            normalSlots[slot] = { cost: normal, calls: 3 };
+            if (fast > 0)
+                fastSlots[slot] = { cost: fast, calls: 2, fastCost: fast };
+            u += (normal + 2 * fast) / 1000;
+            samples.push(codex({ t: t0 + (i + 1) * HOUR, u }));
+        });
+        const slice = makeSlice([
+            { id: 'normal', name: 'Normal', harnessId: 'omp', isBot: false, models: [{ provider: 'openai-codex', model: 'gpt-6.3-astra', slots: normalSlots }] },
+            ...(Object.keys(fastSlots).length ? [{ id: 'fast', name: 'Fast', harnessId: 'omp', isBot: false, models: [{ provider: 'openai-codex', model: fastModel, slots: fastSlots }] }] : []),
+        ]);
+        return (0, plan_limits_js_1.computePlanLimits)({ slices: [slice], samples, now: NOW, calibrate: true }).windows[0];
+    };
+    const normalOnly = run([0, 0, 0, 0, 0, 0, 0, 0]);
+    assert.equal(normalOnly.calibration.status, 'calibrated');
+    assert.ok(Math.abs((normalOnly.calibration.usdPerPercent ?? 0) - 10) < 1e-9);
+    assert.equal(normalOnly.fastSpendUsd, 0);
+    assert.equal(normalOnly.fastUsdPerPercent, null);
+    assert.equal(normalOnly.rows[0].fastSpendUsd, undefined);
+    const mixed = run([0, 40, 5, 0, 80, 12, 0, 25]);
+    assert.equal(mixed.calibration.intervals, normalOnly.calibration.intervals);
+    assert.ok(Math.abs((mixed.calibration.usdPerPercent ?? 0) - 10) < 1e-9, `normal $/% must match normal-only data (got ${mixed.calibration.usdPerPercent})`);
+    assert.ok(Math.abs((mixed.fastUsdPerPercent ?? 0) - 5) < 1e-9, 'Fast buys half the standard $ per 1%');
+    assert.equal(mixed.fastSpendUsd, 162);
+    const fastRow = mixed.rows.find(r => r.id === 'fast');
+    const normalRow = mixed.rows.find(r => r.id === 'normal');
+    assert.equal(fastRow.fastSpendUsd, 162);
+    assert.equal(fastRow.spendUsd, 162, 'spend stays at the standard rate');
+    assert.ok(Math.abs((fastRow.estFraction ?? 0) - 0.324) < 1e-9, 'its share of the meter counts 2x');
+    assert.ok(Math.abs((normalRow.estFraction ?? 0) - normalRow.spendUsd / 1000) < 1e-9);
+    // A Fast model with no documented multiplier: those intervals are left out rather than skewing the fit.
+    const unknown = run([0, 40, 5, 0, 80, 12, 0, 25], 'gpt-9-nova');
+    assert.equal(unknown.calibration.intervals, 3);
+    assert.equal(unknown.calibration.status, 'learning', 'three clean intervals are not enough to calibrate');
+    const unknownMore = run([0, 0, 0, 0, 0, 0, 40, 25], 'gpt-9-nova');
+    assert.equal(unknownMore.calibration.intervals, 6);
+    assert.ok(Math.abs((unknownMore.calibration.usdPerPercent ?? 0) - 10) < 1e-9);
+    assert.equal(unknownMore.fastUsdPerPercent, null, 'no Fast $/% without a multiplier');
+    assert.equal(unknownMore.rows.find(r => r.id === 'fast').fastSpendUsd, 65);
+});
+test('Fast spend crosses peers and the session estimate at its allowance multiplier', () => {
+    const slot = (0, plan_limits_js_1.utcSlotKey)(NOW - HOUR);
+    const peer = (0, plan_limits_js_1.sanitizeHostPlanLimitSlice)({ sessions: [{ id: 's', models: [
+                    { provider: 'openai-codex', model: 'gpt-6.1-sol', slots: { [slot]: { cost: 10, calls: 1, fastCost: 4, ultrafastCost: 2 } } },
+                    { provider: 'openai-codex', model: 'gpt-6.2-sol', slots: { [slot]: { cost: 1, calls: 1, fastCost: 3 } } },
+                ] }] }, { hostId: 'peer', hostLabel: 'Peer', now: NOW });
+    assert.deepEqual(peer?.sessions[0].models.map(m => m.slots[slot]), [{ cost: 10, calls: 1, fastCost: 4, ultrafastCost: 2 }]);
+    const rate = { account: 'default', provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', fractionPerUsd: 0.001, usdPerPercent: 10, intervals: 8, totalDelta: 0.5, resetsAt: RESET, usedFraction: 0.9, windowStart: NOW - DAY, calibrated: true };
+    const est = (0, plan_limits_js_1.estimateSessionPlanLimits)([{ provider: 'openai-codex', model: 'gpt-6.1-sol', totalCostUsd: 10, totalQuotaCostUsd: 30, currentWeekCostUsd: 10, handoverCostUsd: 0, slots: peer.sessions[0].models[0].slots }], 1, [rate], NOW);
+    // 4 normal + 4 Fast x2.5 + 2 Ultrafast x8 = 30 quota-equivalent $.
+    assert.ok(Math.abs((est?.[0].currentWeekFraction ?? 0) - 0.030) < 1e-9);
+    assert.ok(Math.abs((est?.[0].estimatedFraction ?? 0) - 0.030) < 1e-9);
+});

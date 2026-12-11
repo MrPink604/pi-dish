@@ -9,7 +9,12 @@ import { dishDir, replaceFile, replaceFileDurably } from './dish-store';
 import { finite, record as isRecord } from './helper-values';
 
 export type PlanProvider = 'anthropic' | 'openai-codex' | 'google-antigravity';
-export interface UsageSlotBucket { cost: number; calls: number; rolloverCost?: number; rolloverCalls?: number }
+/** Speed tier a turn was served at: OMP's `serviceTier` priority (Fast) or ultrafast; anything else is normal. */
+export type PlanServiceTier = 'normal' | 'fast' | 'ultrafast';
+/** `cost` is standard-rate notional $; `fastCost`/`ultrafastCost` are the parts of it served at those tiers. */
+export interface UsageSlotBucket {
+  cost: number; calls: number; rolloverCost?: number; rolloverCalls?: number; fastCost?: number; ultrafastCost?: number;
+}
 export interface PlanLimitSample {
   t: number; account: string; provider: PlanProvider; limitId: string; label: string;
   u: number; r: number | null; src: 'diag' | 'cli' | 'peer'; plan?: string | null; online?: boolean;
@@ -36,13 +41,21 @@ export interface PlanLimitRow {
   id: string; name: string; hostId: string; hostLabel: string; harnessId: string;
   isBot: boolean; isPrivateAggregate?: boolean; spendUsd: number; shareOfObserved: number;
   estFraction: number | null; handoverSpendUsd: number; handoverFraction: number | null; calls: number;
+  /** Standard-rate $ of Fast/Ultrafast turns (part of `spendUsd`); absent when none. */
+  fastSpendUsd?: number;
 }
-export interface PlanLimitOtherRow { count: number; spendUsd: number; shareOfObserved: number; estFraction: number | null }
+export interface PlanLimitOtherRow {
+  count: number; spendUsd: number; shareOfObserved: number; estFraction: number | null; fastSpendUsd?: number;
+}
 export interface PlanLimitWindowAttribution {
   account: string; provider: PlanProvider; limitId: string; label: string; planType: string | null;
   sliding: boolean; usedFraction: number; resetsAt: number | null; sampledAt: number; windowStart: number;
   calibration: PlanLimitCalibration; observedSpendUsd: number; attributedFraction: number | null;
   externalFraction: number | null; rows: PlanLimitRow[]; otherRow: PlanLimitOtherRow | null;
+  /** Standard-rate $ of Fast/Ultrafast turns in the window (part of `observedSpendUsd`). */
+  fastSpendUsd: number;
+  /** Standard-rate $ per 1% for this window's Fast/Ultrafast turns; null without such spend or a calibration. */
+  fastUsdPerPercent: number | null;
 }
 export interface PlanLimitRate {
   account: string; provider: PlanProvider; limitId: string; label: string;
@@ -58,6 +71,47 @@ export interface SessionPlanLimitEntry {
   provider: PlanProvider; limitId: string; label: string; calibrated: boolean;
   estimatedFraction: number | null; currentWeekFraction: number | null;
   handoverFraction: number | null; avgTurnFraction: number | null; usdPerPercent: number | null;
+}
+
+/**
+ * Plan-allowance multipliers relative to Standard on the same model: Codex "Included usage" speed multipliers
+ * (learn.chatgpt.com/codex/pricing#speed-multipliers, read 2026-12-11). OMP's catalog `serviceTierCost` carries the
+ * same values except gpt-6.3-astra (OMP 2.5x, docs 2x). A fast turn on a model missing here has an unknown multiplier.
+ */
+const SPEED_MULTIPLIERS: readonly { provider: PlanProvider; model: RegExp; fast: number; ultrafast: number | null }[] = [
+  { provider: 'openai-codex', model: /^gpt-6\.3-astra\b/, fast: 2, ultrafast: null },
+  { provider: 'openai-codex', model: /^gpt-6\.2-(?:astra|sol)\b/, fast: 2, ultrafast: 6 },
+  { provider: 'openai-codex', model: /^gpt-6\.1-sol\b/, fast: 2.5, ultrafast: 8 },
+  { provider: 'openai-codex', model: /^gpt-6\.1-terra\b/, fast: 2.5, ultrafast: null },
+  { provider: 'openai-codex', model: /^gpt-6-astra\b/, fast: 2.5, ultrafast: 8 },
+  { provider: 'openai-codex', model: /^gpt-6-(?:sol|luna)\b/, fast: 2.5, ultrafast: null },
+];
+
+/** OMP's served (or requested) service tier string as a plan tier; null when absent. */
+export function planTierOf(value: unknown): PlanServiceTier | null {
+  if (value === 'priority') return 'fast';
+  if (value === 'ultrafast') return 'ultrafast';
+  return typeof value === 'string' && value ? 'normal' : null;
+}
+
+/** Allowance used per standard-rate $ at `tier`, relative to normal; null when unknown. */
+export function planTierMultiplier(provider: unknown, model: unknown, tier: PlanServiceTier): number | null {
+  if (tier === 'normal') return 1;
+  const canon = canonicalPlanProvider(provider);
+  const id = typeof model === 'string' ? model.toLowerCase() : '';
+  return SPEED_MULTIPLIERS.find(r => r.provider === canon && r.model.test(id))?.[tier] ?? null;
+}
+
+/**
+ * Quota-equivalent $ for one model's slot sums: standard $ with Fast/Ultrafast turns scaled by their multiplier.
+ * `known` is false when such a turn's multiplier is missing; that spend is then counted at 1x.
+ */
+export function quotaSpend(
+  provider: unknown, model: unknown, s: { cost: number; fastCost: number; ultrafastCost: number },
+): { usd: number; known: boolean } {
+  const fast = s.fastCost > 0 ? planTierMultiplier(provider, model, 'fast') : 1;
+  const ultra = s.ultrafastCost > 0 ? planTierMultiplier(provider, model, 'ultrafast') : 1;
+  return { usd: s.cost + s.fastCost * ((fast ?? 1) - 1) + s.ultrafastCost * ((ultra ?? 1) - 1), known: fast != null && ultra != null };
 }
 
 export const DEFAULT_ACCOUNT = 'default';
@@ -165,11 +219,16 @@ export function sanitizeHostPlanLimitSlice(
         if (!finite(rawBucket.cost) || rawBucket.cost < 0 || !finite(rawBucket.calls) || rawBucket.calls < 0) continue;
         if (rawBucket.rolloverCost !== undefined && (!finite(rawBucket.rolloverCost) || rawBucket.rolloverCost < 0)) continue;
         if (rawBucket.rolloverCalls !== undefined && (!finite(rawBucket.rolloverCalls) || rawBucket.rolloverCalls < 0)) continue;
+        const fastCost = finite(rawBucket.fastCost) && rawBucket.fastCost > 0 ? rawBucket.fastCost : 0;
+        const ultrafastCost = finite(rawBucket.ultrafastCost) && rawBucket.ultrafastCost > 0 ? rawBucket.ultrafastCost : 0;
+        if (fastCost + ultrafastCost > rawBucket.cost * (1 + 1e-9)) continue;
         slots[slotKey] = {
           cost: rawBucket.cost,
           calls: rawBucket.calls,
           ...(finite(rawBucket.rolloverCost) && rawBucket.rolloverCost > 0 ? { rolloverCost: rawBucket.rolloverCost } : {}),
           ...(finite(rawBucket.rolloverCalls) && rawBucket.rolloverCalls > 0 ? { rolloverCalls: rawBucket.rolloverCalls } : {}),
+          ...(fastCost ? { fastCost } : {}),
+          ...(ultrafastCost ? { ultrafastCost } : {}),
         };
         hasSlot = true;
       }
@@ -196,9 +255,11 @@ export function sanitizeHostPlanLimitSlice(
   };
 }
 
-export function sumSlotsInRange(slots: Readonly<Record<string, unknown>>, fromMs: number, toMs: number): { cost: number; calls: number; rolloverCost: number } {
-  let cost = 0, calls = 0, rolloverCost = 0;
-  if (!(toMs > fromMs) || !isRecord(slots)) return { cost, calls, rolloverCost };
+export function sumSlotsInRange(slots: Readonly<Record<string, unknown>>, fromMs: number, toMs: number): {
+  cost: number; calls: number; rolloverCost: number; fastCost: number; ultrafastCost: number;
+} {
+  let cost = 0, calls = 0, rolloverCost = 0, fastCost = 0, ultrafastCost = 0;
+  if (!(toMs > fromMs) || !isRecord(slots)) return { cost, calls, rolloverCost, fastCost, ultrafastCost };
   for (const [key, b] of Object.entries(slots)) {
     if (!isRecord(b)) continue;
     const start = parseUtcSlotMs(key);
@@ -209,8 +270,10 @@ export function sumSlotsInRange(slots: Readonly<Record<string, unknown>>, fromMs
     if (finite(b.cost) && b.cost > 0) cost += b.cost * w;
     if (finite(b.calls) && b.calls > 0) calls += b.calls * w;
     if (finite(b.rolloverCost) && b.rolloverCost > 0) rolloverCost += b.rolloverCost * w;
+    if (finite(b.fastCost) && b.fastCost > 0) fastCost += b.fastCost * w;
+    if (finite(b.ultrafastCost) && b.ultrafastCost > 0) ultrafastCost += b.ultrafastCost * w;
   }
-  return { cost, calls, rolloverCost };
+  return { cost, calls, rolloverCost, fastCost, ultrafastCost };
 }
 
 function normalizeResetMs(raw: unknown): number | null {
@@ -540,9 +603,13 @@ function isNewEpoch(prev: PlanLimitSample, next: PlanLimitSample, sliding: boole
     || next.u < prev.u - RESET_CREDIT_DROP;
 }
 
+/**
+ * `spendInRange` returns quota-equivalent $ (`quotaSpend`), or null for an interval holding Fast/Ultrafast spend whose
+ * multiplier is unknown; such intervals are left out so they cannot shift the normal-mode $/%.
+ */
 export function calibrateLimit(
   rawSamples: readonly PlanLimitSample[],
-  spendInRange: (fromMs: number, toMs: number) => number,
+  spendInRange: (fromMs: number, toMs: number) => number | null,
   { sliding, now, since = 0 }: { sliding: boolean; now: number; since?: number },
 ): { calibration: PlanLimitCalibration; currentEpochStart: number } {
   const samples = [...rawSamples].sort((a, b) => a.t - b.t);
@@ -572,7 +639,7 @@ export function calibrateLimit(
       if (du < minStep) continue;
       if (cur.online !== false && anchor.online !== false) {
         const spend = spendInRange(anchor.t, cur.t);
-        const budget = spend > 0.001 ? spend / du : 0;
+        const budget = spend != null && spend > 0.001 ? spend / du : 0;
         if (budget >= 1 && budget <= 1_000_000) {
           points.push({ value: budget, weight: du * Math.pow(2, -Math.max(0, now - cur.t) / HALF_LIFE_MS), du });
         }
@@ -602,17 +669,22 @@ export function attributeWindow(input: {
   const { slices, provider, limitId, siblingLimitIds, windowStart, now, usedFraction } = input;
   const rawRows: {
     id: string; name: string; hostId: string; hostLabel: string; harnessId: string; isBot: boolean;
-    isPrivateAggregate?: boolean; spendUsd: number; handoverSpendUsd: number; calls: number;
+    isPrivateAggregate?: boolean; spendUsd: number; handoverSpendUsd: number; calls: number; fastSpendUsd: number; quotaUsd: number;
   }[] = [];
+  // Known-multiplier Fast/Ultrafast spend, at standard rate and quota-equivalent, for the window's fast $/%.
+  let fastStdUsd = 0, fastQuotaUsd = 0;
   for (const slice of slices) {
     if (!isRecord(slice)) continue;
     for (const sess of Array.isArray(slice.sessions) ? slice.sessions : []) {
       if (!isRecord(sess) || typeof sess.id !== 'string' || !sess.id) continue;
-      let spendUsd = 0, handoverSpendUsd = 0, calls = 0;
+      let spendUsd = 0, handoverSpendUsd = 0, calls = 0, fastSpendUsd = 0, quotaUsd = 0;
       for (const m of Array.isArray(sess.models) ? sess.models : []) {
         if (!isRecord(m) || !isRecord(m.slots) || !modelMatchesWeeklyLimit(m.provider, m.model, limitId, siblingLimitIds)) continue;
         const s = sumSlotsInRange(m.slots, windowStart, now);
-        spendUsd += s.cost; handoverSpendUsd += s.rolloverCost; calls += s.calls;
+        const q = quotaSpend(m.provider, m.model, s);
+        const fast = s.fastCost + s.ultrafastCost;
+        spendUsd += s.cost; handoverSpendUsd += s.rolloverCost; calls += s.calls; fastSpendUsd += fast; quotaUsd += q.usd;
+        if (q.known && fast > 0) { fastStdUsd += fast; fastQuotaUsd += q.usd - (s.cost - fast); }
       }
       if (spendUsd > 0 || calls > 0) {
         rawRows.push({
@@ -621,34 +693,45 @@ export function attributeWindow(input: {
           hostLabel: typeof slice.hostLabel === 'string' ? slice.hostLabel : '',
           harnessId: typeof sess.harnessId === 'string' ? sess.harnessId : '', isBot: sess.isBot === true,
           ...(sess.isPrivateAggregate === true ? { isPrivateAggregate: true } : {}),
-          spendUsd, handoverSpendUsd, calls: Math.round(calls),
+          spendUsd, handoverSpendUsd, calls: Math.round(calls), fastSpendUsd, quotaUsd,
         });
       }
     }
   }
-  rawRows.sort((a, b) => b.spendUsd - a.spendUsd || b.calls - a.calls);
+  rawRows.sort((a, b) => b.quotaUsd - a.quotaUsd || b.calls - a.calls);
   const observedSpendUsd = rawRows.reduce((s, r) => s + r.spendUsd, 0);
+  const observedQuotaUsd = rawRows.reduce((s, r) => s + r.quotaUsd, 0);
+  const windowFastUsd = rawRows.reduce((s, r) => s + r.fastSpendUsd, 0);
   const k = input.calibration.fractionPerUsd;
   let scale = 1, scaled = false, attributedFraction: number | null = null, externalFraction: number | null = null;
   if (k != null) {
-    const rawTotal = observedSpendUsd * k;
+    const rawTotal = observedQuotaUsd * k;
     if (rawTotal > usedFraction && rawTotal > 0) { scale = usedFraction / rawTotal; scaled = true; }
     attributedFraction = Math.min(usedFraction, rawTotal * scale);
     externalFraction = Math.max(0, usedFraction - attributedFraction);
   }
-  const toRow = (r: typeof rawRows[number]): PlanLimitRow => ({
-    ...r, shareOfObserved: observedSpendUsd > 0 ? r.spendUsd / observedSpendUsd : 0,
-    estFraction: k != null ? r.spendUsd * k * scale : null,
+  const toRow = ({ quotaUsd, fastSpendUsd, ...r }: typeof rawRows[number]): PlanLimitRow => ({
+    ...r, shareOfObserved: observedQuotaUsd > 0 ? quotaUsd / observedQuotaUsd : 0,
+    estFraction: k != null ? quotaUsd * k * scale : null,
     handoverFraction: k != null && r.handoverSpendUsd > 0 ? r.handoverSpendUsd * k * scale : null,
+    ...(fastSpendUsd > 0 ? { fastSpendUsd } : {}),
   });
   const rest = rawRows.slice(MAX_ROWS);
   const restSpend = rest.reduce((s, r) => s + r.spendUsd, 0);
+  const restQuota = rest.reduce((s, r) => s + r.quotaUsd, 0);
+  const restFast = rest.reduce((s, r) => s + r.fastSpendUsd, 0);
+  const usdPerPercent = input.calibration.usdPerPercent;
   return {
     account: input.account, provider, limitId, label: input.label, planType: input.planType,
     sliding: input.sliding, usedFraction, resetsAt: input.resetsAt, sampledAt: input.sampledAt, windowStart,
     calibration: { ...input.calibration, scaled, scale }, observedSpendUsd, attributedFraction, externalFraction,
     rows: rawRows.slice(0, MAX_ROWS).map(toRow),
-    otherRow: rest.length ? { count: rest.length, spendUsd: restSpend, shareOfObserved: observedSpendUsd > 0 ? restSpend / observedSpendUsd : 0, estFraction: k != null ? restSpend * k * scale : null } : null,
+    otherRow: rest.length ? {
+      count: rest.length, spendUsd: restSpend, shareOfObserved: observedQuotaUsd > 0 ? restQuota / observedQuotaUsd : 0,
+      estFraction: k != null ? restQuota * k * scale : null, ...(restFast > 0 ? { fastSpendUsd: restFast } : {}),
+    } : null,
+    fastSpendUsd: windowFastUsd,
+    fastUsdPerPercent: usdPerPercent != null && fastQuotaUsd > 0 ? usdPerPercent * fastStdUsd / fastQuotaUsd : null,
   };
 }
 
@@ -688,7 +771,7 @@ export function computePlanLimits(input: {
     if (now - latest.t > WEEK_MS) continue;
     const sliding = latest.provider === 'google-antigravity';
     const siblingLimitIds = limitIdsByProvider.get(latest.provider) ?? [];
-    const spendInRange = (fromMs: number, toMs: number) => {
+    const spendInRange = (fromMs: number, toMs: number): number | null => {
       let sum = 0;
       for (const slice of input.slices) {
         if (!isRecord(slice)) continue;
@@ -696,7 +779,9 @@ export function computePlanLimits(input: {
           if (!isRecord(sess)) continue;
           for (const m of Array.isArray(sess.models) ? sess.models : []) {
             if (isRecord(m) && isRecord(m.slots) && modelMatchesWeeklyLimit(m.provider, m.model, latest.limitId, siblingLimitIds)) {
-              sum += sumSlotsInRange(m.slots, fromMs, toMs).cost;
+              const q = quotaSpend(m.provider, m.model, sumSlotsInRange(m.slots, fromMs, toMs));
+              if (!q.known) return null;
+              sum += q.usd;
             }
           }
         }
@@ -747,6 +832,8 @@ export function estimateSessionPlanLimits(
   models: readonly {
     provider: string; model: string; totalCostUsd: number; currentWeekCostUsd: number; handoverCostUsd: number;
     currentWeekHandoverCostUsd?: number; slots?: Readonly<Record<string, UsageSlotBucket>>;
+    /** Quota-equivalent lifetime $ (`quotaSpend`); falls back to `totalCostUsd`. */
+    totalQuotaCostUsd?: number;
   }[],
   turns: number,
   rates: readonly PlanLimitRate[] = getCachedPlanLimitRates(),
@@ -763,10 +850,10 @@ export function estimateSessionPlanLimits(
     for (const m of models) {
       if (!modelMatchesWeeklyLimit(m.provider, m.model, rate.limitId, siblings)) continue;
       matched = true;
-      totalCost += m.totalCostUsd;
+      totalCost += finite(m.totalQuotaCostUsd) ? m.totalQuotaCostUsd : m.totalCostUsd;
       if (m.slots) {
         const range = sumSlotsInRange(m.slots, weekStart, now);
-        weekCost += range.cost;
+        weekCost += quotaSpend(m.provider, m.model, range).usd;
         weekHandoverCost += range.rolloverCost;
       } else {
         weekCost += m.currentWeekCostUsd;

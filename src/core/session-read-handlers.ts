@@ -27,7 +27,7 @@ import {
   getSessionStats, readSessionMessageById, readSessionMessages, readSessionMessagesAtLeaf, readSessionSearchText,
 } from './session-files';
 import type { SessionMessage } from './session-files';
-import { estimateSessionPlanLimits, isPlanLimitsHub, sumSlotsInRange, WEEK_MS } from './plan-limits';
+import { estimateSessionPlanLimits, isPlanLimitsHub, quotaSpend, sumSlotsInRange, WEEK_MS } from './plan-limits';
 import { readDishSettings } from './dish-store';
 import * as remoteHosts from './remote-hosts';
 import { liveSessionSupports, routeIdentity, sessionIdentityFields } from './session-ownership';
@@ -635,6 +635,9 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
             currentWeekCostUsd: week.cost,
             handoverCostUsd: m.handoverCostUsd,
             currentWeekHandoverCostUsd: week.rolloverCost,
+            // Allowance-equivalent $ (Fast/Ultrafast turns scaled); what plan-limit rates apply to.
+            totalQuotaCostUsd: quotaSpend(m.provider, m.model, { cost: m.totalCostUsd, fastCost: m.fastCostUsd, ultrafastCost: m.ultrafastCostUsd }).usd,
+            currentWeekQuotaCostUsd: quotaSpend(m.provider, m.model, week).usd,
           };
         })
         : null;

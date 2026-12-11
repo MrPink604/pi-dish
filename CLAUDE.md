@@ -634,7 +634,17 @@ plus the same-origin JSON mutation guard) records a marker in
 `~/.pi/dish/plan-limits-resets.json` instead of deleting samples:
 `calibrateLimit`'s `since` skips every interval whose anchor predates it, while
 epoch tracking and the current bar still use all samples. Callers of
-`computePlanLimits` must pass `resets: getPlanLimitResets()`. The breakdown's
+`computePlanLimits` must pass `resets: getPlanLimitResets()`.
+Fast mode is tier-aware: each assistant turn's tier comes from OMP's served
+`message.serviceTier` (`priority` = Fast, `ultrafast`), else the
+`service_tier_change` continuity, else normal (`assistantPlanTier`). Slots keep
+standard-rate `cost` and record the Fast/Ultrafast parts as `fastCost`/
+`ultrafastCost`; the fit, attribution and session estimates use
+quota-equivalent $ (`quotaSpend`), scaling those parts by `SPEED_MULTIPLIERS`
+(Codex "Included usage" speed multipliers). The learned `usdPerPercent` is
+therefore the normal-mode $/% whatever the Fast mix; `fastUsdPerPercent` is the
+window's Fast $/%. An interval with Fast spend on a model missing from the table
+is left out of the fit. The breakdown's
 Reset learning control appears only when the answering hub advertises the
 capability; a 404 still renders as a clear error.
 

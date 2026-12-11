@@ -311,6 +311,8 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
             cur.calls += slot.calls;
             if (slot.rolloverCost) cur.rolloverCost = (cur.rolloverCost || 0) + slot.rolloverCost;
             if (slot.rolloverCalls) cur.rolloverCalls = (cur.rolloverCalls || 0) + slot.rolloverCalls;
+            if (slot.fastCost) cur.fastCost = (cur.fastCost || 0) + slot.fastCost;
+            if (slot.ultrafastCost) cur.ultrafastCost = (cur.ultrafastCost || 0) + slot.ultrafastCost;
           }
         } else {
           models.push({ provider, model: bucket.model, slots: recent });

@@ -493,9 +493,13 @@ function planLimitBreakdownHtml(
   const cal = win.calibration;
   const calibrated = cal.status === 'calibrated';
   const since = cal.resetAt != null ? ` · reset ${new Date(cal.resetAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : '';
+  const fastRate = calibrated && win.fastUsdPerPercent != null ? ` · fast ${formatUsdShort(win.fastUsdPerPercent)}/1%` : '';
   const meta = (calibrated && cal.usdPerPercent != null
-    ? `${formatUsdShort(cal.usdPerPercent)}/1% · ${cal.intervals} intervals${cal.scaled ? ' · capped' : ''}`
+    ? `${formatUsdShort(cal.usdPerPercent)}/1%${fastRate} · ${cal.intervals} intervals${cal.scaled ? ' · capped' : ''}`
     : `Learning… (${cal.intervals}/${cal.needIntervals} intervals)`) + since;
+  // Fast tag: whole-row Fast spend reads "fast"; a mix names the Fast part.
+  const fastTag = (spendUsd: number, fastUsd: number) => fastUsd > 0
+    ? `<span class="plan-limit-fast">${escapeHtml(fastUsd >= spendUsd * 0.995 ? 'fast' : `fast ${formatUsdShort(fastUsd)}`)}</span>` : '';
   const rowsHtml = win.rows.map(row => {
     const subParts: string[] = [];
     if (options.multiHost && row.hostLabel && !row.isPrivateAggregate) subParts.push(row.hostLabel);
@@ -505,7 +509,8 @@ function planLimitBreakdownHtml(
         ? `incl. ${formatHandoverPct(row.handoverFraction)} handover`
         : `incl. ${formatUsdShort(row.handoverSpendUsd)} handover`);
     }
-    const sub = subParts.length ? `<span class="plan-limit-row-sub">${escapeHtml(subParts.join(' · '))}</span>` : '';
+    const tag = fastTag(row.spendUsd, row.fastSpendUsd);
+    const sub = subParts.length || tag ? `<span class="plan-limit-row-sub">${tag}${escapeHtml((tag && subParts.length ? ' · ' : '') + subParts.join(' · '))}</span>` : '';
     const primary = row.estFraction != null
       ? formatPlanLimitPct(row.estFraction)
       : `${Math.round(row.shareOfObserved * 100)}% share`;
@@ -514,7 +519,8 @@ function planLimitBreakdownHtml(
     if (row.isPrivateAggregate) return `<div class="plan-limit-row plan-limit-row-muted">${inner}</div>`;
     return `<button type="button" class="plan-limit-row plan-limit-row-btn" data-pl-session-id="${escapeHtml(row.id)}" data-pl-session-host="${escapeHtml(row.hostId)}">${inner}</button>`;
   }).join('');
-  const otherHtml = win.otherRow ? `<div class="plan-limit-row plan-limit-row-muted"><span class="plan-limit-row-main"><span class="plan-limit-row-name">Other sessions (${win.otherRow.count})</span></span><span class="plan-limit-row-val"><strong>${escapeHtml(win.otherRow.estFraction != null ? formatPlanLimitPct(win.otherRow.estFraction) : `${Math.round(win.otherRow.shareOfObserved * 100)}% share`)}</strong><small>${escapeHtml(formatUsdShort(win.otherRow.spendUsd))}</small></span></div>` : '';
+  const otherTag = win.otherRow ? fastTag(win.otherRow.spendUsd, win.otherRow.fastSpendUsd) : '';
+  const otherHtml = win.otherRow ? `<div class="plan-limit-row plan-limit-row-muted"><span class="plan-limit-row-main"><span class="plan-limit-row-name">Other sessions (${win.otherRow.count})</span>${otherTag ? `<span class="plan-limit-row-sub">${otherTag}</span>` : ''}</span><span class="plan-limit-row-val"><strong>${escapeHtml(win.otherRow.estFraction != null ? formatPlanLimitPct(win.otherRow.estFraction) : `${Math.round(win.otherRow.shareOfObserved * 100)}% share`)}</strong><small>${escapeHtml(formatUsdShort(win.otherRow.spendUsd))}</small></span></div>` : '';
   const hostHints = unattributedHosts.map(h => `${h.label} ${h.reason}`).join(', ');
   const extSub = hostHints ? `other clients or ${hostHints}` : 'other clients or unindexed hosts';
   const extVal = calibrated && win.externalFraction != null
