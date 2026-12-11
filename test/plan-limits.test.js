@@ -807,3 +807,30 @@ test('resetPlanLimitLearning persists a marker across restarts, keeps samples, a
             process.env.HOME = prevHome;
     }
 });
+test('reset markers older than the sample horizon expire at load and in the fit', () => {
+    const home = (0, test_env_js_1.createTestTempDir)('pi-dish-plreset-old-');
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    (0, plan_limits_js_1.resetPlanLimitsForTests)();
+    try {
+        const expired = { account: plan_limits_js_1.DEFAULT_ACCOUNT, provider: 'openai-codex', limitId: null, at: NOW - plan_limits_js_1.SAMPLE_MAX_AGE_MS - HOUR };
+        const live = { ...expired, at: NOW - 2 * DAY };
+        const key = { account: plan_limits_js_1.DEFAULT_ACCOUNT, provider: 'openai-codex', limitId: 'openai-codex:primary' };
+        assert.equal((0, plan_limits_js_1.planLimitResetCutoff)([expired], key, NOW), 0);
+        assert.equal((0, plan_limits_js_1.planLimitResetCutoff)([expired, live], key, NOW), live.at);
+        const report = (0, plan_limits_js_1.computePlanLimits)({ slices: [], samples: [codex({ t: NOW - HOUR, u: 0.2 })], now: NOW, resets: [expired] });
+        assert.equal(report.windows[0].calibration.resetAt, undefined, 'an expired marker no longer shows "· reset <date>"');
+        const dish = path.join(home, '.pi', 'dish');
+        fs.mkdirSync(dish, { recursive: true });
+        const oldAt = Date.now() - plan_limits_js_1.SAMPLE_MAX_AGE_MS - HOUR, freshAt = Date.now() - HOUR;
+        fs.writeFileSync(path.join(dish, 'plan-limits-resets.json'), JSON.stringify({ version: 1, resets: [{ ...expired, at: oldAt }, { ...live, at: freshAt }] }));
+        assert.deepEqual((0, plan_limits_js_1.getPlanLimitResets)().map(r => r.at), [freshAt], 'expired markers are dropped on load');
+    }
+    finally {
+        (0, plan_limits_js_1.resetPlanLimitsForTests)();
+        if (prevHome === undefined)
+            delete process.env.HOME;
+        else
+            process.env.HOME = prevHome;
+    }
+});

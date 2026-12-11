@@ -396,7 +396,7 @@ function getStore(now = Date.now()): StoreState {
     const raw: unknown = JSON.parse(fs.readFileSync(st.resetsFile, 'utf8'));
     for (const v of isRecord(raw) && Array.isArray(raw.resets) ? raw.resets : []) {
       const provider = isRecord(v) ? canonicalPlanProvider(v.provider) : null;
-      if (!isRecord(v) || !provider || typeof v.account !== 'string' || !v.account || !finite(v.at) || v.at <= 0) continue;
+      if (!isRecord(v) || !provider || typeof v.account !== 'string' || !v.account || !finite(v.at) || v.at < now - SAMPLE_MAX_AGE_MS) continue;
       if (v.limitId !== null && (typeof v.limitId !== 'string' || !v.limitId)) continue;
       st.resets.push({ account: v.account, provider, limitId: v.limitId, at: v.at });
     }
@@ -481,13 +481,17 @@ export function getCachedPlanLimitRates(): PlanLimitRate[] { return getStore().r
 
 export function getPlanLimitResets(): PlanLimitReset[] { return [...getStore().resets]; }
 
-/** The time before which meter ticks are ignored for this limit (0 when never reset). */
+/**
+ * The time before which meter ticks are ignored for this limit (0 when never reset). A marker older than the sample
+ * horizon hides nothing still stored, so it no longer applies.
+ */
 export function planLimitResetCutoff(
-  resets: readonly PlanLimitReset[], key: Pick<PlanLimitSample, 'account' | 'provider' | 'limitId'>,
+  resets: readonly PlanLimitReset[], key: Pick<PlanLimitSample, 'account' | 'provider' | 'limitId'>, now = Date.now(),
 ): number {
   let at = 0;
   for (const r of resets) {
-    if (r.account === key.account && r.provider === key.provider && (r.limitId === null || r.limitId === key.limitId)) at = Math.max(at, r.at);
+    if (r.at >= now - SAMPLE_MAX_AGE_MS && r.account === key.account && r.provider === key.provider
+      && (r.limitId === null || r.limitId === key.limitId)) at = Math.max(at, r.at);
   }
   return at;
 }
@@ -701,7 +705,7 @@ export function computePlanLimits(input: {
     };
     const needDelta = sliding ? MIN_TOTAL_SLIDING : MIN_TOTAL_TUMBLING;
     const { calibration, currentEpochStart } = allowCalibrate
-      ? calibrateLimit(list, spendInRange, { sliding, now, since: planLimitResetCutoff(input.resets ?? [], latest) })
+      ? calibrateLimit(list, spendInRange, { sliding, now, since: planLimitResetCutoff(input.resets ?? [], latest, now) })
       : {
         calibration: {
           status: 'learning' as const, fractionPerUsd: null, usdPerPercent: null,

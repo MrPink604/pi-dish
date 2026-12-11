@@ -8,7 +8,7 @@ import {
   attributeWindow, calibrateLimit, computePlanLimits, createPlanLimitsPoller, DEFAULT_ACCOUNT,
   estimateSessionPlanLimits, extractRateLimitSamples, extractUsageLimitsSamples, flushPlanLimits,
   getCachedPlanLimitRates, getPlanLimitResets, getStoredPlanLimitSamples, isWeeklyLimit, MAX_SAMPLES,
-  modelMatchesWeeklyLimit, recordPlanLimitSamples, resetPlanLimitLearning, resetPlanLimitsForTests, SAMPLE_MAX_AGE_MS,
+  modelMatchesWeeklyLimit, planLimitResetCutoff, recordPlanLimitSamples, resetPlanLimitLearning, resetPlanLimitsForTests, SAMPLE_MAX_AGE_MS,
   sanitizeHostPlanLimitSlice, SLOT_RETENTION_MS, utcSlotKey, WEEK_MS,
   type HostPlanLimitSlice, type PlanLimitSample,
 } from '../lib/plan-limits.js';
@@ -798,6 +798,31 @@ test('resetPlanLimitLearning persists a marker across restarts, keeps samples, a
     const cal = relearned.windows.find(w => w.provider === 'openai-codex')!.calibration;
     assert.equal(cal.status, 'calibrated');
     assert.ok(Math.abs((cal.usdPerPercent ?? 0) - 10) < 0.5, `relearned $${cal.usdPerPercent}/1%`);
+  } finally {
+    resetPlanLimitsForTests();
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+  }
+});
+
+test('reset markers older than the sample horizon expire at load and in the fit', () => {
+  const home = createTestTempDir('pi-dish-plreset-old-');
+  const prevHome = process.env.HOME;
+  process.env.HOME = home;
+  resetPlanLimitsForTests();
+  try {
+    const expired = { account: DEFAULT_ACCOUNT, provider: 'openai-codex' as const, limitId: null, at: NOW - SAMPLE_MAX_AGE_MS - HOUR };
+    const live = { ...expired, at: NOW - 2 * DAY };
+    const key = { account: DEFAULT_ACCOUNT, provider: 'openai-codex' as const, limitId: 'openai-codex:primary' };
+    assert.equal(planLimitResetCutoff([expired], key, NOW), 0);
+    assert.equal(planLimitResetCutoff([expired, live], key, NOW), live.at);
+    const report = computePlanLimits({ slices: [], samples: [codex({ t: NOW - HOUR, u: 0.2 })], now: NOW, resets: [expired] });
+    assert.equal(report.windows[0].calibration.resetAt, undefined, 'an expired marker no longer shows "· reset <date>"');
+
+    const dish = path.join(home, '.pi', 'dish');
+    fs.mkdirSync(dish, { recursive: true });
+    const oldAt = Date.now() - SAMPLE_MAX_AGE_MS - HOUR, freshAt = Date.now() - HOUR;
+    fs.writeFileSync(path.join(dish, 'plan-limits-resets.json'), JSON.stringify({ version: 1, resets: [{ ...expired, at: oldAt }, { ...live, at: freshAt }] }));
+    assert.deepEqual(getPlanLimitResets().map(r => r.at), [freshAt], 'expired markers are dropped on load');
   } finally {
     resetPlanLimitsForTests();
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;

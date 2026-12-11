@@ -484,9 +484,12 @@ export function createUsageView(options: {
     }) || `<div class="usage-state">${usageLimitsLoading ? 'Loading subscription limits…' : 'No subscription limits reported by connected hosts.'}</div>`;
     body.querySelectorAll<HTMLButtonElement>('[data-pl-reset]').forEach(button => button.addEventListener('click', () => {
       if (!owns() || planReset.busy) return;
+      const key = button.closest<HTMLElement>('.plan-limit-breakdown')?.dataset.plKey;
       planReset = { armed: button.dataset.plReset || null, busy: null, notice: null };
       renderLimitsTab();
-      body.querySelector<HTMLButtonElement>('[data-pl-reset-confirm]')?.focus();
+      // Every breakdown of the group arms; focus stays in the one the user clicked.
+      const breakdown = [...body.querySelectorAll<HTMLElement>('.plan-limit-breakdown[data-pl-key]')].find(el => el.dataset.plKey === key);
+      breakdown?.querySelector<HTMLButtonElement>('[data-pl-reset-confirm]')?.focus();
     }, listener));
     body.querySelectorAll<HTMLButtonElement>('[data-pl-reset-cancel]').forEach(button => button.addEventListener('click', () => {
       if (!owns() || planReset.busy) return;

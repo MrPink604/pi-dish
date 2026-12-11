@@ -180,8 +180,11 @@ export declare function recordPlanLimitSamples(samples: readonly PlanLimitSample
 export declare function getStoredPlanLimitSamples(now?: number): PlanLimitSample[];
 export declare function getCachedPlanLimitRates(): PlanLimitRate[];
 export declare function getPlanLimitResets(): PlanLimitReset[];
-/** The time before which meter ticks are ignored for this limit (0 when never reset). */
-export declare function planLimitResetCutoff(resets: readonly PlanLimitReset[], key: Pick<PlanLimitSample, 'account' | 'provider' | 'limitId'>): number;
+/**
+ * The time before which meter ticks are ignored for this limit (0 when never reset). A marker older than the sample
+ * horizon hides nothing still stored, so it no longer applies.
+ */
+export declare function planLimitResetCutoff(resets: readonly PlanLimitReset[], key: Pick<PlanLimitSample, 'account' | 'provider' | 'limitId'>, now?: number): number;
 /**
  * Restart learning for one account group (or one of its limits) from `now`. Samples stay on disk; the fit ignores
  * ticks before the marker. Throws when the marker cannot be persisted, so a caller never reports a reset that a
