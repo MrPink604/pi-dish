@@ -73,6 +73,23 @@ the host with the id you got back (the CLI's `--json` output includes it).
 Calling `POST /api/sessions/new` directly, pass the same form as
 `requestedBySessionId`.
 
+## Plan-limit learning reset
+
+The hub (capability `planLimitsReset`) learns weekly plan-limit estimates per
+account group. When a provider changes what a subscription covers, restart
+learning for that group from now (samples are kept, only ignored by the fit):
+
+```bash
+curl -sS -X POST "$PI_DISH_URL/api/plan-limits/reset" \
+  -H 'Content-Type: application/json' -H 'X-Pi-Dish-Client: 1' \
+  ${PI_DISH_TOKEN:+-H "Authorization: Bearer $PI_DISH_TOKEN"} \
+  -d '{"accountGroup":"openai-codex"}'
+```
+
+Groups: `anthropic`, `openai-codex`, `google-antigravity`; add `"limitId"` to
+reset one weekly limit. Not on the hub? Use `$PI_DISH_URL/hosts/<hub>/api/…`.
+A non-hub answers 409, an unknown group or limit 400.
+
 ## Failure vocabulary
 
 Unreachable hosts carry a classified reason (`ssh_auth_failed`,

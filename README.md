@@ -584,6 +584,32 @@ learner nothing to bracket. Tap a row for the fitted curve and every check.
 It reads `GET /api/cache-lifetimes` from each host advertising the
 `cacheLifetimes` capability; each host learns from its own sessions.
 
+### Plan-limit estimates and resetting them
+
+Usage → Limits shows an **Estimated breakdown** under each weekly (7-day)
+subscription bar: the hub learns how much of the meter one notional dollar of
+spend moves, per account group (an `account` plus provider: `anthropic`,
+`openai-codex`, `google-antigravity`) and weekly limit, from meter ticks in
+`~/.pi/dish/plan-limits.ndjson`. When a provider changes what a plan covers,
+those learned factors are wrong. **Reset learning** inside the breakdown (a
+confirm step follows) restarts learning for that account group from now; the
+breakdown says "Learning…" until enough new intervals arrive. Nothing is
+deleted: the reset is a marker in `~/.pi/dish/plan-limits-resets.json`, and
+the fit ignores ticks before it. Without the browser, ask the hub directly
+(`limitId` optional, e.g. `"openai-codex:primary"`, to reset one limit):
+
+```bash
+curl -sS -X POST "${PI_DISH_URL:-http://127.0.0.1:3333}/api/plan-limits/reset" \
+  -H 'Content-Type: application/json' -H 'X-Pi-Dish-Client: 1' \
+  ${PI_DISH_TOKEN:+-H "Authorization: Bearer $PI_DISH_TOKEN"} \
+  -d '{"accountGroup":"openai-codex"}'
+# → {"ok":true,"reset":{"account":"default","provider":"openai-codex","limitId":null,"at":…}}
+```
+
+From another host, send it through that host's fleet proxy:
+`$PI_DISH_URL/hosts/<hub>/api/plan-limits/reset`. A host that is not the hub
+answers 409; an unknown group or limit answers 400.
+
 ### File attachments
 
 The composer's 📎 (or paste, or drag-and-drop onto the composer) accepts any

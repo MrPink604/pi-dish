@@ -6,7 +6,7 @@ import type { Costs, Tokens, UsageBucket, UsageModel, UsageDay, UsageGroup, Usag
 import { escapeHtml } from '../core/helper-format';
 import { countLabel, formatEstimatedCost, formatUsageCost, formatTokens, formatCacheStat, formatLatency, formatTokSpeed, shortCwd } from './helper-format';
 import { hostDisplayLabel } from './helper-identity';
-import { mergeUsageSummaries, mergeUsageLimits, addMergedUsage, emptyMergedUsage, createFanoutRenderQueue, aggregateUsageWeekly, niceTicks, formatUsageDay, usageUnattributedCost, usageLimitsHtml, shortModelName } from './helper-usage';
+import { mergeUsageSummaries, mergeUsageLimits, addMergedUsage, emptyMergedUsage, createFanoutRenderQueue, aggregateUsageWeekly, niceTicks, formatUsageDay, usageUnattributedCost, usageLimitsHtml, shortModelName, type PlanLimitResetState } from './helper-usage';
 import { finite } from '../core/helper-values';
 import { usageDisplayTokens } from '../core/helper-usage-math';
 import { decodeUsageSummary, decodeUsageLimits, decodePlanLimits, type PlanLimitsView, type PlanLimitRateView } from './usage-data';
@@ -41,6 +41,9 @@ export function createUsageView(options: {
   let usageHostErrors: string[] = [], usageHostPending: string[] = [], usageError: string | null = null;
   let usageLimitsEntries: UsageLimitEntry[] = [], usageLimitsLoading = false, usageFetchSeq = 0, limitsFetchSeq = 0, planLimitsSeq = 0, usageNavigation = 0;
   let planLimitsData: PlanLimitsView | null = null;
+  // The hub that answered planLimitsData; resets go to it, and only when it advertises them.
+  let planLimitsHost: UsageHost | null = null;
+  let planReset: PlanLimitResetState = { armed: null, busy: null, notice: null };
   const planLimitsOpen = new Set<string>();
   // Cache-lifetime selection outlives refetches; it is view memory only.
   let cacheLifetimeHosts: CacheLifetimeHost[] = [], cacheLifetimeHostKey: string | null = null;
@@ -122,6 +125,7 @@ export function createUsageView(options: {
   function closeUsageView() {
     if (disposed) return;
     usageFetchSeq++; limitsFetchSeq++; planLimitsSeq++; usageNavigation++; retireRender(); renderQueue?.dispose(); renderQueue = null;
+    if (!planReset.busy) planReset = { armed: null, busy: null, notice: null };
     clearTimeout(usageResizeTimer);
     options.root.classList.remove('usage-open');
     clearTimeout(usageTimer); usageTimer = undefined;
@@ -223,7 +227,7 @@ export function createUsageView(options: {
       || capable.find(host => host.capabilities?.planLimitsHub)
       || capable.find(host => host.self)
       || capable[0];
-    if (!target) { planLimitsData = null; return; }
+    if (!target) { planLimitsData = null; planLimitsHost = null; return; }
     const captured = Object.freeze({ ...target });
     try {
       const response = await options.request(captured, '/api/plan-limits', { timeoutMs: 20000 });
@@ -233,9 +237,42 @@ export function createUsageView(options: {
       const decoded = decodePlanLimits(data);
       if (!decoded) return;
       planLimitsData = decoded;
+      planLimitsHost = captured;
       options.onPlanLimitRates?.(decoded.rates);
       if (usageTab === 'limits') renderLimitsTab();
     } catch { /* Supplementary: plan limits degrade cleanly on older or offline hosts. */ }
+  }
+  async function resetPlanLearning(group: string): Promise<void> {
+    const host = planLimitsHost;
+    const split = group.lastIndexOf(':');
+    if (!host || split <= 0 || planReset.busy) return;
+    const account = group.slice(0, split), provider = group.slice(split + 1);
+    const seq = planLimitsSeq;
+    planReset = { armed: group, busy: group, notice: null };
+    renderLimitsTab();
+    let notice: PlanLimitResetState['notice'];
+    try {
+      const response = await options.request(host, '/api/plan-limits/reset', {
+        method: 'POST', timeoutMs: 20000,
+        headers: { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1' },
+        body: JSON.stringify({ accountGroup: provider, ...(account === 'default' ? {} : { account }) }),
+      });
+      const data: unknown = await response.json().catch(() => null);
+      if (response.ok) notice = { group, text: `Learning restarted for ${provider}; estimates return after new meter ticks.`, error: false };
+      else if (response.status === 404) notice = { group, text: 'This pi-dish host cannot reset plan-limit learning; update it first.', error: true };
+      else notice = { group, text: `Reset failed: ${data && typeof data === 'object' && 'error' in data && typeof data.error === 'string' ? data.error : `HTTP ${response.status}`}`, error: true };
+    } catch (error) {
+      notice = { group, text: `Reset failed: ${error instanceof Error ? error.message : String(error)}`, error: true };
+    }
+    // A closed or refreshed view drops the answer; the reset itself already landed on the hub.
+    if (disposed || !isUsageViewOpen() || seq !== planLimitsSeq) {
+      planReset = { armed: null, busy: null, notice: null };
+      if (!disposed) renderLimitsTab();
+      return;
+    }
+    planReset = { armed: null, busy: null, notice };
+    renderLimitsTab();
+    if (!notice.error) void loadPlanLimits();
   }
   // Learned cache lifetimes are per host and range-independent, so they ride
   // their own capability-gated fan-out and never redraw the chart.
@@ -443,7 +480,23 @@ export function createUsageView(options: {
     body.classList.remove('usage-refreshing');
     body.innerHTML = usageLimitsHtml(usageLimitsEntries, {
       planLimits: planLimitsData, openBreakdowns: planLimitsOpen, multiHost: isMultiHost(),
+      planReset: planLimitsHost?.capabilities?.planLimitsReset ? planReset : null,
     }) || `<div class="usage-state">${usageLimitsLoading ? 'Loading subscription limits…' : 'No subscription limits reported by connected hosts.'}</div>`;
+    body.querySelectorAll<HTMLButtonElement>('[data-pl-reset]').forEach(button => button.addEventListener('click', () => {
+      if (!owns() || planReset.busy) return;
+      planReset = { armed: button.dataset.plReset || null, busy: null, notice: null };
+      renderLimitsTab();
+      body.querySelector<HTMLButtonElement>('[data-pl-reset-confirm]')?.focus();
+    }, listener));
+    body.querySelectorAll<HTMLButtonElement>('[data-pl-reset-cancel]').forEach(button => button.addEventListener('click', () => {
+      if (!owns() || planReset.busy) return;
+      planReset = { armed: null, busy: null, notice: null };
+      renderLimitsTab();
+    }, listener));
+    body.querySelectorAll<HTMLButtonElement>('[data-pl-reset-confirm]').forEach(button => button.addEventListener('click', () => {
+      const group = button.dataset.plResetConfirm;
+      if (owns() && group) void resetPlanLearning(group);
+    }, listener));
     body.querySelectorAll<HTMLDetailsElement>('.plan-limit-breakdown[data-pl-key]').forEach(details => {
       const key = details.dataset.plKey;
       if (!key) return;

@@ -34,6 +34,7 @@ export interface AccessHandlers {
     checkCuMutationIngress(req: TransportRequest, res: TransportResponse): boolean;
     cuMutationGuard: TransportHandler;
     ompModelsMutationGuard: TransportHandler;
+    planLimitsMutationGuard: TransportHandler;
     requireBearer: TransportHandler;
     apiGate: TransportHandler;
     hostsGate: TransportHandler;

@@ -5,7 +5,7 @@
  */
 import fs = require('node:fs');
 import path = require('node:path');
-import { dishDir, replaceFile } from './dish-store';
+import { dishDir, replaceFile, replaceFileDurably } from './dish-store';
 import { finite, record as isRecord } from './helper-values';
 
 export type PlanProvider = 'anthropic' | 'openai-codex' | 'google-antigravity';
@@ -27,7 +27,11 @@ export interface UnattributedHost { hostId: string; label: string; reason: 'slee
 export interface PlanLimitCalibration {
   status: 'calibrated' | 'learning'; fractionPerUsd: number | null; usdPerPercent: number | null;
   intervals: number; needIntervals: number; totalDelta: number; needDelta: number; scaled: boolean; scale: number;
+  /** Set when a learning reset applies: the fit ignores meter ticks before this time. */
+  resetAt?: number;
 }
+/** A learning reset for one account group (`account` + `provider`), or one of its limits when `limitId` is set. */
+export interface PlanLimitReset { account: string; provider: PlanProvider; limitId: string | null; at: number }
 export interface PlanLimitRow {
   id: string; name: string; hostId: string; hostLabel: string; harnessId: string;
   isBot: boolean; isPrivateAggregate?: boolean; spendUsd: number; shareOfObserved: number;
@@ -294,8 +298,8 @@ export function extractUsageLimitsSamples(harnesses: readonly unknown[], options
 
 interface StoredSample { sample: PlanLimitSample; bytes: number }
 interface StoreState {
-  file: string; ratesFile: string; samples: Map<string, StoredSample[]>; rates: PlanLimitRate[] | null;
-  buffer: string[]; flushTimer: NodeJS.Timeout | null; deadBytes: number; liveBytes: number;
+  file: string; ratesFile: string; resetsFile: string; samples: Map<string, StoredSample[]>; rates: PlanLimitRate[] | null;
+  resets: PlanLimitReset[]; buffer: string[]; flushTimer: NodeJS.Timeout | null; deadBytes: number; liveBytes: number;
 }
 const stores = new Map<string, StoreState>();
 const keyOf = (s: Pick<PlanLimitSample, 'account' | 'provider' | 'limitId'>) => `${s.account}\0${s.provider}\0${s.limitId}`;
@@ -345,7 +349,8 @@ function getStore(now = Date.now()): StoreState {
   if (st) return st;
   st = {
     file: path.join(dir, 'plan-limits.ndjson'), ratesFile: path.join(dir, 'plan-limits-rates.json'),
-    samples: new Map(), rates: null, buffer: [], flushTimer: null, deadBytes: 0, liveBytes: 0,
+    resetsFile: path.join(dir, 'plan-limits-resets.json'),
+    samples: new Map(), rates: null, resets: [], buffer: [], flushTimer: null, deadBytes: 0, liveBytes: 0,
   };
   let dropped = false;
   let loadedFile = false;
@@ -385,6 +390,15 @@ function getStore(now = Date.now()): StoreState {
     const raw: unknown = JSON.parse(fs.readFileSync(st.ratesFile, 'utf8'));
     if (Array.isArray(raw)) {
       st.rates = raw.filter((v): v is PlanLimitRate => isRecord(v) && canonicalPlanProvider(v.provider) !== null && typeof v.limitId === 'string' && typeof v.calibrated === 'boolean');
+    }
+  } catch {}
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(st.resetsFile, 'utf8'));
+    for (const v of isRecord(raw) && Array.isArray(raw.resets) ? raw.resets : []) {
+      const provider = isRecord(v) ? canonicalPlanProvider(v.provider) : null;
+      if (!isRecord(v) || !provider || typeof v.account !== 'string' || !v.account || !finite(v.at) || v.at <= 0) continue;
+      if (v.limitId !== null && (typeof v.limitId !== 'string' || !v.limitId)) continue;
+      st.resets.push({ account: v.account, provider, limitId: v.limitId, at: v.at });
     }
   } catch {}
   stores.set(dir, st);
@@ -464,6 +478,43 @@ export function getStoredPlanLimitSamples(now = Date.now()): PlanLimitSample[] {
 }
 
 export function getCachedPlanLimitRates(): PlanLimitRate[] { return getStore().rates ?? []; }
+
+export function getPlanLimitResets(): PlanLimitReset[] { return [...getStore().resets]; }
+
+/** The time before which meter ticks are ignored for this limit (0 when never reset). */
+export function planLimitResetCutoff(
+  resets: readonly PlanLimitReset[], key: Pick<PlanLimitSample, 'account' | 'provider' | 'limitId'>,
+): number {
+  let at = 0;
+  for (const r of resets) {
+    if (r.account === key.account && r.provider === key.provider && (r.limitId === null || r.limitId === key.limitId)) at = Math.max(at, r.at);
+  }
+  return at;
+}
+
+/**
+ * Restart learning for one account group (or one of its limits) from `now`. Samples stay on disk; the fit ignores
+ * ticks before the marker. Throws when the marker cannot be persisted, so a caller never reports a reset that a
+ * restart would forget.
+ */
+export function resetPlanLimitLearning(scope: Omit<PlanLimitReset, 'at'>, now = Date.now()): PlanLimitReset {
+  const st = getStore(now);
+  const reset: PlanLimitReset = { ...scope, at: now };
+  // A group reset supersedes its limits' markers; markers older than the sample horizon no longer hide anything.
+  const kept = st.resets.filter(r => r.at >= now - SAMPLE_MAX_AGE_MS
+    && !(r.account === scope.account && r.provider === scope.provider && (scope.limitId === null || r.limitId === scope.limitId)));
+  const next = [...kept, reset];
+  fs.mkdirSync(path.dirname(st.resetsFile), { recursive: true });
+  replaceFileDurably(st.resetsFile, JSON.stringify({ version: 1, resets: next }) + '\n');
+  st.resets = next;
+  if (st.rates) {
+    st.rates = st.rates.map(r => r.account === scope.account && r.provider === scope.provider && (scope.limitId === null || r.limitId === scope.limitId)
+      ? { ...r, fractionPerUsd: null, usdPerPercent: null, intervals: 0, totalDelta: 0, calibrated: false }
+      : r);
+    try { replaceFile(st.ratesFile, JSON.stringify(st.rates) + '\n', 0o600); } catch {}
+  }
+  return reset;
+}
 export function flushPlanLimits(): void { for (const st of stores.values()) flushStore(st); }
 export function resetPlanLimitsForTests(): void { for (const st of stores.values()) flushStore(st); stores.clear(); }
 
@@ -488,7 +539,7 @@ function isNewEpoch(prev: PlanLimitSample, next: PlanLimitSample, sliding: boole
 export function calibrateLimit(
   rawSamples: readonly PlanLimitSample[],
   spendInRange: (fromMs: number, toMs: number) => number,
-  { sliding, now }: { sliding: boolean; now: number },
+  { sliding, now, since = 0 }: { sliding: boolean; now: number; since?: number },
 ): { calibration: PlanLimitCalibration; currentEpochStart: number } {
   const samples = [...rawSamples].sort((a, b) => a.t - b.t);
   const needDelta = sliding ? MIN_TOTAL_SLIDING : MIN_TOTAL_TUMBLING;
@@ -508,6 +559,8 @@ export function calibrateLimit(
         continue;
       }
       if (cur.t <= anchor.t) continue;
+      // A learning reset: epochs still track the meter, but no interval starting before the reset is fitted.
+      if (anchor.t < since) { anchor = cur; continue; }
       if (sliding && cur.t - anchor.t > MAX_SLIDING_SPAN_MS && anchor.u > 0.001) { anchor = cur; continue; }
       const du = cur.u - anchor.u;
       if (sliding && du < 0) { anchor = cur; continue; }
@@ -531,7 +584,7 @@ export function calibrateLimit(
     calibration: {
       status: fractionPerUsd != null ? 'calibrated' : 'learning', fractionPerUsd,
       usdPerPercent: bHat != null ? bHat / 100 : null, intervals, needIntervals: MIN_INTERVALS,
-      totalDelta, needDelta, scaled: false, scale: 1,
+      totalDelta, needDelta, scaled: false, scale: 1, ...(since > 0 ? { resetAt: since } : {}),
     },
     currentEpochStart,
   };
@@ -599,6 +652,8 @@ export function computePlanLimits(input: {
   slices: readonly HostPlanLimitSlice[]; samples: readonly PlanLimitSample[];
   now?: number; unattributedHosts?: readonly UnattributedHost[];
   calibrate?: boolean; cacheRates?: boolean; persistRates?: boolean;
+  /** Learning resets (`getPlanLimitResets()`); ticks before a matching marker are left out of the fit. */
+  resets?: readonly PlanLimitReset[];
 }): PlanLimitsReport {
   const now = finite(input.now) ? input.now : Date.now();
   const allowCalibrate = input.calibrate !== false;
@@ -646,7 +701,7 @@ export function computePlanLimits(input: {
     };
     const needDelta = sliding ? MIN_TOTAL_SLIDING : MIN_TOTAL_TUMBLING;
     const { calibration, currentEpochStart } = allowCalibrate
-      ? calibrateLimit(list, spendInRange, { sliding, now })
+      ? calibrateLimit(list, spendInRange, { sliding, now, since: planLimitResetCutoff(input.resets ?? [], latest) })
       : {
         calibration: {
           status: 'learning' as const, fractionPerUsd: null, usdPerPercent: null,
@@ -777,6 +832,7 @@ export function createPlanLimitsPoller(ports: {
           now: now(),
           calibrate: true,
           persistRates: true,
+          resets: getPlanLimitResets(),
         });
         return true;
       } catch (error) {

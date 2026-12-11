@@ -465,16 +465,37 @@ function matchWeeklyWindow(
   return prov.find(w => w.limitId === `${canon}:7d` || w.limitId === 'openai-codex:primary' || w.limitId === 'gemini-weekly') || prov[0] || null;
 }
 
+/** Reset-learning control state; null/absent when the hub does not offer resets (older server). */
+export interface PlanLimitResetState {
+  /** Account group (`account:provider`) awaiting confirmation. */
+  readonly armed: string | null;
+  readonly busy: string | null;
+  readonly notice: { readonly group: string; readonly text: string; readonly error: boolean } | null;
+}
+
+function planLimitResetHtml(win: PlanLimitWindowView, state: PlanLimitResetState): string {
+  const group = `${win.account}:${win.provider}`;
+  const name = win.account === 'default' ? win.provider : group;
+  const notice = state.notice?.group === group
+    ? `<div class="plan-limit-note${state.notice.error ? ' plan-limit-note-error' : ''}" role="status">${escapeHtml(state.notice.text)}</div>` : '';
+  if (state.armed !== group) {
+    return `${notice}<div class="plan-limit-reset"><span class="plan-limit-row-sub">Plan changed? Relearn ${escapeHtml(name)} from now.</span><button type="button" class="plan-limit-reset-btn" data-pl-reset="${escapeHtml(group)}">Reset learning</button></div>`;
+  }
+  const busy = state.busy === group;
+  return `${notice}<div class="plan-limit-reset plan-limit-reset-armed"><span class="plan-limit-row-sub">Forget every learned ${escapeHtml(name)} estimate? Stored meter ticks stay on disk but are no longer fitted.</span><span class="plan-limit-reset-actions"><button type="button" class="plan-limit-reset-btn" data-pl-reset-cancel="${escapeHtml(group)}"${busy ? ' disabled' : ''}>Cancel</button><button type="button" class="plan-limit-reset-btn plan-limit-reset-confirm" data-pl-reset-confirm="${escapeHtml(group)}"${busy ? ' disabled' : ''}>${busy ? 'Resetting…' : 'Reset'}</button></span></div>`;
+}
+
 function planLimitBreakdownHtml(
   win: PlanLimitWindowView,
   unattributedHosts: readonly UnattributedHostView[],
-  options: { open: boolean; multiHost: boolean },
+  options: { open: boolean; multiHost: boolean; reset: PlanLimitResetState | null },
 ): string {
   const cal = win.calibration;
   const calibrated = cal.status === 'calibrated';
-  const meta = calibrated && cal.usdPerPercent != null
+  const since = cal.resetAt != null ? ` · reset ${new Date(cal.resetAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : '';
+  const meta = (calibrated && cal.usdPerPercent != null
     ? `${formatUsdShort(cal.usdPerPercent)}/1% · ${cal.intervals} intervals${cal.scaled ? ' · capped' : ''}`
-    : `Learning… (${cal.intervals}/${cal.needIntervals} intervals)`;
+    : `Learning… (${cal.intervals}/${cal.needIntervals} intervals)`) + since;
   const rowsHtml = win.rows.map(row => {
     const subParts: string[] = [];
     if (options.multiHost && row.hostLabel && !row.isPrivateAggregate) subParts.push(row.hostLabel);
@@ -502,14 +523,16 @@ function planLimitBreakdownHtml(
   const externalHtml = `<div class="plan-limit-row plan-limit-row-external"><span class="plan-limit-row-main"><span class="plan-limit-row-name">External / unattributed</span><span class="plan-limit-row-sub">${escapeHtml(extSub)}</span></span><span class="plan-limit-row-val">${extVal}</span></div>`;
   const emptyNote = !win.rows.length ? '<div class="plan-limit-note">No indexed spend in this weekly window yet.</div>' : '';
   const key = `${win.account}:${win.provider}:${win.limitId}`;
-  return `<details class="plan-limit-breakdown" data-pl-key="${escapeHtml(key)}"${options.open ? ' open' : ''}><summary class="plan-limit-summary"><span class="plan-limit-toggle">Estimated breakdown</span><span class="plan-limit-meta">${escapeHtml(meta)}</span></summary><div class="plan-limit-body">${rowsHtml}${otherHtml}${emptyNote}${externalHtml}</div></details>`;
+  const resetHtml = options.reset ? planLimitResetHtml(win, options.reset) : '';
+  return `<details class="plan-limit-breakdown" data-pl-key="${escapeHtml(key)}"${options.open ? ' open' : ''}><summary class="plan-limit-summary"><span class="plan-limit-toggle">Estimated breakdown</span><span class="plan-limit-meta">${escapeHtml(meta)}</span></summary><div class="plan-limit-body">${rowsHtml}${otherHtml}${emptyNote}${externalHtml}${resetHtml}</div></details>`;
 }
 
 /** Returns '' when there is nothing to show, so the section vanishes on hosts without a supporting harness. */
 export function usageLimitsHtml(
   entries: readonly UsageLimitEntry[] | null | undefined,
-  { now = Date.now(), planLimits = null, openBreakdowns = null, multiHost = false }: {
+  { now = Date.now(), planLimits = null, openBreakdowns = null, multiHost = false, planReset = null }: {
     now?: number; planLimits?: PlanLimitsView | null; openBreakdowns?: ReadonlySet<string> | null; multiHost?: boolean;
+    planReset?: PlanLimitResetState | null;
   } = {},
 ) {
   const { reports, errors, noUsage } = mergeUsageLimits(entries);
@@ -522,7 +545,7 @@ export function usageLimitsHtml(
     const host = hosts ? ` · ${escapeHtml(hosts.join(', '))}` : '';
     const key = win ? `${win.account}:${win.provider}:${win.limitId}` : '';
     if (key) matchedKeys.add(key);
-    const breakdown = win ? planLimitBreakdownHtml(win, unattributedHosts, { open: openBreakdowns?.has(key) === true, multiHost }) : '';
+    const breakdown = win ? planLimitBreakdownHtml(win, unattributedHosts, { open: openBreakdowns?.has(key) === true, multiHost, reset: planReset }) : '';
     return `<div class="usage-limit-row"><div class="usage-limit-head"><span>${escapeHtml(label)}</span><small>${Math.round(usedFraction * 100)}% used${escapeHtml(reset)}${host}</small></div><div class="usage-limit-track"><div class="usage-limit-fill${cls}" style="width:${pct.toFixed(1)}%"></div></div>${breakdown}</div>`;
   };
   const body = reports.map(report => {

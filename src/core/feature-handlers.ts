@@ -24,10 +24,11 @@ import * as remoteHosts from './remote-hosts';
 import { discoverHarnessSessions } from './session-discovery';
 import * as sessionIndex from './session-index';
 import {
-  canonicalPlanProvider, computePlanLimits, createPlanLimitsPoller, DEFAULT_POLL_INTERVAL_MS,
-  extractUsageLimitsSamples, flushPlanLimits, getStoredPlanLimitSamples, isPlanLimitsHub, parseUtcSlotMs,
-  recordPlanLimitSamples, sanitizeHostPlanLimitSlice, SLOT_RETENTION_MS,
+  canonicalPlanProvider, computePlanLimits, createPlanLimitsPoller, DEFAULT_ACCOUNT, DEFAULT_POLL_INTERVAL_MS,
+  extractUsageLimitsSamples, flushPlanLimits, getPlanLimitResets, getStoredPlanLimitSamples, isPlanLimitsHub,
+  parseUtcSlotMs, recordPlanLimitSamples, resetPlanLimitLearning, sanitizeHostPlanLimitSlice, SLOT_RETENTION_MS,
 } from './plan-limits';
+import { REVIEW_CLIENT_HEADER, REVIEW_CLIENT_VALUE } from './reviews';
 import type {
   HostModelSlotSpend, HostPlanLimitSlice, HostSessionSlotSpend, PlanProvider, UnattributedHost, UsageSlotBucket,
 } from './plan-limits';
@@ -58,6 +59,7 @@ export interface FeatureHandlers {
   usageLimits: FeatureHandler;
   planLimits: FeatureHandler;
   planLimitsHostSlice: FeatureHandler;
+  planLimitsReset: FeatureHandler;
   planLimitsPoller: { start(): void; stop(): void; tick(): Promise<boolean> };
   cacheLifetimes: FeatureHandler;
   usageSummary: FeatureHandler;
@@ -393,8 +395,41 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
         calibrate,
         cacheRates: calibrate,
         persistRates: false,
+        resets: getPlanLimitResets(),
       });
       res.json(report);
+    } catch (e) {
+      res.status(500).json({ error: errorMessage(e) });
+    }
+  };
+
+  // Restart learning for one account group (account + provider), or one of its weekly limits, from now. The samples
+  // stay on disk; only the fit ignores ticks before the marker. Only the hub learns, so only the hub resets.
+  const planLimitsReset: FeatureHandler = (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (req.headers[REVIEW_CLIENT_HEADER] !== REVIEW_CLIENT_VALUE) {
+        res.status(403).json({ error: 'X-Pi-Dish-Client: 1 header is required' }); return;
+      }
+      if (!isPlanLimitsHub(remoteHosts.listRemotes().length, readDishSettings())) {
+        res.status(409).json({ error: 'this host does not learn plan-limit estimates; reset on the hub' }); return;
+      }
+      const body = requestBody(req);
+      const provider = canonicalPlanProvider(body.accountGroup);
+      if (!provider) {
+        res.status(400).json({ error: 'accountGroup must be one of anthropic, openai-codex, google-antigravity' }); return;
+      }
+      const samples = getStoredPlanLimitSamples();
+      const account = body.account === undefined ? DEFAULT_ACCOUNT : body.account;
+      if (typeof account !== 'string' || (account !== DEFAULT_ACCOUNT && !samples.some(s => s.account === account && s.provider === provider))) {
+        res.status(400).json({ error: 'unknown account for this accountGroup' }); return;
+      }
+      const limitId = body.limitId == null ? null : body.limitId;
+      if (limitId !== null && (typeof limitId !== 'string'
+        || !samples.some(s => s.account === account && s.provider === provider && s.limitId === limitId))) {
+        res.status(400).json({ error: `unknown limitId for ${provider}` }); return;
+      }
+      res.json({ ok: true, reset: resetPlanLimitLearning({ account, provider, limitId }) });
     } catch (e) {
       res.status(500).json({ error: errorMessage(e) });
     }
@@ -492,6 +527,7 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
     usageLimits,
     planLimits,
     planLimitsHostSlice,
+    planLimitsReset,
     planLimitsPoller,
     cacheLifetimes,
     settings,

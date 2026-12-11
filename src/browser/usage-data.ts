@@ -99,6 +99,8 @@ export interface PlanLimitWindowView {
   readonly calibration: {
     readonly status: 'calibrated' | 'learning'; readonly fractionPerUsd: number | null; readonly usdPerPercent: number | null;
     readonly intervals: number; readonly needIntervals: number; readonly scaled: boolean;
+    /** Learning restarted at this time (a user reset); older ticks are not fitted. */
+    readonly resetAt: number | null;
   };
   readonly observedSpendUsd: number; readonly attributedFraction: number | null; readonly externalFraction: number | null;
   readonly rows: readonly PlanLimitRowView[];
@@ -166,7 +168,7 @@ export function decodePlanLimits(value: unknown): PlanLimitsView | null {
       account: text(raw.account) || 'default', provider: raw.provider, limitId: raw.limitId, label: text(raw.label) || raw.limitId,
       planType: text(raw.planType) || null, sliding: raw.sliding === true, usedFraction: raw.usedFraction,
       resetsAt: num(raw.resetsAt), sampledAt: count(raw.sampledAt),
-      calibration: { status: cal.status === 'calibrated' ? 'calibrated' : 'learning', fractionPerUsd: num(cal.fractionPerUsd), usdPerPercent: num(cal.usdPerPercent), intervals: count(cal.intervals), needIntervals: count(cal.needIntervals) || 5, scaled: cal.scaled === true },
+      calibration: { status: cal.status === 'calibrated' ? 'calibrated' : 'learning', fractionPerUsd: num(cal.fractionPerUsd), usdPerPercent: num(cal.usdPerPercent), intervals: count(cal.intervals), needIntervals: count(cal.needIntervals) || 5, scaled: cal.scaled === true, resetAt: finite(cal.resetAt) && cal.resetAt > 0 ? cal.resetAt : null },
       observedSpendUsd: finite(raw.observedSpendUsd) ? raw.observedSpendUsd : 0,
       attributedFraction: num(raw.attributedFraction), externalFraction: num(raw.externalFraction), rows,
       otherRow: other && finite(other.spendUsd) ? { count: count(other.count), spendUsd: other.spendUsd, shareOfObserved: finite(other.shareOfObserved) ? other.shareOfObserved : 0, estFraction: num(other.estFraction) } : null,

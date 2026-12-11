@@ -54,6 +54,15 @@ export interface PlanLimitCalibration {
     needDelta: number;
     scaled: boolean;
     scale: number;
+    /** Set when a learning reset applies: the fit ignores meter ticks before this time. */
+    resetAt?: number;
+}
+/** A learning reset for one account group (`account` + `provider`), or one of its limits when `limitId` is set. */
+export interface PlanLimitReset {
+    account: string;
+    provider: PlanProvider;
+    limitId: string | null;
+    at: number;
 }
 export interface PlanLimitRow {
     id: string;
@@ -170,11 +179,21 @@ export declare function extractUsageLimitsSamples(harnesses: readonly unknown[],
 export declare function recordPlanLimitSamples(samples: readonly PlanLimitSample[], now?: number): number;
 export declare function getStoredPlanLimitSamples(now?: number): PlanLimitSample[];
 export declare function getCachedPlanLimitRates(): PlanLimitRate[];
+export declare function getPlanLimitResets(): PlanLimitReset[];
+/** The time before which meter ticks are ignored for this limit (0 when never reset). */
+export declare function planLimitResetCutoff(resets: readonly PlanLimitReset[], key: Pick<PlanLimitSample, 'account' | 'provider' | 'limitId'>): number;
+/**
+ * Restart learning for one account group (or one of its limits) from `now`. Samples stay on disk; the fit ignores
+ * ticks before the marker. Throws when the marker cannot be persisted, so a caller never reports a reset that a
+ * restart would forget.
+ */
+export declare function resetPlanLimitLearning(scope: Omit<PlanLimitReset, 'at'>, now?: number): PlanLimitReset;
 export declare function flushPlanLimits(): void;
 export declare function resetPlanLimitsForTests(): void;
-export declare function calibrateLimit(rawSamples: readonly PlanLimitSample[], spendInRange: (fromMs: number, toMs: number) => number, { sliding, now }: {
+export declare function calibrateLimit(rawSamples: readonly PlanLimitSample[], spendInRange: (fromMs: number, toMs: number) => number, { sliding, now, since }: {
     sliding: boolean;
     now: number;
+    since?: number;
 }): {
     calibration: PlanLimitCalibration;
     currentEpochStart: number;
@@ -203,6 +222,8 @@ export declare function computePlanLimits(input: {
     calibrate?: boolean;
     cacheRates?: boolean;
     persistRates?: boolean;
+    /** Learning resets (`getPlanLimitResets()`); ticks before a matching marker are left out of the fit. */
+    resets?: readonly PlanLimitReset[];
 }): PlanLimitsReport;
 export declare function estimateSessionPlanLimits(models: readonly {
     provider: string;

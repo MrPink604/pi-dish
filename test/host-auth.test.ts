@@ -246,6 +246,73 @@ test('a configured token gates /api and leaves public surfaces open', async () =
   assert.equal((await fetch(`${base}/page/definitely-not-a-token`)).status, 404);
 });
 
+test('POST /api/plan-limits/reset needs the token, the client header, same origin and the hub; it validates and persists', async () => {
+  const home = makeHome();
+  const dish = path.join(home, '.pi', 'dish');
+  const settingsFile = path.join(dish, 'settings.json');
+  fs.writeFileSync(path.join(dish, 'token'), `${TOKEN}\n`);
+  fs.writeFileSync(settingsFile, JSON.stringify({ planLimitsCalibrate: false }));
+  const now = Date.now();
+  fs.writeFileSync(path.join(dish, 'plan-limits.ndjson'), [0, 1, 2].map(i => JSON.stringify({
+    t: now - (3 - i) * 3_600_000, account: 'default', provider: 'openai-codex', limitId: 'openai-codex:primary',
+    label: '7 days', u: 0.1 + 0.05 * i, r: now + 3 * 86_400_000, src: 'cli',
+  })).join('\n') + '\n');
+  let server = await boot(home);
+  const post = (body: unknown, headers: Record<string, string> = {}) => fetch(`${server.base}/api/plan-limits/reset`, authed(TOKEN, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1', ...headers }, body: JSON.stringify(body),
+  }));
+  const codex = { accountGroup: 'openai-codex' };
+
+  assert.equal((await fetch(`${server.base}/api/plan-limits/reset`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1' }, body: JSON.stringify(codex),
+  })).status, 401, 'bearer required');
+  const notHub = await post(codex);
+  assert.equal(notHub.status, 409, 'only the hub learns, so only the hub resets');
+  const notHubHost: unknown = await (await fetch(`${server.base}/api/host`)).json();
+  assertRecord(notHubHost);
+  assertRecord(notHubHost.capabilities);
+  assert.equal('planLimitsReset' in notHubHost.capabilities, false);
+
+  fs.writeFileSync(settingsFile, JSON.stringify({ planLimitsCalibrate: true }));
+  const hubHost: unknown = await (await fetch(`${server.base}/api/host`)).json();
+  assertRecord(hubHost);
+  assertRecord(hubHost.capabilities);
+  assert.equal(hubHost.capabilities.planLimitsReset, true);
+  assert.equal((await post(codex, { 'X-Pi-Dish-Client': '' })).status, 403, 'client header required');
+  assert.equal((await post(codex, { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' })).status, 403, 'cross-site browser write refused');
+  assert.equal((await post({ accountGroup: 'openai' })).status, 400, 'unknown group');
+  assert.equal((await post({ accountGroup: 'openai-codex', limitId: 'openai-codex:nope' })).status, 400, 'unknown limit');
+  assert.equal(fs.existsSync(path.join(dish, 'plan-limits-resets.json')), false, 'refusals write nothing');
+
+  const ok = await post(codex);
+  assert.equal(ok.status, 200);
+  const okBody: unknown = await ok.json();
+  assertRecord(okBody);
+  assertRecord(okBody.reset);
+  assert.equal(okBody.reset.provider, 'openai-codex');
+  assert.equal(okBody.reset.limitId, null);
+  const at = okBody.reset.at;
+  assert.ok(typeof at === 'number' && at >= now);
+
+  const learning = async () => {
+    const res = await fetch(`${server.base}/api/plan-limits`, authed(TOKEN));
+    const body: unknown = await res.json();
+    assertRecord(body);
+    assert.ok(Array.isArray(body.windows));
+    const win: unknown = body.windows[0];
+    assertRecord(win);
+    assertRecord(win.calibration);
+    return win.calibration;
+  };
+  const cal = await learning();
+  assert.equal(cal.status, 'learning');
+  assert.equal(cal.resetAt, at);
+  server.child.kill('SIGKILL');
+  server = await boot(home);
+  assert.equal((await learning()).resetAt, at, 'the reset survives a restart');
+  assert.equal(fs.readFileSync(path.join(dish, 'plan-limits.ndjson'), 'utf8').trim().split('\n').length, 3, 'samples are kept');
+});
+
 test('PI_DISH_TOKEN takes precedence over the token file', async () => {
   const home = makeHome();
   fs.writeFileSync(path.join(home, '.pi', 'dish', 'token'), 'file-token\n');

@@ -53,6 +53,7 @@ export interface AccessHandlers {
   checkCuMutationIngress(req: TransportRequest, res: TransportResponse): boolean;
   cuMutationGuard: TransportHandler;
   ompModelsMutationGuard: TransportHandler;
+  planLimitsMutationGuard: TransportHandler;
   requireBearer: TransportHandler;
   apiGate: TransportHandler;
   hostsGate: TransportHandler;
@@ -254,7 +255,11 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
       // Server-held composer drafts under /api/sessions/:id/draft (src/core/composer-drafts.ts).
       [COMPOSER_DRAFTS_CAPABILITY]: true,
     };
-    if (isPlanLimitsHub(remoteHosts.listRemotes().length, settings)) capabilities.planLimitsHub = true;
+    if (isPlanLimitsHub(remoteHosts.listRemotes().length, settings)) {
+      capabilities.planLimitsHub = true;
+      // POST /api/plan-limits/reset: restart learning for one account group.
+      capabilities.planLimitsReset = true;
+    }
     if (terminal.isTerminalEnabled()) capabilities.terminal = true;
     if (tmux.isTmuxAvailable()) capabilities.tmux = true;
     if (ports.sttAvailable()) capabilities.stt = true;
@@ -370,11 +375,12 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
     }
     next();
   };
-  const ompModelsMutationGuard: TransportHandler = (req, res, next) => {
+  // Same-origin browser or non-browser caller, JSON object body; `label` names the API in refusals.
+  const jsonMutationGuard = (label: string): TransportHandler => (req, res, next) => {
     res.setHeader('Cache-Control', 'private, no-store');
     const originError = checkCuMutationOrigin(req, publicOrigins);
     if (originError) {
-      res.status(403).json({ error: originError.replace(/computer-use/g, 'OMP model allow-list') });
+      res.status(403).json({ error: originError.replace(/computer-use/g, label) });
       return;
     }
     if (!req.is('application/json')) {
@@ -387,6 +393,8 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
     }
     next();
   };
+  const ompModelsMutationGuard = jsonMutationGuard('OMP model allow-list');
+  const planLimitsMutationGuard = jsonMutationGuard('plan-limit');
 
   function tokenGate(exempt: (req: TransportRequest) => boolean): TransportHandler {
     return (req, res, next) => {
@@ -412,5 +420,5 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
     if (!authToken) { res.json({ ticket: null }); return; }
     res.json(mintTicket(purpose));
   };
-  return { compression: compressed, jsonBody, cors, pageCommentTransport, sameOriginOnly, checkCuMutationIngress, cuMutationGuard, ompModelsMutationGuard, requireBearer, apiGate, hostsGate, host, ticket, hostDescriptor, hasAuthToken: () => authToken !== null, upgradeAuthorized, ownTicket, bearerUpgradeAuthorized };
+  return { compression: compressed, jsonBody, cors, pageCommentTransport, sameOriginOnly, checkCuMutationIngress, cuMutationGuard, ompModelsMutationGuard, planLimitsMutationGuard, requireBearer, apiGate, hostsGate, host, ticket, hostDescriptor, hasAuthToken: () => authToken !== null, upgradeAuthorized, ownTicket, bearerUpgradeAuthorized };
 }

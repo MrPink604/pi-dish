@@ -719,3 +719,91 @@ test('session stats helper estimates total, current-week, per-turn, and handover
     assert.ok(Math.abs((sessionEst[0].handoverFraction ?? 0) - 0.0025) < 1e-9);
     assert.ok(Math.abs((sessionEst[0].avgTurnFraction ?? 0) - 0.0025) < 1e-9);
 });
+const codex = (overrides) => makeSample({ provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', ...overrides });
+test('a learning reset leaves earlier meter ticks and spend out of the fit but keeps the epoch', () => {
+    const t0 = NOW - 20 * HOUR;
+    const since = t0 + 6.5 * HOUR;
+    const samples = Array.from({ length: 13 }, (_, i) => codex({ t: t0 + i * HOUR, u: 0.04 * i }));
+    // Before the plan change one percent cost $30; after it, $10.
+    const spend = (from, to) => (to - from) / HOUR * (to <= since ? 120 : 40);
+    const before = (0, plan_limits_js_1.calibrateLimit)(samples, spend, { sliding: false, now: NOW });
+    assert.equal(before.calibration.intervals, 12);
+    assert.equal(before.calibration.resetAt, undefined);
+    assert.ok((before.calibration.usdPerPercent ?? 0) > 20, 'old budget dominates without a reset');
+    const fromMs = [];
+    const after = (0, plan_limits_js_1.calibrateLimit)(samples, (from, to) => { fromMs.push(from); return spend(from, to); }, { sliding: false, now: NOW, since });
+    assert.equal(after.calibration.intervals, 5, 'only intervals anchored at or after the reset are fitted');
+    assert.ok(fromMs.every(t => t >= since), 'no spend before the reset is queried');
+    assert.equal(after.calibration.status, 'calibrated');
+    assert.ok(Math.abs((after.calibration.usdPerPercent ?? 0) - 10) < 0.5);
+    assert.equal(after.calibration.resetAt, since);
+    assert.equal(after.currentEpochStart, before.currentEpochStart, 'epoch tracking still sees every tick');
+    const fresh = (0, plan_limits_js_1.calibrateLimit)(samples, spend, { sliding: false, now: NOW, since: t0 + 8.5 * HOUR });
+    assert.equal(fresh.calibration.status, 'learning', 'too few post-reset intervals relearn from scratch');
+    assert.equal(fresh.calibration.intervals, 3);
+});
+test('resetPlanLimitLearning persists a marker across restarts, keeps samples, and relearns only that group', () => {
+    const home = (0, test_env_js_1.createTestTempDir)('pi-dish-plreset-');
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    (0, plan_limits_js_1.resetPlanLimitsForTests)();
+    try {
+        const t0 = NOW - 20 * HOUR;
+        const resetAt = t0 + 6.5 * HOUR;
+        const codexSlots = {};
+        const claudeSlots = {};
+        const before = [];
+        for (let i = 0; i <= 6; i++) {
+            const t = t0 + i * HOUR;
+            before.push(codex({ t, u: 0.04 * i }), makeSample({ t, u: 0.04 * i }));
+            if (i > 0) {
+                codexSlots[(0, plan_limits_js_1.utcSlotKey)(t - 30 * 60_000)] = { cost: 120, calls: 2 };
+                claudeSlots[(0, plan_limits_js_1.utcSlotKey)(t - 30 * 60_000)] = { cost: 40, calls: 2 };
+            }
+        }
+        (0, plan_limits_js_1.recordPlanLimitSamples)(before, resetAt);
+        const slice = () => makeSlice([
+            { id: 's-codex', name: 'Codex', harnessId: 'omp', isBot: false, models: [{ provider: 'openai-codex', model: 'gpt-6.3-astra', slots: codexSlots }] },
+            { id: 's-claude', name: 'Claude', harnessId: 'omp', isBot: false, models: [{ provider: 'anthropic', model: 'claude-opus-5-5', slots: claudeSlots }] },
+        ]);
+        const learned = (0, plan_limits_js_1.computePlanLimits)({ slices: [slice()], samples: (0, plan_limits_js_1.getStoredPlanLimitSamples)(resetAt), now: resetAt, persistRates: true, resets: (0, plan_limits_js_1.getPlanLimitResets)() });
+        assert.deepEqual(learned.windows.map(w => w.calibration.status), ['calibrated', 'calibrated']);
+        (0, plan_limits_js_1.resetPlanLimitLearning)({ account: plan_limits_js_1.DEFAULT_ACCOUNT, provider: 'openai-codex', limitId: 'openai-codex:primary' }, resetAt - 1000);
+        const marker = (0, plan_limits_js_1.resetPlanLimitLearning)({ account: plan_limits_js_1.DEFAULT_ACCOUNT, provider: 'openai-codex', limitId: null }, resetAt);
+        assert.deepEqual((0, plan_limits_js_1.getPlanLimitResets)(), [marker], 'a group reset supersedes its limit markers');
+        const cached = (0, plan_limits_js_1.getCachedPlanLimitRates)();
+        assert.equal(cached.find(r => r.provider === 'openai-codex')?.calibrated, false, 'session estimates stop using the old factor at once');
+        assert.equal(cached.find(r => r.provider === 'anthropic')?.calibrated, true, 'other groups keep learning');
+        (0, plan_limits_js_1.flushPlanLimits)();
+        (0, plan_limits_js_1.resetPlanLimitsForTests)(); // restart
+        assert.deepEqual((0, plan_limits_js_1.getPlanLimitResets)(), [marker], 'the marker survives a restart');
+        assert.equal((0, plan_limits_js_1.getCachedPlanLimitRates)().find(r => r.provider === 'openai-codex')?.calibrated, false);
+        assert.equal((0, plan_limits_js_1.getStoredPlanLimitSamples)(resetAt).length, 14, 'no sample is deleted');
+        const report = (0, plan_limits_js_1.computePlanLimits)({ slices: [slice()], samples: (0, plan_limits_js_1.getStoredPlanLimitSamples)(resetAt), now: resetAt, resets: (0, plan_limits_js_1.getPlanLimitResets)() });
+        const codexWin = report.windows.find(w => w.provider === 'openai-codex');
+        assert.equal(codexWin.calibration.status, 'learning');
+        assert.equal(codexWin.calibration.intervals, 0);
+        assert.equal(codexWin.calibration.resetAt, resetAt);
+        assert.ok(Math.abs(codexWin.usedFraction - 0.24) < 1e-9, 'the current bar still shows the meter');
+        assert.equal(report.windows.find(w => w.provider === 'anthropic').calibration.status, 'calibrated');
+        // New ticks after the reset relearn the new budget ($10 / 1%).
+        const after = [];
+        for (let i = 7; i <= 13; i++) {
+            const t = t0 + i * HOUR;
+            after.push(codex({ t, u: 0.04 * i }));
+            codexSlots[(0, plan_limits_js_1.utcSlotKey)(t - 30 * 60_000)] = { cost: 40, calls: 2 };
+        }
+        (0, plan_limits_js_1.recordPlanLimitSamples)(after, NOW);
+        const relearned = (0, plan_limits_js_1.computePlanLimits)({ slices: [slice()], samples: (0, plan_limits_js_1.getStoredPlanLimitSamples)(NOW), now: NOW, resets: (0, plan_limits_js_1.getPlanLimitResets)() });
+        const cal = relearned.windows.find(w => w.provider === 'openai-codex').calibration;
+        assert.equal(cal.status, 'calibrated');
+        assert.ok(Math.abs((cal.usdPerPercent ?? 0) - 10) < 0.5, `relearned $${cal.usdPerPercent}/1%`);
+    }
+    finally {
+        (0, plan_limits_js_1.resetPlanLimitsForTests)();
+        if (prevHome === undefined)
+            delete process.env.HOME;
+        else
+            process.env.HOME = prevHome;
+    }
+});

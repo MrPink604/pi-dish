@@ -10195,6 +10195,18 @@ button.fleet-working { background: none; border: 0; padding: 0; font: inherit; t
 .plan-limit-row-external { background: color-mix(in srgb, var(--bg-darker) 45%, transparent); }
 .plan-limit-row-external .plan-limit-row-name { color: var(--text-muted); font-style: italic; }
 .plan-limit-note { padding: 6px 8px; font-size: 11px; color: var(--text-muted); border-bottom: 1px solid var(--line); }
+.plan-limit-note-error { color: var(--error); }
+.plan-limit-reset { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; flex-wrap: wrap; }
+.plan-limit-reset .plan-limit-row-sub { flex: 1 1 12em; min-width: 0; white-space: normal; }
+.plan-limit-reset-armed { background: color-mix(in srgb, var(--error) 8%, transparent); }
+.plan-limit-reset-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.plan-limit-reset-btn {
+  border: 1px solid var(--border); border-radius: 4px; background: transparent; color: var(--text);
+  padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.plan-limit-reset-btn:hover:not(:disabled), .plan-limit-reset-btn:focus-visible { background: var(--bg-hover); outline: none; }
+.plan-limit-reset-btn:disabled { opacity: 0.6; cursor: default; }
+.plan-limit-reset-confirm { border-color: var(--error); color: var(--error); }
 
 .usage-ranges { display: flex; flex-wrap: wrap; gap: 4px; margin: 18px 0 4px; align-items: center; }
 .usage-range-btn { border: 0; background: transparent; color: var(--text-muted); padding: 6px 10px; border-radius: 4px; cursor: pointer; font: inherit; font-size: 12px; }

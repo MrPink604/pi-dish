@@ -30,6 +30,7 @@ export interface FeatureHandlers {
     usageLimits: FeatureHandler;
     planLimits: FeatureHandler;
     planLimitsHostSlice: FeatureHandler;
+    planLimitsReset: FeatureHandler;
     planLimitsPoller: {
         start(): void;
         stop(): void;

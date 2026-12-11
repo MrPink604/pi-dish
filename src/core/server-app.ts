@@ -654,6 +654,7 @@ export function startServer(rootDirectory: string): Server {
   app.get('/api/usage-limits', featureHandlers.usageLimits);
   app.get('/api/plan-limits', featureHandlers.planLimits);
   app.get('/api/plan-limits/host-slice', featureHandlers.planLimitsHostSlice);
+  app.post('/api/plan-limits/reset', accessHandlers.planLimitsMutationGuard, featureHandlers.planLimitsReset);
   app.get('/api/cache-lifetimes', featureHandlers.cacheLifetimes);
   app.get('/api/skills', featureHandlers.skills);
   app.get('/api/skills/activations', featureHandlers.skillActivations);

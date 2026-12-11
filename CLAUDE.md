@@ -627,6 +627,17 @@ separate and carry their host label(s). Reset credits dedupe by title+expiry
 under the same host-label rule. `usageLimitsHtml` renders that merged
 view; the Limits subtab shows an empty state when no host answers with reports.
 
+Plan-limit estimates (`src/core/plan-limits.ts`) are fitted on the hub per
+(account, provider, limitId). `POST /api/plan-limits/reset {accountGroup,
+account?, limitId?}` (hub only, capability `planLimitsReset`; `X-Pi-Dish-Client: 1`
+plus the same-origin JSON mutation guard) records a marker in
+`~/.pi/dish/plan-limits-resets.json` instead of deleting samples:
+`calibrateLimit`'s `since` skips every interval whose anchor predates it, while
+epoch tracking and the current bar still use all samples. Callers of
+`computePlanLimits` must pass `resets: getPlanLimitResets()`. The breakdown's
+Reset learning control appears only when the answering hub advertises the
+capability; a 404 still renders as a clear error.
+
 Server-side session dispatch: `getLiveSession(id)` in `src/core/session-ownership.ts` is the one
 place bridge-vs-RPC resolution lives (bridge registry entry → connected
 BridgeSession, else alive RPCSession, else null). Don't re-roll the

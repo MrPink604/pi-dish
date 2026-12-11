@@ -421,3 +421,67 @@ async function mockSummary(page, indexing = false) {
     await page.waitForTimeout(100);
     (0, fixtures_js_1.expect)(planLimitFetches).toBe(1);
 });
+(0, fixtures_js_1.test)('Reset learning confirms, posts one account group to the hub, shows learning again, and explains an older hub', async ({ page, fleet }) => {
+    void fleet;
+    await mockSummary(page);
+    const now = Date.now(), reset = now + 5 * 86_400_000;
+    await page.route('**/api/host', async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        body.capabilities = { ...body.capabilities, planLimitsHub: true, planLimitsReset: true };
+        await route.fulfill({ response, json: body });
+    });
+    await page.route('**/api/usage-limits', route => route.fulfill({ json: { harnesses: [{ harness: 'omp', label: 'OMP', reports: [
+                        { provider: 'openai-codex', planType: 'pro', limits: [{ id: 'openai-codex:primary', label: '7 days', windowLabel: '7 days', usedFraction: 0.4, resetsAt: reset }] },
+                    ] }] } }));
+    let resetAt = null;
+    const codexWindow = () => ({
+        account: 'default', provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', planType: 'pro',
+        sliding: false, usedFraction: 0.4, resetsAt: reset, sampledAt: now,
+        calibration: resetAt == null
+            ? { status: 'calibrated', fractionPerUsd: 0.003, usdPerPercent: 3.33, intervals: 8, needIntervals: 5, scaled: false }
+            : { status: 'learning', fractionPerUsd: null, usdPerPercent: null, intervals: 0, needIntervals: 5, scaled: false, resetAt },
+        observedSpendUsd: 50, attributedFraction: null, externalFraction: null,
+        rows: [{ id: fixtures_js_1.ROOT, name: 'Codex session', hostId: '', hostLabel: '', harnessId: 'omp', isBot: false, spendUsd: 50, shareOfObserved: 1, estFraction: null, handoverSpendUsd: 0, handoverFraction: null, calls: 9 }],
+        otherRow: null,
+    });
+    await page.route('**/api/plan-limits', route => route.fulfill({ json: { generatedAt: now, indexing: false, unattributedHosts: [], rates: [], windows: [codexWindow()] } }));
+    const posts = [];
+    let resetStatus = 200;
+    await page.route('**/api/plan-limits/reset', route => {
+        posts.push({ body: route.request().postDataJSON(), client: route.request().headers()['x-pi-dish-client'] });
+        if (resetStatus !== 200)
+            return route.fulfill({ status: resetStatus, contentType: 'text/html', body: 'Cannot POST /api/plan-limits/reset' });
+        resetAt = Date.now();
+        return route.fulfill({ json: { ok: true, reset: { account: 'default', provider: 'openai-codex', limitId: null, at: resetAt } } });
+    });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await page.waitForLoadState('networkidle');
+    await page.evaluate(() => fixtureApp.features.usageController.open());
+    await page.locator('[data-usage-tab="limits"]').click();
+    const breakdown = page.locator('.plan-limit-breakdown');
+    await breakdown.locator('.plan-limit-summary').click();
+    await breakdown.getByRole('button', { name: 'Reset learning' }).click();
+    await (0, fixtures_js_1.expect)(breakdown).toContainText('Forget every learned openai-codex estimate?');
+    (0, fixtures_js_1.expect)(await page.locator('#usageViewBody').evaluate(body => body.scrollWidth <= body.clientWidth)).toBe(true);
+    await breakdown.getByRole('button', { name: 'Cancel' }).click();
+    await (0, fixtures_js_1.expect)(breakdown.getByRole('button', { name: 'Reset learning' })).toBeVisible();
+    (0, fixtures_js_1.expect)(posts).toHaveLength(0);
+    await breakdown.getByRole('button', { name: 'Reset learning' }).click();
+    await breakdown.getByRole('button', { name: 'Reset', exact: true }).click();
+    await (0, fixtures_js_1.expect)(breakdown).toContainText('Learning restarted for openai-codex');
+    await (0, fixtures_js_1.expect)(breakdown.locator('.plan-limit-meta')).toContainText('Learning… (0/5 intervals) · reset');
+    (0, fixtures_js_1.expect)(posts).toEqual([{ body: { accountGroup: 'openai-codex' }, client: '1' }]);
+    if (process.env.PI_DISH_SHOT)
+        await page.screenshot({ path: process.env.PI_DISH_SHOT });
+    // A hub from before resets answers 404: the control explains instead of failing silently.
+    resetStatus = 404;
+    await breakdown.getByRole('button', { name: 'Reset learning' }).click();
+    await breakdown.getByRole('button', { name: 'Reset', exact: true }).click();
+    await (0, fixtures_js_1.expect)(breakdown.locator('.plan-limit-note-error')).toContainText('cannot reset plan-limit learning');
+    await (0, fixtures_js_1.expect)(breakdown.getByRole('button', { name: 'Reset learning' })).toBeVisible();
+    (0, fixtures_js_1.expect)(errors).toEqual([]);
+});
