@@ -164,13 +164,17 @@ test('Antigravity keeps pre-spawn naming and tmux targets off while offering its
   await expect(page.locator('#nsThinkingSelect')).toBeDisabled();
   expect(await page.locator('#nsThinkingSelect option').evaluateAll(options =>
     options.map(option => (option as HTMLOptionElement).value))).toEqual(['']);
-  await expect(page.locator('#nsThinkingNote')).toContainText('This model has no adjustable thinking level.');
-  await expect(page.locator('#nsThinkingNote')).toContainText('By default, Antigravity runs with permission checks skipped.');
+  await expect(page.locator('#nsThinkingNote')).toHaveText('This model has no adjustable thinking level.');
+  const permission = page.locator('#nsHarnessSelect + #nsPermissionNote');
+  await expect(permission).toBeVisible();
+  await expect(page.locator('#nsHarnessSelect')).toHaveAccessibleDescription('By default, Antigravity runs with permission checks skipped.');
   // Switching from agy to pi must reload and reveal tmux targets; switching back hides them.
   await page.selectOption('#nsHarnessSelect', 'pi');
-  await expect(page.locator('#nsThinkingNote')).not.toContainText('Antigravity');
+  await expect(permission).toBeHidden();
+  await expect(page.locator('#nsHarnessSelect')).toHaveAccessibleDescription('');
   await expect(page.locator('#newSessionTargetWrap')).toBeVisible();
   await page.selectOption('#nsHarnessSelect', 'agy');
+  await expect(permission).toBeVisible();
   await expect(page.locator('#newSessionTargetWrap')).toBeHidden();
   void fleet;
 });

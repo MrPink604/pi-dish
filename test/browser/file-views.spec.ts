@@ -42,6 +42,21 @@ test('late file response cannot replace a newer file or cross a same-id host sel
   await expect(page.locator('#sessionView')).not.toHaveClass(/file-open/);
 });
 
+test('phone file header keeps the filename and publish label readable', async ({ page, fleet }) => {
+  await fleet.select(fleet.self);
+  await fileRoutes(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => fixtureApp.features.fileViews.openFile('deployment-notes.md'));
+  const publish = page.locator('#fileViewPublish');
+  await expect(publish).toBeInViewport({ ratio: 1 });
+  expect(await publish.evaluate(button => {
+    const range = document.createRange();
+    range.selectNodeContents(button);
+    return range.getClientRects().length;
+  })).toBe(1);
+  expect(await page.locator('#fileViewTitle').evaluate(title => title.scrollWidth <= title.clientWidth)).toBe(true);
+});
+
 test('publication lookup cannot overwrite a new publish and duplicate clicks dispatch once to the owning host', async ({ page, fleet }) => {
   await fleet.select(fleet.peer); await fileRoutes(page); let lookup: Route | undefined, publish: Route | undefined; const writes: unknown[] = [];
   await page.route('**/api/pages', route => {

@@ -451,12 +451,18 @@ test('peer /hosts/<name> proxying, submit error recovery, and HTML/JS version sk
     await expect(img).toHaveAttribute('src', new RegExp(`^/hosts/remote/api/sessions/${ROOT}/reviews/${peerDeck.id}/media/0$`));
     await expect.poll(async () => img.evaluate(el => el instanceof HTMLImageElement && el.complete && el.naturalWidth > 0)).toBe(true);
 
-    // Transient 500 on submit clears busy state, preserves draft, shows inline error, and allows retry.
-    await tab.route(`**/hosts/remote/api/sessions/${ROOT}/reviews/${peerDeck.id}/submit*`, route =>
-      route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Temporary failure' }) }), { times: 1 });
-    await deck.locator('[data-review-action="submit"]').click();
-    await expect(deck.locator('.review-error')).toContainText('Temporary failure');
-    await expect(deck.locator('[data-review-action="submit"]')).toBeEnabled();
+    // Neither expired credentials nor a 200 without a review confirms delivery or draft persistence.
+    for (const [status, json, warning] of [
+      [500, { error: 'Temporary failure' }, 'Temporary failure'],
+      [401, {}, 'Sign in again. Reloading may lose your answers.'],
+      [200, { review: {} }, 'Submission not confirmed. Keep this tab open; reloading may lose your answers.'],
+    ] as const) {
+      await tab.route(`**/hosts/remote/api/sessions/${ROOT}/reviews/${peerDeck.id}/submit*`, route =>
+        route.fulfill({ status, json }), { times: 1 });
+      await deck.locator('[data-review-action="submit"]').click();
+      await expect(deck.locator('.review-error')).toHaveText(warning);
+      await expect(deck.locator('[data-review-action="submit"]')).toBeEnabled();
+    }
 
     // Retry succeeds through `/hosts/remote` with `X-Pi-Dish-Client: 1`.
     let proxyHeader: string | null = null;

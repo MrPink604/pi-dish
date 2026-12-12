@@ -292,7 +292,7 @@ const OSBG_SPEC = {
         return route.continue();
     });
     await submit.click();
-    await (0, fixtures_js_1.expect)(status).toContainText('Status unknown. Retry uses the same submission ID.');
+    await (0, fixtures_js_1.expect)(status).toHaveText('Status unknown. Retry uses the same submission ID. HTTP 200');
     (0, fixtures_js_1.expect)(prompts()).toHaveLength(0);
     await form.locator('.pdf-actions button', { hasText: 'Retry' }).click();
     await (0, fixtures_js_1.expect)(status).toHaveText(/delivered to the agent$/);
@@ -409,6 +409,19 @@ const pendingIn = (tab, token) => tab.evaluate(key => {
     await first.close();
     await second.close();
 });
+(0, fixtures_js_1.test)('a fresh tab warns before resending a submission that may already have arrived', async ({ page, fleet }) => {
+    const { self } = fleet;
+    const { token } = await publish(self, 'uncertain', formHtml());
+    const state = await (await formApi(self, token)).json();
+    if (!(0, helper_values_js_1.record)(state))
+        throw new Error('no form state');
+    await page.route(`**/api/page-forms/${token}`, route => route.fulfill({ json: {
+            ...state, unresolved: [{ id: 'prior-submit', state: 'uncertain', revision: 1, acceptedAt: Date.now(), error: 'Connection lost.' }],
+        } }));
+    await page.goto(`${self.base}/forms/${token}`);
+    await (0, fixtures_js_1.expect)(page.locator('.pdf-status')).toHaveText(/^Submission from .+ may already have arrived\. Check the session before resending\. Connection lost\.$/);
+    await (0, fixtures_js_1.expect)(page.getByRole('button', { name: 'Send again anyway' })).toBeVisible();
+});
 (0, fixtures_js_1.test)('a failed lookup leaves the pending submit; Check again settles it without losing edits made meanwhile', async ({ page, fleet }) => {
     const { self } = fleet;
     const published = await publish(self, 'check-again', formHtml());
@@ -431,7 +444,7 @@ const pendingIn = (tab, token) => tab.evaluate(key => {
     await fixtures_js_1.expect.poll(() => prompts().length).toBe(1);
     const id = await pendingIn(tab, published.token);
     await tab.reload();
-    await (0, fixtures_js_1.expect)(status).toContainText('Status unknown. Retry uses the same submission ID.');
+    await (0, fixtures_js_1.expect)(status).toHaveText('Couldn’t check the previous submission. Check again for delivery status.');
     (0, fixtures_js_1.expect)(await pendingIn(tab, published.token), 'an unknown answer is not a miss').toBe(id);
     await (0, fixtures_js_1.expect)(kitchenB).toBeChecked();
     // The server now says it is still delivering, until the poll gives up.

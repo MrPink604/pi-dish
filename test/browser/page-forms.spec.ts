@@ -311,7 +311,7 @@ test('an unconfirmed submit keeps its id: a retry sends the same submission once
     return route.continue();
   });
   await submit.click();
-  await expect(status).toContainText('Status unknown. Retry uses the same submission ID.');
+  await expect(status).toHaveText('Status unknown. Retry uses the same submission ID. HTTP 200');
   expect(prompts()).toHaveLength(0);
   await form.locator('.pdf-actions button', { hasText: 'Retry' }).click();
   await expect(status).toHaveText(/delivered to the agent$/);
@@ -435,6 +435,19 @@ test('a pending submit belongs to its tab: another tab never takes it over or ov
   await second.close();
 });
 
+test('a fresh tab warns before resending a submission that may already have arrived', async ({ page, fleet }) => {
+  const { self } = fleet;
+  const { token } = await publish(self, 'uncertain', formHtml());
+  const state: unknown = await (await formApi(self, token)).json();
+  if (!isRecord(state)) throw new Error('no form state');
+  await page.route(`**/api/page-forms/${token}`, route => route.fulfill({ json: {
+    ...state, unresolved: [{ id: 'prior-submit', state: 'uncertain', revision: 1, acceptedAt: Date.now(), error: 'Connection lost.' }],
+  } }));
+  await page.goto(`${self.base}/forms/${token}`);
+  await expect(page.locator('.pdf-status')).toHaveText(/^Submission from .+ may already have arrived\. Check the session before resending\. Connection lost\.$/);
+  await expect(page.getByRole('button', { name: 'Send again anyway' })).toBeVisible();
+});
+
 test('a failed lookup leaves the pending submit; Check again settles it without losing edits made meanwhile', async ({ page, fleet }) => {
   const { self } = fleet;
   const published = await publish(self, 'check-again', formHtml());
@@ -458,7 +471,7 @@ test('a failed lookup leaves the pending submit; Check again settles it without 
   await expect.poll(() => prompts().length).toBe(1);
   const id = await pendingIn(tab, published.token);
   await tab.reload();
-  await expect(status).toContainText('Status unknown. Retry uses the same submission ID.');
+  await expect(status).toHaveText('Couldn’t check the previous submission. Check again for delivery status.');
   expect(await pendingIn(tab, published.token), 'an unknown answer is not a miss').toBe(id);
   await expect(kitchenB).toBeChecked();
 

@@ -649,9 +649,11 @@ or a zero standard price, and Fast/Ultrafast turns priced only by the harness's
 reported cost (already multiplied). Codex models OMP prices at $0 fall back to
 `CODEX_STANDARD_RATE_CARD` (harness-pricing.ts, part of `pricingRevision`, so
 the index reprices). The session stats `planModelSpends` cost fields are
-quota-equivalent $, which older cached pages apply rates to unchanged. The breakdown's
-Reset learning control appears only when the answering hub advertises the
-capability; a 404 still renders as a clear error.
+quota-equivalent $, which older cached pages apply rates to unchanged. The breakdown
+shows **Observed spend** while learning and **Estimated quota** once calibrated.
+**Relearn {account:provider} estimates** (provider alone for the default account)
+and its **Reset estimates** confirmation appear only when the answering hub
+advertises the capability; a 404 still renders as a clear error.
 
 Server-side session dispatch: `getLiveSession(id)` in `src/core/session-ownership.ts` is the one
 place bridge-vs-RPC resolution lives (bridge registry entry → connected
@@ -1036,7 +1038,7 @@ The design and real frames are in `TASKS/antigravity-acp.md` and
   `/tasks/:taskId/log`, `/swarm` (`?since=`, coordinator or worker route), and
   `/artifacts` extend the existing `#subagentsView` takeover for `agy` sessions
   only (leaving non-`agy` sessions untouched) with interactive Swarm board /
-  overview / start-swarm / `+ Add worker` / member model switch / ping / kill /
+  overview / start-swarm / `Add worker` / member model switch / ping / kill /
   coordinator stop / narrator feedback and background task kill / stdin / log
   controls — keeping `brain/` strictly read-only and routing mutations through
   coordinator `prompt`/`steer` or direct ACP `abort`/`set_model`.
@@ -2976,7 +2978,7 @@ and filters can't clobber each other); which chips are *active* is
 device-local (`pi-dish-active-scopes`). Active scopes apply client-side on
 top of query/server results and stay applied across tabs/views until toggled
 off — the "N hidden by scopes" note at the list's end is the audit trail, keep
-it. Chips render under the filter input ("+ save filter" appears while a query
+it. Chips render under the filter input ("Save filter" appears while a query
 is typed; deletion lives in the settings modal). The view toggle beside the
 input switches All/Active grouping between the workspace tree and a Recent
 view (`groupSessionsByDate` in helpers.js: Today/Yesterday/This week/Last
@@ -2987,7 +2989,7 @@ store), like collapsed workspace groups.
 
 Advanced search is a main-pane takeover (`.main.search-open`, usage-view
 pattern and mutually exclusive with it), opened from the sidebar-header 🔍 or
-the "⤢ full search" chip that appears beside "+ save filter" while a query is
+the "Full search" chip that appears beside "Save filter" while a query is
 typed. It speaks the **same grammar** — never fork the dialect — via `GET
 /api/search?q=`: one flat result list over every session, ranked by the same
 `scoreSessionMatch` as the sidebar (recency only breaks ties; a query with no

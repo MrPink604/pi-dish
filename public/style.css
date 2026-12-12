@@ -7202,7 +7202,7 @@ img.msg-image {
   font-size: 10px;
   font-weight: 500;
 }
-.file-view-proceed { white-space: nowrap; }
+.file-view-proceed, #fileViewPublish { white-space: nowrap; }
 
 .file-view-page {
   display: flex;
@@ -10721,6 +10721,10 @@ mark.comment-mark {
   .file-view-body.file-view-model-body { padding: 8px 8px 10px; }
   .file-view-header { gap: 6px; padding: 8px 10px; }
   .file-view-title { min-width: 0; max-width: 55%; }
+  @media (max-width: 480px) {
+    #fileView .file-view-header { flex-wrap: wrap; }
+    #fileView .file-view-title { flex-basis: 100%; max-width: 100%; }
+  }
   .file-view-path { min-width: 0; }
   .model-toolbar { padding: 6px 8px; gap: 6px; }
   .model-views, .model-actions { gap: 4px; }

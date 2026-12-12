@@ -51,9 +51,8 @@ export function createNewSessionPreferences(options: {
       levels = selected ? selected.thinking || []
         : catalogLevels.length ? catalogLevels : AGY_THINKING_LEVEL_NAMES;
       disabled = !!selected && levels.length === 0;
-      note = !selected ? `Valid for Antigravity: ${levels.map(thinkingLabel).join(', ')}. `
-        : disabled ? `${unavailable} ` : '';
-      note += 'By default, Antigravity runs with permission checks skipped.';
+      note = !selected ? `Valid for Antigravity: ${levels.map(thinkingLabel).join(', ')}.`
+        : disabled ? unavailable : '';
     } else if (harness === 'omp') {
       levels = selected?.thinking || [];
       disabled = !selected || levels.length === 0;

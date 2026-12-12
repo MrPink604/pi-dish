@@ -69,6 +69,11 @@ export function createNewSession(options: {
   }
   const cwdInput = input('newSessionCwd'), nameInput = input('newSessionName');
   const hostSelect = select('nsHostSelect'), harnessSelect = select('nsHarnessSelect');
+  const permissionNote = root.ownerDocument.createElement('div');
+  permissionNote.className = 'ns-hidden-note';
+  permissionNote.id = 'nsPermissionNote';
+  harnessSelect.after(permissionNote);
+  harnessSelect.setAttribute('aria-describedby', permissionNote.id);
   const thinkingSelect = select('nsThinkingSelect');
   const privateToggle = input('nsPrivateToggle'), privateRow = element('nsPrivateRow'), privateNote = element('nsPrivateNote');
   const modelInput = input('nsModelInput'), modelDropdown = element('nsModelDropdown');
@@ -177,6 +182,8 @@ export function createNewSession(options: {
     // agy names its sessions itself; every other field (model, thinking) is
     // the same ACP pick the relay applies before the first prompt.
     const agy = selectedHarness() === 'agy';
+    permissionNote.hidden = !agy;
+    permissionNote.textContent = agy ? 'By default, Antigravity runs with permission checks skipped.' : '';
     nameInput.disabled = agy;
     nameInput.placeholder = agy ? 'Set automatically after first prompt' : '';
     if (agy) nameInput.value = '';

@@ -49,6 +49,20 @@ const webmBytes = Buffer.from('GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECG
     await page.evaluate(() => window.oldFile);
     await (0, fixtures_js_1.expect)(page.locator('#sessionView')).not.toHaveClass(/file-open/);
 });
+(0, fixtures_js_1.test)('phone file header keeps the filename and publish label readable', async ({ page, fleet }) => {
+    await fleet.select(fleet.self);
+    await fileRoutes(page);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => fixtureApp.features.fileViews.openFile('deployment-notes.md'));
+    const publish = page.locator('#fileViewPublish');
+    await (0, fixtures_js_1.expect)(publish).toBeInViewport({ ratio: 1 });
+    (0, fixtures_js_1.expect)(await publish.evaluate(button => {
+        const range = document.createRange();
+        range.selectNodeContents(button);
+        return range.getClientRects().length;
+    })).toBe(1);
+    (0, fixtures_js_1.expect)(await page.locator('#fileViewTitle').evaluate(title => title.scrollWidth <= title.clientWidth)).toBe(true);
+});
 (0, fixtures_js_1.test)('publication lookup cannot overwrite a new publish and duplicate clicks dispatch once to the owning host', async ({ page, fleet }) => {
     await fleet.select(fleet.peer);
     await fileRoutes(page);

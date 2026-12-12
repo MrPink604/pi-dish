@@ -228,8 +228,7 @@ links, or install the optional Prime `uv` tool.
 and `pi-dish-sessions` lets an agent spawn and interact with ordinary peer Pi
 sessions through the existing server controls. Ask an agent to "publish the
 plan as a page" and you get back a link; see "Published pages" below.
-`pi-dish-skill-refine` is the default methodology the Skills view's
-"✎ Refine with an agent" button drafts against.
+In Skills, **Draft refinement** uses `pi-dish-skill-refine` by default.
 
 The installer always symlinks rather than copying, so pulling the checkout
 updates every installed bridge and skill in place. It refuses to replace a
@@ -593,14 +592,15 @@ estimated spend. With only one reading, fixed weekly and five-hour limits
 use the average since the window opened. A flat meter or a sliding window
 without enough history shows no forecast.
 
-Usage → Limits shows an **Estimated breakdown** under each weekly (7-day)
-subscription bar: the hub learns how much of the meter one notional dollar of
+Usage → Limits shows **Observed spend** while learning, then **Estimated quota**
+under the weekly (7-day) subscription bar. The hub learns how much of the meter one notional dollar of
 spend moves, per account group (an `account` plus provider: `anthropic`,
 `openai-codex`, `google-antigravity`) and weekly limit, from meter ticks in
 `~/.pi/dish/plan-limits.ndjson`. When a provider changes what a plan covers,
-those learned factors are wrong. **Reset learning** inside the breakdown (a
-confirm step follows) restarts learning for that account group from now; the
-breakdown says "Learning…" until enough new intervals arrive. Nothing is
+those learned factors can become inaccurate. In the breakdown, choose **Relearn
+{account:provider} estimates** (just the provider for the default account), then
+**Reset estimates**. This restarts learning for that account group, not the quota.
+The breakdown says "Learning…" until enough new intervals arrive. Nothing is
 deleted: the reset is a marker in `~/.pi/dish/plan-limits-resets.json`, and
 the fit ignores ticks before it. Without the browser, ask the hub directly
 (`limitId` optional, e.g. `"openai-codex:primary"`, to reset one limit):
@@ -708,8 +708,8 @@ the manifest gets the login redirect and Android only creates a Chrome
 shortcut (Chrome's icon in the app switcher, no Settings → Apps entry).
 
 When pi-dish detects lost sign-in, it blocks the app with **Sign-in expired.**
-Tap **Tap to sign in again.** to open a top-level navigation so the proxy can
-sign you in. A plain outage shows **Can't reach server** without blocking the
+Choose **Sign in again** to let the proxy sign you in.
+A plain outage shows **Server unreachable. Reload** without blocking the
 app. Host discovery, session lists, and open sessions retry in the background;
 cached sessions stay visible, and peer outages stay in their host status.
 Fleet distinguishes an unreachable host from one that needs an upgrade to report capacity.
@@ -1757,12 +1757,12 @@ node ~/.pi/agent/skills/pi-dish-vault/scripts/pi-dish-vault.js run \
 The approval card docks above the requesting session's composer, like an ask
 dialog; while you view another session, a toast says that session is waiting
 for vault approval and opens it. The card shows the item, fields, requesting
-host (verified by pairing) and the reason the agent reports. **Approve 15 min**
+host (verified by pairing) and the reason the agent reports. **Allow for 15 min**
 also approves the same host, item, fields and session until the window ends.
 The lock button in the sidebar header (shown once the host's listener reports;
 on a phone the top bar also shows it while a request waits)
 opens the vault panel: listener status, every pending request with a link to
-its session, and open windows with **Revoke**; its badge counts pending
+its session, and active approvals with **Revoke**; its badge counts pending
 requests, else open windows. Pending requests and windows live in memory and
 vanish on restart.
 

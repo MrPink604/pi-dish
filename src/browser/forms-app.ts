@@ -562,7 +562,7 @@ function start(root: HTMLElement, token: string): void {
     async function resume(sent: Pending): Promise<void> {
       const found = await lookup(sent.submissionId);
       if (found === null) {
-        setStatus('Status unknown. Retry uses the same submission ID.', 'warn');
+        setStatus('Couldn’t check the previous submission. Check again for delivery status.', 'warn');
         action('Check again', () => { void resume(sent); });
       } else if (found === 'missing') {
         await send(sent);
@@ -645,7 +645,7 @@ function start(root: HTMLElement, token: string): void {
       setStatus(`A submission from ${new Date(unresolved.acceptedAt).toLocaleString()} is still being delivered…`, 'warn');
       void watch(unresolved);
     } else if (unresolved) {
-      setStatus(`Submission from ${new Date(unresolved.acceptedAt).toLocaleString()}: May already have arrived. `
+      setStatus(`Submission from ${new Date(unresolved.acceptedAt).toLocaleString()} may already have arrived. `
         + `Check the session before resending. ${unresolved.error || 'Delivery was cut off.'}`, 'warn');
       action('Send again anyway', () => { void begin(); });
     }
