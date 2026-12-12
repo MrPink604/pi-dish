@@ -226,6 +226,10 @@ test.before(async () => {
     base = `http://127.0.0.1:${address.port}`;
 });
 test.after(() => server.close());
+test('server readiness leaves publication rendering off the idle path', () => {
+    assert.equal(require.cache[require.resolve('../lib/file-page')], undefined);
+    assert.equal(require.cache[require.resolve('highlight.js')], undefined);
+});
 const get = async (requestPath) => {
     const response = await fetch(base + requestPath);
     return { status: response.status, body: responseObject(await response.json()) };
@@ -1986,10 +1990,14 @@ test('file-viewer pages render as standalone read-only documents', async () => {
     fs.writeFileSync(viewedFile, [
         '# Rendered file',
         '',
-        'A **formatted** finding.',
+        'A **formatted** finding. $x^2$',
         '',
         '```js',
         'const answer = 42;',
+        '```',
+        '',
+        '```',
+        'def answer(): return 42',
         '```',
         '',
         '<script>globalThis.pwned = true</script>',
@@ -2016,7 +2024,9 @@ test('file-viewer pages render as standalone read-only documents', async () => {
     assert.match(html, /<body class="standalone-file-page">/);
     assert.match(html, /<h1>Rendered file<\/h1>/);
     assert.match(html, /A <strong>formatted<\/strong> finding/);
-    assert.match(html, /class="hljs language-js"/);
+    assert.match(html, /class="hljs language-js"><span class="hljs-keyword">const<\/span>/);
+    assert.match(html, /<code class="hljs">.*answer/);
+    assert.match(html, /class="katex"/);
     assert.match(html, /&lt;script&gt;globalThis\.pwned = true&lt;\/script&gt;/);
     assert.match(html, /href="#"/);
     assert.match(html, /<td>one<br>two &lt;br onclick=x&gt;<\/td>/);
@@ -2032,6 +2042,10 @@ test('file-viewer pages render as standalone read-only documents', async () => {
         },
     });
     assert.equal(comment.status, 400);
+    // Oversized code stays escaped without running the highlighter.
+    fs.writeFileSync(viewedFile, '```js\nconst x = "<tag>";' + 'x'.repeat(80000) + '\n```\n');
+    const large = await (await fetch(base + text(published.body.path))).text();
+    assert.match(large, /<code class="language-js">const x = .*&lt;tag&gt;/);
     // The view remains live from disk like every other published page.
     fs.writeFileSync(viewedFile, '## Revised file\n');
     assert.match(await (await fetch(base + text(published.body.path))).text(), /<h2>Revised file<\/h2>/);

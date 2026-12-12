@@ -90,9 +90,6 @@ export function createSessionRelations(options: {
   openSwarmView?: (owner: SelectionOwner, endpoint: HostEndpoint) => void;
   status: (message: string, kind: 'error') => void;
   onLineage?: (owner: SelectionOwner, lineage: SessionLineage) => void;
-  // True while a related takeover owns the main pane. Its own poll covers
-  // the family/tasks/swarm there and the header chips are hidden, so this poll stands down.
-  takeoverActive?: () => boolean;
 }) {
   const { document, sessionState } = options;
   const element = (id: string) => document.getElementById(id);
@@ -108,6 +105,8 @@ export function createSessionRelations(options: {
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let lastIndexing = false;
   let loadInFlight = false;
+  let covered = false;
+  let refreshOnReveal = false;
   let lineage: SessionLineage = EMPTY_LINEAGE;
   let tasksData: SessionTasksPayload = EMPTY_TASKS;
 
@@ -124,6 +123,7 @@ export function createSessionRelations(options: {
     headerEvents.abort();
     renderOwner = null; renderEndpoint = null;
     pollOwner = null; pollEndpoint = null;
+    lastIndexing = loadInFlight = refreshOnReveal = false;
     lineage = EMPTY_LINEAGE;
     tasksData = EMPTY_TASKS;
     const el = element('sessionRelations');
@@ -244,33 +244,44 @@ export function createSessionRelations(options: {
     }
   }
 
-  const shouldPoll = () => !options.takeoverActive?.() && (!!sessionState.currentSession?.isActive || lastIndexing || !!tasksData.swarm?.active);
+  const hidden = () => covered || document.hidden;
+  const shouldPoll = () => !!sessionState.currentSession?.isActive || lastIndexing || !!tasksData.swarm?.active;
 
-  // Repoll so spawned subagents/tasks/swarms appear without a reselect; stands down once the session
-  // can't gain relatives, while hidden, and while a takeover polls its own copy.
+  // Repoll so spawned subagents/tasks/swarms appear without a reselect.
   function startPoll(owner: SelectionOwner, endpoint: HostEndpoint) {
     pollOwner = owner;
     pollEndpoint = endpoint;
     clearInterval(pollTimer);
     pollTimer = undefined;
-    if (document.hidden) return;
+    if (hidden()) return;
     pollTimer = setInterval(() => {
-      if (disposed || document.hidden || !owns(owner, endpoint) || loadInFlight) return;
+      if (disposed || hidden() || !owns(owner, endpoint) || loadInFlight) return;
       if (!shouldPoll()) return;
       void loadSessionRelations(owner);
     }, 4000);
   }
-  document.addEventListener('visibilitychange', () => {
+  function syncVisibility() {
     if (disposed) return;
-    if (document.hidden) {
+    if (hidden()) {
+      // A live session may finish while covered. Still pick up its final family.
+      refreshOnReveal ||= !!pollOwner && shouldPoll();
       clearInterval(pollTimer); pollTimer = undefined;
       clearTimeout(indexingTimer); indexingTimer = undefined;
       return;
     }
     if (!pollOwner || !pollEndpoint || !owns(pollOwner, pollEndpoint)) return;
-    if (!loadInFlight && shouldPoll()) void loadSessionRelations(pollOwner);
+    const refresh = refreshOnReveal || shouldPoll();
+    refreshOnReveal = false;
+    if (!loadInFlight && refresh) void loadSessionRelations(pollOwner);
     else startPoll(pollOwner, pollEndpoint);
-  }, { signal: lifetime.signal });
+  }
+  document.addEventListener('visibilitychange', syncVisibility, { signal: lifetime.signal });
+
+  function setCovered(value: boolean) {
+    if (covered === value) return;
+    covered = value;
+    syncVisibility();
+  }
 
   async function fetchAgyTasks(owner: SelectionOwner, endpoint: HostEndpoint): Promise<SessionTasksPayload> {
     try {
@@ -307,8 +318,8 @@ export function createSessionRelations(options: {
       tasksData = loadedTasks;
       options.onLineage?.(owner, lineage);
       renderRelationsLink(owner, endpoint);
-      if (indexing && !document.hidden) indexingTimer = setTimeout(() => {
-        if (current() && !document.hidden) void loadSessionRelations(owner);
+      if (indexing && !hidden()) indexingTimer = setTimeout(() => {
+        if (current() && !hidden()) void loadSessionRelations(owner);
       }, 1000);
     } catch (error) {
       if (current()) {
@@ -330,7 +341,7 @@ export function createSessionRelations(options: {
     await options.selectSession(id, { host: owner.host });
   }
 
-  return { clear: clearSessionRelations, load: loadSessionRelations, openRelated: openRelatedSession,
+  return { clear: clearSessionRelations, load: loadSessionRelations, openRelated: openRelatedSession, setCovered,
     get data() { return lineage; },
     get tasks() { return tasksData; },
     get hasSwarm() { return !!tasksData.swarm; },

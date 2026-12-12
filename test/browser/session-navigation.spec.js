@@ -141,6 +141,35 @@ const lineagePayload = (childName = 'Related child') => ({
 });
 fixtures_js_1.test.describe('live family chip', () => {
     fixtures_js_1.test.use({ liveSessions: true });
+    for (const indexing of [false, true])
+        (0, fixtures_js_1.test)(`covered peer header pauses ${indexing ? 'indexing' : 'live'} reads and refreshes once on reveal`, async ({ page, fleet }) => {
+            await page.clock.install();
+            let reads = 0;
+            await page.route(`${fleet.peer.base}/api/sessions/${fixtures_js_1.ROOT}/lineage`, route => {
+                reads++;
+                const payload = lineagePayload();
+                if (reads > 1) {
+                    payload.tree.children.push(lineageNode('spawned', 'New worker'));
+                    payload.members++;
+                }
+                return route.fulfill({ json: { ...payload, indexing: indexing && reads === 1 } });
+            });
+            await fleet.select(fleet.peer);
+            const chip = page.locator('#sessionRelations .session-relation-tree-link');
+            await (0, fixtures_js_1.expect)(chip).toContainText('Subagents · 1');
+            await page.locator('[data-app-click="openUsageView"]').click();
+            await (0, fixtures_js_1.expect)(chip).toBeHidden();
+            await page.clock.fastForward(4500);
+            await page.locator('[data-app-click="openNewSessionView"]').click();
+            await (0, fixtures_js_1.expect)(page.locator('#newSessionView')).toBeVisible();
+            await page.clock.fastForward(4500);
+            (0, fixtures_js_1.expect)(reads).toBe(1);
+            await page.locator('[data-app-click="closeNewSessionView"]').click();
+            await (0, fixtures_js_1.expect)(chip).toContainText('Subagents · 2', { timeout: 2000 });
+            (0, fixtures_js_1.expect)(reads).toBe(2);
+            await page.clock.fastForward(4100);
+            await fixtures_js_1.expect.poll(() => reads).toBe(3);
+        });
     (0, fixtures_js_1.test)('the header chip picks up spawned subagents without a reselect', async ({ page, fleet }) => {
         let reads = 0;
         await page.route('**/api/sessions/*/lineage', route => {

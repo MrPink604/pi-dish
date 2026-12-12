@@ -2,8 +2,8 @@ import * as path from 'path';
 import { createHash } from 'node:crypto';
 import { Marked } from 'marked';
 import type { TokenizerThis } from 'marked';
-import hljs from 'highlight.js';
-import * as katex from 'katex';
+import type { HLJSApi } from 'highlight.js';
+import type * as KaTeX from 'katex';
 import { createMathExtensions } from './helper-markdown.js';
 import { escapeHtml } from './helper-format';
 import { formatMediaSize, mediaFileName, renderVideoSummary, videoMimeForPath } from './helper-media';
@@ -29,6 +29,8 @@ function sanitizeMarkdownUrl(url: unknown): string {
 
 function highlightCode(code: string, language: string): HighlightedCode {
   if (code.length > 80000) return { html: escapeHtml(code), highlighted: false };
+  // The full language registry is only needed for highlightable code.
+  const hljs: HLJSApi = require('highlight.js');
   try {
     if (language && hljs.getLanguage(language)) {
       return { html: hljs.highlight(code, { language }).value, highlighted: true };
@@ -102,7 +104,7 @@ const markdown = new Marked({
   walkTokens(token) {
     if (token.type === 'link' || token.type === 'image') token.href = sanitizeMarkdownUrl(token.href);
   },
-  extensions: createMathExtensions(() => katex),
+  extensions: createMathExtensions((): typeof KaTeX => require('katex')),
 });
 
 export function renderFilePage({ token, root, title, file }: FilePageOptions): string {

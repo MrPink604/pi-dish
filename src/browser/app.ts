@@ -884,9 +884,6 @@ const sessionRelationsController: ReturnType<typeof createSessionRelations> = cr
   openView: (owner, endpoint, initial) => subagentsController.open(owner, endpoint, initial),
   openTasksView: (owner, endpoint, initial) => subagentsController.open(owner, endpoint, sessionRelationsController.data, { kind: 'tasks', initialTasks: initial }),
   openSwarmView: (owner, endpoint) => subagentsController.open(owner, endpoint, sessionRelationsController.data, { kind: 'swarm' }),
-  // The takeover's own poll covers an open view (the header chips are
-  // hidden there); the header poll defers to it instead of doubling requests.
-  takeoverActive: () => subagentsController.isOpen(),
   onLineage: (owner, lineage) => liveToolsController.syncLineage(owner, lineage),
   selectSession, status: setStatus,
 });
@@ -1610,15 +1607,18 @@ const mainPane = createMainPane({
 // The views dock marks the open takeover; .main's *-open class stays the only source.
 const DOCK_VIEWS: Readonly<Record<string, string>> = { openUsageView: 'usage-open', openFleetView: 'fleet-open', openRoutinesView: 'routines-open', openSkillsView: 'skills-open' };
 const dockMain = document.querySelector<HTMLElement>('.main')!;
-function markOpenDockView(): void {
+function syncMainPane(): void {
+  // All .main takeovers hide both the header chips and the live task links.
+  // Observe the final class list so switching takeovers never wakes the poll.
+  sessionRelationsController.setCovered(dockMain.classList.value.includes('-open'));
   for (const button of Array.from(document.querySelectorAll<HTMLElement>('.sidebar-dock [data-app-click]'))) {
     const open = DOCK_VIEWS[button.dataset.appClick || ''];
     if (open && dockMain.classList.contains(open)) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
 }
-new MutationObserver(markOpenDockView).observe(dockMain, { attributes: true, attributeFilter: ['class'] });
-markOpenDockView();
+new MutationObserver(syncMainPane).observe(dockMain, { attributes: true, attributeFilter: ['class'] });
+syncMainPane();
 
 createAppBindings({ document, actions: {
   openBotNotes: () => { appChrome.closePanel(); void bots.openNotes(); },

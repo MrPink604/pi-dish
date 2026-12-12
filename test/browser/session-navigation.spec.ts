@@ -155,6 +155,36 @@ test('relation disposal retires the indexing repoll as well as rendered controls
 test.describe('live family chip', () => {
   test.use({ liveSessions: true });
 
+  for (const indexing of [false, true]) test(`covered peer header pauses ${indexing ? 'indexing' : 'live'} reads and refreshes once on reveal`, async ({ page, fleet }) => {
+    await page.clock.install();
+    let reads = 0;
+    await page.route(`${fleet.peer.base}/api/sessions/${ROOT}/lineage`, route => {
+      reads++;
+      const payload = lineagePayload();
+      if (reads > 1) {
+        payload.tree.children.push(lineageNode('spawned', 'New worker'));
+        payload.members++;
+      }
+      return route.fulfill({ json: { ...payload, indexing: indexing && reads === 1 } });
+    });
+    await fleet.select(fleet.peer);
+    const chip = page.locator('#sessionRelations .session-relation-tree-link');
+    await expect(chip).toContainText('Subagents · 1');
+    await page.locator('[data-app-click="openUsageView"]').click();
+    await expect(chip).toBeHidden();
+    await page.clock.fastForward(4500);
+    await page.locator('[data-app-click="openNewSessionView"]').click();
+    await expect(page.locator('#newSessionView')).toBeVisible();
+    await page.clock.fastForward(4500);
+    expect(reads).toBe(1);
+
+    await page.locator('[data-app-click="closeNewSessionView"]').click();
+    await expect(chip).toContainText('Subagents · 2', { timeout: 2000 });
+    expect(reads).toBe(2);
+    await page.clock.fastForward(4100);
+    await expect.poll(() => reads).toBe(3);
+  });
+
   test('the header chip picks up spawned subagents without a reselect', async ({ page, fleet }) => {
     let reads = 0;
     await page.route('**/api/sessions/*/lineage', route => {

@@ -12,7 +12,7 @@ import { canonicalSessionId } from './session-key';
 import { registryIdentity, routeIdentity, routeSessionId } from './session-ownership';
 import { asRecord } from './wire-protocol';
 import { readFileForViewer } from './file-mention';
-import { FILE_PAGE_VIDEO_SCRIPT_HASH, renderFilePage } from './file-page';
+import type * as FilePage from './file-page';
 import { sendRangedFile } from './range-response';
 import { readOmpExportData } from './omp-export';
 import { isolateArtifact } from './artifact-isolation';
@@ -1023,6 +1023,8 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
       }
       return sendRangedFile(req, res, root, { mimeType: safeMime, size: file.size, mtimeMs: file.mtime, onError: notFound });
     }
+    // Keep the renderer and its CSP hash together, off the startup and raw-content paths.
+    const { FILE_PAGE_VIDEO_SCRIPT_HASH, renderFilePage }: typeof FilePage = require('./file-page');
     res.setHeader('Cache-Control', 'public, no-cache');
     // Appended to the sandbox servePage already set: both policies apply.
     res.append('Content-Security-Policy', `default-src 'none'; script-src 'sha256-${FILE_PAGE_VIDEO_SCRIPT_HASH}'; style-src 'self'; img-src 'self' http: https:; media-src 'self' http: https:; base-uri 'none'; form-action 'none'`);
