@@ -86,7 +86,7 @@ function persistedFlag(value: unknown): boolean {
 const SYNC_BUDGET_DEFAULT = 20;
 const FLUSH_MS = 500;
 const FLUSH_BYTES = 1024 * 1024;
-const SEARCH_IDLE_MS = 60_000;
+const SEARCH_IDLE_MS = 15 * 60_000;
 const COMPACT_MIN_DEAD_BYTES = 1_000_000;
 // Bumping a schema version re-indexes stale entries through the bounded backlog.
 const META_SCHEMA_VERSION = 18;
@@ -275,7 +275,15 @@ class NdjsonLog {
       try {
         log = logFile(this.filePath, fd);
         for (const [file, entry] of entries) {
-          const line = JSON.stringify(encode(file, entry));
+          let row: unknown;
+          try { row = encode(file, entry); } catch (error) {
+            if (!('text' in entry && entry.text instanceof TextRange)) throw error;
+            // A lost range is rebuildable from JSONL. Don't abort the rewrite
+            // and retry every healthy row on the next append.
+            sizes.push(0);
+            continue;
+          }
+          const line = JSON.stringify(row);
           const size = Buffer.byteLength(line);
           fs.writeFileSync(fd, line + '\n');
           sizes.push(size);
@@ -284,8 +292,10 @@ class NdjsonLog {
       } finally { fs.closeSync(fd); }
       fs.renameSync(tmp, this.filePath);
       let offset = 0, i = 0;
-      for (const entry of entries.values()) {
-        entry._bytes = sizes[i++]!;
+      for (const [file, entry] of entries) {
+        const size = sizes[i++]!;
+        if (!size) { entries.delete(file); continue; }
+        entry._bytes = size;
         if ('text' in entry) entry.text = new TextRange(log, offset, entry._bytes);
         offset += entry._bytes + 1;
       }

@@ -1,5 +1,6 @@
 import fs = require('fs');
 import path = require('path');
+import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { listRegisteredSessions } from './bridge-session';
 import { getAllRPCSessions } from './rpc-session';
 import { getHarness, listHarnesses } from './harnesses';
@@ -81,7 +82,7 @@ export interface CatalogRuntime {
   buildSessionCatalog(options?: { activeOnly?: boolean; includePrivate?: boolean }): SessionCatalog;
   getActiveSessions(registered?: readonly BridgeRegistryEntry[]): readonly CatalogSession[];
   enumerateSessionCandidates(excludeIds?: ReadonlySet<string>): DiscoveryCandidate[];
-  filterSessionsByQuery(list: readonly CatalogSession[], query: string): readonly CatalogSession[];
+  filterSessionsByQuery(list: readonly CatalogSession[], query: string): Promise<readonly CatalogSession[]>;
   resolveRefInCatalog(catalog: SessionCatalog, ref: unknown, exactOnly?: boolean): { session: CatalogSession | null; matches: CatalogSession[] };
   parseSessionFile(source: SessionSource): SessionFileInfo;
   getSessionModels(sessionId: string): Promise<CatalogModel[] | null>;
@@ -125,6 +126,21 @@ export function historicalAdvice(source: SessionSource, liveChild = false): Cata
     closeMode: getHarness(source.harnessId)!.closeMode,
     conflicted: false, liveInstanceCount: 0,
   };
+}
+
+// A single cold row needs a synchronous range read and JSON decode. Yield
+// between rows on elapsed time, since text size varies by orders of magnitude.
+const SEARCH_SLICE_MS = 8;
+export async function visitSearchRows<T>(rows: readonly T[], visit: (row: T) => void): Promise<void> {
+  let deadline = performance.now() + SEARCH_SLICE_MS;
+  for (const row of rows) {
+    visit(row);
+    // Include the last row: the next group or snippet pass gets a fresh slice.
+    if (performance.now() >= deadline) {
+      await yieldToLoop();
+      deadline = performance.now() + SEARCH_SLICE_MS;
+    }
+  }
 }
 
 export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime {
@@ -311,21 +327,21 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
 
   // Relevance order, recency only breaking ties; queries without a positive
   // plain term keep the incoming order.
-  function filterSessionsByQuery(list: readonly CatalogSession[], query: string): readonly CatalogSession[] {
+  async function filterSessionsByQuery(list: readonly CatalogSession[], query: string): Promise<readonly CatalogSession[]> {
     const parsed = parseSessionQuery(query);
     if (!parsed.terms.length && parsed.since === null && parsed.before === null) return list;
     const rank = positiveQueryTokens(parsed).length > 0;
     const out: CatalogSession[] = [];
-    for (const session of list) {
+    await visitSearchRows(list, session => {
       const match = matchSessionQuery(session, parsed);
-      if (!match) continue;
-      if (!rank) { out.push(session); continue; }
+      if (!match) return;
+      if (!rank) { out.push(session); return; }
       const text = match.text ?? (session.sessionFile ? sessionIndex.getSearchText(sourceForIdentity(
         session.harnessId, session.nativeSessionId, session.sessionFile)) : null);
       const entry: CatalogSession & { searchScore: number } = { ...session, searchScore: scoreSessionMatch(parsed, session, text) };
       if (match.snippet) entry.searchSnippet = match.snippet;
       out.push(entry);
-    }
+    });
     if (rank) {
       out.sort((a, b) => b.searchScore! - a.searchScore!
         || new Date(b.lastActivity || 0).getTime() - new Date(a.lastActivity || 0).getTime());

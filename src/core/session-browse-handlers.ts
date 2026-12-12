@@ -1,5 +1,5 @@
 import path = require('path');
-import type { RouteHandler } from './http-boundary';
+import type { ApplicationRequest, ApplicationResponse, RouteHandler } from './http-boundary';
 import { errorMessage } from './http-boundary';
 import { createHostHealth, type HostHealthDeps } from './host-health';
 import {
@@ -11,7 +11,7 @@ import { sourceForIdentity, type DiscoveryCandidate } from './session-source';
 import { getSearchText } from './session-index';
 import { sessionForClient } from './session-api';
 import type { HibernationState } from './session-api';
-import { canonicalSessionPath, historicalAdvice, lightweightSessionInfo, type CatalogRuntime } from './session-catalog-runtime';
+import { canonicalSessionPath, historicalAdvice, lightweightSessionInfo, visitSearchRows, type CatalogRuntime } from './session-catalog-runtime';
 import { buildSourceSession, type CatalogSession, type SessionCatalog } from './session-catalog';
 import type { IncomingMessage } from 'http';
 
@@ -79,12 +79,18 @@ export function boundCatalog<T extends object>(groups: { active: readonly T[]; p
   return { active, previous, children, total: groups.active.length + groups.children.length + groups.previous.length };
 }
 
+function asyncBrowse(run: (req: ApplicationRequest, res: ApplicationResponse) => Promise<void>): RouteHandler {
+  return async (req, res, next) => {
+    try { await run(req, res); } catch (error) { next(error); }
+  };
+}
+
 export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
   const { catalog: runtime } = ports;
   let hostHealth: ReturnType<typeof createHostHealth> | null = null;
   const getHostHealth = () => (hostHealth ??= createHostHealth(ports.hostHealthDeps));
 
-  const list: RouteHandler = async (req, res) => {
+  const list = asyncBrowse(async (req, res) => {
     const bounds = parseCatalogBounds(req.query.limit, req.query.fields);
     if ('error' in bounds) return void res.status(400).json({ error: bounds.error });
     const query = ((req.query.q || '') as string).trim().toLowerCase();
@@ -111,18 +117,18 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
         return state ? { ...session, hibernation: state } : session;
       })
       : catalog.previous;
-    const projection = (rows: readonly CatalogSession[]) => {
-      const filtered = query ? runtime.filterSessionsByQuery(rows, query) : rows;
+    const projection = async (rows: readonly CatalogSession[]) => {
+      const filtered = query ? await runtime.filterSessionsByQuery(rows, query) : rows;
       return req.query.view === 'client' ? filtered.map(session => sessionForClient(session)) : filtered;
     };
-    const groups = { active: projection(active), previous: projection(previous), children: projection(catalog.children) };
+    const groups = { active: await projection(active), previous: await projection(previous), children: await projection(catalog.children) };
     res.json({
       ...boundCatalog(groups, bounds),
       indexing: catalog.indexing,
       discoveryTruncated: catalog.discoveryTruncated,
       discoverySkipped: catalog.discoverySkipped,
     });
-  };
+  });
 
   const health: RouteHandler = async (_req, res) => {
     try {
@@ -284,7 +290,7 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
   };
 
   // One flat ranked, capped list with snippets and a per-match occurrence count.
-  const search: RouteHandler = (req, res) => {
+  const search = asyncBrowse(async (req, res) => {
     const query = ((req.query.q || '') as string).trim().toLowerCase();
     const scopeQuery = String(req.query.scope || '').trim().toLowerCase();
     const { active, previous, indexing, discoveryTruncated, discoverySkipped } = runtime.buildSessionCatalog({ includePrivate: ports.privateUnlocked(req) });
@@ -299,32 +305,33 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
     const ranked: Array<{ session: CatalogSession; text: string | null; searchScore: number }> = [];
     let hiddenByScopes = 0;
     let hiddenByAutomation = 0;
-    for (const session of [...active, ...previous]) {
+    await visitSearchRows([...active, ...previous], session => {
       if (hideAutomation && !session.isActive && isAutomationSession(session)) {
         hiddenByAutomation++;
-        continue;
+        return;
       }
       let text: string | null = null;
       if (!evaluateSessionQuery(parsed, session)) {
-        if (!contentTokens.length || !session.sessionFile) continue;
+        if (!contentTokens.length || !session.sessionFile) return;
         text = getSearchText(sourceForIdentity(session.harnessId, session.nativeSessionId, session.sessionFile));
-        if (!evaluateSessionQuery(parsed, session, text)) continue;
+        if (!evaluateSessionQuery(parsed, session, text)) return;
       }
       if (hasScope && !evaluateSessionQuery(scopeParsed, session)) {
         hiddenByScopes++;
-        continue;
+        return;
       }
       if (contentTokens.length && session.sessionFile) {
         text ??= getSearchText(sourceForIdentity(session.harnessId, session.nativeSessionId, session.sessionFile));
       }
       ranked.push({ session, text, searchScore: scoreSessionMatch(parsed, session, text) });
-    }
+    });
     ranked.sort((a, b) => b.searchScore - a.searchScore
       || new Date(b.session.lastActivity || 0).getTime() - new Date(a.session.lastActivity || 0).getTime());
-    const results = ranked.slice(0, SEARCH_RESULT_CAP).map(({ session, text, searchScore }) => {
+    const results: Array<CatalogSession & { snippets: string[]; matchCount: number; searchScore: number }> = [];
+    await visitSearchRows(ranked.slice(0, SEARCH_RESULT_CAP), ({ session, text, searchScore }) => {
       let snippets: string[] = [], matchCount = 0;
       if (text) ({ snippets, count: matchCount } = buildSnippets(text, contentTokens));
-      return { ...session, snippets, matchCount, searchScore };
+      results.push({ ...session, snippets, matchCount, searchScore });
     });
     res.json({
       results,
@@ -335,7 +342,7 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
       discoveryTruncated,
       discoverySkipped,
     });
-  };
+  });
 
   return { list, hostHealth: health, resolve, resolveBatch, search };
 }

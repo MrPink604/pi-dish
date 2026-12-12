@@ -27,7 +27,7 @@ export interface CatalogRuntime {
     }): SessionCatalog;
     getActiveSessions(registered?: readonly BridgeRegistryEntry[]): readonly CatalogSession[];
     enumerateSessionCandidates(excludeIds?: ReadonlySet<string>): DiscoveryCandidate[];
-    filterSessionsByQuery(list: readonly CatalogSession[], query: string): readonly CatalogSession[];
+    filterSessionsByQuery(list: readonly CatalogSession[], query: string): Promise<readonly CatalogSession[]>;
     resolveRefInCatalog(catalog: SessionCatalog, ref: unknown, exactOnly?: boolean): {
         session: CatalogSession | null;
         matches: CatalogSession[];
@@ -47,4 +47,5 @@ export declare function canonicalSessionPath(file: string | null): string | null
 /** Cheap header+stat metadata for a deferred candidate while full indexing is queued. */
 export declare function lightweightSessionInfo(source: DiscoveryCandidate): SessionInfo;
 export declare function historicalAdvice(source: SessionSource, liveChild?: boolean): CatalogAdvice;
+export declare function visitSearchRows<T>(rows: readonly T[], visit: (row: T) => void): Promise<void>;
 export declare function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime;

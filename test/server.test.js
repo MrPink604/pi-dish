@@ -1280,6 +1280,27 @@ test('GET /api/sessions?q= ranks by relevance, recency only as tiebreaker', asyn
     assert.ok(metaTimes.every((timestamp, index) => index === 0 || timestamp <= (0, test_types_js_1.present)(metaTimes[index - 1])), 'recency order');
     assert.equal((0, test_types_js_1.present)((0, test_types_js_1.records)(meta.body.previous)[0]).searchScore, undefined);
 });
+for (const route of ['/api/search', '/api/sessions']) {
+    test(`${route} yields between slow content reads without dropping ranked results`, async (t) => {
+        const index = require('../lib/session-index');
+        const read = index.getSearchText;
+        let elapsed = 0, ticked = false, resumed = false;
+        const now = performance.now.bind(performance);
+        t.mock.method(performance, 'now', () => now() + elapsed);
+        t.mock.method(index, 'getSearchText', (source) => {
+            if (!elapsed) {
+                setImmediate(() => { ticked = true; });
+                elapsed = 100; // Simulate one expensive decode without a timing assertion.
+            }
+            else if (ticked)
+                resumed = true;
+            return read(source);
+        });
+        const { body } = await get(`${route}?q=orchid`);
+        assert.ok(resumed, 'the event loop ran before the scan finished');
+        assert.deepEqual((0, test_types_js_1.records)(body.results ?? body.previous).map(row => row.id), [RANK_NAME_ID, RANK_CONTENT_ID]);
+    });
+}
 test('GET /api/search returns flat results with multi-snippets and match counts', async () => {
     // "alpha" occurs in the fixture's name AND twice in its content ("hello
     // alpha", "delta question alpha") — a metadata match still carries content
