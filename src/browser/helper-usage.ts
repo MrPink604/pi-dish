@@ -533,6 +533,14 @@ function planLimitBreakdownHtml(
   return `<details class="plan-limit-breakdown" data-pl-key="${escapeHtml(key)}"${options.open ? ' open' : ''}><summary class="plan-limit-summary"><span class="plan-limit-toggle">Estimated breakdown</span><span class="plan-limit-meta">${escapeHtml(meta)}</span></summary><div class="plan-limit-body">${rowsHtml}${otherHtml}${emptyNote}${externalHtml}${resetHtml}</div></details>`;
 }
 
+function depletionHtml(eta: number | null | undefined, reset: number | null | undefined, now: number): string {
+  if (!finite(eta) || !finite(reset) || eta <= now || reset <= now) return '';
+  const label = eta >= reset ? 'lasts to reset' : `runs out ~${new Date(eta).toLocaleString(undefined, {
+    weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  })}`;
+  return `<small class="usage-limit-eta${eta < reset ? ' warn' : ''}">${escapeHtml(label)}</small>`;
+}
+
 /** Returns '' when there is nothing to show, so the section vanishes on hosts without a supporting harness. */
 export function usageLimitsHtml(
   entries: readonly UsageLimitEntry[] | null | undefined,
@@ -544,7 +552,8 @@ export function usageLimitsHtml(
   const { reports, errors, noUsage } = mergeUsageLimits(entries);
   const windows = planLimits?.windows || [], unattributedHosts = planLimits?.unattributedHosts || [];
   const matchedKeys = new Set<string>();
-  const barHtml = (label: string, usedFraction: number, resetsAt: number | null | undefined, hosts: readonly string[] | null, win: PlanLimitWindowView | null) => {
+  const barHtml = ({ label, usedFraction, resetsAt, depletesAt }: Pick<HostUsageLimit, 'label' | 'usedFraction' | 'resetsAt' | 'depletesAt'>,
+    hosts: readonly string[] | null, win: PlanLimitWindowView | null) => {
     const pct = Math.min(100, Math.max(0, usedFraction * 100));
     const cls = pct >= 100 ? ' over' : pct >= 80 ? ' warn' : '';
     const reset = resetsAt ? ` · resets ${formatLimitReset(resetsAt, now)}` : '';
@@ -552,11 +561,12 @@ export function usageLimitsHtml(
     const key = win ? `${win.account}:${win.provider}:${win.limitId}` : '';
     if (key) matchedKeys.add(key);
     const breakdown = win ? planLimitBreakdownHtml(win, unattributedHosts, { open: openBreakdowns?.has(key) === true, multiHost, reset: planReset }) : '';
-    return `<div class="usage-limit-row"><div class="usage-limit-head"><span>${escapeHtml(label)}</span><small>${Math.round(usedFraction * 100)}% used${escapeHtml(reset)}${host}</small></div><div class="usage-limit-track"><div class="usage-limit-fill${cls}" style="width:${pct.toFixed(1)}%"></div></div>${breakdown}</div>`;
+    const eta = depletionHtml(depletesAt, resetsAt, now);
+    return `<div class="usage-limit-row"><div class="usage-limit-head"><span>${escapeHtml(label)}</span><small>${Math.round(usedFraction * 100)}% used${escapeHtml(reset)}${host}</small>${eta}</div><div class="usage-limit-track"><div class="usage-limit-fill${cls}" style="width:${pct.toFixed(1)}%"></div></div>${breakdown}</div>`;
   };
   const body = reports.map(report => {
     const rows = report.limits.map(limit =>
-      barHtml(limit.label, limit.usedFraction, limit.resetsAt, limit.hosts, matchWeeklyWindow(report.provider, limit, windows))).join('');
+      barHtml(limit, limit.hosts, matchWeeklyWindow(report.provider, limit, windows))).join('');
     const plan = report.planType ? ` <small>${escapeHtml(report.planType)}</small>` : '';
     // Listed credits are authoritative (and age out client-side); the bare
     // upstream count only stands in when no grants were itemized.
@@ -579,7 +589,7 @@ export function usageLimitsHtml(
   for (const w of windows) if (!matchedKeys.has(`${w.account}:${w.provider}:${w.limitId}`)) (passive.get(w.provider) || (passive.set(w.provider, []), passive.get(w.provider)!)).push(w);
   const passiveBody = [...passive.entries()].map(([provider, list]) => {
     const plan = list[0]?.planType ? ` <small>${escapeHtml(list[0].planType)}</small>` : '';
-    return `<div class="usage-limits-provider"><div class="usage-limits-provider-name">${escapeHtml(provider)}${plan}</div>${list.map(w => barHtml(w.label, w.usedFraction, w.resetsAt, null, w)).join('')}</div>`;
+    return `<div class="usage-limits-provider"><div class="usage-limits-provider-name">${escapeHtml(provider)}${plan}</div>${list.map(w => barHtml(w, null, w)).join('')}</div>`;
   }).join('');
   // Passive weekly windows also count as usage for their provider.
   const noUsageBody = noUsage.filter(provider => !passive.has(provider)).map(provider =>

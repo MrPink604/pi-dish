@@ -9,7 +9,7 @@ import {
   estimateSessionPlanLimits, extractRateLimitSamples, extractUsageLimitsSamples, flushPlanLimits,
   getCachedPlanLimitRates, getPlanLimitResets, getStoredPlanLimitSamples, isWeeklyLimit, MAX_SAMPLES,
   modelMatchesWeeklyLimit, planLimitResetCutoff, quotaSpend, sumSlotsInRange, recordPlanLimitSamples, resetPlanLimitLearning, resetPlanLimitsForTests, SAMPLE_MAX_AGE_MS,
-  sanitizeHostPlanLimitSlice, SLOT_RETENTION_MS, utcSlotKey, WEEK_MS,
+  projectUsageReport, sanitizeHostPlanLimitSlice, SLOT_RETENTION_MS, utcSlotKey, WEEK_MS,
   type HostPlanLimitSlice, type PlanLimitSample,
 } from '../lib/plan-limits.js';
 import { BotMirror } from '../lib/bot-mirror.js';
@@ -91,6 +91,42 @@ test('weekly-only filtering excludes 5h windows and non-target providers; per-mo
   assert.equal(cliSamples.length, 1);
   assert.equal(cliSamples[0].provider, 'openai-codex');
   assert.equal(cliSamples[0].limitId, 'openai-codex:primary');
+});
+
+test('depletion uses the whole current meter epoch, independently of spend calibration', () => {
+  const eta = (...samples: PlanLimitSample[]) =>
+    computePlanLimits({ samples, now: NOW, slices: [], calibrate: false }).windows[0].depletesAt;
+  const start = NOW - 2 * DAY, r = start + WEEK_MS;
+  const first = makeSample({ t: start + DAY, u: 0.25, r });
+  const current = makeSample({ t: NOW, u: 0.5, r });
+  assert.equal(eta(makeSample({ t: start - HOUR, u: 0.9, r: start }), first,
+    makeSample({ t: NOW - HOUR, u: 0.5, r }), current), NOW + 2 * DAY, 'steady burn despite a flat last hour');
+  assert.equal(eta(makeSample({ t: start + HOUR, u: 0.7, r }), { ...first, u: 0.1 }, current),
+    NOW + 30 * HOUR, 'a redeemed credit discards pre-drop samples');
+  assert.equal(eta({ ...first, u: 0.45 }, current), r, 'capped at reset');
+  assert.equal(eta({ ...first, u: 0.5 }, current), undefined, 'flat meter is not a fallback');
+  assert.equal(eta({ ...first, u: 0.499999 }, current), undefined, 'negligible gain');
+  assert.equal(eta(current), NOW + 2 * DAY, 'one sample uses the known window start');
+  assert.equal(eta({ ...current, u: 0 }), undefined);
+  assert.equal(eta({ ...current, u: 1 }), undefined);
+  assert.equal(eta({ ...current, r: NOW }), undefined);
+  assert.equal(eta({ ...current, r: null }), undefined);
+  assert.equal(eta({ ...current, r: NOW + WEEK_MS - 1000 }), undefined, 'not enough elapsed time');
+  const gemini = { ...current, provider: 'google-antigravity' as const, limitId: 'gemini-weekly' };
+  assert.equal(eta(gemini), undefined, 'a moving reset cannot anchor one reading');
+  assert.equal(eta({ ...gemini, t: NOW - DAY, r: r - DAY, u: 0.25 }, gemini), NOW + 2 * DAY);
+});
+
+test('five-hour forecasts use elapsed window time without collecting weekly samples', () => {
+  const limit = { id: 'provider:5h', windowLabel: '5 hours', label: 'Requests', resetsAt: NOW + 3 * HOUR };
+  const report: Parameters<typeof projectUsageReport>[0] = {
+    provider: 'provider', fetchedAt: NOW, planType: null, limits: [
+      { ...limit, usedFraction: 0.8 }, { ...limit, usedFraction: 0.4 }, { ...limit, usedFraction: 0 },
+      { ...limit, id: 'daily', windowLabel: 'daily', usedFraction: 0.8 },
+    ],
+  };
+  projectUsageReport(report, NOW);
+  assert.deepEqual(report.limits.map(l => l.depletesAt), [NOW + HOUR / 2, NOW + 3 * HOUR, undefined, undefined]);
 });
 
 test('calibration handles resets, reset-credit drops, Antigravity sliding decay, external skew and conservation', () => {
@@ -567,6 +603,8 @@ test('S2 & Nit 3: sleeping remotes stay online, offline/unsupported remotes mark
       handlers.planLimitsPoller.tick(),
     ]);
     assert.ok(resBody);
+    const { harnesses } = resBody as { harnesses: { reports: { limits: { depletesAt: number }[] }[] }[] };
+    assert.ok(Math.abs(harnesses[0].reports[0].limits[0].depletesAt - (now + 2 * DAY * 0.58 / 0.42)) < 5000);
     const runCount = fs.readFileSync(runsFile, 'utf8').trim().split('\n').filter(Boolean).length;
     assert.equal(runCount, 1, 'Nit 3: concurrent /api/usage-limits and poller share one in-flight omp run');
     const samples = getStoredPlanLimitSamples(now + 1000);

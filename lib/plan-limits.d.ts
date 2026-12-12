@@ -108,6 +108,8 @@ export interface PlanLimitWindowAttribution {
     resetsAt: number | null;
     sampledAt: number;
     windowStart: number;
+    /** Projected exhaustion, capped at resetsAt when the allowance should last. */
+    depletesAt?: number;
     calibration: PlanLimitCalibration;
     observedSpendUsd: number;
     attributedFraction: number | null;
@@ -229,6 +231,20 @@ export declare function planLimitResetCutoff(resets: readonly PlanLimitReset[], 
 export declare function resetPlanLimitLearning(scope: Omit<PlanLimitReset, 'at'>, now?: number): PlanLimitReset;
 export declare function flushPlanLimits(): void;
 export declare function resetPlanLimitsForTests(): void;
+export declare function projectUsageReport(report: {
+    provider: string;
+    planType: string | null;
+    fetchedAt: number | null;
+    limits: readonly {
+        id: string | null;
+        label: string;
+        windowLabel: string | null;
+        durationMs?: number;
+        usedFraction: number;
+        resetsAt: number | null;
+        depletesAt?: number;
+    }[];
+}, now?: number): void;
 /**
  * `spendInRange` returns quota-equivalent $ (`quotaSpend`), or null for an interval holding unpriced turns or
  * Fast/Ultrafast spend whose multiplier is unknown; such intervals are left out so they cannot shift the normal-mode $/%.

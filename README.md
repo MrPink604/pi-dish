@@ -586,6 +586,12 @@ It reads `GET /api/cache-lifetimes` from each host advertising the
 
 ### Plan-limit estimates and resetting them
 
+Usage → Limits shows **runs out ~Thu 14:00** (local time) or **lasts to
+reset** at the current pace. This uses the change in weekly quota used, not
+estimated spend. With only one reading, fixed weekly and five-hour limits
+use the average since the window opened. A flat meter or a sliding window
+without enough history shows no forecast.
+
 Usage → Limits shows an **Estimated breakdown** under each weekly (7-day)
 subscription bar: the hub learns how much of the meter one notional dollar of
 spend moves, per account group (an `account` plus provider: `anthropic`,

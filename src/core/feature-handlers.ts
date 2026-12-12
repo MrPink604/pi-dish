@@ -26,7 +26,7 @@ import * as sessionIndex from './session-index';
 import {
   canonicalPlanProvider, computePlanLimits, createPlanLimitsPoller, DEFAULT_ACCOUNT, DEFAULT_POLL_INTERVAL_MS,
   extractUsageLimitsSamples, flushPlanLimits, getPlanLimitResets, getStoredPlanLimitSamples, isPlanLimitsHub,
-  parseUtcSlotMs, recordPlanLimitSamples, resetPlanLimitLearning, sanitizeHostPlanLimitSlice, SLOT_RETENTION_MS,
+  parseUtcSlotMs, projectUsageReport, recordPlanLimitSamples, resetPlanLimitLearning, sanitizeHostPlanLimitSlice, SLOT_RETENTION_MS,
 } from './plan-limits';
 import { REVIEW_CLIENT_HEADER, REVIEW_CLIENT_VALUE } from './reviews';
 import type {
@@ -210,11 +210,9 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
       try {
         const parsed = await runHarnessJsonCommand(d, d.argv.usage!, { timeoutMs: 20_000, killGraceMs: 2_000 });
         if (d.id === 'agy') {
-          return {
-            harness: d.id,
-            label: d.label,
-            reports: normalizeAgyUsageReports(parsed, { planType: readAgyPlanTier(), fetchedAt: Date.now() }),
-          };
+          const reports = normalizeAgyUsageReports(parsed, { planType: readAgyPlanTier(), fetchedAt: Date.now() });
+          for (const report of reports) projectUsageReport(report);
+          return { harness: d.id, label: d.label, reports };
         }
         if (parsed === null || parsed === undefined) throw new TypeError(`Cannot read properties of ${parsed} (reading 'reports')`);
         const rawReports = asRecord(parsed).reports;
@@ -230,6 +228,7 @@ export function createFeatureHandlers(ports: FeaturePorts): FeatureHandlers {
             resetCredits: normalizeResetCredits(report.resetCredits),
           };
         }).filter(report => report.limits.length);
+        for (const report of reports) projectUsageReport(report);
         // Credentialed accounts omp could not fetch usage for; only the provider name reaches the wire.
         const rawWithout = asRecord(parsed).accountsWithoutUsage;
         const accountsWithoutUsage = [...new Set((Array.isArray(rawWithout) ? rawWithout as unknown[] : [])

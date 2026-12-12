@@ -103,7 +103,10 @@ export interface UsageSummary {
   monthlyBudgetUsd?: number | null;
 }
 export interface HostUsageSummary { readonly hostId?: string | null; readonly hostLabel?: string | null; readonly summary: UsageSummary }
-export interface UsageLimit { readonly id?: string; readonly label: string; readonly windowLabel?: string; readonly usedFraction: number; readonly resetsAt?: number | null }
+export interface UsageLimit {
+  readonly id?: string; readonly label: string; readonly windowLabel?: string;
+  readonly usedFraction: number; readonly resetsAt?: number | null; readonly depletesAt?: number | null;
+}
 export interface UsageResetCredit { readonly title?: string | null; readonly expiresAt?: number | null; readonly remainingCount?: number }
 export interface UsageResetCredits { readonly availableCount?: number | null; readonly credits?: readonly UsageResetCredit[] }
 export interface UsageLimitReport { readonly provider: string; readonly planType?: string | null; readonly fetchedAt?: number; readonly limits?: readonly UsageLimit[]; readonly resetCredits?: UsageResetCredits | null }

@@ -74,7 +74,8 @@ export function decodeUsageLimits(value: unknown): NonNullable<UsageLimitEntry['
       return [{ provider: report.provider, planType: text(report.planType), fetchedAt: count(report.fetchedAt), limits: Array.isArray(report.limits) ? report.limits.flatMap((limit: unknown) => {
         if (!record(limit) || typeof limit.label !== 'string' || !finite(limit.usedFraction)) return [];
         const id = typeof limit.id === 'string' && limit.id ? limit.id : undefined;
-        return [{ ...(id ? { id } : {}), label: limit.label, windowLabel: text(limit.windowLabel), usedFraction: limit.usedFraction, resetsAt: finite(limit.resetsAt) ? limit.resetsAt : null }];
+        return [{ ...(id ? { id } : {}), label: limit.label, windowLabel: text(limit.windowLabel), usedFraction: limit.usedFraction,
+          resetsAt: finite(limit.resetsAt) ? limit.resetsAt : null, ...(finite(limit.depletesAt) ? { depletesAt: limit.depletesAt } : {}) }];
       }) : [], resetCredits: record(report.resetCredits) ? {
         availableCount: finite(credits.availableCount) ? credits.availableCount : null,
         credits: Array.isArray(credits.credits) ? credits.credits.flatMap((credit: unknown) => record(credit) ? [{
@@ -97,7 +98,7 @@ export interface PlanLimitRowView {
 export interface PlanLimitWindowView {
   readonly account: string; readonly provider: string; readonly limitId: string; readonly label: string;
   readonly planType: string | null; readonly sliding: boolean; readonly usedFraction: number;
-  readonly resetsAt: number | null; readonly sampledAt: number;
+  readonly resetsAt: number | null; readonly sampledAt: number; readonly depletesAt: number | null;
   readonly calibration: {
     readonly status: 'calibrated' | 'learning'; readonly fractionPerUsd: number | null; readonly usdPerPercent: number | null;
     readonly intervals: number; readonly needIntervals: number; readonly scaled: boolean;
@@ -172,7 +173,7 @@ export function decodePlanLimits(value: unknown): PlanLimitsView | null {
     return [{
       account: text(raw.account) || 'default', provider: raw.provider, limitId: raw.limitId, label: text(raw.label) || raw.limitId,
       planType: text(raw.planType) || null, sliding: raw.sliding === true, usedFraction: raw.usedFraction,
-      resetsAt: num(raw.resetsAt), sampledAt: count(raw.sampledAt),
+      resetsAt: num(raw.resetsAt), sampledAt: count(raw.sampledAt), depletesAt: num(raw.depletesAt),
       calibration: { status: cal.status === 'calibrated' ? 'calibrated' : 'learning', fractionPerUsd: num(cal.fractionPerUsd), usdPerPercent: num(cal.usdPerPercent), intervals: count(cal.intervals), needIntervals: count(cal.needIntervals) || 5, scaled: cal.scaled === true, resetAt: finite(cal.resetAt) && cal.resetAt > 0 ? cal.resetAt : null },
       observedSpendUsd: finite(raw.observedSpendUsd) ? raw.observedSpendUsd : 0,
       attributedFraction: num(raw.attributedFraction), externalFraction: num(raw.externalFraction), rows,

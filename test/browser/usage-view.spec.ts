@@ -273,11 +273,11 @@ test('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and sur
     harnesses: [
       { harness: 'omp', label: 'OMP', reports: [
         { provider: 'anthropic', limits: [
-          { id: 'anthropic:5h', label: 'Claude 5 Hour', windowLabel: '5 hours', usedFraction: 0.2, resetsAt: now + 7_200_000 },
-          { id: 'anthropic:7d', label: 'Claude 7 Day', windowLabel: '7 days', usedFraction: 0.31, resetsAt: reset },
+          { id: 'anthropic:5h', label: 'Claude 5 Hour', windowLabel: '5 hours', usedFraction: 0.2, resetsAt: now + 7_200_000, depletesAt: now + 7_200_000 },
+          { id: 'anthropic:7d', label: 'Claude 7 Day', windowLabel: '7 days', usedFraction: 0.31, resetsAt: reset, depletesAt: reset },
         ] },
         { provider: 'openai-codex', planType: 'pro', limits: [
-          { id: 'openai-codex:primary', label: '7 days', windowLabel: '7 days', usedFraction: 0.86, resetsAt: reset },
+          { id: 'openai-codex:primary', label: '7 days', windowLabel: '7 days', usedFraction: 0.86, resetsAt: reset, depletesAt: now + 8 * 3_600_000 },
         ] },
       ] },
       { harness: 'agy', label: 'Antigravity', reports: [
@@ -343,6 +343,13 @@ test('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and sur
   await page.evaluate(() => fixtureApp.features.usageController.open());
   await page.locator('[data-usage-tab="limits"]').click();
   await expect(page.locator('.plan-limit-breakdown')).toHaveCount(3);
+  const localTime = await page.evaluate(ms => new Date(ms).toLocaleString(undefined, {
+    weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }), now + 8 * 3_600_000);
+  await expect(page.locator('.usage-limit-eta')).toHaveText(['lasts to reset', 'lasts to reset', `runs out ~${localTime}`]);
+  await expect(page.locator('.usage-limits-provider', { hasText: 'google-antigravity' }).locator('.usage-limit-eta')).toHaveCount(0);
+  expect(await page.locator('.usage-limit-head').evaluateAll(rows => rows.every(row => row.scrollWidth <= row.clientWidth))).toBe(true);
+  await page.screenshot({ path: test.info().outputPath('limits-depletion-390.png') });
   await page.locator('.plan-limit-breakdown .plan-limit-summary').first().click();
   const first = page.locator('.plan-limit-breakdown').first();
   await expect(first).toContainText('incl. 1.2% handover');

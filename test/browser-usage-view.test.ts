@@ -106,6 +106,7 @@ test('plan-limit breakdown renders weekly bars only, handover share, external re
   }];
   const oldHtml = context.PiDishHelpers.usageLimitsHtml(entries, { now });
   assert.ok(oldHtml.includes('Claude 7 Day') && !oldHtml.includes('Estimated breakdown'));
+  assert.ok(!oldHtml.includes('usage-limit-eta'), 'older reports without forecasts keep the bare reset countdown');
   const planLimits = present(decodePlanLimits({
     generatedAt: now, indexing: false,
     unattributedHosts: [{ hostId: 'phone', label: 'phone', reason: 'sleeping' }],
@@ -163,13 +164,14 @@ test('a provider with a passive weekly window from another host is not also list
     generatedAt: now, indexing: false, unattributedHosts: [], rates: [],
     windows: [{
       account: 'default', provider: 'anthropic', limitId: 'anthropic:7d', label: 'Claude 7 Day', planType: null,
-      sliding: false, usedFraction: 0.2, resetsAt: now + 86_400_000, sampledAt: now,
+      sliding: false, usedFraction: 0.2, resetsAt: now + 86_400_000, sampledAt: now, depletesAt: now + 86_400_000,
       calibration: { status: 'learning', fractionPerUsd: null, usdPerPercent: null, intervals: 1, needIntervals: 5, scaled: false },
       observedSpendUsd: 0, attributedFraction: null, externalFraction: null, rows: [], otherRow: null,
     }],
   }));
   const html = context.PiDishHelpers.usageLimitsHtml(entries, { now, planLimits });
   assert.ok(html.includes('20% used'), 'the passive window renders');
+  assert.ok(html.includes('lasts to reset'), 'passive forecasts do not require a learned spend rate');
   assert.equal((html.match(/no usage data/g) || []).length, 1);
   assert.ok(html.includes('opencode-go <small>no usage data</small>'));
   assert.ok(!html.includes('anthropic <small>no usage data</small>'));

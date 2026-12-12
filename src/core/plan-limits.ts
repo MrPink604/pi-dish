@@ -54,6 +54,8 @@ export interface PlanLimitOtherRow {
 export interface PlanLimitWindowAttribution {
   account: string; provider: PlanProvider; limitId: string; label: string; planType: string | null;
   sliding: boolean; usedFraction: number; resetsAt: number | null; sampledAt: number; windowStart: number;
+  /** Projected exhaustion, capped at resetsAt when the allowance should last. */
+  depletesAt?: number;
   calibration: PlanLimitCalibration; observedSpendUsd: number; attributedFraction: number | null;
   externalFraction: number | null; rows: PlanLimitRow[]; otherRow: PlanLimitOtherRow | null;
   /** Standard-rate $ of Fast/Ultrafast turns in the window (part of `observedSpendUsd`). */
@@ -144,7 +146,9 @@ export const MAX_SAMPLES = 4000;
 const MAX_ROWS = 15;
 const COMPACT_DEAD_BYTES = 256 * 1024;
 const FLUSH_MS = 500;
-const NON_WEEKLY_RE = /(?:^|[:_\s-])(5h|five_hour|5\s*hours?|1d|daily|1mo|monthly)(?:$|[:_\s-])/i;
+const FIVE_HOURS_MS = 5 * 3_600_000;
+const FIVE_HOURS_RE = /(?:^|[:_\s-])(5h|five_hour|5\s*hours?)(?:$|[:_\s-])/i;
+const NON_WEEKLY_RE = /(?:^|[:_\s-])(1d|daily|1mo|monthly)(?:$|[:_\s-])/i;
 const WEEKLY_RE = /(?:^|[:_\s-])(7d|seven_day|weekly|1w|7\s*days?)(?:$|[:_\s-])/i;
 
 /** Only the hub (a host with configured remotes, or explicitly opted in) calibrates rates. */
@@ -165,7 +169,7 @@ export function canonicalPlanProvider(value: unknown): PlanProvider | null {
 /** True only for weekly (7d) windows; rejects 5h, daily and monthly buckets. */
 export function isWeeklyLimit(limit: { id?: string | null; label?: string | null; windowId?: string | null; windowLabel?: string | null; durationMs?: number | null }): boolean {
   const fields = [limit.id, limit.windowId, limit.windowLabel, limit.label].filter((v): v is string => typeof v === 'string' && v.length > 0);
-  if (fields.some(f => NON_WEEKLY_RE.test(f))) return false;
+  if (fields.some(f => FIVE_HOURS_RE.test(f) || NON_WEEKLY_RE.test(f))) return false;
   if (finite(limit.durationMs)) return limit.durationMs >= 5 * 86_400_000 && limit.durationMs <= 10 * 86_400_000;
   return fields.some(f => WEEKLY_RE.test(f) || f.toLowerCase().startsWith('seven_day') || f.toLowerCase().includes(':7d'));
 }
@@ -342,6 +346,10 @@ export function extractRateLimitSamples(entries: readonly unknown[]): PlanLimitS
   return out;
 }
 
+function weeklyLimitId(provider: PlanProvider, id: string | null): string {
+  return id || (provider === 'google-antigravity' ? 'gemini-weekly' : `${provider}:7d`);
+}
+
 /** Extract weekly samples from normalized `/api/usage-limits` harness results. */
 export function extractUsageLimitsSamples(harnesses: readonly unknown[], options: { now?: number; online?: boolean } = {}): PlanLimitSample[] {
   const now = finite(options.now) ? options.now : Date.now();
@@ -361,7 +369,7 @@ export function extractUsageLimitsSamples(harnesses: readonly unknown[], options
         const windowLabel = typeof raw.windowLabel === 'string' ? raw.windowLabel : null;
         const durationMs = finite(raw.durationMs) ? raw.durationMs : null;
         if (!isWeeklyLimit({ id, label, windowLabel, durationMs })) continue;
-        const limitId = id || (provider === 'google-antigravity' ? 'gemini-weekly' : `${provider}:7d`);
+        const limitId = weeklyLimitId(provider, id);
         out.push({ t: fetchedAt, account: DEFAULT_ACCOUNT, provider, limitId, label, u: raw.usedFraction, r: normalizeResetMs(raw.resetsAt), src: 'cli', ...(plan ? { plan } : {}), ...(options.online === false ? { online: false } : {}) });
       }
     }
@@ -605,12 +613,67 @@ function weightedPercentile(points: readonly { value: number; weight: number }[]
   return sorted[sorted.length - 1].value;
 }
 
-function isNewEpoch(prev: PlanLimitSample, next: PlanLimitSample, sliding: boolean): boolean {
+type MeterReading = Pick<PlanLimitSample, 't' | 'u' | 'r' | 'plan'>;
+
+function isNewEpoch(prev: MeterReading, next: MeterReading, sliding: boolean): boolean {
   // Sliding windows (Antigravity) decay continuously and shift resetsAt; never reset calibration epochs on r.
   if (sliding) return false;
   return (prev.r != null && next.r != null && next.r - prev.r > RESET_SHIFT_MS)
     || (prev.r != null && next.t > prev.r + 60_000)
     || next.u < prev.u - RESET_CREDIT_DROP;
+}
+
+// A meter delta already includes speed tiers and external clients. Use the oldest
+// observation in this epoch, not the most recent (often rounded flat) poll.
+function estimateDepletion(
+  latest: MeterReading, now: number, duration: number,
+  history: readonly (PlanLimitSample | StoredSample)[] | undefined, sliding: boolean,
+): number | undefined {
+  const { r: reset, u: used, t } = latest;
+  if (reset == null || reset <= now || t > now || !(used > 0 && used < 1)) return;
+  const start = (sliding ? t : reset) - duration;
+  let anchor: MeterReading | undefined;
+  if (history) for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i];
+    const sample = 'sample' in entry ? entry.sample : entry;
+    if (sample.t >= t) continue;
+    if (sample.t < start || isNewEpoch(sample, anchor ?? latest, sliding)) break;
+    if (sample.plan && latest.plan && sample.plan !== latest.plan) break;
+    if (!sliding && sample.r != null && Math.abs(sample.r - reset) > RESET_SHIFT_MS) break;
+    anchor = sample;
+  }
+  // A single reading can still anchor a fixed window at zero. A sliding
+  // window's reset moves with usage, so it needs an observed net increase.
+  if (anchor && t - anchor.t < DEDUP_MS) anchor = undefined;
+  if (!anchor && sliding) return;
+  const elapsed = t - (anchor?.t ?? start);
+  const delta = used - (anchor?.u ?? 0);
+  if (elapsed < DEDUP_MS || delta < 0.0001) return;
+  return Math.min(reset, now + Math.round((1 - used) * elapsed / delta));
+}
+
+// Project each CLI row on its owning host, before fleet deduplication. A
+// different account on the hub may have the same provider and limit id.
+export function projectUsageReport(report: {
+  provider: string; planType: string | null; fetchedAt: number | null;
+  limits: readonly {
+    id: string | null; label: string; windowLabel: string | null; durationMs?: number;
+    usedFraction: number; resetsAt: number | null; depletesAt?: number;
+  }[];
+}, now = Date.now()): void {
+  const provider = canonicalPlanProvider(report.provider);
+  const t = report.fetchedAt || now;
+  for (const limit of report.limits) {
+    const weekly = isWeeklyLimit(limit);
+    if (!weekly && !(limit.durationMs != null ? limit.durationMs === FIVE_HOURS_MS
+      : FIVE_HOURS_RE.test(`${limit.id} ${limit.windowLabel} ${limit.label}`))) continue;
+    const history = weekly && provider ? getStore(now).samples.get(keyOf({
+      account: DEFAULT_ACCOUNT, provider, limitId: weeklyLimitId(provider, limit.id),
+    })) : undefined;
+    const eta = estimateDepletion({ t, u: limit.usedFraction, r: limit.resetsAt, plan: report.planType },
+      now, limit.durationMs ?? (weekly ? WEEK_MS : FIVE_HOURS_MS), history, provider === 'google-antigravity');
+    if (eta != null) limit.depletesAt = eta;
+  }
 }
 
 /**
@@ -814,11 +877,14 @@ export function computePlanLimits(input: {
     const windowStart = pastReset ? latest.r! : currentEpochStart;
     const resetsAt = pastReset ? null : latest.r;
     const planType = [...list].reverse().find(s => s.plan)?.plan ?? null;
-    windows.push(attributeWindow({
+    const window = attributeWindow({
       account: latest.account, provider: latest.provider, limitId: latest.limitId, label: latest.label, planType,
       sliding, usedFraction, resetsAt, sampledAt: latest.t, windowStart,
       now, calibration, slices: input.slices, siblingLimitIds,
-    }));
+    });
+    const eta = estimateDepletion(latest, now, WEEK_MS, list, sliding);
+    if (eta != null) window.depletesAt = eta;
+    windows.push(window);
     rates.push({
       account: latest.account, provider: latest.provider, limitId: latest.limitId, label: latest.label,
       fractionPerUsd: calibration.fractionPerUsd, usdPerPercent: calibration.usdPerPercent,
