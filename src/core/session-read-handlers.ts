@@ -7,6 +7,7 @@ import { PrimeDaemonSession } from './prime-daemon';
 import { getHarness } from './harnesses';
 import { asRecord } from './wire-protocol';
 import { record as isRecord } from './helper-values';
+import { catchupEffects, type CatchupEffects } from './transcript-catchup';
 import { primeLiveSession } from './live-sessions';
 import type { CatalogRuntime } from './session-catalog-runtime';
 import { errorMessage } from './http-boundary';
@@ -484,6 +485,11 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
   const media: ReadHandler = (req, res) => serveMessageMediaBlock(req, res, true);
 
   const messages: ReadHandler = async (req, res) => {
+    try { await sendMessages(req, res); }
+    catch (error) { res.status(500).json({ error: errorMessage(error) }); }
+  };
+
+  async function sendMessages(req: Parameters<ReadHandler>[0], res: Parameters<ReadHandler>[1]) {
     const sessionId = req.params.id;
     const clientView = req.query.view === 'client';
     const capOutput = clientView && req.query.outputCap === '1';
@@ -527,15 +533,28 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     if (!all) all = readSessionMessages(source);
     const totalMessages = all.length;
     let startIdx: number, endIdx: number;
+    // `after` alone (including older pages sending `limit`) still means every
+    // subsequent row. Opted-in readers can page the gap from either end.
+    const tailLimit = clientView ? cursor(req.query.tailLimit) : null;
+    let catchup: { afterId: string | null; skipped?: CatchupEffects } | undefined;
     if (after != null) {
       startIdx = Math.max(0, after + 1); endIdx = totalMessages - 1;
+      if (tailLimit != null && tailLimit > 0) {
+        const afterId = all[after]?.id;
+        catchup = { afterId: typeof afterId === 'string' ? afterId : null };
+        const first = totalMessages - Math.min(300, tailLimit);
+        if (first > startIdx) {
+          catchup.skipped = catchupEffects(all, startIdx, first, req.query.echoes === '1');
+          startIdx = first;
+        }
+      }
     } else if (before != null) {
       endIdx = before - 1; startIdx = Math.max(0, endIdx - limit + 1);
     } else {
       endIdx = totalMessages - 1; startIdx = Math.max(0, endIdx - limit + 1);
     }
     if (startIdx > endIdx || totalMessages === 0) {
-      res.json({ ...viewField, messages: [], session: { ...identity, isActive, ...info }, totalMessages,
+      res.json({ ...viewField, catchup, messages: [], session: { ...identity, isActive, ...info }, totalMessages,
         firstIndex: null, lastIndex: null, hasMore: startIdx > 0 && totalMessages > 0 });
       return;
     }
@@ -579,9 +598,9 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       }
     }
     const slice = pageMessages.map((m, i) => messageForClient(routeId, m, startIdx + i, taskProjection, clientView, capOutput));
-    res.json({ ...viewField, messages: slice, session: { ...identity, isActive, ...info }, totalMessages,
+    res.json({ ...viewField, catchup, messages: slice, session: { ...identity, isActive, ...info }, totalMessages,
       firstIndex: startIdx, lastIndex: endIdx, hasMore: startIdx > 0 });
-  };
+  }
 
   const search: ReadHandler = (req, res) => {
     const rawQuery = req.query.q || '';

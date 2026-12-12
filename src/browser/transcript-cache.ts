@@ -1,4 +1,4 @@
-export interface TranscriptCursors { oldestIndex: number | null; lastIndex: number | null; hasOlder: boolean; total: number }
+export interface TranscriptCursors { oldestIndex: number | null; lastIndex: number | null; lastId?: string; hasOlder: boolean; total: number }
 interface Entry extends TranscriptCursors { fragment: DocumentFragment; base: string; scrollTop: number; anchor: number | null; anchorOffset: number; moodDescription: string; moodFace: string; lastUsed: number; nodes: number; characters: number }
 /**
  * Conservative so one tool-heavy transcript cannot pin megabytes. Trimming drops

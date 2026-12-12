@@ -5,6 +5,7 @@ import { decodeRenderMessage, type RenderMessage } from './message-data';
 import { decodeSessionTranscriptPatch, type SessionTranscriptPatch } from '../core/session-api';
 import { record, finite } from '../core/helper-values';
 import { extractTextContent } from '../core/helper-content';
+import { catchupEffects } from '../core/transcript-catchup';
 import { sessionRefKey } from './helper-identity';
 import { escapeHtml } from '../core/helper-format';
 import { createTranscriptCache } from './transcript-cache';
@@ -39,6 +40,7 @@ export function createTranscript(options: {
   closeSearch: () => void; cancelStreaming: () => void; mood: (description: string, face: string) => void; updateMood: (messages: readonly RenderMessage[]) => void;
   pinned: (root: HTMLElement) => boolean; scroll: (root: HTMLElement) => void; jump: (root: HTMLElement) => void;
   consumeEcho: (id: string, content: unknown) => void;
+  hasPendingEcho?: (id: string) => boolean;
   originFailure?: (failure: OriginFailure | null) => void;
   copy?: (text: string) => Promise<unknown>;
 }) {
@@ -75,12 +77,15 @@ export function createTranscript(options: {
   function reset() { retire(); loaded = null; cursors = { oldestIndex: null, lastIndex: null, hasOlder: false, total: 0 }; }
   /** Transcript pages cap long plain tool output; the full read of one capped result omits `outputCap`. */
   async function page(owner: Owner, suffix: string, capOutput = true, route = owner.selection.id) {
+    return decodeTranscriptPage(await requestPage(owner, suffix, capOutput, route));
+  }
+  async function requestPage(owner: Owner, suffix: string, capOutput = true, route = owner.selection.id) {
     const endpoint = options.host(owner.selection.host); if (!owns(owner) || !endpoint) throw new Error('Transcript ownership changed');
     const controller = new AbortController(); requests.add(controller);
     const query = `${suffix ? suffix + '&' : ''}view=client${capOutput ? '&outputCap=1' : ''}`;
     try {
       const response = await options.request({ ...owner.endpoint, token: endpoint.token }, `/api/sessions/${encodeURIComponent(route)}/messages?${query}`, { signal: controller.signal });
-      return decodeTranscriptPage(await jsonResponse(response, `Transcript request failed (${response.status})`));
+      return await jsonResponse(response, `Transcript request failed (${response.status})`);
     } finally { requests.delete(controller); }
   }
   /** `~sk1_` keys resolve exactly; a legacy Pi id may prefix-match another file, so the full read sends its encoded alias. */
@@ -153,11 +158,15 @@ export function createTranscript(options: {
     if (before) container.insertBefore(template.content, before); else container.appendChild(template.content);
     return nodes;
   }
+  function readerAnchor(indexed: readonly HTMLElement[]) {
+    const top = container.getBoundingClientRect().top;
+    return indexed.find(node => !node.hidden && node.getBoundingClientRect().bottom > top);
+  }
   /** Keeps the oldest pages, live tail and reader/search context; evicted messages become reloadable gaps. */
-  function boundActive() {
+  function boundActive(reader?: HTMLElement) {
     const indexed = Array.from(container.querySelectorAll<HTMLElement>('[data-msg-index]'));
     if (indexed.length <= MAX_ACTIVE) return false;
-    const top = container.getBoundingClientRect().top, anchor = indexed.find(node => !node.hidden && node.getBoundingClientRect().bottom > top) || null;
+    const anchor = reader ?? readerAnchor(indexed);
     const ranges: { start: number; end: number }[] = [], center = Number(anchor?.dataset.msgIndex);
     if (Number.isFinite(center)) ranges.push({ start: center - ACTIVE_CONTEXT, end: center + ACTIVE_CONTEXT });
     if (protectedRange) ranges.push(protectedRange);
@@ -200,28 +209,30 @@ export function createTranscript(options: {
     bindBar();
   }
   /** Insert only the missing portion; move neither retained nodes nor the live tail. */
-  function insertWindow(messages: readonly RenderMessage[], stripLive = false) {
-    const indexed = Array.from(container.querySelectorAll<HTMLElement>('[data-msg-index]'));
+  function insertWindow(messages: readonly RenderMessage[], catchup?: {
+    stripLive: boolean; liveTail: HTMLElement | null; indexed: HTMLElement[]; contiguous: boolean; reader?: HTMLElement;
+  }) {
+    const indexed = catchup?.indexed ?? Array.from(container.querySelectorAll<HTMLElement>('[data-msg-index]'));
     const existing = new Set(indexed.map(node => Number(node.dataset.msgIndex)));
-    const fresh = messages.filter(message => message.index == null || !existing.has(message.index));
     let next = 0, anchor: HTMLElement | null = null, html = '', inserted: HTMLElement[] = [];
     const flush = () => {
       if (!html) return;
       inserted.push(...insertHtml(html, anchor));
       html = '';
     };
-    for (const message of fresh) {
+    for (const message of messages) {
       const index = message.index;
+      if (index != null && existing.has(index)) continue;
       while (index != null && next < indexed.length && Number(indexed[next]!.dataset.msgIndex) < index) next++;
-      const target = index != null && next < indexed.length ? topLevel(indexed[next]!) : null;
+      const target = index != null && next < indexed.length ? topLevel(indexed[next]!) : catchup?.liveTail ?? null;
       if (target !== anchor) { flush(); anchor = target; }
       html += renderMessage(message);
       if (index != null) cursors.oldestIndex = Math.min(cursors.oldestIndex ?? index, index);
     }
     flush();
     cursors.hasOlder = cursors.oldestIndex != null && cursors.oldestIndex > 0;
-    boundActive();
-    refreshPaging(); options.finalize(container, { stripLive, inserted: inserted.filter(node => node.isConnected) });
+    if (boundActive(catchup?.reader) || !catchup?.contiguous) refreshPaging();
+    options.finalize(container, { stripLive: catchup?.stripLive ?? false, inserted: inserted.filter(node => node.isConnected) });
   }
   async function loadGap(owner: Owner, gap: HTMLElement, before: number, newer: boolean) {
     if (gap.dataset.loading) return;
@@ -276,7 +287,7 @@ export function createTranscript(options: {
   function restore(id: string) {
     const owner = capture(); if (!owner || owner.selection.id !== id) return false;
     const key = sessionRefKey(owner.selection), entry = cache.restore(key, owner.endpoint.base, container); if (!entry) return false;
-    cursors = { oldestIndex: entry.oldestIndex, lastIndex: entry.lastIndex, hasOlder: entry.hasOlder, total: entry.total }; loaded = { key, base: owner.endpoint.base };
+    cursors = { oldestIndex: entry.oldestIndex, lastIndex: entry.lastIndex, lastId: entry.lastId, hasOlder: entry.hasOlder, total: entry.total }; loaded = { key, base: owner.endpoint.base };
     options.mood(entry.moodDescription, entry.moodFace); refreshPaging(); options.jump(container); return true;
   }
   function render(messages: readonly RenderMessage[]) {
@@ -295,7 +306,7 @@ export function createTranscript(options: {
     try {
       const data = await page(owner, 'limit=50'); if (!owns(owner)) return;
       sessionState.mergeCurrentSession(owner.selection, data.session); loaded = { key: sessionRefKey(owner.selection), base: owner.endpoint.base };
-      cursors = { oldestIndex: data.firstIndex, lastIndex: data.lastIndex, hasOlder: data.hasMore, total: data.totalMessages || 0 }; render(data.messages);
+      cursors = { oldestIndex: data.firstIndex, lastIndex: data.lastIndex, lastId: data.messages.at(-1)?.id, hasOlder: data.hasMore, total: data.totalMessages || 0 }; render(data.messages);
       if (retryTimer !== undefined) {
         retryTimer = undefined;
         options.originFailure?.(null);
@@ -349,36 +360,72 @@ export function createTranscript(options: {
       } else if (cursors.oldestIndex === before) { cursors.hasOlder = false; container.querySelector('#loadOlderBar')?.remove(); bindBar(); }
     } catch (error) { if (owns(owner) && older === operation && button?.isConnected) button.textContent = `Failed: ${errorMessage(error)} — retry`; }
   }
+  // Fill unused slots; on overflow keep at least half for the reader. The
+  // rest is an explicit, bidirectionally pageable gap, not a pending drain.
+  const tailBudget = (mounted: number) => Math.max(MAX_ACTIVE / 2, MAX_ACTIVE - mounted);
+  function applySkipped(id: string, effects: unknown) {
+    if (!record(effects)) return false;
+    if (Array.isArray(effects.echoes)) {
+      for (const text of effects.echoes) if (typeof text === 'string') options.consumeEcho(id, text);
+    }
+    const mood = effects.mood;
+    if (record(mood) && typeof mood.description === 'string' && typeof mood.face === 'string') options.mood(mood.description, mood.face);
+    return effects.assistant === true;
+  }
   async function catchup(selection = sessionState.captureSelection(), preserveLive = false): Promise<void> {
     const owner = capture(selection); if (!owner) return;
     if (cursors.lastIndex == null) { if (retryTimer === undefined) return load(selection); return; }
     if (endpointMoved(owner)) return;
-    const sequence = ++catchupSequence, after = cursors.lastIndex;
+    const sequence = ++catchupSequence, after = cursors.lastIndex, id = owner.selection.id;
+    const limit = tailBudget(container.querySelectorAll('[data-msg-index]').length);
+    const echoes = options.hasPendingEcho?.(id) ?? true;
+    const liveSelector = ':scope > .message:not([data-msg-index]), :scope > .live-tool-panel';
+    const priorLive = new Set(container.querySelectorAll<HTMLElement>(liveSelector));
     try {
-      const data = await page(owner, 'after=' + after); if (!owns(owner) || sequence !== catchupSequence) return;
-      sessionState.mergeCurrentSession(owner.selection, data.session); if (data.totalMessages != null) cursors.total = data.totalMessages;
-      if (!data.messages.length) return;
-      const indexed = container.querySelectorAll<HTMLElement>('[data-msg-index]');
-      const existing = new Set(Array.from(indexed, el => Number.parseInt(el.dataset.msgIndex || '', 10)));
-      const fresh = data.messages.filter(message => message.index == null || !existing.has(message.index));
-      for (const message of fresh) if (message.role === 'user') options.consumeEcho(owner.selection.id, message.content);
-      options.updateMood(fresh);
-      if (!fresh.length) { if (data.lastIndex != null) cursors.lastIndex = Math.max(cursors.lastIndex ?? 0, data.lastIndex); return; }
-      const pinned = options.pinned(container), assistant = fresh.some(message => message.role === 'assistant');
-      container.querySelectorAll<HTMLElement>('.message:not([data-msg-index])').forEach(el => {
-        if ((preserveLive && el.dataset.streaming === 'true') || (el.classList.contains('assistant') && !assistant)) return;
-        el.remove();
-      });
-      // A search can find output newer than the last SSE catch-up. Fill that
-      // sparse window chronologically, but keep the normal live append cheap.
-      if (Number(indexed[indexed.length - 1]?.dataset.msgIndex) > after) insertWindow(fresh, !preserveLive);
-      else {
-        const liveTail = preserveLive ? container.querySelector<HTMLElement>(':scope > [data-streaming="true"], :scope > .live-tool-panel') : null;
-        const inserted = insertHtml(fresh.map(renderMessage).join(''), liveTail);
-        if (boundActive()) refreshPaging();
-        options.finalize(container, { stripLive: !preserveLive, inserted: inserted.filter(node => node.isConnected) });
+      const raw = await requestPage(owner, `after=${after}&tailLimit=${limit}${echoes ? '&echoes=1' : ''}`);
+      if (!owns(owner) || sequence !== catchupSequence) return;
+      if (!record(raw) || !Array.isArray(raw.messages)) throw new Error('Invalid transcript page');
+      const meta = record(raw.catchup) ? raw.catchup : null;
+      if ((cursor(raw.totalMessages) ?? Infinity) <= after || (meta && cursors.lastId && meta.afterId !== cursors.lastId)) {
+        cache.delete(sessionRefKey(owner.selection));
+        return load(owner.selection);
       }
-      if (data.lastIndex != null) cursors.lastIndex = Math.max(cursors.lastIndex ?? 0, data.lastIndex);
+      // Older hosts ignore tailLimit. Paging/search may also have filled slots
+      // during the fetch. Cut before decoding content, tool details or Markdown.
+      const indexed = Array.from(container.querySelectorAll<HTMLElement>('[data-msg-index]'));
+      const drop = raw.messages.length - tailBudget(indexed.length);
+      const data = decodeTranscriptPage(drop > 0 ? { ...raw, messages: raw.messages.slice(drop) } : raw);
+      sessionState.mergeCurrentSession(owner.selection, data.session);
+      if (data.totalMessages != null) cursors.total = data.totalMessages;
+      if (!data.messages.length) return;
+      let assistant = applySkipped(id, meta?.skipped);
+      if (drop > 0) assistant = applySkipped(id, catchupEffects(raw.messages, 0, drop, echoes)) || assistant;
+      for (const message of data.messages) {
+        if (message.role === 'user') options.consumeEcho(id, message.content);
+        if (message.role === 'assistant') assistant = true;
+      }
+      options.updateMood(data.messages);
+      const pinned = options.pinned(container);
+      const first = data.messages[0]!.index, last = data.lastIndex;
+      const contiguous = first === after + 1 && Number(indexed.at(-1)?.dataset.msgIndex) === after;
+      const reader = !pinned && (!contiguous || indexed.length + data.messages.length > MAX_ACTIVE) ? readerAnchor(indexed) : undefined;
+      const offset = reader?.getBoundingClientRect().top;
+      // A new turn may have started while this snapshot was in flight. Only
+      // reconcile bubbles already present when it was requested.
+      let liveTail: HTMLElement | null = null;
+      for (const el of container.querySelectorAll<HTMLElement>(liveSelector)) {
+        if (!priorLive.has(el)) preserveLive = true;
+        if (!priorLive.has(el) || (preserveLive && (el.dataset.streaming === 'true' || el.classList.contains('live-tool-panel')))) {
+          liveTail ??= el;
+        } else if (el.classList.contains('message') && (assistant || !el.classList.contains('assistant'))) el.remove();
+      }
+      // Protect the whole admitted tail during eviction, including overlapping
+      // search hits. It is at most half the budget when eviction is needed.
+      if (first != null && last != null) protectedRange = { start: first, end: last };
+      try { insertWindow(data.messages, { indexed, stripLive: !preserveLive, liveTail, contiguous, reader }); }
+      finally { protectedRange = null; }
+      if (last != null && last > after) { cursors.lastIndex = last; cursors.lastId = data.messages.at(-1)?.id; }
+      if (reader?.isConnected && offset != null) container.scrollTop += reader.getBoundingClientRect().top - offset;
       if (pinned) options.scroll(container); else options.jump(container);
     } catch (error) { if (owns(owner) && sequence === catchupSequence) console.error('fetchNewMessagesSince failed:', error); }
   }

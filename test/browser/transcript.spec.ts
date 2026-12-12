@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Page } from '@playwright/test';
 import type { FleetFixture } from './fixtures.js';
@@ -244,7 +244,7 @@ test('deep windows preserve gaps, grouped nodes and the live cursor across host-
   }, { id: ROOT, self: fleet.self.hostId, peer: fleet.peer.hostId });
   expect(result.deep).toEqual({ requests: 1, mounted: 100, oldest: 0, last: 19999, gap: '19900 messages not loaded' });
   expect(result.retained).toEqual({ wrongHost: false, restored: true, hit: true, group: true, open: true, tail: true, last: 20000,
-    catchup: `/api/sessions/${ROOT}/messages?after=19999&view=client&outputCap=1` });
+    catchup: expect.stringContaining(`/api/sessions/${ROOT}/messages?after=19999&`) });
   expect(result.newer).toEqual({ first: true, last: true });
   expect(result.older).toBe(true); expect(result.sortedUnique).toBe(true); expect(result.last).toBe(20000);
 });
@@ -276,7 +276,7 @@ test('live catchup fills a search window ahead of the live cursor without reorde
   await page.evaluate(() => window.newPage);
   expect(await page.evaluate(() => window.ownedTranscript.lastIndex)).toBe(100);
   await page.evaluate(() => { window.newCatchup = window.ownedTranscript.catchup(); });
-  expect(await page.evaluate(() => fixtureElement(window.transcriptReplies[2], 'live catchup').path)).toBe(`/api/sessions/${ROOT}/messages?after=100&view=client&outputCap=1`);
+  expect(await page.evaluate(() => fixtureElement(window.transcriptReplies[2], 'live catchup').path)).toContain(`/api/sessions/${ROOT}/messages?after=100&`);
   await reply(page, 2, { messages: Array.from({ length: 110 }, (_, offset) => ({ index: offset + 101, role: 'user', content: `live output ${offset + 101}` })), firstIndex: 101, lastIndex: 210, totalMessages: 211 });
   await page.evaluate(() => window.newCatchup);
   expect(await page.evaluate(() => ({
@@ -355,18 +355,114 @@ test('repeated older pages stay bounded and evicted messages remain reachable', 
   expect(result.reloaded).toBe(true); expect(result.reloadMounted).toBeLessThanOrEqual(300);
 });
 
+test('phone catch-up gets only the retained peer tail, reconciles the gap and pages both edges', async ({ page, fleet }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const file = join(fleet.peer.home, '.pi/agent/sessions/project', `${ROOT}.jsonl`);
+  const append = (first: number, count: number) => appendFileSync(file, Array.from({ length: count }, (_, offset) => {
+    const index = first + offset;
+    const message = index === 330 ? { role: 'user', content: [{ type: 'text', text: 'my prompt' }, { type: 'image', data: 'AAAA' }] }
+      : index === 500 ? { role: 'assistant', content: [{ type: 'toolCall', name: 'set_mood', arguments: { label: 'Focused', mood: ':)' } }] }
+      : { role: 'assistant', content: `**Update ${index}**` };
+    return JSON.stringify({ type: 'message', id: `row-${index}`, message }) + '\n';
+  }).join(''));
+  append(1, 73);
+  await fleet.select(fleet.peer);
+  const pending = await page.evaluate(() => {
+    const root = fixtureElement(document.getElementById('messages'), 'messages');
+    root.scrollTop = 800;
+    return fixtureApp.features.promptDelivery.add(sessionRefKey(fixtureCurrentSession()), 'my prompt', null);
+  });
+  append(74, 1000);
+  const response = page.waitForResponse(r => r.url().startsWith(`${fleet.peer.base}/api/sessions/${ROOT}/messages?after=73`));
+  const result = await page.evaluate(async pending => {
+    const root = fixtureElement(document.getElementById('messages'), 'messages');
+    const indexed = () => Array.from(root.querySelectorAll<HTMLElement>('[data-msg-index]'));
+    const reader = fixtureElement(indexed().find(el => el.getBoundingClientRect().bottom > root.getBoundingClientRect().top), 'reader');
+    const offset = reader.getBoundingClientRect().top;
+    await fixtureApp.features.transcriptController.catchup();
+    return { anchored: reader.isConnected && Math.abs(reader.getBoundingClientRect().top - offset) < 2,
+      pending: fixtureApp.features.promptDelivery.has(pending), last: fixtureApp.features.transcriptController.lastIndex,
+      mood: document.getElementById('moodIndicator')?.textContent, count: indexed().length };
+  }, pending);
+  const wire = await (await response).json();
+  expect(wire.messages).toHaveLength(250);
+  expect(wire.firstIndex).toBe(824);
+  expect(result).toEqual({ anchored: true, pending: false, last: 1073, mood: 'focused :)', count: 300 });
+  await expect(page.locator('.transcript-gap span')).toHaveText('750 messages not loaded');
+  await page.locator('.transcript-gap [data-direction="newer"]').click();
+  await expect(page.locator('[data-msg-index="74"]')).toContainText('Update 74');
+  const older = page.locator('.transcript-gap [data-direction="older"]').last();
+  const target = Number(await older.getAttribute('data-before')) - 1;
+  await older.click();
+  await expect(page.locator(`[data-msg-index="${target}"]`)).toContainText(`Update ${target}`);
+  append(1074, 1);
+  await page.evaluate(() => fixtureApp.features.transcriptController.catchup());
+  await expect(page.locator('[data-msg-index="1074"]')).toContainText('Update 1074');
+  expect(await page.evaluate(() => fixtureApp.features.transcriptController.lastIndex)).toBe(1074);
+});
+
+test('a delayed catch-up preserves the next turn, then replaces it with the persisted answer', async ({ page, fleet }) => {
+  await setup(page, fleet); await initial(page);
+  await page.evaluate(() => {
+    window.oldCatchup = window.ownedTranscript.catchup();
+    fixtureApp.features.liveToolsController.append({ toolCallId: 'next-read', toolName: 'read', args: { path: 'notes' } });
+    fixtureApp.features.streamingRenderer.render({ role: 'assistant', content: 'writing the next answer' });
+  });
+  await reply(page, 1, { messages: [{ index: 11, role: 'assistant', content: 'previous' }], lastIndex: 11 });
+  await page.evaluate(() => window.oldCatchup);
+  await expect(page.locator('[data-msg-index="11"] ~ [data-tool-call-id="next-read"]')).toBeVisible();
+  await expect(page.locator('[data-msg-index="11"] ~ [data-streaming="true"]')).toContainText('writing the next answer');
+  await page.evaluate(() => { window.newCatchup = window.ownedTranscript.catchup(); });
+  await reply(page, 2, { messages: [{ index: 12, role: 'assistant', content: 'final answer' }], lastIndex: 12 });
+  await page.evaluate(() => window.newCatchup);
+  await expect(page.locator('#messages [data-streaming], #messages .live-tool-panel')).toHaveCount(0);
+  await expect(page.locator('[data-msg-index="12"]')).toContainText('final answer');
+});
+
+test('a rewritten cursor reloads instead of joining different histories', async ({ page, fleet }) => {
+  await setup(page, fleet);
+  await page.evaluate(() => { window.transcriptLoad = window.ownedTranscript.load(); });
+  await reply(page, 0, { ...baseline, messages: [{ ...baseline.messages[0], id: 'original' }] });
+  await page.evaluate(() => window.transcriptLoad);
+  await page.evaluate(() => { window.oldCatchup = window.ownedTranscript.catchup(); });
+  await reply(page, 1, { messages: [], totalMessages: 11, catchup: { afterId: 'replacement' } });
+  await expect.poll(() => page.evaluate(() => window.transcriptReplies.length)).toBe(3);
+  await reply(page, 2, { ...baseline, messages: [{ index: 10, role: 'user', id: 'replacement', content: 'rewritten' }] });
+  await page.evaluate(() => window.oldCatchup);
+  await expect(page.locator('#messages')).toContainText('rewritten');
+  await expect(page.locator('#messages')).not.toContainText('baseline');
+});
+
+test('switching hosts while a catch-up is pending retires its rows and skipped mood', async ({ page, fleet }) => {
+  await setup(page, fleet); await initial(page);
+  await page.evaluate(() => { window.oldCatchup = window.ownedTranscript.catchup(); });
+  await fleet.select(fleet.peer);
+  await reply(page, 1, { messages: [{ index: 999, role: 'user', content: 'stale tail' }], lastIndex: 999,
+    catchup: { skipped: { mood: { description: 'stale', face: '' } } } });
+  await page.evaluate(() => window.oldCatchup);
+  await expect(page.locator('#messages')).toContainText('peer root transcript');
+  await expect(page.locator('#messages')).not.toContainText('stale tail');
+  await expect(page.locator('#moodIndicator')).toHaveCount(0);
+});
+
 test('a large live catch-up stays bounded and keeps the tail for a scrolled-away reader', async ({ page, fleet }) => {
   await fleet.select(fleet.self);
   const result = await page.evaluate(async () => {
     const root = fixtureElement(document.getElementById('messages'), 'messages');
     let jumps = 0;
+    const rendered: number[] = [];
     const transcript = PiDishBrowser.createTranscript({ ...fixtureApp.ports.transcriptController, scroll() {}, jump() { jumps++; }, pinned: () => false,
+      renderMessage(message) {
+        if (message.index != null && message.index >= 900) rendered.push(message.index);
+        return fixtureApp.ports.transcriptController.renderMessage(message);
+      },
       request: async (_host, path) => {
         const params = new URL(path, location.origin).searchParams, after = params.get('after');
         if (after != null) {
           const start = Number(after) + 1;
-          return new Response(JSON.stringify({ messages: Array.from({ length: 200 }, (_, offset) => ({ index: start + offset, role: 'user', content: `live ${start + offset}` })),
-            firstIndex: start, lastIndex: start + 199, totalMessages: start + 200 }));
+          // A pre-tailLimit server returns all rows, regardless of the requested budget.
+          return new Response(JSON.stringify({ messages: Array.from({ length: 1000 }, (_, offset) => ({ index: start + offset, role: 'user', content: `live ${start + offset}` })),
+            firstIndex: start, lastIndex: start + 999, totalMessages: start + 1000 }));
         }
         const end = Number(params.get('before') || 900), start = Math.max(0, end - 50);
         return new Response(JSON.stringify({ messages: Array.from({ length: end - start }, (_, offset) => ({ index: start + offset, role: 'user', content: `message ${start + offset}` })),
@@ -381,7 +477,8 @@ test('a large live catch-up stays bounded and keeps the tail for a scrolled-away
       root.scrollTop = 0; // the reader left the bottom before live output arrived
       const beforeMounted = mounted();
       await transcript.catchup();
-      const bounded = { mounted: mounted(), last: transcript.lastIndex ?? -1, jumps, tail: !!root.querySelector('[data-msg-index="1099"]'),
+      const bounded = { mounted: mounted(), last: transcript.lastIndex ?? -1, jumps, tail: !!root.querySelector('[data-msg-index="1899"]'),
+        rendered, retained: indices().filter(index => index >= 900),
         sorted: indices().every((index, i, all) => i === 0 || index > all[i - 1]!) };
       await transcript.ensureMessage(725, () => true);
       return { beforeMounted, bounded, reloaded: !!root.querySelector('[data-msg-index="725"]'), reloadMounted: mounted() };
@@ -389,7 +486,8 @@ test('a large live catch-up stays bounded and keeps the tail for a scrolled-away
   });
   expect(result.beforeMounted).toBeLessThanOrEqual(300);
   expect(result.bounded.mounted).toBeLessThanOrEqual(300);
-  expect(result.bounded.last).toBe(1099);
+  expect(result.bounded.last).toBe(1899);
+  expect(result.bounded.rendered).toEqual(result.bounded.retained);
   expect(result.bounded.tail).toBe(true);
   expect(result.bounded.sorted).toBe(true);
   expect(result.bounded.jumps).toBeGreaterThan(0);

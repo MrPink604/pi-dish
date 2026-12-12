@@ -28,6 +28,10 @@ export function createPromptDelivery(options: {
   function nextId() { return `prompt-${Date.now().toString(36)}-${(++sequence).toString(36)}`; }
   function acknowledge(id: string, queued: boolean) { const entry = pending.get(id); if (entry && entry.status === 'sending') entry.status = queued ? 'queued' : 'accepted'; }
   function discard(id: string) { const entry = pending.get(id); if (!entry) return; pending.delete(id); entry.element?.remove(); }
+  function hasPending(key: string) {
+    for (const entry of pending.values()) if (entry.key === key) return true;
+    return false;
+  }
   function consume(key: string, content: unknown) {
     const text = splitSessionRefContext(extractTextBlocks(content)).text;
     for (const [id, entry] of pending) { if (entry.key === key && entry.message === text) { pending.delete(id); return true; } }
@@ -71,5 +75,5 @@ export function createPromptDelivery(options: {
     } finally { cancelling.delete(row); if (owns(row) && button instanceof HTMLButtonElement) button.disabled = false; }
   }
   function dispose() { if (disposed) return; disposed = true; generation++; events.abort(); pending.clear(); cancelling.clear(); }
-  return { add, nextId, acknowledge, discard, consume, render, edit, dispose, has: (id: string) => pending.has(id), get queue(): QueueData { return data; } };
+  return { add, nextId, acknowledge, discard, consume, hasPending, render, edit, dispose, has: (id: string) => pending.has(id), get queue(): QueueData { return data; } };
 }

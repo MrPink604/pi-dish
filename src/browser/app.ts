@@ -1102,6 +1102,7 @@ const transcriptController: ReturnType<typeof createTranscript> = createTranscri
   closeSearch: () => sessionSearch.close(), cancelStreaming: () => streamingRenderer.cancel(), mood: (description, face) => moodController.set(description, face),
   updateMood: messages => moodController.fromMessages(messages), ...chromeScroll,
   consumeEcho: (id, content) => promptDelivery.consume(keyForSessionId(id), content),
+  hasPendingEcho: id => promptDelivery.hasPending(keyForSessionId(id)),
 });
 
 const messageRenderer: ReturnType<typeof createMessageRenderer> = createMessageRenderer({

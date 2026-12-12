@@ -1396,6 +1396,19 @@ test('GET /messages honors limit / before / after cursors', async () => {
     assert.equal(older.body.hasMore, true);
     const catchup = await get(`/api/sessions/${SESSION_ID}/messages?after=2`);
     assert.deepEqual((0, test_types_js_1.records)(catchup.body.messages).map((m) => m.index), [3, 4]);
+    // Only a client requesting a pageable gap may omit the older part of an append.
+    for (const query of ['view=client&limit=1', 'tailLimit=1']) {
+        const legacy = await get(`/api/sessions/${SESSION_ID}/messages?after=1&${query}`);
+        assert.deepEqual((0, test_types_js_1.records)(legacy.body.messages).map(m => m.index), [2, 3, 4]);
+        assert.equal(legacy.body.catchup, undefined);
+    }
+    for (const [after, indices] of [[4, []], [3, [4]], [2, [3, 4]], [1, [3, 4]]]) {
+        const bounded = await get(`/api/sessions/${SESSION_ID}/messages?after=${after}&view=client&tailLimit=2`);
+        assert.deepEqual((0, test_types_js_1.records)(bounded.body.messages).map(m => m.index), indices);
+        assert.equal(bounded.body.firstIndex, indices.at(0) ?? null);
+        assert.equal(bounded.body.lastIndex, indices.at(-1) ?? null);
+        assert.equal(bounded.body.totalMessages, 5);
+    }
     // A non-numeric cursor must not defeat the limit and dump the whole session
     // with null indexes — it falls through to the limited tail.
     const bogus = await get(`/api/sessions/${SESSION_ID}/messages?after=abc&limit=2`);
