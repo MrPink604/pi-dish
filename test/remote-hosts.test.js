@@ -439,6 +439,112 @@ test('a flapping peer climbs the ladder; only sustained health resets it', async
         });
     });
 });
+test('equivalent endpoints share probes, but a credential change retires even a late proxy failure', async () => {
+    let calls = 0;
+    const server = http.createServer((req, res) => {
+        calls++;
+        if (req.headers.authorization !== `Bearer ${PEER_TOKEN}`)
+            return res.writeHead(401).end();
+        res.end(JSON.stringify({ hostId: 'authorized' }));
+    });
+    closables.push(server);
+    const url = `http://127.0.0.1:${await listenHttp(server)}`;
+    const original = { name: 'lab', url, token: PEER_TOKEN };
+    await withHomeAsync({ remotes: [original] }, async (home) => {
+        const old = (0, test_types_js_1.present)(remoteHosts.getRemote('lab'));
+        const first = remoteHosts.probe(old);
+        writeSettings(home, { remotes: [{ ...original, url: `${url}/ignored`, token: ` ${PEER_TOKEN} ` }] });
+        const second = remoteHosts.probe('lab');
+        assert.equal((await first).reachable, true);
+        assert.equal((await second).reachable, true);
+        assert.equal(calls, 1);
+        writeSettings(home, { remotes: [{ ...original, token: ECHO_TOKEN }] });
+        const denied = await remoteHosts.probe('lab');
+        assert.equal(denied.reachable, false);
+        assert.equal('error' in denied && denied.error, 'unauthorized');
+        writeSettings(home, { remotes: [original] });
+        assert.equal((await remoteHosts.probe('lab')).reachable, true);
+        remoteHosts.noteTransportFailure(old, 'timeout');
+        assert.equal((await remoteHosts.probe('lab')).reachable, true);
+        assert.equal(calls, 3, 'the late failure cannot evict the replacement probe');
+    });
+});
+test('a new SSH destination, bind address, port or deployment starts with a fresh breaker', () => {
+    withHome({}, home => {
+        const ssh = { sshDest: 'first', remotePort: 8123 };
+        for (const endpoint of [
+            { url: 'http://127.0.0.1:8123' }, ssh, { ...ssh, sshDest: 'second' },
+            { ...ssh, sshDest: 'second', remoteHost: '100.64.1.2' },
+            { ...ssh, sshDest: 'second', remoteHost: '100.64.1.2', remotePort: 8124 },
+            ssh, { ...ssh, deploy: true },
+        ]) {
+            writeSettings(home, { remotes: [{ name: 'lab', ...endpoint }] });
+            assert.equal(remoteHosts.reachability('lab'), null);
+            remoteHosts.noteTransportFailure('lab', 'timeout');
+            assert.equal(heldSlot('lab'), remoteHosts.BACKOFF_LADDER[0]);
+        }
+        writeSettings(home, { remotes: [] });
+        assert.equal(remoteHosts.getRemote('lab'), null);
+        writeSettings(home, { remotes: [{ name: 'lab', ...ssh, deploy: true }] });
+        assert.equal(remoteHosts.reachability('lab'), null);
+    });
+});
+test('repointing an alias retires warm and pending descriptors for listing, routing and form admission', { timeout: 15_000 }, async () => {
+    const home = makeHome();
+    const token = 'RepointFormToken000001';
+    let hold = false;
+    const capable = JSON.stringify({ hostId: 'A', capabilities: { pageFormsV2: true } });
+    const a = http.createServer((_req, res) => {
+        if (!hold)
+            res.end(capable);
+    });
+    let formCalls = 0;
+    const b = http.createServer((req, res) => {
+        if (req.url === `/api/page-forms/${token}`)
+            formCalls++;
+        res.end(JSON.stringify({ hostId: 'B', capabilities: {} }));
+    });
+    closables.push(a, b);
+    const portA = await listenHttp(a);
+    const portB = await listenHttp(b);
+    const point = (port) => writeSettings(home, { remotes: [{ name: 'lab', url: `http://127.0.0.1:${port}` }] });
+    point(portA);
+    const { base } = await boot(home);
+    const listed = async () => {
+        const rows = (0, test_types_js_1.records)((0, test_types_js_1.record)(await (await fetch(`${base}/api/hosts`)).json()).hosts);
+        return (0, test_types_js_1.present)(rows.find(row => row.name === 'lab'));
+    };
+    const post = (route, body) => fetch(`${base}/api/${route}`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'X-Pi-Dish-Form-Client': 'cli' },
+        body: JSON.stringify(body),
+    });
+    const register = () => post('fleet-artifacts', { token, kind: 'page', hostId: 'A' });
+    assert.equal((await listed()).hostId, 'A');
+    assert.equal((await register()).status, 200);
+    point(portB);
+    assert.equal((await listed()).hostId, 'B');
+    assert.equal((0, test_types_js_1.record)(await (await fetch(`${base}/hosts/lab/api/host`)).json()).hostId, 'B');
+    assert.equal((await register()).status, 404, 'B cannot be recorded as A');
+    hold = true;
+    point(portA);
+    const pending = node_events_1.EventEmitter.once(a, 'request');
+    const earlier = listed();
+    const [, held] = await pending;
+    assert.ok(held instanceof http.ServerResponse);
+    point(portB);
+    try {
+        assert.equal((await listed()).hostId, 'B', 'B does not join the held probe of A');
+    }
+    finally {
+        held.end(capable);
+    }
+    assert.equal((await earlier).hostId, 'B', 'the older fleet response cannot publish A');
+    assert.equal((await listed()).hostId, 'B');
+    const answer = await post(`page-forms/${token}`, { answers: {} });
+    assert.equal(answer.status, 404);
+    assert.match(String((0, test_types_js_1.record)(await answer.json()).error), /cannot take form answers/);
+    assert.equal(formCalls, 0);
+});
 // --- fleet over real servers ---------------------------------------------
 let hub; // no token: the everyday loopback/tailnet posture
 let peer;
@@ -814,6 +920,28 @@ function fakeSshPath() {
     fs.writeFileSync(path.join(dir, 'ssh'), script, { mode: 0o755 });
     return `${dir}:${process.env.PATH}`;
 }
+test('repointing a live SSH alias probes and routes through the new forward', async () => {
+    const a = http.createServer((_req, res) => res.end(JSON.stringify({ hostId: 'first' })));
+    const b = http.createServer((_req, res) => res.end(JSON.stringify({ hostId: 'second' })));
+    closables.push(a, b);
+    const ports = [await listenHttp(a), await listenHttp(b)];
+    const home = makeHome();
+    const tunnel = await boot(home, { PATH: fakeSshPath() });
+    try {
+        for (const [index, hostId] of ['first', 'second'].entries()) {
+            writeSettings(home, { remotes: [{ name: 'work', sshDest: 'user@box', remotePort: ports[index] }] });
+            const body = (0, test_types_js_1.record)(await (await fetch(`${tunnel.base}/api/hosts`)).json());
+            assert.equal((0, test_types_js_1.records)(body.hosts).find(row => row.name === 'work')?.hostId, hostId);
+            const routed = await fetch(`${tunnel.base}/hosts/work/api/host`);
+            assert.equal((0, test_types_js_1.record)(await routed.json()).hostId, hostId);
+        }
+    }
+    finally {
+        const exited = node_events_1.EventEmitter.once(tunnel.child, 'exit');
+        tunnel.child.kill('SIGTERM');
+        await exited;
+    }
+});
 const shutdownSignals = [['SIGTERM', 143], ['SIGINT', 130]];
 for (const [signal, exitCode] of shutdownSignals) {
     test(`the ssh transport forwards through a socket and cleans up on ${signal}`, async () => {

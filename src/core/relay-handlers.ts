@@ -867,17 +867,28 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     res.on('close', () => { try { peerRes.destroy(); } catch {} });
   }
 
+  // Another peer can hold the whole response open across a settings edit.
+  // Publish only current snapshots, without extending the fleet deadline.
+  async function probeFleet(): Promise<Array<[Remote, BoundedProbe]>> {
+    const results = new Map<Remote, BoundedProbe>();
+    await Promise.all(remoteHosts.listRemotes().map(async remote => {
+      results.set(remote, await boundedProbe(remote));
+    }));
+    return remoteHosts.listRemotes().map(remote =>
+      [remote, results.get(remote) ?? remoteHosts.reachability(remote) ?? { reachable: false }]);
+  }
+
   /** Fleet-map membership is the authorization: only known remotes are probed. */
   async function findRemoteByHostId(hostId: string): Promise<Remote | null> {
-    const remotes = remoteHosts.listRemotes();
-    const probes = await Promise.all(remotes.map(boundedProbe));
-    const index = probes.findIndex((probe) => probe.reachable && probe.descriptor?.hostId === hostId);
-    return index >= 0 ? remotes[index] : null;
+    for (const [remote, probe] of await probeFleet()) {
+      if (probe.reachable && probe.descriptor.hostId === hostId) return remote;
+    }
+    return null;
   }
 
   // A peer's agent publishes locally, then asks the hub (via its own server's
   // proxy) to front it, so it never needs the hub's address or credential.
-  const registerArtifact: TransportHandler = async (req, res) => {
+  const registerArtifact: TransportHandler = async (req, res, next) => {
     const { token, kind, hostId } = asRecord(req.body);
     if (!fleetArtifacts.isValidToken(token)) {
       return res.status(400).json({ error: 'token required (base64url, max 128 characters)' });
@@ -891,7 +902,8 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     if (hostId === hostIdentity.getHostId()) {
       return res.status(404).json({ error: 'hostId is this host, not one of its configured remotes' });
     }
-    const remote = await findRemoteByHostId(hostId);
+    let remote: Remote | null;
+    try { remote = await findRemoteByHostId(hostId); } catch (err) { return next(err); }
     if (!remote) {
       return res.status(404).json({ error: 'no configured, reachable remote has that hostId' });
     }
@@ -1098,9 +1110,9 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     );
   }
 
-  const hosts: TransportHandler = async (_req, res) => {
-    const remotes = remoteHosts.listRemotes();
-    const probes = await Promise.all(remotes.map(boundedProbe));
+  const hosts: TransportHandler = async (_req, res, next) => {
+    let probes: Array<[Remote, BoundedProbe]>;
+    try { probes = await probeFleet(); } catch (err) { return next(err); }
 
     const hosts: FleetHostEntry[] = [{
       self: true,
@@ -1109,8 +1121,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
       ...ports.hostDescriptor(),
       reachable: true,
     }];
-    remotes.forEach((remote, i) => {
-      const probe = probes[i];
+    for (const [remote, probe] of probes) {
       const entry: FleetHostEntry = { name: remote.name, base: `/hosts/${remote.name}`, kind: remote.kind, reachable: !!probe.reachable };
       if (probe.reachable && probe.descriptor) {
         entry.hostId = probe.descriptor.hostId;
@@ -1121,7 +1132,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
         entry.error = ('error' in probe && probe.error) || 'unreachable';
       }
       hosts.push(entry);
-    });
+    }
     res.json({ hosts });
   };
 
@@ -1142,12 +1153,14 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
         if (!remote) return next();
         if (!capability) return proxyToPageOwner(remote, req, res, peerPath, bodyLimit);
         void remoteHosts.probe(remote).then((probe) => {
-          if (!probe.reachable) return res.status(502).json({ error: `Host ${remote.name} is unreachable`, host: remote.name });
+          if (!probe.reachable || remoteHosts.getRemote(remote.name) !== remote) {
+            return res.status(502).json({ error: `Host ${remote.name} is unreachable`, host: remote.name });
+          }
           if (probe.descriptor?.capabilities?.[capability] !== true) {
             return res.status(404).json({ error: `Host ${remote.name} runs a pi-dish that cannot take form answers`, host: remote.name });
           }
           proxyToPageOwner(remote, req, res, peerPath, bodyLimit);
-        });
+        }).catch(next);
       };
       const mapping = fleetArtifacts.get(token);
       if (mapping || fleetArtifacts.isSuppressed(token)) return relay(mapping);

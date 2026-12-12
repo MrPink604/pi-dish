@@ -86,6 +86,7 @@ export type SshErrorCode =
 interface ForwardState {
   key: string;
   socketPath: string;
+  agent: http.Agent;
   child: ChildProcess | null;
   dead: boolean;
   /** Released on purpose (idle or shutdown): its exit is not a failure. */
@@ -100,15 +101,19 @@ interface ForwardState {
   idleTimer: NodeJS.Timeout | null;
 }
 
-interface RemoteState {
+interface ProbeSlot {
+  remote: Remote;
   probe: ProbeResult | null;
   probeUntil: number;
   inFlight: Promise<ProbeResult> | null;
   failures: number;
   reachableSince: number;
+  lastWorkAt: number;
+}
+
+interface RemoteState {
   forward: ForwardState | null;
   forwardFailures: number;
-  lastWorkAt: number;
 }
 
 type PendingProbeResult = Omit<ReachableProbeResult, 'at'> | Omit<UnreachableProbeResult, 'at'>;
@@ -179,16 +184,61 @@ function normalizeRemote(value: unknown): Remote | null {
   return null;
 }
 
-/** Invalid entries skipped; first entry wins on a name clash. */
+// Only the current slot is retained per alias. A relay reporting a failure
+// after a settings change still owns its old slot, even across A → B → A.
+const fleets = new Map<string, Map<string, ProbeSlot>>();
+const capturedSlots = new WeakMap<Remote, ProbeSlot>();
+
+function fleetSlots(): Map<string, ProbeSlot> {
+  const dir = dishDir();
+  let fleet = fleets.get(dir);
+  if (!fleet) {
+    fleet = new Map();
+    fleets.set(dir, fleet);
+  }
+  return fleet;
+}
+
+function sameEndpoint(a: Remote, b: Remote): boolean {
+  if (a.token !== b.token) return false;
+  return a.kind === 'direct'
+    ? b.kind === 'direct' && a.origin === b.origin
+    : b.kind === 'ssh' && forwardKey(a) === forwardKey(b);
+}
+
+function slotFor(remote: Remote): ProbeSlot {
+  const captured = capturedSlots.get(remote);
+  if (captured) return captured;
+  const slot = bindSlot(fleetSlots(), remote);
+  capturedSlots.set(remote, slot);
+  return slot;
+}
+
+function bindSlot(fleet: Map<string, ProbeSlot>, remote: Remote): ProbeSlot {
+  let slot = fleet.get(remote.name);
+  if (!slot || !sameEndpoint(slot.remote, remote)) {
+    slot = {
+      remote: Object.freeze(remote), probe: null, probeUntil: 0, inFlight: null,
+      failures: 0, reachableSince: 0, lastWorkAt: 0,
+    };
+    fleet.set(remote.name, slot);
+    capturedSlots.set(remote, slot);
+  }
+  return slot;
+}
+
+/** First valid entry wins. Snapshot identity stays stable until the endpoint changes. */
 export function listRemotes(): Remote[] {
   const out: Remote[] = [];
   const seen = new Set<string>();
+  const fleet = fleetSlots();
   for (const entry of readRemotesSetting()) {
     const remote = normalizeRemote(entry);
     if (!remote || seen.has(remote.name)) continue;
     seen.add(remote.name);
-    out.push(remote);
+    out.push(bindSlot(fleet, remote).remote);
   }
+  for (const name of fleet.keys()) if (!seen.has(name)) fleet.delete(name);
   return out;
 }
 
@@ -206,7 +256,7 @@ function stateFor(name: string): RemoteState {
   const key = `${dishDir()}\u0000${name}`;
   let st = states.get(key);
   if (!st) {
-    st = { probe: null, probeUntil: 0, inFlight: null, failures: 0, reachableSince: 0, forward: null, forwardFailures: 0, lastWorkAt: 0 };
+    st = { forward: null, forwardFailures: 0 };
     states.set(key, st);
   }
   return st;
@@ -372,6 +422,7 @@ function ensureForward(remote: SshRemote): Promise<string> {
 
 function closeForward(st: RemoteState, forward: ForwardState): void {
   forward.closed = true;
+  forward.agent.destroy();
   clearInterval(forward.idleTimer ?? undefined);
   if (forward.child) { try { forward.child.kill('SIGTERM'); } catch {} }
   try { fs.unlinkSync(forward.socketPath); } catch {}
@@ -380,18 +431,24 @@ function closeForward(st: RemoteState, forward: ForwardState): void {
 
 function spawnForward(remote: SshRemote): Promise<string> {
   const st = stateFor(remote.name);
-  if (st.forward) closeForward(st, st.forward);
+  const key = forwardKey(remote);
+  if (st.forward) {
+    if (st.forward.key !== key) st.forwardFailures = 0;
+    closeForward(st, st.forward);
+  }
 
   const socketPath = socketPathFor(remote.name);
   const forward: ForwardState = {
-    key: forwardKey(remote), socketPath, child: null, dead: false, closed: false, error: null, retryAt: 0, ready: null,
+    // The socket path is reused across destinations. Never pool across forwards.
+    agent: new http.Agent({ keepAlive: true, timeout: 5000 }),
+    key, socketPath, child: null, dead: false, closed: false, error: null, retryAt: 0, ready: null,
     token: null, lastUse: Date.now(), activeConnections: 0, idleTimer: null,
   };
   st.forward = forward;
 
   const fail = (code: unknown): void => {
     forward.error = forward.error || code;
-    if (!forward.dead) {
+    if (!forward.dead && !forward.closed) {
       forward.dead = true;
       forward.retryAt = Date.now() + backoffMs(st.forwardFailures);
       st.forwardFailures = Math.min(st.forwardFailures + 1, BACKOFF_LADDER.length - 1);
@@ -434,7 +491,7 @@ function spawnForward(remote: SshRemote): Promise<string> {
   forward.ready = new Promise<string>((resolve, reject) => {
     const deadline = Date.now() + FORWARD_READY_TIMEOUT_MS;
     const poll = (): void => {
-      if (forward.dead) return reject(transportError(forward.error || 'ssh_failed'));
+      if (forward.closed || forward.dead) return reject(transportError(forward.error || 'ssh_failed'));
       if (fs.existsSync(socketPath)) {
         st.forwardFailures = 0;
         return resolve(socketPath);
@@ -542,7 +599,7 @@ function startHost(remote: SshRemote, forward: ForwardState, hash: string, fail:
 function hostBusy(remote: SshRemote, forward: ForwardState): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const req = http.request({
-      socketPath: forward.socketPath, method: 'GET', path: '/api/sessions', timeout: 5000,
+      socketPath: forward.socketPath, agent: forward.agent, method: 'GET', path: '/api/sessions', timeout: 5000,
       headers: { accept: 'application/json', authorization: `Bearer ${forward.token}`, host: `${remote.remoteHost}:${remote.remotePort}` },
     }, (res) => {
       let body = '';
@@ -682,20 +739,24 @@ export async function request(target: Remote | string, options: RemoteRequestOpt
   if (!remote) throw transportError('unknown_host');
   const { method = 'GET', path: reqPath = '/', headers = {}, upgrade = false } = options;
   if (method.toUpperCase() === 'POST' && REMOTE_WORK_PATH_RE.test(reqPath)) {
-    stateFor(remote.name).lastWorkAt = Date.now();
+    slotFor(remote).lastWorkAt = Date.now();
   }
 
   if (remote.kind === 'ssh') {
-    const socketPath = await ensureForward(remote);
+    const ready = ensureForward(remote);
     const forward = stateFor(remote.name).forward;
-    const token = remote.deploy ? forward?.token ?? null : remote.token;
+    const socketPath = await ready;
+    // A replacement forward reuses the alias's socket path, not its authority.
+    if (!forward || forward.closed || forward.dead) throw transportError('ssh_failed');
+    const token = remote.deploy ? forward.token : remote.token;
     const req = http.request({
       socketPath,
+      agent: forward.agent,
       method,
       path: reqPath,
       headers: { ...outboundHeaders(headers, token, { upgrade }), host: `${remote.remoteHost}:${remote.remotePort}` },
     });
-    if (forward) trackForwardConnection(forward, req, upgrade);
+    trackForwardConnection(forward, req, upgrade);
     return req;
   }
 
@@ -781,7 +842,7 @@ export function probe(target: Remote | string, { force = false }: ProbeOptions =
   const remote = target && typeof target === 'object' ? target : getRemote(target);
   if (!remote) return Promise.resolve({ reachable: false, error: 'unknown_host', at: Date.now() });
 
-  const st = stateFor(remote.name);
+  const st = slotFor(remote);
   if (!force && st.probe && Date.now() < st.probeUntil) return Promise.resolve(st.probe);
   if (st.inFlight) return st.inFlight;
 
@@ -809,7 +870,7 @@ export function probe(target: Remote | string, { force = false }: ProbeOptions =
 export function reachability(target: Remote | string): ReachabilityResult | null {
   const remote = target && typeof target === 'object' ? target : getRemote(target);
   if (!remote) return null;
-  const st = stateFor(remote.name);
+  const st = slotFor(remote);
   if (!st.probe || Date.now() >= st.probeUntil) return null;
   return { ...st.probe, until: st.probeUntil };
 }
@@ -820,21 +881,21 @@ export function isAwake(target: Remote | string): boolean {
   if (!remote) return false;
   if (remote.kind !== 'ssh' || !remote.deploy) return true;
   const forward = stateFor(remote.name).forward;
-  return !!(forward && !forward.dead && !forward.closed && forward.ready !== null);
+  return !!(forward && forward.key === forwardKey(remote) && !forward.dead && !forward.closed && forward.ready !== null);
 }
 
 /** Record observed remote work (e.g. from a fetched slice reporting `working: true`). */
 export function noteRemoteWorking(target: Remote | string, at = Date.now()): void {
   const remote = target && typeof target === 'object' ? target : getRemote(target);
   if (!remote) return;
-  const st = stateFor(remote.name);
+  const st = slotFor(remote);
   if (at > st.lastWorkAt) st.lastWorkAt = at;
 }
 
 /** Pure in-memory check (never dials): true if any configured remote saw recent session work through this hub. */
 export function hasRecentRemoteWork(windowMs: number, now = Date.now()): boolean {
   for (const remote of listRemotes()) {
-    const st = stateFor(remote.name);
+    const st = slotFor(remote);
     if (st.lastWorkAt > 0 && now - st.lastWorkAt <= windowMs) return true;
   }
   return false;
@@ -847,7 +908,7 @@ export function hasRecentRemoteWork(windowMs: number, now = Date.now()): boolean
 export function noteTransportFailure(target: Remote | string, code?: unknown): void {
   const remote = target && typeof target === 'object' ? target : getRemote(target);
   if (!remote) return;
-  const st = stateFor(remote.name);
+  const st = slotFor(remote);
   const now = Date.now();
   st.probe = { reachable: false, error: code || 'unreachable', at: now };
   st.reachableSince = 0;

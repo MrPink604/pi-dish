@@ -59,7 +59,7 @@ export declare const EXIT_NODE_MISSING = 96;
 export declare const EXIT_NEEDS_BUNDLE = 97;
 export declare const EXIT_NEEDS_VAPID = 98;
 export declare function isValidRemoteName(name: unknown): name is string;
-/** Invalid entries skipped; first entry wins on a name clash. */
+/** First valid entry wins. Snapshot identity stays stable until the endpoint changes. */
 export declare function listRemotes(): Remote[];
 export declare function getRemote(name: unknown): Remote | null;
 /** Never surfaces a message or stderr text. */
