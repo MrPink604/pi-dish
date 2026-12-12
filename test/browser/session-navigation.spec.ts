@@ -185,6 +185,31 @@ test.describe('live family chip', () => {
     await expect.poll(() => reads).toBe(3);
   });
 
+  test('a session that ends while covered refreshes its final family once on reveal', async ({ page, fleet }) => {
+    await page.clock.install();
+    let reads = 0;
+    await page.route(`${fleet.peer.base}/api/sessions/${ROOT}/lineage`, route => {
+      reads++;
+      return route.fulfill({ json: reads === 1
+        ? { session: { id: ROOT }, tree: null, members: 0 }
+        : lineagePayload('Finished child') });
+    });
+    await fleet.select(fleet.peer);
+    await expect.poll(() => reads).toBe(1);
+    await page.locator('[data-app-click="openUsageView"]').click();
+    await expect(page.locator('#sessionView')).toBeHidden();
+    await page.evaluate(({ id, host }) => window.fixtureSessionListPatch(id, { isActive: false }, host),
+      { id: ROOT, host: fleet.peer.hostId });
+    await page.clock.fastForward(4100);
+    expect(reads).toBe(1);
+    expect(await page.evaluate(() => fixtureApp.features.sessionState.currentSession?.isActive)).toBe(false);
+
+    await page.locator('[data-app-click="closeUsageView"]').click();
+    await expect(page.locator('#sessionRelations')).toContainText('Subagents · 1', { timeout: 2000 });
+    await page.clock.fastForward(4100);
+    expect(reads).toBe(2);
+  });
+
   test('the header chip picks up spawned subagents without a reselect', async ({ page, fleet }) => {
     let reads = 0;
     await page.route('**/api/sessions/*/lineage', route => {

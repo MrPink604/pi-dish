@@ -1,3 +1,22 @@
+const TAKEOVER_CLASSES = [
+  'usage-open',
+  'search-open',
+  'subagents-open',
+  'new-session-open',
+  'skills-open',
+  'routines-open',
+  'recovery-open',
+  'fleet-open',
+  'cu-viewer-open',
+  'reviews-open',
+  'review-view-open',
+  'bot-notes-open',
+] as const;
+
+export function isAnyTakeoverOpen(main: HTMLElement): boolean {
+  return TAKEOVER_CLASSES.some(name => main.classList.contains(name));
+}
+
 interface TakeoverPolicy {
   close: () => void;
   clearsSessionSurfaces?: true;

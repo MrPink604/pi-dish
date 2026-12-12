@@ -24,7 +24,7 @@ import { createSidebarControls } from './sidebar-controls';
 import { createBots } from './bots';
 import { renderSidebar, sidebarMode, type SidebarProjectionMemo } from './sidebar-render';
 import { createSessionView } from './session-view';
-import { createMainPane } from './main-pane';
+import { createMainPane, isAnyTakeoverOpen } from './main-pane';
 import { createSessionResume } from './session-resume';
 import { createModelCatalog, modelsCacheKey } from './model-catalog';
 import { sameDirectoryHost } from './directory-catalog';
@@ -1610,7 +1610,7 @@ const dockMain = document.querySelector<HTMLElement>('.main')!;
 function syncMainPane(): void {
   // All .main takeovers hide both the header chips and the live task links.
   // Observe the final class list so switching takeovers never wakes the poll.
-  sessionRelationsController.setCovered(dockMain.classList.value.includes('-open'));
+  sessionRelationsController.setCovered(isAnyTakeoverOpen(dockMain));
   for (const button of Array.from(document.querySelectorAll<HTMLElement>('.sidebar-dock [data-app-click]'))) {
     const open = DOCK_VIEWS[button.dataset.appClick || ''];
     if (open && dockMain.classList.contains(open)) button.setAttribute('aria-current', 'page');

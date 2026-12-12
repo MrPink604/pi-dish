@@ -12,6 +12,7 @@ import {
   type CuStatus,
 } from './cu-viewer-data';
 import { hostDisplayLabel, sessionKey } from './helper-identity';
+import { isAnyTakeoverOpen } from './main-pane';
 import { escapeHtml } from '../core/helper-format';
 
 export interface CuPanelHost extends HostEndpoint {
@@ -71,17 +72,6 @@ interface DisplayHostEntry {
 
 const SSE_EVENTS = ['hello', 'resync', 'lease_changed', 'preempted', 'hand_back', 'seat_idle', 'attention_needed'] as const;
 const CU_REQUEST_TIMEOUT_MS = 25_000;
-const TAKEOVER_CLASSES = [
-  'usage-open',
-  'search-view-open',
-  'subagents-open',
-  'new-session-open',
-  'skills-open',
-  'routines-open',
-  'recovery-open',
-  'fleet-open',
-  'cu-viewer-open',
-] as const;
 
 function defaultSessionStorage(doc: Document): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
   try {
@@ -127,7 +117,6 @@ export function createCuSessionPanel(options: CuSessionPanelOptions) {
   const isPanelOpen = () => !disposed && panelOpen;
   const hostSupported = (host: CuPanelHost | null | undefined): host is CuPanelHost =>
     !!host && options.supports(host);
-  const isAnyTakeoverOpen = () => TAKEOVER_CLASSES.some(cls => options.root.classList.contains(cls));
 
   function sessionIdentityKey(
     session: { id?: string | null; host?: string | null } | null,
@@ -838,7 +827,7 @@ export function createCuSessionPanel(options: CuSessionPanelOptions) {
 
     if (sKey && restoredPanelSessionKey !== sKey) {
       restoredPanelSessionKey = sKey;
-      if (!panelOpen && !options.isPaneOpen() && !isAnyTakeoverOpen() && readPanelOpenPref(sKey)) {
+      if (!panelOpen && !options.isPaneOpen() && !isAnyTakeoverOpen(options.root) && readPanelOpenPref(sKey)) {
         openPanelInternal(host, sKey);
       } else if (!panelOpen) {
         setPanelExpandedDom(false);
