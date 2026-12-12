@@ -158,10 +158,40 @@ for (const change of ['route', 'token'])
                 ? { ...entry, base: '/hosts/studio' } : { ...entry, token: 'new-token' }));
         }, change);
         await pending.fulfill({ json: limits('retired-provider') });
-        await (0, fixtures_js_1.expect)(body).toContainText('Host changed');
+        await (0, fixtures_js_1.expect)(body).toContainText('Host changed: peer. Refresh limits.');
         await (0, fixtures_js_1.expect)(body).not.toContainText('retired-provider');
         await (0, fixtures_js_1.expect)(body).toContainText('local');
     });
+(0, fixtures_js_1.test)('refresh keeps a provider badge only while the same credentials own the reading', async ({ page, fleet }) => {
+    await mockSummary(page);
+    const url = `${fleet.peer.base}/api/usage-limits`;
+    await page.route(`${fleet.self.base}/api/usage-limits`, route => route.fulfill({ json: { harnesses: [] } }));
+    await page.route(url, route => route.fulfill({ json: limits('fixture', 0.84) }));
+    await page.evaluate(() => fixtureApp.features.usageController.open());
+    const badges = page.locator('.usage-provider-badges');
+    const refresh = page.locator('#usageView [title="Refresh"]');
+    await (0, fixtures_js_1.expect)(badges).toContainText('84% Weekly quota');
+    const same = (0, fixtures_js_1.heldRoute)();
+    await page.route(url, same.hold);
+    await refresh.click();
+    const pending = await same.received;
+    await (0, fixtures_js_1.expect)(badges).toContainText('84% Weekly quota');
+    await pending.fulfill({ json: limits('fixture', 0.86) });
+    await (0, fixtures_js_1.expect)(badges).toContainText('86% Weekly quota');
+    await page.locator('#usageTabLimits').click();
+    const body = page.locator('#usageViewBody');
+    await (0, fixtures_js_1.expect)(body).toContainText('86% used');
+    await page.evaluate(id => fixtureApp.features.hostDirectory.setToken(id, 'replacement-token'), fleet.peer.hostId);
+    const changed = (0, fixtures_js_1.heldRoute)();
+    await page.route(url, changed.hold);
+    await refresh.click();
+    const replacement = await changed.received;
+    await (0, fixtures_js_1.expect)(body).toContainText('Loading subscription limits: peer');
+    await (0, fixtures_js_1.expect)(body).not.toContainText('86% used');
+    await (0, fixtures_js_1.expect)(body).not.toContainText('Last report');
+    await replacement.fulfill({ json: limits('fixture', 0.12) });
+    await (0, fixtures_js_1.expect)(body).toContainText('12% used');
+});
 (0, fixtures_js_1.test)('older hosts without the limits capability are not queried', async ({ page, fleet }) => {
     let reads = 0;
     await page.route('**/api/host', async (route) => {

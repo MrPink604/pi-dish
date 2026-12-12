@@ -187,14 +187,14 @@ export function createUsageView(options: {
     loadUsageView();
   }
 
-  // Only the Limits pane shows previous readings, with their observation time.
-  // Never carry a reading across a route or credential change.
-  function limitEntries(includePrevious: boolean): UsageLimitEntry[] {
+  // Limits and provider badges retain readings during refresh, but never
+  // across a route or credential change.
+  function limitEntries(): UsageLimitEntry[] {
     const entries: UsageLimitEntry[] = [];
     if (awaitingFleet) return entries;
     for (const { host, hostLabel, result } of limitSlots.values()) {
       const reading = result.state === 'ok' ? result.observation
-        : includePrevious && result.state === 'pending' ? result.previous : null;
+        : result.state === 'pending' ? result.previous : null;
       if (reading && sameHost(host)) entries.push({ hostId: host.hostId ?? host.base, hostLabel, payload: reading.payload });
     }
     return entries;
@@ -527,7 +527,7 @@ export function createUsageView(options: {
     if (awaitingFleet) notices.push('<div class="usage-state">Loading subscription limits…</div>');
     else for (const { host, hostLabel, result } of limitSlots.values()) {
       if (!sameHost(host)) {
-        notices.push('<div class="usage-notice">Host changed. Refresh limits.</div>');
+        notices.push(`<div class="usage-notice">Host changed: ${escapeHtml(hostLabel)}. Refresh limits.</div>`);
         continue;
       }
       if (result.state === 'ok') continue;
@@ -541,7 +541,7 @@ export function createUsageView(options: {
         notices.push(`<div class="usage-limits-error">Could not load limits: ${label}${reason ? ` (${escapeHtml(reason)})` : ''}</div>`);
       }
     }
-    const entries = limitEntries(true);
+    const entries = limitEntries();
     const limits = usageLimitsHtml(entries, {
       planLimits: planLimitsHost && sameHost(planLimitsHost) ? planLimitsData : null, openBreakdowns: planLimitsOpen, multiHost: isMultiHost(),
       planReset: planLimitsHost?.capabilities?.planLimitsReset ? planReset : null,
@@ -974,7 +974,7 @@ export function createUsageView(options: {
     const active = providers.filter(p => isOn(refsFor(p)));
     const total = active.reduce((s, p) => s + val(p), 0);
     const maxV = Math.max(1e-9, ...providers.map(val));
-    const { reports } = mergeUsageLimits(limitEntries(false));
+    const { reports } = mergeUsageLimits(limitEntries());
     const rows = providers.map(p => {
       const name = p.provider || p.key || 'unknown';
       const refs = refsFor(p);
