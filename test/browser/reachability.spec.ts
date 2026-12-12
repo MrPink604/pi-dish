@@ -1,7 +1,7 @@
 import { test, expect, heldRoute, ROOT } from './fixtures.js';
 
-const OFFLINE = "Can't reach server. Tap to reload.";
-const SIGN_IN = 'Sign-in expired. Tap to sign in again.';
+const OFFLINE = "Server unreachable. Reload";
+const SIGN_IN = 'Sign-in expired. Sign in again';
 
 test.use({ instrumentApp: false });
 
@@ -66,7 +66,7 @@ test('sign-in starts a top-level navigation and preserves the current URL', asyn
   await page.unroute(sessions);
   await Promise.all([
     page.waitForRequest(request => request.isNavigationRequest() && new URL(request.url()).search === '?source=pwa'),
-    page.getByRole('button', { name: 'Tap to sign in again.' }).click(),
+    page.getByRole('button', { name: 'Sign in again' }).click(),
   ]);
   await expect(page).toHaveURL(url);
   await expect(page.locator('#reachabilitySignIn')).toBeHidden();
@@ -189,7 +189,7 @@ test.describe('live sessions', () => {
     await page.reload();
     await fleet.select(fleet.self);
     await page.locator('#btnTerminal').click();
-    await expect(page.locator('#terminalStatus')).toContainText('disconnected');
+    await expect(page.locator('#terminalStatus')).toContainText('Reconnecting');
     await expect(overlay).toBeHidden();
     // 2nd close with healthy /api/host does not flash the sign-in modal.
     await page.clock.runFor(1100);

@@ -692,9 +692,9 @@ export function createOmpModels(options: {
     applyBtn.textContent = busyAction === 'apply' ? 'Applying…' : 'Apply';
 
     if (busyAction === 'apply') {
-      statusEl.textContent = 'Applying and deploying to fleet hosts (closing will not cancel or lose the result)…';
+      statusEl.textContent = 'Deploying to fleet… Closing won’t cancel it; results stay available.';
     } else if (busyAction === 'reconcile') {
-      statusEl.textContent = 'Apply finished — reloading updated allow-list before editing…';
+      statusEl.textContent = 'Apply finished. Reloading allow-list…';
     } else if (reconcileLocked) {
       statusEl.textContent = 'Reload the updated allow-list before editing.';
     } else if (applyNeedsReload) {
@@ -706,7 +706,7 @@ export function createOmpModels(options: {
     } else if (readyToApply) {
       statusEl.textContent = 'Diff reviewed — ready to apply.';
     } else if (dirty) {
-      statusEl.textContent = 'Unreviewed edits — click Review first.';
+      statusEl.textContent = 'Review changes before applying.';
     } else {
       statusEl.textContent = `${draft.length} patterns`;
     }
@@ -1053,7 +1053,7 @@ export function createOmpModels(options: {
     reconcileLocked = true;
     banner = {
       kind: 'info',
-      message: 'Apply finished — reloading updated allow-list before editing…',
+      message: 'Apply finished. Reloading allow-list…',
     };
     renderBody();
     try {
@@ -1180,7 +1180,7 @@ export function createOmpModels(options: {
       if (keepDraft && banner?.retryAction === 'reload-keep-draft') {
         banner = {
           kind: 'conflict',
-          message: `Allow-list changed elsewhere. Reloaded base ${shortSha(baseSha)} and kept your edits — review and apply again.`,
+          message: `Updated to ${shortSha(baseSha)}. Edits kept; review again.`,
         };
       }
 
@@ -1229,13 +1229,13 @@ export function createOmpModels(options: {
     if (latestSha && SHA_RE.test(latestSha)) baseSha = latestSha;
     banner = {
       kind: 'conflict',
-      message: 'Allow-list changed elsewhere. Reloading the latest base while keeping your edits so you can review and reapply…',
+      message: 'Allow-list changed elsewhere. Reloading with your edits…',
     };
     const ok = await reloadFresh(true);
     if (!ok || openSeq !== openSequence || !isOpen()) return;
     banner = {
       kind: 'conflict',
-      message: `Allow-list changed elsewhere. Reloaded base ${shortSha(baseSha)} and kept your edits — review and apply again.`,
+      message: `Updated to ${shortSha(baseSha)}. Edits kept; review again.`,
     };
     renderBody();
   }
@@ -1354,7 +1354,7 @@ export function createOmpModels(options: {
         applyResultOwn = false;
         banner = {
           kind: 'info',
-          message: 'Another apply is running. Your draft was not applied; reload and review again once it finishes.',
+          message: 'Another apply is running. Your draft wasn’t applied. Reload and review when it finishes.',
         };
         renderBody();
         return;
@@ -1372,7 +1372,7 @@ export function createOmpModels(options: {
         pendingApplyOpId = opId;
         banner = {
           kind: 'info',
-          message: 'Applying and deploying to fleet hosts…',
+          message: 'Deploying to fleet…',
         };
         renderBody();
         scheduleApplyStatusPoll(openSeq);
@@ -1576,7 +1576,7 @@ export function createOmpModels(options: {
     container.innerHTML = `<div class="preference-row omp-models-settings-row">
       <label>
         <strong>OMP model allow-list</strong>
-        <small>Fleet-wide <code>enabledModels</code> in <code>fleet.yml</code> (overrides <code>~/.omp/agent/config.yml</code> on every host).</small>
+        <small>Fleet setting: <code>enabledModels</code> in <code>fleet.yml</code> overrides <code>~/.omp/agent/config.yml</code> on every host.</small>
       </label>
       ${unavailable
         ? '<small class="omp-models-unavailable-hint">Unavailable on this host</small>'

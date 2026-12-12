@@ -31,7 +31,7 @@ test('Prime owned-agent close warns about the agent family and stays on its owni
   const close = fleet.row(fleet.peer).locator('.session-close-btn');
   await expect(close).toHaveAttribute('title', 'Stop this agent and its children (transcript stays resumable)');
   await close.click();
-  await expect(close).toHaveText('close?');
+  await expect(close).toHaveText('Stop agent + children?');
   await expect(close).toHaveAttribute('title', 'Tap again: Stop this agent and its children (transcript stays resumable)');
 
   await openStats(page);
@@ -86,7 +86,7 @@ test('Prime restart warns about children and keeps the response bound to the own
     await dialog.accept();
   }));
   await page.locator('#sessionRestartBtn').click();
-  expect(await warning).toBe('Restart this agent? This stops the root and its children, aborting any work in progress, then resumes the root in the same pane. The transcript is kept; other root agents keep running.');
+  expect(await warning).toBe('Restart this agent in the same pane? This stops its children and aborts ongoing work. The transcript stays; other root agents keep running.');
   const route = await restart.received;
   expect(route.request().method()).toBe('POST');
   await expect(page.locator('#sessionRestartBtn')).toBeDisabled();
@@ -102,12 +102,12 @@ test('older client-only Prime session retains detach wording', async ({ page, fl
   const close = fleet.row(fleet.peer).locator('.session-close-btn');
   await expect(close).toHaveAttribute('title', 'Detach client');
   await close.click();
-  await expect(close).toHaveText('detach?');
+  await expect(close).toHaveText('Detach?');
   await expect(close).toHaveAttribute('title', 'Tap again: Detach client');
 
   await openStats(page);
   await expect(page.locator('#sessionCloseBtn')).toHaveText('Detach client');
-  await expect(page.locator('#statsClose')).toContainText('Disconnects this client. The logical agent continues independently.');
+  await expect(page.locator('#statsClose')).toContainText('Disconnects this client. The agent keeps running.');
   await expect(page.locator('#sessionRestartBtn')).toHaveCount(0);
 });
 

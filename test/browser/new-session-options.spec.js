@@ -161,9 +161,11 @@ async function setup(page) {
     await page.locator('#nsModelDropdown .cwd-option', { hasText: 'Orchestrator (Neon)' }).click();
     await (0, fixtures_js_1.expect)(page.locator('#nsThinkingSelect')).toBeDisabled();
     (0, fixtures_js_1.expect)(await page.locator('#nsThinkingSelect option').evaluateAll(options => options.map(option => option.value))).toEqual(['']);
-    await (0, fixtures_js_1.expect)(page.locator('#nsThinkingNote')).toHaveText('This model has no configurable thinking levels');
+    await (0, fixtures_js_1.expect)(page.locator('#nsThinkingNote')).toContainText('This model has no adjustable thinking level.');
+    await (0, fixtures_js_1.expect)(page.locator('#nsThinkingNote')).toContainText('By default, Antigravity runs with permission checks skipped.');
     // Switching from agy to pi must reload and reveal tmux targets; switching back hides them.
     await page.selectOption('#nsHarnessSelect', 'pi');
+    await (0, fixtures_js_1.expect)(page.locator('#nsThinkingNote')).not.toContainText('Antigravity');
     await (0, fixtures_js_1.expect)(page.locator('#newSessionTargetWrap')).toBeVisible();
     await page.selectOption('#nsHarnessSelect', 'agy');
     await (0, fixtures_js_1.expect)(page.locator('#newSessionTargetWrap')).toBeHidden();

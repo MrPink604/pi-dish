@@ -23,7 +23,7 @@ export function createResponseDetails(options: {
     if (disposed) return ''; const detail = responseDetailProjection(message), id = `response-${++responseDetailSeq}`;
     responseDetails.set(id, detail); if (responseDetails.size > 2000) { const first = responseDetails.keys().next().value; if (first) responseDetails.delete(first); }
     const metadata = formatResponseMetadata(detail, options.mode());
-    return `<button type="button" class="message-speed message-metadata-btn" data-detail-id="${id}" title="Response details. Response time is request start to JSONL append; effective speed includes time to first token."${metadata ? '' : ' style="display:none"'}>${escapeHtml(metadata || '')}</button>`;
+    return `<button type="button" class="message-speed message-metadata-btn" data-detail-id="${id}" title="Response details"${metadata ? '' : ' style="display:none"'}>${escapeHtml(metadata || '')}</button>`;
   }
 function updateRenderedResponseMetadata() {
   if (disposed) return;
@@ -95,7 +95,7 @@ function renderDetailsTable(m: Detail, rates: readonly PlanLimitRateView[]) {
     ...(planLimit ? [['Estimated weekly limit', planLimit]] : []),
     ['Stop reason', m.stopReason || '—'],
   ];
-  document.getElementById('responseDetailsBody')!.innerHTML = '<div class="telemetry-note">Pi catalog estimates, not provider-billed amounts. Response time is request start → JSONL append; effective speed includes TTFT.</div><table class="stats-table">' + rows.map(([k,v]) => `<tr><td class="stats-key">${escapeHtml(k)}</td><td class="stats-val">${escapeHtml(v)}</td></tr>`).join('') + '</table>';
+  document.getElementById('responseDetailsBody')!.innerHTML = '<div class="telemetry-note">Estimated spend from each harness’s model catalog, not a bill. Timing runs from request start through transcript write, including the wait for the first token.</div><table class="stats-table">' + rows.map(([k,v]) => `<tr><td class="stats-key">${escapeHtml(k)}</td><td class="stats-val">${escapeHtml(v)}</td></tr>`).join('') + '</table>';
 }
 
 function openResponseDetails(id: string) {

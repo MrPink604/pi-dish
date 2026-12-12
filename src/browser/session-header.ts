@@ -101,7 +101,7 @@ function updateSessionHeader() {
   const nameEl = element('sessionName');
   const canRename = !!current.isActive && sessionSupports(current, 'rename');
   nameEl.classList.toggle('editable-name', canRename);
-  nameEl.title = canRename ? 'Click to rename' : '';
+  nameEl.title = canRename ? 'Rename session' : '';
 
   const modelBtn = element('sessionModel');
   const canSetModel = current.isActive && sessionSupports(current, 'setModel');
@@ -150,8 +150,8 @@ function updateFastMode() {
   fastEl.setAttribute('aria-pressed', enabled ? 'true' : 'false');
   const state = !enabled ? 'Fast mode off'
     : ultra
-      ? (fast!.active ? 'Ultrafast mode on — ultrafast service tier' : 'Ultrafast mode on — tier not currently applied')
-      : (fast!.active ? 'Fast mode on — priority service tier' : 'Fast mode on — tier not currently applied');
+      ? (fast!.active ? 'Ultrafast tier active' : 'Ultrafast mode on — tier not currently applied')
+      : (fast!.active ? 'Fast · priority tier active' : 'Fast mode on — tier not currently applied');
   const next = !enabled ? 'enable'
     : !ultra && fast?.ultrafastAvailable ? 'switch to ultrafast'
       : 'disable';

@@ -246,13 +246,10 @@ export function pushPromptHistory(list: unknown, message: unknown, cap?: number)
  */
 export function sttUnavailableReason({ isSecureContext, hasGetUserMedia, hasMediaRecorder, origin }: { isSecureContext?: boolean; hasGetUserMedia?: boolean; hasMediaRecorder?: boolean; origin?: string } = {}) {
   if (!isSecureContext) {
-    const where = origin || 'this origin';
+    const where = origin || 'This origin';
     return {
       code: 'insecure',
-      message: `Microphone needs a secure origin. This page is on ${where}, so the browser withholds the mic. ` +
-        `Open pi-dish over https or localhost, or in Chrome (desktop and Android) add ${where} at ` +
-        'chrome://flags/#unsafely-treat-insecure-origin-as-secure and relaunch. ' +
-        'iOS Safari has no override — use https (tailscale serve, cloudflared, or a self-signed cert).',
+      message: `Dictation requires HTTPS or localhost. ${where} isn’t secure.`,
     };
   }
   if (!hasGetUserMedia) return { code: 'no-getusermedia', message: 'This browser exposes no microphone API.' };

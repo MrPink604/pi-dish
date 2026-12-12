@@ -74,9 +74,9 @@ export function createSessionInfo(options: {
       const button = event.target.closest<HTMLElement>('.stats-copy'); if (!button || !body.contains(button)) return;
       void copyTextToClipboard(button.dataset.copy || '').then(() => {
         if (!ownsStatsModal(owner, generation) || !button.isConnected) return;
-        const original = button.textContent; button.classList.add('copied'); button.textContent = 'Copied ✓';
+        const original = button.textContent; button.classList.add('copied'); button.textContent = 'Copied';
         later(statsTimers, () => { if (ownsStatsModal(owner, generation) && button.isConnected) { button.textContent = original; button.classList.remove('copied'); } });
-      }, () => { if (ownsStatsModal(owner, generation)) setStatus('Copy failed (clipboard blocked)', 'error'); });
+      }, () => { if (ownsStatsModal(owner, generation)) setStatus('Couldn’t copy', 'error'); });
     }, { signal: statsEvents.signal });
     function formatSessionPlanLimit(entries: readonly SessionPlanLimit[] | undefined): string | null {
       if (!entries?.length) return null;
@@ -165,7 +165,7 @@ export function createSessionInfo(options: {
             ? `<button type="button" class="stats-copy" data-copy="${escapeHtml(String(v))}" title="Click to copy">${escapeHtml(String(v))}</button>`
             : escapeHtml(String(v));
           return `<tr><td class="stats-key">${escapeHtml(k)}</td><td class="stats-val">${val}</td></tr>`;
-        }).join('') + '</table><div class="telemetry-note">Spend is estimated from the session harness catalog, not provider-billed. Response time is request start → JSONL append; effective speed includes TTFT.</div>' +
+        }).join('') + '</table><div class="telemetry-note">Estimated spend from the harness’s model catalog, not a bill. Timing runs from request start through transcript write, including the wait for the first token.</div>' +
           '<div class="stats-share" id="statsShare"></div>' +
           '<div class="stats-share" id="statsPages"></div>' +
           '<div class="stats-share" id="statsClose"></div>' +
@@ -199,7 +199,7 @@ export function createSessionInfo(options: {
     const link = share ? share.url || location.origin + share.path : '';
     body.innerHTML = share
       ? `<button type="button" class="stats-copy stats-share-link" data-copy="${escapeHtml(link)}" title="Click to copy">${escapeHtml(link)}</button><button type="button" class="btn-small btn-danger" id="shareRevokeBtn">Revoke</button>`
-      : '<button type="button" class="btn-small" id="shareCreateBtn">Create share link</button><div class="stats-share-hint">Anyone with the link can view this session read-only.</div>';
+      : '<button type="button" class="btn-small" id="shareCreateBtn">Create share link</button><div class="stats-share-hint">Anyone with the link can read the whole session.</div>';
     const button = body.querySelector<HTMLButtonElement>(share ? '#shareRevokeBtn' : '#shareCreateBtn')!;
     button.addEventListener('click', async () => {
       if (!current() || button.disabled) return; button.disabled = true;
@@ -217,21 +217,24 @@ export function createSessionInfo(options: {
     const host = endpoint(owner); if (!host) return;
     const token = Symbol(); messageCopies.set(button, token);
     const current = () => owns(owner, host) && messageCopies.get(button) === token;
+    let copyFailure = '';
     try {
       let share = await shareFor(host, owner.id); if (!current()) return;
+      const existing = !!share;
       if (!share) {
-        if (!confirm('No share link exists for this session yet — create one? Anyone with the link can view the whole session read-only.') || !current()) return;
+        if (!confirm('Create a read-only link to the whole session? It opens at this message. Anyone with the link can view it.') || !current()) return;
         share = decodeSessionShare(await json(host, `/api/sessions/${encodeURIComponent(owner.id)}/share`, { method: 'POST' }));
         if (!share) throw new Error('Invalid share response');
         if (!current()) return; void refreshArtifacts(owner);
       }
       if (!current()) return;
+      copyFailure = existing ? 'Couldn’t copy the session link.' : 'Link created. Couldn’t copy.';
       const base = share.url || location.origin + share.path;
       await copyTextToClipboard(`${base}?targetId=${encodeURIComponent(id)}`);
       if (!current()) return;
       button.classList.add('copied'); later(messageTimers, () => { if (owns(owner, host)) button.classList.remove('copied'); });
       setStatus('Message share link copied');
-    } catch (error) { if (current()) setStatus('Share link failed: ' + errorMessage(error), 'error'); }
+    } catch (error) { if (current()) setStatus(copyFailure || 'Share link failed: ' + errorMessage(error), 'error'); }
     finally { if (messageCopies.get(button) === token) messageCopies.delete(button); }
   }
 
@@ -266,7 +269,7 @@ export function createSessionInfo(options: {
       (restartable ? '<button type="button" class="btn-small" id="sessionRestartBtn">Restart agent</button>' : '') +
       `<button type="button" class="btn-small btn-danger" id="sessionCloseBtn">${detach ? 'Detach client' : 'Close session'}</button>` +
       `<div class="stats-share-hint">${detach
-        ? 'Disconnects this client. The logical agent continues independently.'
+        ? 'Disconnects this client. The agent keeps running.'
         : ownedAgent
           ? (restartable
             ? 'Restart stops this agent and its children, then resumes the root in the same pane. Close also removes the client pane. The transcript is kept; other root agents keep running.'
@@ -280,7 +283,7 @@ export function createSessionInfo(options: {
     closeBtn.addEventListener('click', async () => {
       if (!ownsStatsModal(owner, generation) || busy) return;
       const warn = detach
-        ? 'Detach this client? The logical agent will continue independently.'
+        ? 'Detach this client? The agent keeps running.'
         : ownedAgent
           ? 'Stop this agent and its children? Any work in progress will be aborted; the transcript stays resumable.'
           : sessionState.findSession(sessionId, host)?.turnInProgress
@@ -309,7 +312,7 @@ export function createSessionInfo(options: {
       if (!ownsStatsModal(owner, generation) || busy) return;
       const active = sessionState.findSession(sessionId, host);
       const warn = ownedAgent
-        ? 'Restart this agent? This stops the root and its children, aborting any work in progress, then resumes the root in the same pane. The transcript is kept; other root agents keep running.'
+        ? 'Restart this agent in the same pane? This stops its children and aborts ongoing work. The transcript stays; other root agents keep running.'
         : active?.turnInProgress
         ? 'A turn is in progress — restarting will abort it. Restart this agent?'
         : 'Restart this agent? The current process will stop, then the session will resume with updated CLI code and startup settings.';
@@ -347,15 +350,16 @@ export function createSessionInfo(options: {
     const session = sessionState.findSession(sessionId, host);
     if (!session) { el.remove(); return; }
     const live = !!session.isActive || !!session.subagentLive;
+    const children = session.harnessId === 'omp' ? ' and its subagent transcripts' : '';
     el.innerHTML = '<div class="stats-share-title">Transcript</div><div class="stats-share-body">' +
       (live ? '' : '<button type="button" class="btn-small btn-danger" id="sessionDeleteBtn">Delete transcript</button>') +
       `<div class="stats-share-hint">${live
         ? 'Close the session to delete its transcript.'
-        : `Permanently deletes the session file${session.harnessId === 'omp' ? ' and its subagent transcripts' : ''} from this host. This cannot be undone.`}</div></div>`;
+        : `Permanently deletes the session file${children} from this host. This cannot be undone.`}</div></div>`;
     const button = el.querySelector<HTMLButtonElement>('#sessionDeleteBtn'); if (!button) return;
     button.addEventListener('click', async () => {
       if (!ownsStatsModal(owner, generation) || button.disabled) return;
-      if (!confirm(`Permanently delete the transcript of “${session.name || sessionId}”? This cannot be undone.`) || !ownsStatsModal(owner, generation)) return;
+      if (!confirm(`Delete “${session.name || sessionId}”${children} from ${session.hostLabel || host || 'this host'}? This can’t be undone.`) || !ownsStatsModal(owner, generation)) return;
       button.disabled = true; button.textContent = 'Deleting…';
       try {
         await json(endpoint, `/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
@@ -474,7 +478,7 @@ export function createSessionInfo(options: {
     if (!body) return;
     const { pages, share, brain } = owns(owner, host) ? sessionArtifacts : { pages: [], share: null, brain: [] };
     if (!brain.length && !pages.length && !share) {
-      body.innerHTML = '<div class="stats-share-hint">Nothing shared from this session yet — brain artifacts, published pages, and share links show up here.</div>';
+      body.innerHTML = '<div class="stats-share-hint">No shared artifacts.</div>';
       return;
     }
     let html = '';
@@ -528,7 +532,7 @@ export function createSessionInfo(options: {
       const text = button.dataset.copy || '';
       button.addEventListener('click', () => {
         if (!current()) return;
-        void copyTextToClipboard(text).then(() => { if (current()) setStatus('Link copied'); }, () => { if (current()) setStatus('Copy failed (clipboard blocked)', 'error'); });
+        void copyTextToClipboard(text).then(() => { if (current()) setStatus('Link copied'); }, () => { if (current()) setStatus('Couldn’t copy', 'error'); });
       }, { signal: artifactEvents.signal });
     });
     body.querySelectorAll<HTMLButtonElement>('.artifact-revoke').forEach(button => {

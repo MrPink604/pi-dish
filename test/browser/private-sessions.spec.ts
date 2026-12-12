@@ -61,6 +61,7 @@ test('a PIN goes only to the host it is for: setting, unlocking and unlocking a 
   // Even alone, a host other than this one is named.
   await expect(unlockHost).toBeVisible();
   await expect(page.locator('#privateUnlockHide')).toBeVisible();
+  await expect(page.locator('#privateUnlockHide')).toHaveText('Hide on all hosts and reload');
   // Hide sits on its own row and leaves the PIN field its width.
   expect((await page.locator('#privateUnlockPin').boundingBox())?.width).toBeGreaterThan(200);
   await page.locator('#privateUnlockPin').fill('5678');

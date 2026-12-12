@@ -310,7 +310,7 @@ test('image prep reserves label at attach time, gates send/steer/follow-up per o
   // Send, Steer, and Follow-up are gated while preparing.
   for (const method of ['sendPrompt', 'sendSteer', 'sendFollowUp'] as const) {
     await page.evaluate(m => fixtureApp.features.composerSubmit[m](), method);
-    await expect(page.locator('#status')).toContainText('Wait for the attachments to finish preparing');
+    await expect(page.locator('#status')).toContainText('Preparing attachments…');
   }
   expect(sentPrompts(fleet.self)).toHaveLength(0);
 

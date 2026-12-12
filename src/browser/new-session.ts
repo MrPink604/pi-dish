@@ -178,7 +178,7 @@ export function createNewSession(options: {
     // the same ACP pick the relay applies before the first prompt.
     const agy = selectedHarness() === 'agy';
     nameInput.disabled = agy;
-    nameInput.placeholder = agy ? 'Set automatically after first prompt' : 'New Session';
+    nameInput.placeholder = agy ? 'Set automatically after first prompt' : '';
     if (agy) nameInput.value = '';
   }
   function renderHarnesses(): void {
@@ -215,7 +215,7 @@ export function createNewSession(options: {
     if (!privateSupported) privateToggle.checked = false;
     privateNote.textContent = unlocked
       ? 'Hidden until the PIN is entered; stored outside backed-up session folders'
-      : 'Enter the private-sessions PIN from the sidebar to start one';
+      : 'Unlock this host in the sidebar first.';
   }
   function refresh(): void {
     if (!isOpen()) return;
@@ -259,7 +259,7 @@ export function createNewSession(options: {
   }
   function open(value: NewSessionOpenOptions = {}): void {
     if (disposed) return;
-    generation++; spawnButton.disabled = false; spawnButton.textContent = '+ New session';
+    generation++; spawnButton.disabled = false; spawnButton.textContent = 'Start session';
     options.closeOtherViews(); root.classList.add('new-session-open'); draft = value.draft || null;
     nameInput.value = ''; renderHosts();
     void directories.load().then(() => { if (isOpen()) renderWorkspaces(); });
@@ -335,7 +335,7 @@ export function createNewSession(options: {
       await submit({ name, cwd: directory, model: preferences.selectedModel() || undefined, thinking: thinkingSelect.value || undefined,
         target, harness: selectedHarness(), ownsView, private: privateSupported && privateToggle.checked });
     } catch (caught) { if (ownsView()) error(errorMessage(caught)); }
-    finally { if (view === generation) { spawnButton.disabled = false; spawnButton.textContent = '+ New session'; } }
+    finally { if (view === generation) { spawnButton.disabled = false; spawnButton.textContent = 'Start session'; } }
   }
   return { open, close, isOpen, host, hostId, hostOptions, supports, setHostId, changeHost,
     cwd, setCwd, selectedHarness, changeHarness, harnessLabel, renderHosts, renderHarnesses, renderWorkspaces,

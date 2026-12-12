@@ -10,7 +10,7 @@ const usage = async ({ desktop, check, SESSION_ID }) => {
     check(await desktop.evaluate(() => fixtureElement(document.getElementById('sessionView'), "document.getElementById('sessionView')").offsetParent === null), 'session view hidden while usage is open');
     await desktop.click('[data-usage-tab="cache"]');
     await desktop.waitForSelector('.usage-total-line', { timeout: 5000 });
-    check(await desktop.evaluate(() => document.getElementById('usageViewBody')?.textContent?.includes('prompt cache hit') &&
+    check(await desktop.evaluate(() => document.getElementById('usageViewBody')?.textContent?.includes('of prompt tokens cached') &&
         !document.querySelector('#usageChart') &&
         document.querySelector('[data-usage-tab="cache"]')?.getAttribute('aria-selected') === 'true'), 'cache tab isolates prompt cache statistics and measured response timings from the spend chart');
     await desktop.click('[data-usage-tab="limits"]');
@@ -37,7 +37,7 @@ const usage = async ({ desktop, check, SESSION_ID }) => {
     check(await desktop.evaluate(() => [...document.querySelectorAll('#usageViewBody .usage-row.model-toggle')]
         .some((r) => r.textContent.includes('unpriced') && r.textContent.includes('*'))), 'partially priced model rows show their subtotal and unpriced count');
     check(await desktop.evaluate(() => document.querySelector('#usageViewBody .usage-notice')?.textContent
-        .includes('Known priced usage only')), 'usage notice explains the partial-estimate marker');
+        .includes('* Subtotal excludes')), 'usage notice explains the partial-estimate marker');
     await desktop.waitForSelector('#usageChart svg', { timeout: 5000 });
     check(await desktop.locator('#usageChart .usage-col').count() >= 2, 'stacked daily chart renders one column per bucket');
     check(await desktop.locator('#usageChart text.tick').count() >= 4, 'chart draws axis tick labels');

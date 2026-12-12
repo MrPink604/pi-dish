@@ -33,15 +33,15 @@
        scripts load marked before the app. Math, syntax highlighting,
        diagrams, and terminal assets are loaded on first use. -->
   <script src="vendor/marked.min.js?v=15fabce5b65898b3" defer></script>
-  <script src="app.js?v=ad6c6f6e2189b9cb" defer></script>
+  <script src="app.js?v=8f30b7a7b09a1b02" defer></script>
 </head>
 <body class="app-page">
   <div class="reachability" role="status">
-    <button id="reachabilityBanner" type="button" data-app-click="reloadForReachability" hidden>Can't reach server. Tap to reload.</button>
+    <button id="reachabilityBanner" type="button" data-app-click="reloadForReachability" hidden>Server unreachable. Reload</button>
   </div>
   <dialog id="reachabilitySignIn" class="reachability-sign-in" aria-labelledby="reachabilitySignInTitle">
     <h2 id="reachabilitySignInTitle">Sign-in expired.</h2>
-    <button class="btn btn-primary" type="button" data-app-click="signInForReachability" autofocus>Tap to sign in again.</button>
+    <button class="btn btn-primary" type="button" data-app-click="signInForReachability" autofocus>Sign in again</button>
   </dialog>
   <div class="app">
     <!-- Sidebar Overlay -->
@@ -92,7 +92,7 @@
       </div>
       
       <div class="sidebar-filter">
-        <input type="text" class="filter-input" id="filterInput" placeholder="Filter sessions...">
+        <input type="text" class="filter-input" id="filterInput" placeholder="Filter sessions">
         <button class="btn-icon filter-search-btn" title="Search all sessions (full text)" aria-label="Search all sessions">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <circle cx="11" cy="11" r="7"/>
@@ -190,7 +190,7 @@
           </button>
         </div>
         <div class="empty-icon">π</div>
-        <p>Select a session from the sidebar</p>
+        <p>Choose or start a session</p>
       </div>
       
       <div class="session-view" id="sessionView" style="display: none;">
@@ -202,7 +202,7 @@
             </svg>
           </button>
           <div class="session-info">
-            <h2 id="sessionName" class="editable-name" title="Click to rename">Session Name</h2>
+            <h2 id="sessionName" class="editable-name" title="Rename session">Session Name</h2>
             <input type="text" id="sessionNameInput" class="name-input" style="display:none"
               >
             <div class="session-meta session-meta-desktop">
@@ -264,7 +264,7 @@
                 <path d="M19.4 15a1.7 1.7 0 00.34 1.87l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.7 1.7 0 00-1.87-.34 1.7 1.7 0 00-1.03 1.56V21a2 2 0 11-4 0v-.09A1.7 1.7 0 008.4 19.3a1.7 1.7 0 00-1.87.34l-.06.06a2 2 0 11-2.83-2.83l.06-.06a1.7 1.7 0 00.34-1.87 1.7 1.7 0 00-1.56-1.03H2a2 2 0 110-4h.09A1.7 1.7 0 003.7 8.4a1.7 1.7 0 00-.34-1.87l-.06-.06a2 2 0 112.83-2.83l.06.06a1.7 1.7 0 001.87.34H8a1.7 1.7 0 001.03-1.56V2a2 2 0 114 0v.09A1.7 1.7 0 0015.6 3.7a1.7 1.7 0 001.87-.34l.06-.06a2 2 0 112.83 2.83l-.06.06a1.7 1.7 0 00-.34 1.87V8c.2.63.79 1.05 1.45 1.05H21a2 2 0 110 4h-.09c-.66 0-1.25.42-1.51 1.02z"/>
               </svg>
             </button>
-            <button class="btn-icon" id="btnTerminal" data-app-click="toggleTerminal" title="Terminal at session cwd" style="display:none">
+            <button class="btn-icon" id="btnTerminal" data-app-click="toggleTerminal" title="Terminal in session folder" style="display:none">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <rect x="3" y="4" width="18" height="16" rx="2"/>
                 <path d="M7 9l3 3-3 3M13 15h4"/>
@@ -301,7 +301,7 @@
 
         <!-- In-session search (toggle: 🔍 button or Ctrl+F) -->
         <div class="search-bar" id="searchBar" style="display:none">
-          <input type="text" class="search-input" id="searchInput" placeholder="Search in session… (Enter = previous match, Shift+Enter = next)"
+          <input type="text" class="search-input" id="searchInput" placeholder="Search this session"
             data-app-keydown="searchKey" spellcheck="false" autocomplete="off">
           <span class="search-count" id="searchCount"></span>
           <button class="btn-icon" data-app-click="searchPrev" title="Previous match (Enter)">↑</button>
@@ -344,9 +344,9 @@
             <button class="view-comment-chip" id="fileViewComments" style="display:none"
                     title="Open comments for the agent"></button>
             <button class="btn btn-small btn-primary file-view-proceed" id="fileViewProceed" style="display:none"
-                    title="Approve this plan and tell the agent to proceed">Proceed</button>
+                    title="Approve this plan and tell the agent to proceed">Approve plan</button>
             <a class="file-view-raw" id="fileViewRaw" href="#" target="_blank" rel="noopener" style="display:none">Raw</a>
-            <button class="btn-icon" id="fileViewPublish" title="Publish as page (anyone with the link can view)" style="display:none">🌐</button>
+            <button class="btn-icon" id="fileViewPublish" title="Anyone with the link can view this file" style="display:none">Publish publicly</button>
             <button class="btn-icon" id="fileViewCopy" title="Copy contents">⧉</button>
             <button class="btn-icon" data-app-click="closeFileView" title="Close (Esc)">✕</button>
           </div>
@@ -415,9 +415,8 @@
           <div class="control-panel" id="controlPanel">
             <button class="cp-row" data-app-click="panelOpenSearch" title="Search in session">
               <span class="cp-label">Search in session</span>
-              <span class="cp-value">🔍</span>
             </button>
-            <button class="cp-row" id="cpTerminalRow" data-app-click="panelToggleTerminal" title="Terminal at session cwd" style="display:none">
+            <button class="cp-row" id="cpTerminalRow" data-app-click="panelToggleTerminal" title="Terminal in session folder" style="display:none">
               <span class="cp-label">Terminal</span>
               <span class="cp-value">&gt;_</span>
             </button>
@@ -473,7 +472,7 @@
                this replaced overflowed on a phone. -->
           <div class="composer-box">
             <div class="composer-main">
-              <textarea id="promptInput" placeholder="Send a message..." rows="2"></textarea>
+              <textarea id="promptInput" placeholder="Message the agent" rows="2"></textarea>
               <!-- No accept filter: any file attaches, and phone pickers offer Files as well as Photos. -->
               <input type="file" id="attachFileInput" multiple style="display:none">
               <div class="composer-tools">
@@ -505,10 +504,10 @@
               </div>
             </div>
             <div class="composer-act">
-              <button class="tool-btn" id="btnSteer" data-app-click="sendSteer" style="display:none" title="Steer (Ctrl+Enter)" aria-label="Steer">
+              <button class="tool-btn" id="btnSteer" data-app-click="sendSteer" style="display:none" title="Steer current turn (Ctrl+Enter)" aria-label="Steer current turn">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8.6"/><circle cx="12" cy="12" r="2.4"/><path d="M3.4 12h6.2M14.4 12h6.2M12 14.4V20.6" stroke-linecap="round"/></svg>
               </button>
-              <button class="tool-btn" id="btnFollowUp" data-app-click="sendFollowUp" style="display:none" title="Queue after agent finishes" aria-label="Follow-up">
+              <button class="tool-btn" id="btnFollowUp" data-app-click="sendFollowUp" style="display:none" title="Queue follow-up after this turn" aria-label="Queue follow-up after this turn">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v6a4 4 0 01-4 4H5"/><path d="M9 11l-4 4 4 4"/></svg>
               </button>
               <button class="composer-send" id="btnSend" data-app-click="sendPrompt" title="Send" aria-label="Send">
@@ -539,7 +538,7 @@
             </svg>
           </button>
           <span class="usage-view-title">Usage</span>
-          <span class="usage-view-note">Estimated from Pi's model catalog — not billed spend</span>
+          <span class="usage-view-note">Estimated spend from each harness’s model catalog, not a bill.</span>
           <button class="btn-icon" data-app-click="loadUsageView" title="Refresh">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21 12a9 9 0 11-2.636-6.364"/>
@@ -585,7 +584,8 @@
           </button>
           <span class="usage-view-title">Search</span>
           <input type="text" class="search-view-input" id="searchViewInput"
-            placeholder='Search sessions… ("phrase", -term, name:, cwd:, model:, is:active, since:7d)'
+            placeholder="Search sessions" aria-description='Examples: "phrase", -term, name:, cwd:, model:, is:active, since:7d'
+            title='Examples: "phrase", -term, name:, cwd:, model:, is:active, since:7d'
             spellcheck="false" autocomplete="off">
           <button class="btn-icon" data-app-click="closeSearchView" title="Close (Esc)">✕</button>
         </div>
@@ -608,7 +608,7 @@
           </button>
           <span class="usage-view-title" id="subagentsViewTitle">Subagents</span>
           <span class="usage-view-note" id="subagentsViewNote"></span>
-          <button type="button" class="btn btn-small swarm-add-worker-btn" id="subagentsAddWorkerBtn" style="display:none" title="Spawn a new swarm worker">+ Add worker</button>
+          <button type="button" class="btn btn-small swarm-add-worker-btn" id="subagentsAddWorkerBtn" style="display:none" title="Add a swarm worker">Add worker</button>
           <button class="btn-icon" data-app-click="reloadSubagentsView" title="Refresh">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21 12a9 9 0 11-2.636-6.364"/>
@@ -642,18 +642,18 @@
           </div>
           <label class="swarm-add-field swarm-add-brief-field">
             <span>Brief</span>
-            <textarea id="subagentsAddBrief" rows="2" placeholder="What this worker owns and what done looks like…"></textarea>
+            <textarea id="subagentsAddBrief" rows="2" placeholder="Task and completion criteria"></textarea>
           </label>
           <div class="swarm-add-actions">
             <span class="swarm-add-error" id="subagentsAddError"></span>
             <button type="button" class="btn btn-small" id="subagentsAddCancelBtn">Cancel</button>
-            <button type="button" class="btn btn-small btn-primary" id="subagentsAddSubmitBtn">Spawn worker</button>
+            <button type="button" class="btn btn-small btn-primary" id="subagentsAddSubmitBtn">Start worker</button>
           </div>
         </div>
         <div class="subagents-body">
           <div class="subagents-tree" id="subagentsTree"></div>
           <div class="subagents-detail" id="subagentsDetail">
-            <div class="subagents-state subagents-detail-empty" id="subagentsDetailEmpty">Select a session to peek at its trace.</div>
+            <div class="subagents-state subagents-detail-empty" id="subagentsDetailEmpty">Choose a session to view its trace.</div>
             <div class="subagents-detail-content" id="subagentsDetailContent" style="display:none">
               <div class="subagents-detail-header">
                 <span class="subagents-detail-name" id="subagentsDetailName"></span>
@@ -701,7 +701,7 @@
         <div class="new-session-body">
           <div class="ns-section">
             <label class="ns-label" for="newSessionName">Session name <span class="ns-label-optional">(optional)</span></label>
-            <input type="text" id="newSessionName" class="cwd-input" placeholder="New Session" autocomplete="off">
+            <input type="text" id="newSessionName" class="cwd-input" autocomplete="off">
           </div>
           <div class="ns-section" id="nsHostRow" style="display:none">
             <label class="ns-label" for="nsHostSelect">Host</label>
@@ -764,7 +764,7 @@
               <button class="btn-small" id="nsEditAgents" style="display:none" data-app-click="editHarnessAgents">Edit agents</button>
               <button class="btn-small" id="nsEditRoles" style="display:none" data-app-click="editHarnessModels">Edit model roles</button>
             </div>
-            <div class="ns-hidden-note">Used only when model or thinking stays at (default). Editing roles writes OMP's global config; a project <code>.omp/config.yml</code> still wins in its own directory.</div>
+            <div class="ns-hidden-note">Applies to fields left at default. Role edits change global OMP settings; project <code>.omp/config.yml</code> takes precedence.</div>
           </div>
 
           <div class="ns-section new-session-target" id="newSessionTargetWrap" style="display:none">
@@ -778,7 +778,7 @@
 
           <div class="ns-actions">
             <span class="ns-error" id="nsError"></span>
-            <button class="btn btn-primary" id="nsSpawnBtn" data-app-click="spawnNewSession">+ New session</button>
+            <button class="btn btn-primary" id="nsSpawnBtn" data-app-click="spawnNewSession">Start session</button>
           </div>
         </div>
       </div>
@@ -814,7 +814,7 @@
             </svg>
           </button>
           <span class="usage-view-title">Routines</span>
-          <span class="usage-view-note">Session templates with a schedule and an invocation ledger</span>
+          <span class="usage-view-note">Schedules and run history</span>
           <button class="btn-icon" data-app-click="refreshRoutinesView" title="Refresh">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21 12a9 9 0 11-2.636-6.364"/>
@@ -836,7 +836,6 @@
             </svg>
           </button>
           <span class="usage-view-title">Recovery</span>
-          <span class="usage-view-note">Host-local session outcomes</span>
           <button class="btn-small" data-app-click="loadRecoveryView" title="Refresh recovery report">Refresh</button>
           <button class="btn-icon" data-app-click="closeRecoveryView" title="Close (Esc)" aria-label="Close recovery report">✕</button>
         </div>
@@ -854,7 +853,6 @@
             </svg>
           </button>
           <span class="usage-view-title">Fleet</span>
-          <span class="usage-view-note">Hosts, their load, and fleet-wide controls</span>
           <button class="btn-icon" data-app-click="refreshFleetView" title="Refresh">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21 12a9 9 0 11-2.636-6.364"/>
@@ -869,13 +867,13 @@
             <div id="fleetConnections"></div>
             <details class="bounce-settings" id="bounceView" data-app-toggle="bounceToggle">
               <summary id="openBounceAgents">Bounce agents</summary>
-              <p class="bounce-help">Waits for idle agents and exited OMP children. Use Restart for OMP updates.</p>
+              <p class="bounce-help">Waits until agents are idle and all OMP children have exited. Use Restart for OMP updates.</p>
               <div class="bounce-controls">
                 <select id="bounceMode" aria-label="Action" data-app-change="refreshBounceView">
                   <option value="reload">Reload</option>
                   <option value="restart">Restart</option>
                 </select>
-                <button class="btn-small" id="bounceSelectEligible" data-app-click="bounceSelect">Select all</button>
+                <button class="btn-small" id="bounceSelectEligible" data-app-click="bounceSelect">Select eligible</button>
                 <button class="btn-small" id="bounceClearSelection" data-app-click="bounceClear">Clear</button>
                 <button class="btn-small" id="bounceRefresh" data-app-click="refreshBounceView">Refresh</button>
                 <button class="btn-small" id="bounceSubmit" data-app-click="submitBounceTargets" disabled>Queue Reload (0)</button>
@@ -902,7 +900,7 @@
       <div class="modal-header">
         <h3>Session Tree</h3>
         <div class="tree-controls">
-          <input type="text" class="tree-search" id="treeSearch" placeholder="Search...">
+          <input type="text" class="tree-search" id="treeSearch" placeholder="Search tree">
           <div class="tree-filter" id="treeFilter" role="radiogroup" aria-label="Tree detail">
             <button type="button" role="radio" data-filter="conversation" title="User prompts and assistant replies">Conversation</button>
             <button type="button" role="radio" data-filter="tools" title="Also tool calls and results">+ Tools</button>

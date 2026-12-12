@@ -92,7 +92,7 @@ export function createRichText(options: { document: Document; marked: MarkedRunt
       void options.copy(source).then(() => {
         if (!current()) return; copy.textContent = '✓';
         const timer = setTimeout(() => { copyTimers.delete(timer); if (current()) copy.textContent = '⧉'; }, 1200); copyTimers.add(timer);
-      }, () => { if (current()) options.status('Copy failed (clipboard blocked)', 'error'); });
+      }, () => { if (current()) options.status('Couldn’t copy', 'error'); });
       return;
     }
     const block = event.target.closest<HTMLElement>('.diagram-block'); if (!block) return;

@@ -121,7 +121,7 @@ export function createRecovery(options: RecoveryOptions) {
     const events = preferenceEvents = new AbortController();
     const listener = { signal: events.signal };
     section.hidden = false;
-    section.innerHTML = `<label for="recoveryMode"><strong>Session recovery</strong><small>Saved on the selected host for all devices. Runs whenever its server is launched; no boot-service setup is required. Restore opens sessions idle. Continue may incur model cost and perform external actions; tool execution is not exactly-once.</small></label>
+    section.innerHTML = `<label for="recoveryMode"><strong>Session recovery</strong><small>Applies to all devices on this host at server start. Restore opens sessions idle. Continue may incur charges and repeat external actions.</small></label>
       <div class="recovery-controls">
         <label for="recoverySettingsHost">Host</label><select id="recoverySettingsHost"></select>
         <select id="recoveryMode" disabled aria-label="Recovery mode">${recoveryModeOptionsHtml}</select>
@@ -173,7 +173,7 @@ export function createRecovery(options: RecoveryOptions) {
       const selected = selectedHost(), value = decodeRecoveryMode(mode.value);
       if (!selected || !ownsView() || save.disabled || !sameHost(preferenceEndpoint, selected)) return;
       const host = snapshot(selected);
-      if (value === 'continue' && !confirm('On future server launches, continue interrupted work automatically? This may incur cost and repeat external actions. Tool execution is not exactly-once.')) return;
+      if (value === 'continue' && !confirm('Automatically continue interrupted work on future server starts? Tools may run twice, incur costs or repeat external actions.')) return;
       const request = ++seq;
       mode.disabled = save.disabled = true;
       status.textContent = 'Saving…';
@@ -243,7 +243,7 @@ export function createRecovery(options: RecoveryOptions) {
       const report = decodeRecoveryReport(data);
       const modeLabel = Object.hasOwn(RECOVERY_MODE_LABELS, report.mode) ? RECOVERY_MODE_LABELS[report.mode] : report.mode;
       body.innerHTML = `<p class="recovery-note"><strong>${escapeHtml(modeLabel)}</strong> on ${escapeHtml(hostDisplayLabel(host))}. Recovery runs when this host’s server starts, not when this report opens.</p>
-        <p class="recovery-note">Needs review means recovery could not safely decide what happened. Inspect the transcript and any external actions before proceeding. Restore only reopens the session idle; it does not replay an uncertain prompt. Excluding a session prevents automatic recovery, without closing it.</p>
+        <p class="recovery-note">Needs review: check the transcript and external effects first. Restore reopens idle without replaying uncertain work. Exclude skips automatic recovery without closing the session.</p>
         <div id="recoveryActionStatus" role="status" class="recovery-note"></div>
         <div class="recovery-list"></div>`;
       const list = body.querySelector<HTMLElement>('.recovery-list')!;
@@ -252,7 +252,7 @@ export function createRecovery(options: RecoveryOptions) {
       if (report.truncated) {
         const note = doc.createElement('p');
         note.className = 'recovery-note';
-        note.textContent = `Showing the newest ${records.length} of ${report.totalRecords} recovery records. Older observations are not shown.`;
+        note.textContent = `Newest ${records.length} of ${report.totalRecords} records.`;
         list.before(note);
       }
       if (!records.length) list.innerHTML = '<div class="usage-state">No recorded sessions on this host yet.</div>';
@@ -279,7 +279,7 @@ export function createRecovery(options: RecoveryOptions) {
             if (owns()) await loadRecoveryView();
           } catch (error) {
             if (!owns()) return;
-            status.textContent = 'Action failed: ' + errorMessage(error) + '. Refresh the report to check the host’s outcome before trying again.';
+            status.textContent = 'Outcome not confirmed. Refresh before retrying. ' + errorMessage(error);
             row.querySelector<HTMLInputElement>('.recovery-excluded')!.checked = record.excluded;
             actionBusy = false;
             controls.forEach(control => { control.disabled = false; });

@@ -113,7 +113,7 @@ export function cacheLifetimeStatus(row: CacheLifetimeRow): CacheLifetimeStatus 
       : { label: 'Documented', detail: `Provider publishes ${row.builtin?.retention}`, tone: 'fixed' };
   }
   if (row.source === 'learned' && row.fit) {
-    const warm = row.fit.warmHitRate === null ? '' : ` · ${Math.round(row.fit.warmHitRate * 100)}% warm inside`;
+    const warm = row.fit.warmHitRate === null ? '' : ` · ${Math.round(row.fit.warmHitRate * 100)}% warm within window`;
     return { label: 'Learned', detail: `${Math.round(row.fit.observations)} probes${warm}`, tone: 'learned' };
   }
   const failing = row.gates.find(gate => !gate.pass);
@@ -124,9 +124,9 @@ export function cacheLifetimeStatus(row: CacheLifetimeRow): CacheLifetimeStatus 
     case 'support': detail = `${Math.floor(failing.value ?? 0)} of ${failing.need} probes`; break;
     case 'warm': detail = 'Too few warm returns'; break;
     case 'cold': detail = row.probes.misses === 0 ? `Never seen cold${warmAfter}` : `${countLabel(row.probes.misses, 'cold return')}, need ${failing.need}${warmAfter}`; break;
-    case 'slope': detail = 'No clear expiry cliff yet'; break;
+    case 'slope': detail = 'No clear expiry point yet'; break;
     case 'range': detail = 'Fitted window out of range'; break;
-    case 'bracket': detail = 'Crossing lies beyond observed gaps'; break;
+    case 'bracket': detail = 'Estimated expiry falls outside observed gaps'; break;
   }
   return { label: 'Learning', detail: detail + tail, tone: 'learning' };
 }
@@ -184,7 +184,7 @@ export function cacheLifetimeCurveSvg(row: CacheLifetimeRow): string {
 
 const GATE_LABELS: Readonly<Record<CacheLifetimeGateId, string>> = {
   support: 'Enough recent probes', warm: 'Warm returns', cold: 'Cold returns',
-  slope: 'Clear expiry cliff', range: 'Window between 1m and 365d', bracket: 'Crossing inside observed gaps',
+  slope: 'Clear expiry point', range: 'Window between 1m and 365d', bracket: 'Estimated expiry within observed gaps',
 };
 
 function gateValue(gate: CacheLifetimeRow['gates'][number]): string {
@@ -205,7 +205,7 @@ function detailHtml(row: CacheLifetimeRow): string {
   if (row.override) facts.push(['Override', row.override.retention]);
   const gates = row.gates.map(gate => `<li class="${gate.pass ? 'pass' : 'fail'}"><span aria-hidden="true">${gate.pass ? '✓' : '✗'}</span><span>${GATE_LABELS[gate.id]}</span><small>${escapeHtml(gateValue(gate))}</small></li>`).join('');
   const note = row.source === 'documented' || row.source === 'override'
-    ? `<p class="cl-note">${row.source === 'override' ? 'Your cacheTtlOverrides rule' : 'The provider’s published window'} always wins; the learner only replaces estimates.</p>` : '';
+    ? `<p class="cl-note">${row.source === 'override' ? 'Your cacheTtlOverrides rule' : 'The provider’s published window'} takes precedence over learned estimates.</p>` : '';
   return `<div class="cl-detail">
     <div class="cl-detail-plot">${cacheLifetimeCurveSvg(row)}<div class="cl-legend"><span class="cl-key warm"></span>warm <span class="cl-key cold"></span>cold <span class="cl-key fit"></span>fitted P(warm)${row.builtin ? ' <span class="cl-key prior"></span>built-in prior' : ''}</div></div>
     <div class="cl-detail-side"><ul class="cl-gates">${gates}</ul><dl class="cl-facts">${facts.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v)}</dd>`).join('')}</dl>${note}</div>

@@ -318,7 +318,7 @@ test('policy (exit 2), conflict (exit 3 + failed reload Retry keeps draft), lock
   await expect(page.locator('.omp-model-row[data-index="2"] .omp-model-input')).toHaveValue('deepseek/*');
   await expect(page.locator('#ompModelsSha')).toContainText(SHA_2.slice(0, 7));
   await expect(page.locator('.omp-models-banner')).not.toContainText('temporary git fetch failure');
-  await expect(page.locator('.omp-models-banner')).toContainText('kept your edits');
+  await expect(page.locator('.omp-models-banner')).toContainText('Edits kept; review again');
   await expect(page.locator('.omp-banner-retry')).toHaveCount(0);
 
   // Review again against SHA_2, Apply hits locked -> Retry hits Mac non-connectivity failure -> classified as 'error' (not 'warn')
@@ -570,6 +570,7 @@ test('regression A: 409 apply_in_progress keeps draft dirty, invalidates review,
   // 409 apply_in_progress -> shows "Another apply is running", keeps draft dirty, invalidates review, NEVER shows Applied
   await page.locator('#ompModelsApply').click();
   await expect(page.locator('.omp-models-banner')).toContainText('Another apply is running');
+  await expect(page.locator('.omp-models-banner')).toContainText('Your draft wasn’t applied');
   await expect(page.locator('#ompModelsApplyResult')).toHaveCount(0);
   await expect(page.locator('#ompModelsReviewPanel')).toHaveCount(0);
   await expect(page.locator('#ompModelsApply')).toBeDisabled();

@@ -179,7 +179,7 @@ async function fetchBots(base, token) {
         await (0, test_1.expect)(menu.getByRole('menuitem', { name: 'Context notes' })).toBeFocused();
         await page.keyboard.press('Enter');
         await (0, test_1.expect)(notesTitle).toHaveText('Fleet · Context notes');
-        await (0, test_1.expect)(page.locator('#botNotesBody')).toHaveText('No context notes saved yet.');
+        await (0, test_1.expect)(page.locator('#botNotesBody')).toHaveText('No context notes.');
         (0, test_1.expect)(botResponses).toContainEqual({ url: `${desktop.localhostBase}/hosts/beelink/api/bots/${fleet.id}/context-notes`, status: 200 });
         await page.keyboard.press('Escape');
         await (0, test_1.expect)(page.locator('#botNotesBody')).toBeHidden();

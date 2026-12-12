@@ -136,11 +136,13 @@ const isFullRead = (request) => /\/messages\?limit=1&before=\d+&view=client$/.te
     const row = result(page, 0), button = row.locator('.tool-output-btn'), pre = row.locator('.tool-result-content > pre');
     await row.locator('summary.tool-result-header').click();
     await button.click();
-    await (0, fixtures_js_1.expect)(button).toHaveText(/^Failed: .*disk unavailable.* — retry$/);
+    await (0, fixtures_js_1.expect)(button).toHaveText('Retry loading');
+    await (0, fixtures_js_1.expect)(button.locator('+ span')).toContainText('disk unavailable');
     (0, fixtures_js_1.expect)(await pre.textContent()).toBe(PREVIEW);
     for (const reply of ['other', 'preview', 'tail', 'lines', 'chars']) {
         await button.click();
-        await (0, fixtures_js_1.expect)(button, reply).toHaveText('Failed: this output has changed; reload the session — retry');
+        await (0, fixtures_js_1.expect)(button, reply).toHaveText('Retry loading');
+        await (0, fixtures_js_1.expect)(button.locator('+ span'), reply).toHaveText('this output has changed; reload the session');
         (0, fixtures_js_1.expect)(await pre.textContent(), reply).toBe(PREVIEW);
         await fixtures_js_1.expect.poll(() => replies[0], reply).not.toBe(reply);
     }

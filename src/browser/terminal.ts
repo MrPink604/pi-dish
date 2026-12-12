@@ -75,7 +75,7 @@ export function createTerminalController(options: {
     if (button) {
       button.style.display = state && options.supportsTmux(sessionState.currentSession) && sessionState.currentSession?.isActive === true ? '' : 'none';
       button.textContent = state?.mode === 'tmux' ? '⇆ shell' : '⇆ pi tmux';
-      button.title = state?.mode === 'tmux' ? 'Switch to a plain shell at the session cwd' : "Attach to the tmux pane the session's pi runs in";
+      button.title = state?.mode === 'tmux' ? 'Switch to a shell in the session folder' : "Attach to the tmux pane the session's pi runs in";
     }
     const prefix = document.getElementById('termKeyPrefix');
     if (prefix) { const sequence = state?.mode === 'tmux' ? tmuxPrefixSeq(state.tmuxPrefix) : null; prefix.style.display = sequence ? '' : 'none'; if (sequence) prefix.textContent = state?.tmuxPrefix || ''; }
@@ -130,13 +130,13 @@ export function createTerminalController(options: {
     const url = options.socketUrl(current.endpoint, `/api/sessions/${encodeURIComponent(current.sessionId)}/terminal${query}`);
     const ready = () => owns(current) && sequence === current.connection;
     if (!current.endpoint.token) { openSocket(current, url, sequence); return; }
-    status(current.attempts ? 'reconnecting…' : 'connecting…', 'reconnecting');
+    status(current.attempts ? 'Reconnecting…' : 'Connecting…', 'reconnecting');
     void options.ticket(current.endpoint, 'terminal').then(ticket => { if (ready()) openSocket(current, `${url}${url.includes('?') ? '&' : '?'}ticket=${encodeURIComponent(ticket)}`, sequence); })
       .catch(error => { if (ready()) retry(current, sequence, classifyOriginError(error) ?? 'network'); });
   }
   function retry(current: TerminalState, sequence: number, failure: OriginFailure | null) {
     const delay = Math.min(8000, 1000 * 2 ** current.attempts++);
-    status('disconnected — reconnecting…', 'reconnecting');
+    status('Reconnecting…', 'reconnecting');
     if (current.endpoint.base === '' && current.attempts >= 2) {
       if (failure !== null) options.originFailure?.(failure);
       else if (options.probeOrigin) {
@@ -153,7 +153,7 @@ export function createTerminalController(options: {
     const socket = options.socket(url), previous = current.ws; current.ws = socket;
     try { previous?.close(); } catch { /* Retired sockets cannot reconnect. */ }
     const active = () => owns(current) && current.ws === socket && current.connection === sequence;
-    status(current.attempts ? 'reconnecting…' : 'connecting…', 'reconnecting');
+    status(current.attempts ? 'Reconnecting…' : 'Connecting…', 'reconnecting');
     socket.onopen = () => { if (active() && current.endpoint.base === '') options.originFailure?.(null); };
     socket.onmessage = event => {
       if (!active() || typeof event.data !== 'string') return;
@@ -190,7 +190,7 @@ export function createTerminalController(options: {
   }
   function restart() {
     const current = state; if (!current || !owns(current)) return;
-    if (!options.confirm(current.mode === 'tmux' ? 'Reattach the tmux client? (The tmux session and everything in it keeps running.)' : 'Restart shell? Anything running in it will be killed.') || !owns(current)) return;
+    if (!options.confirm(current.mode === 'tmux' ? 'Reattach to tmux? Running processes won’t stop.' : 'Restart shell? Anything running in it will be killed.') || !owns(current)) return;
     current.exited = false;
     if (current.ws?.readyState === 1) send({ type: 'restart' }, current);
     else { clearTimeout(current.reconnectTimer); current.attempts = 0; connect(); }

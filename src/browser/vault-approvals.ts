@@ -64,7 +64,7 @@ export function createVaultApprovals(options: {
     for (const request of view.pending) {
       if (seen.has(request.id) || isCurrent(request)) continue;
       const who = request.sessionName || request.sessionRef || request.device;
-      options.toast(`${who} is waiting for vault approval (${request.item})`, () => { if (!reveal(request)) showPanel(true); });
+      options.toast(`Vault approval: ${who} · ${request.item}`, () => { if (!reveal(request)) showPanel(true); });
     }
     seen = next;
   }

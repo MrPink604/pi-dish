@@ -275,7 +275,7 @@ async function pasteImage(page, base64, name = 'shot.png') {
     // Send, Steer, and Follow-up are gated while preparing.
     for (const method of ['sendPrompt', 'sendSteer', 'sendFollowUp']) {
         await page.evaluate(m => fixtureApp.features.composerSubmit[m](), method);
-        await (0, fixtures_js_1.expect)(page.locator('#status')).toContainText('Wait for the attachments to finish preparing');
+        await (0, fixtures_js_1.expect)(page.locator('#status')).toContainText('Preparing attachments…');
     }
     (0, fixtures_js_1.expect)(sentPrompts(fleet.self)).toHaveLength(0);
     // Gating is per owner: peer stays enabled, and switching back preserves pending state without reload stripping.

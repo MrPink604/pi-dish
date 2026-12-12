@@ -145,7 +145,7 @@ export function createSessionControls(options: {
     try {
       const result = await setSessionThinking(options.request, mutationEndpoint(owner), owner.selection.id, level); if (!current()) return;
       const reported = result.level || level; sessionState.patchSession(owner.selection.id, { thinkingLevel: reported }, owner.selection.host);
-      if (owns(owner)) options.status(reported !== level ? `Thinking level: ${reported} (model doesn't support ${level})` : `Thinking level: ${reported}`);
+      if (owns(owner)) options.status(reported !== level ? `Thinking: ${reported}. ${level} unavailable.` : `Thinking level: ${reported}`);
     } catch (error) { if (current() && owns(owner)) options.status('Thinking level failed: ' + errorMessage(error), 'error'); }
   }
 
@@ -167,9 +167,9 @@ export function createSessionControls(options: {
       if (owns(owner)) {
         const applied = result.fastMode?.mode ?? 'off';
         options.status(
-          applied === 'ultrafast' ? 'Ultrafast mode on — ultrafast service tier'
-            : applied === 'fast' ? 'Fast mode on — priority service tier'
-              : 'Fast mode off',
+          applied === 'off' ? 'Fast mode off'
+            : !result.fastMode?.active ? `${applied === 'ultrafast' ? 'Ultrafast' : 'Fast'} mode on — tier not currently applied`
+              : applied === 'ultrafast' ? 'Ultrafast tier active' : 'Fast · priority tier active',
         );
       }
     } catch (error) { if (current() && owns(owner)) options.status('Fast mode failed: ' + errorMessage(error), 'error'); }

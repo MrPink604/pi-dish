@@ -280,7 +280,7 @@ function renderSessionItem(session: SessionEntry, opts: RowOptions = {}) {
   const isPinned = opts.familyPinned ?? pinnedRoots.has(canonicalRootKey);
   const canPin = opts.pinnable !== false && session.harnessId !== 'bot';
   const pinBtn = canPin
-    ? `<button class="session-pin-btn${isPinned ? ' pinned' : ''}" title="${isPinned ? 'Unpin family' : 'Pin family to top'}">📌</button>`
+    ? `<button class="session-pin-btn${isPinned ? ' pinned' : ''}" title="${isPinned ? 'Unpin family' : 'Pin family to top'}" aria-label="${isPinned ? 'Unpin' : 'Pin'}"><svg width="12" height="12" viewBox="0 0 16 16" fill="${isPinned ? 'var(--text)' : 'none'}" stroke="var(--text)" stroke-width="1.5" aria-hidden="true"><path d="M5 2h6l-1 5 3 3H3l3-3zM8 10v5"/></svg></button>`
     : '';
   const familyToggle = opts.botToggle !== undefined ? opts.botToggle
     : opts.bridge
@@ -296,11 +296,12 @@ function renderSessionItem(session: SessionEntry, opts: RowOptions = {}) {
   const closeArmed = options.closeConfirm === key;
   const closeBusy = options.closeBusy === key;
   const detachClient = session.closeMode === 'client-only';
+  const closeAction = detachClient ? 'Detach?' : session.closeMode === 'owned-agent' ? 'Stop agent + children?' : 'Close?';
   const closeTitle = detachClient ? 'Detach client'
     : session.closeMode === 'owned-agent' ? 'Stop this agent and its children (transcript stays resumable)'
       : 'Close session (transcript stays resumable)';
   const closeBtn = session.isActive && sessionSupports(session, 'close')
-    ? `<button class="session-close-btn${closeArmed ? ' confirm' : ''}" title="${closeArmed ? 'Tap again: ' : ''}${closeTitle}">${closeBusy ? '…' : closeArmed ? (detachClient ? 'detach?' : 'close?') : '✕'}</button>`
+    ? `<button class="session-close-btn${closeArmed ? ' confirm' : ''}" title="${closeArmed ? 'Tap again: ' : ''}${closeTitle}">${closeBusy ? '…' : closeArmed ? closeAction : '✕'}</button>`
     : '';
   const badgeKey = JSON.stringify([session.harnessId, session.harnessLabel]);
   let harnessBadge = badges.get(badgeKey);
@@ -468,8 +469,9 @@ function renderBotsSegment(tree: BotSessionTree, botsHostId: string | null) {
     const hasChildren = node.descendantCount > 0;
     const isCollapsed = hasChildren && options.collapsed.has(botCollapseKey(bot.id));
     const armed = options.botRetireArmed === bot.id;
-    const actions = `<button class="bot-edit-btn" data-bot-id="${escapeHtml(bot.id)}" title="Edit ${escapeHtml(bot.name)}: name, identity, model, thinking and places">edit</button>`
-      + `<button class="bot-retire-btn${armed ? ' confirm' : ''}" data-bot-id="${escapeHtml(bot.id)}" title="${armed ? 'Tap again: ' : ''}Retire ${escapeHtml(bot.name)}: archive it, stop it, and move its sub-bots up">${armed ? 'retire?' : 'retire'}</button>`;
+    const retireHint = `Stop and archive ${escapeHtml(bot.name)}; move sub-bots up one level.`;
+    const actions = `<button class="bot-edit-btn" data-bot-id="${escapeHtml(bot.id)}" title="Edit ${escapeHtml(bot.name)}">edit</button>`
+      + `<button class="bot-retire-btn${armed ? ' confirm' : ''}" data-bot-id="${escapeHtml(bot.id)}" title="${retireHint}">${armed ? 'Retire?' : 'Retire'}</button>`;
 
     const summaryParts: string[] = [];
     if (node.activeWorkerCount) summaryParts.push(countLabel(node.activeWorkerCount, 'worker'));
@@ -520,7 +522,7 @@ function renderBotsSegment(tree: BotSessionTree, botsHostId: string | null) {
       const subBotsHtml = node.children.map(renderBotBranch).join('');
       childrenHtml = `<div class="bot-children" data-bot-children="${escapeHtml(bot.id)}">${activeHtml}${closedHtml}${subBotsHtml}</div>`;
     }
-    return `<div class="bot-branch" data-bot-branch="${escapeHtml(bot.id)}"><div class="bot-node" data-bot-id="${escapeHtml(bot.id)}" style="padding-left:${botIndent}px">${row}</div>${childrenHtml}</div>`;
+    return `<div class="bot-branch" data-bot-branch="${escapeHtml(bot.id)}"><div class="bot-node" data-bot-id="${escapeHtml(bot.id)}" style="padding-left:${botIndent}px">${row}${armed ? `<small>${retireHint}</small>` : ''}</div>${childrenHtml}</div>`;
   }
   // Its own classes: the workspace tree's headers collapse and count as path groups.
   const botReviews = options.bots.reduce((sum, bot) => bot.status === 'retired' ? sum
@@ -607,7 +609,7 @@ function renderSessions() {
       const msg = self?.state === 'backoff' || self?.state === 'blocked'
         ? 'Couldn’t load sessions. Retrying…'
         : options.tab === 'active'
-          ? (active.length === 0 && !options.query ? 'No active sessions<br><span style="font-size:11px">Click "+ New Session" or resume one from All</span>' : 'No matches')
+          ? (active.length === 0 && !options.query ? 'No active sessions<br><span style="font-size:11px">Start a new session or resume one from All.</span>' : 'No matches')
           : (visible.length === 0 && !options.query ? 'No sessions found' : 'No matches');
       html += `<div class="empty-session"><p style="color: var(--text-muted); font-size: 13px; padding: 16px; text-align: center;">${msg}</p></div>`;
     }
@@ -644,7 +646,7 @@ function renderSessions() {
     if (pinnedFamilies.length > 0) {
       html += `<div class="session-segment pinned-segment">
         <div class="workspace-group-header pinned-header">
-          <span class="workspace-group-label">📌 Pinned</span>
+          <span class="workspace-group-label">Pinned</span>
           <span class="workspace-group-count">${pinnedFamilies.length}</span>
         </div>
         ${pinnedFamilies.map(family => renderSessionFamily(family, { pinnedFamily: true, showCwd: true })).join('')}
@@ -802,7 +804,7 @@ function renderWorkspaceTrees(families: readonly SessionFamily<SessionEntry>[], 
         }
       } else {
         body = `<div class="host-section-empty">${escapeHtml(host.state === 'blocked'
-          ? 'Enter this host’s token in Settings.' : 'Nothing cached from this host yet.')}</div>`;
+          ? 'Check the token in Fleet → Hosts.' : 'Nothing cached from this host yet.')}</div>`;
       }
     }
     // A collapsed section must not hide activity.

@@ -62,6 +62,11 @@ const DELIVERY_RANK: Record<string, number> = {
   delivered: 3,
 };
 
+function signInWarning(detail = ''): string {
+  const reason = detail && !/HTTP 40[13]/.test(detail) ? detail : 'Sign in again.';
+  return `${reason} Reloading may lose your answers.`;
+}
+
 function isForwardReviewUpdate(existing: ClientReview | undefined, incoming: ClientReview): boolean {
   if (!existing) return true;
   if (STATUS_RANK[incoming.status] < STATUS_RANK[existing.status]) return false;
@@ -192,7 +197,7 @@ export function createReviewDecks(options: {
       btn.classList.toggle('armed', armed);
       btn.setAttribute('aria-pressed', armed ? 'true' : 'false');
       if (busyAction(reviewId) !== 'dismiss') {
-        btn.textContent = armed ? 'Dismiss? Tap again' : 'Dismiss';
+        btn.textContent = armed ? 'Confirm dismissal' : 'Dismiss';
       }
     }
     const review = reviewsById.get(reviewId);
@@ -651,8 +656,8 @@ export function createReviewDecks(options: {
         ? (answer.noteOpen ? '− Hide other / note' : '+ Other / add note')
         : (answer.noteOpen ? '− Hide note' : '+ Add note');
       const notePanel = `<div class="review-disclosure" ${answer.noteOpen ? '' : 'hidden'}>
-        ${question.allowOther ? `<label class="review-field-label">Other / punt<input type="text" class="review-input" data-review-input="other" data-question-id="${escapeHtml(question.id)}" value="${escapeHtml(answer.other)}" placeholder="Suggest another option or punt…"${dis}></label>` : ''}
-        <label class="review-field-label">Note (optional)<input type="text" class="review-input" data-review-input="note" data-question-id="${escapeHtml(question.id)}" value="${escapeHtml(answer.note)}" placeholder="Extra detail for the agent…"${dis}></label>
+        ${question.allowOther ? `<label class="review-field-label">Other<input type="text" class="review-input" data-review-input="other" data-question-id="${escapeHtml(question.id)}" value="${escapeHtml(answer.other)}" placeholder="Suggest an alternative or say why you’re unsure"${dis}></label>` : ''}
+        <label class="review-field-label">Note (optional)<input type="text" class="review-input" data-review-input="note" data-question-id="${escapeHtml(question.id)}" value="${escapeHtml(answer.note)}"${dis}></label>
       </div>`;
       return `<div class="review-question" data-question-id="${escapeHtml(question.id)}">
         <div class="review-question-prompt">${escapeHtml(question.prompt)}</div>
@@ -686,7 +691,7 @@ export function createReviewDecks(options: {
         </div>
         <button type="button" class="review-disclosure-toggle" data-review-action="toggle-note" data-question-id="${escapeHtml(question.id)}" aria-expanded="${answer.noteOpen ? 'true' : 'false'}"${dis}>${disclosureLabel}</button>
         <div class="review-disclosure" ${answer.noteOpen ? '' : 'hidden'}>
-          <label class="review-field-label">Note (optional)<input type="text" class="review-input" data-review-input="note" data-question-id="${escapeHtml(question.id)}" value="${escapeHtml(answer.note)}" placeholder="Changes or notes…"${dis}></label>
+          <label class="review-field-label">Note (optional)<input type="text" class="review-input" data-review-input="note" data-question-id="${escapeHtml(question.id)}" value="${escapeHtml(answer.note)}"${dis}></label>
         </div>
       </div>`;
     }
@@ -696,7 +701,7 @@ export function createReviewDecks(options: {
     const value = typeof answer.value === 'string' ? answer.value : '';
     return `<div class="review-question" data-question-id="${escapeHtml(question.id)}">
       <label class="review-question-prompt" for="${idScope}-${escapeHtml(reviewId)}-${escapeHtml(question.id)}">${escapeHtml(question.prompt)}${question.required ? ' <span class="review-required-tag">required</span>' : ''}</label>
-      <textarea id="${idScope}-${escapeHtml(reviewId)}-${escapeHtml(question.id)}" class="review-textarea" rows="2" data-review-input="text" data-question-id="${escapeHtml(question.id)}" placeholder="${escapeHtml(question.placeholder || 'Write a short answer…')}"${dis}>${escapeHtml(value)}</textarea>
+      <textarea id="${idScope}-${escapeHtml(reviewId)}-${escapeHtml(question.id)}" class="review-textarea" rows="2" data-review-input="text" data-question-id="${escapeHtml(question.id)}" placeholder="${escapeHtml(question.placeholder || '')}"${dis}>${escapeHtml(value)}</textarea>
     </div>`;
   }
 
@@ -858,18 +863,18 @@ export function createReviewDecks(options: {
         </div>
       </div>
       ${canDismiss ? `<div class="review-foot-secondary">
-        <button type="button" class="btn btn-sm review-secondary-btn review-dismiss-btn${isDismissArmed ? ' armed' : ''}" data-review-action="dismiss" aria-pressed="${isDismissArmed ? 'true' : 'false'}"${busy ? ' disabled' : ''}>${pendingAction === 'dismiss' ? 'Dismissing…' : isDismissArmed ? 'Dismiss? Tap again' : 'Dismiss'}</button>
+        <button type="button" class="btn btn-sm review-secondary-btn review-dismiss-btn${isDismissArmed ? ' armed' : ''}" data-review-action="dismiss" aria-pressed="${isDismissArmed ? 'true' : 'false'}"${busy ? ' disabled' : ''}>${pendingAction === 'dismiss' ? 'Dismissing…' : isDismissArmed ? 'Confirm dismissal' : 'Dismiss'}</button>
         <button type="button" class="btn btn-sm review-secondary-btn review-reject-btn${isRejectOpen ? ' active' : ''}" data-review-action="open-reject" aria-expanded="${isRejectOpen ? 'true' : 'false'}"${busy ? ' disabled' : ''}>Reject…</button>
       </div>` : ''}
       ${isRejectOpen ? `<div class="review-reject-panel">
         <label class="review-reject-label" for="${idScope}-reject-${escapeHtml(review.id)}">
-          <span>Reject proposal — optional reason</span>
+          <span>Reason for rejection (optional)</span>
           <span class="review-reject-count" data-review-reject-count="${escapeHtml(review.id)}">${rejectReason.length}/${MAX_REJECT_REASON}</span>
         </label>
-        <textarea id="${idScope}-reject-${escapeHtml(review.id)}" class="review-textarea review-reject-input" rows="2" maxlength="${MAX_REJECT_REASON}" data-review-input="reject-reason" placeholder="Why not? (optional, max ${MAX_REJECT_REASON} chars)…"${busy ? ' disabled' : ''}>${escapeHtml(rejectReason)}</textarea>
+        <textarea id="${idScope}-reject-${escapeHtml(review.id)}" class="review-textarea review-reject-input" rows="2" maxlength="${MAX_REJECT_REASON}" data-review-input="reject-reason"${busy ? ' disabled' : ''}>${escapeHtml(rejectReason)}</textarea>
         <div class="review-reject-actions">
           <button type="button" class="btn btn-sm review-secondary-btn" data-review-action="cancel-reject"${busy ? ' disabled' : ''}>Cancel</button>
-          <button type="button" class="btn btn-sm review-danger-btn" data-review-action="confirm-reject"${busy ? ' disabled' : ''}>${pendingAction === 'reject' ? 'Rejecting…' : 'Confirm reject'}</button>
+          <button type="button" class="btn btn-sm review-danger-btn" data-review-action="confirm-reject"${busy ? ' disabled' : ''}>${pendingAction === 'reject' ? 'Rejecting…' : 'Reject proposal'}</button>
         </div>
       </div>` : ''}
     </div>`;
@@ -1044,7 +1049,7 @@ export function createReviewDecks(options: {
     const draft = loadDraft(activeOwner.selection.host, target);
     const arrow = deckRect.top < viewRect.top ? '↑' : '↓';
     const progress = target.cards.length > 1 && target.mode !== 'full' ? ` (${draft.cardIndex + 1}/${target.cards.length})` : '';
-    jumpBarEl.textContent = `◆ Review open: ${target.title}${progress} · Jump ${arrow}`;
+    jumpBarEl.textContent = `Review: ${target.title}${progress} · Jump ${arrow}`;
   }
 
   function scheduleJumpBar(): void {
@@ -1207,7 +1212,7 @@ export function createReviewDecks(options: {
       if (response.ok) {
         const updated = decodeClientReview(record(data) ? data.review : null);
         if (!updated) {
-          errors.set(reviewId, 'Unexpected response from server — your draft is saved; retry or reload.');
+          errors.set(reviewId, 'Submission not confirmed. Keep this tab open; reloading may lose your answers.');
           return;
         }
         closedHere(captured, review, updated);
@@ -1222,10 +1227,7 @@ export function createReviewDecks(options: {
       }
       if (response.status === 401 || response.status === 403) {
         if (captured.endpoint.base === '') options.originFailure?.('auth');
-        const detail = responseError(response, data, '');
-        errors.set(reviewId, detail && !/HTTP 40[13]/.test(detail)
-          ? `${detail} (your draft is saved)`
-          : 'Sign-in expired — reload to sign in; your draft is saved.');
+        errors.set(reviewId, signInWarning(responseError(response, data, '')));
         return;
       }
       errors.set(reviewId, responseError(response, data, `Could not submit review (HTTP ${response.status})`));
@@ -1234,9 +1236,9 @@ export function createReviewDecks(options: {
       const originFailure = captured.endpoint.base === '' ? classifyOriginError(error) : null;
       if (originFailure === 'auth') {
         options.originFailure?.('auth');
-        errors.set(reviewId, 'Sign-in expired — reload to sign in; your draft is saved.');
+        errors.set(reviewId, signInWarning());
       } else if (error instanceof ApiHttpError && (error.status === 401 || error.status === 403)) {
-        errors.set(reviewId, 'Sign-in expired — reload to sign in; your draft is saved.');
+        errors.set(reviewId, signInWarning());
       } else {
         errors.set(reviewId, `Could not submit review: ${errorMessage(error)}`);
       }
@@ -1287,7 +1289,7 @@ export function createReviewDecks(options: {
       if (response.ok) {
         const updated = decodeClientReview(record(data) ? data.review : null);
         if (!updated) {
-          errors.set(reviewId, 'Unexpected response from server — retry or reload.');
+          errors.set(reviewId, `Couldn’t confirm ${action === 'reject' ? 'rejection' : 'dismissal'}. Check the review before retrying.`);
           return;
         }
         closedHere(captured, review, updated);
@@ -1302,10 +1304,7 @@ export function createReviewDecks(options: {
       }
       if (response.status === 401 || response.status === 403) {
         if (captured.endpoint.base === '') options.originFailure?.('auth');
-        const detail = responseError(response, data, '');
-        errors.set(reviewId, detail && !/HTTP 40[13]/.test(detail)
-          ? detail
-          : 'Sign-in expired — reload to sign in.');
+        errors.set(reviewId, signInWarning(responseError(response, data, '')));
         return;
       }
       errors.set(reviewId, responseError(response, data, `Could not ${verb} review (HTTP ${response.status})`));
@@ -1314,9 +1313,9 @@ export function createReviewDecks(options: {
       const originFailure = captured.endpoint.base === '' ? classifyOriginError(error) : null;
       if (originFailure === 'auth') {
         options.originFailure?.('auth');
-        errors.set(reviewId, 'Sign-in expired — reload to sign in.');
+        errors.set(reviewId, signInWarning());
       } else if (error instanceof ApiHttpError && (error.status === 401 || error.status === 403)) {
-        errors.set(reviewId, 'Sign-in expired — reload to sign in.');
+        errors.set(reviewId, signInWarning());
       } else {
         errors.set(reviewId, `Could not ${verb} review: ${errorMessage(error)}`);
       }

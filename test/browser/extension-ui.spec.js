@@ -27,6 +27,12 @@ async function show(page, request, fleet) {
     await fixtures_js_1.expect.poll(() => page.evaluate(() => window.extensionDelivery)).toBe(nonce);
 }
 const editor = { id: 'shared-dialog', method: 'editor', title: 'Edit answer', prefill: 'Initial answer' };
+(0, fixtures_js_1.test)('unsupported actions identify the method without exposing request contents', async ({ page, fleet }) => {
+    await fleet.select(fleet.peer);
+    await page.waitForFunction(() => fixtureApp.features.messageStreamController.source?.readyState === 1);
+    await show(page, { method: 'newDialog', id: 'private-id', text: 'private text', prefill: 'private draft' }, fleet);
+    await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast-body')).toHaveText('Unsupported extension action: newDialog');
+});
 (0, fixtures_js_1.test)('stashed dialogs preserve edits while same-id peer cards cannot answer the current host', async ({ page, fleet }) => {
     const answers = [];
     await page.route('**/api/sessions/*/ui-response', route => { answers.push({ origin: new URL(route.request().url()).origin, body: route.request().postDataJSON() }); return route.fulfill({ json: { ok: true } }); });

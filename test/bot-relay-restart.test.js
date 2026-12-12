@@ -442,7 +442,7 @@ test('a bot lists and takes /retry, refuses other commands, and answers /login w
     assert.ok(!fs.readFileSync(path.join(botsDir(home), 'sessions', `${fleet.id}.jsonl`), 'utf8').includes('authentication token'), 'the provider\u2019s words are nowhere in the chat');
     // A Claude Code bot's sign-in is the claude CLI's: no pi session can sign it in.
     assert.deepEqual(await command('/login'), { status: 409, body: {
-            error: "Claude Code bots use the claude CLI's sign-in on testhost: run claude there and sign in with its /login, then come back and /retry.",
+            error: 'Run claude on testhost and sign in with /login, then come back and /retry.',
         } });
     const refused = await command('/compact');
     assert.equal(refused.status, 409);

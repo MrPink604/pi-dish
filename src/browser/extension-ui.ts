@@ -31,7 +31,7 @@ export function createExtensionUI(options: {
         if (input) { input.value = request.text; input.dispatchEvent(new Event('input')); } break;
       }
       case 'select': case 'confirm': case 'input': case 'editor': case 'ask': case 'form': case 'auth': dialogs.show(request, session); break;
-      default: display.toast(`[${request.method}] ${JSON.stringify(request).slice(0, 200)}`, 'info');
+      default: display.toast(`Unsupported extension action: ${request.method}`, 'info');
     }
   }
   return { handle, toast: display.toast, clear() { if (!disposed) { display.clear(); dialogs.detach(); options.harnessNotice(''); } },

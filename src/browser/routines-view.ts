@@ -515,7 +515,7 @@ export function createRoutinesView(options: {
       ? `<label class="rt-field">
            <span class="ns-label">Destination</span>
            <span class="rt-destination" id="rtDestination">Bot ${escapeHtml(bot.botName || bot.bot)}${bot.botRetired ? ' (retired: the routine no longer runs)' : ''}</span>
-           <span class="ns-hidden-note">Each run is a message in the bot\u2019s chat, marked with this routine\u2019s name; it answers there.</span>
+           <span class="ns-hidden-note">Runs and replies appear in the bot’s chat under this routine’s name.</span>
          </label>`
       : `<label class="rt-field">
             <span class="ns-label">Agent</span>
@@ -581,34 +581,34 @@ ${sessionFields}
         </div>
         <label class="rt-check">
           <input type="checkbox" id="rtEnabled"${v.enabled ? ' checked' : ''}>
-          <span>Schedule armed <small>— unchecking pauses the cadence; Run now and the invoke route keep working</small></span>
+          <span>Enable schedule <small>· Run now and API calls still work when off.</small></span>
         </label>
 
         ${bot ? '' : `<div class="rt-field">
           <span class="ns-label">Mode</span>
           <label class="rt-radio"><input type="radio" name="rtMode" value="oneShot"${v.mode === 'oneShot' ? ' checked' : ''}>
-            <span>One-shot <small>— every run spawns a fresh session and closes it when the turn ends</small></span></label>
+            <span>New session per run<small>; closes after the turn.</small></span></label>
           <label class="rt-radio"><input type="radio" name="rtMode" value="continue"${v.mode === 'continue' ? ' checked' : ''}>
-            <span>Continue <small>— reuse this routine's last session (resuming it if needed); never auto-closed</small></span></label>
+            <span>Reuse or resume the last session<small>; leave it open.</small></span></label>
         </div>`}
 
         <div class="rt-field-row">
           ${bot ? '' : `<label class="rt-field">
             <span class="ns-label">When the routine is busy</span>
             <select class="ns-select" id="rtOnBusy">${onBusy}</select>
-            <span class="ns-hidden-note">Scheduled ticks always skip; this applies to invokes.</span>
+            <span class="ns-hidden-note">If busy, scheduled runs skip. This rule applies to requested runs.</span>
           </label>`}
           <label class="rt-field">
             <span class="ns-label">Minimum interval (seconds)</span>
             <input type="number" class="cwd-input" id="rtMinInterval" min="0" step="1" value="${escapeHtml(String(v.minIntervalSec))}">
-            <span class="ns-hidden-note">Invokes closer together than this are rejected with 429.</span>
+            <span class="ns-hidden-note">Requests inside this interval are rejected (HTTP 429).</span>
           </label>
         </div>
 
         <label class="rt-field">
           <span class="ns-label">Prompt</span>
           <textarea class="rt-prompt" id="rtPrompt" rows="12" spellcheck="false" placeholder="What this routine asks the agent to do">${escapeHtml(v.prompt)}</textarea>
-          <span class="ns-hidden-note">Saving a changed prompt appends a new version. <code>#refs</code> resolve like they do in the composer; an invoke's <code>input</code> is appended as an <code>&lt;invocation-input&gt;</code> block.</span>
+          <span class="ns-hidden-note">Saving edits creates a new prompt version. <code>#refs</code> work as in chat.</span>
         </label>
 
         <div class="rt-actions">
@@ -763,7 +763,7 @@ ${sessionFields}
       <summary>Invoke from a script</summary>
       <pre class="rt-curl" id="rtCurl">${escapeHtml(curl)}</pre>
       <div class="rt-box-actions">
-        <button class="btn-small" data-rt-action="copy">Copy</button>
+        <button class="btn-small" data-rt-action="copy">Copy command</button>
         <span class="ns-hidden-note">The optional <code>input</code> JSON is appended to the prompt as an <code>&lt;invocation-input&gt;</code> block. Add <code>?wait=1</code> to block until the run leaves <code>starting</code>.</span>
       </div>
     </details>`;
@@ -772,7 +772,7 @@ ${sessionFields}
   function copyRoutineCurl() {
     if (!isRoutinesViewOpen() || !routineSelected) return;
     copyTextToClipboard(routineInvokeCurl(routineSelected));
-    setStatus('Invoke command copied');
+    setStatus('Copy requested: invoke command');
   }
 
   function renderRoutineVersions() {
@@ -786,7 +786,7 @@ ${sessionFields}
           <span class="rt-version-num">v${entry.version}</span>
           <span class="rt-version-when" title="${escapeHtml(new Date(entry.savedAt).toLocaleString())}">${escapeHtml(formatRelativeTime(entry.savedAt))}</span>
           ${entry.version === (routineSelected?.promptVersion || 1) ? '<span class="rt-version-current">current</span>' : ''}
-          <span class="rt-version-hint">${active ? 'filtering runs' : 'click to filter runs'}</span>
+          <span class="rt-version-hint">${active ? 'filtering runs' : 'Filter runs'}</span>
           <button class="btn-small rt-version-view" data-view="${entry.version}">${shown ? 'hide' : 'view'}</button>
           <button class="btn-small rt-version-restore" data-restore="${entry.version}">restore</button>
         </div>
@@ -796,7 +796,7 @@ ${sessionFields}
     return `<details class="rt-box" id="rtVersions"${routineVersionFilter || routineVersionShown ? ' open' : ''}>
       <summary>Prompt versions (${versions.length})</summary>
       ${rows}
-      <div class="ns-hidden-note">Restoring only writes the text back into the editor — saving it then creates a <em>new</em> version.</div>
+      <div class="ns-hidden-note">Restore fills the editor. Save creates a new version.</div>
     </details>`;
   }
 
@@ -820,7 +820,7 @@ ${sessionFields}
       const textarea = field<HTMLTextAreaElement>('rtPrompt');
       if (entry && textarea) {
         textarea.value = entry.prompt || '';
-        routineNotice = `Restored v${version} into the editor — save to make it the new version.`;
+        routineNotice = `Restored v${version} · not saved`;
         const notice = document.getElementById('rtNotice');
         if (notice) notice.textContent = routineNotice;
       }

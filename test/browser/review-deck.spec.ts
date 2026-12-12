@@ -908,7 +908,7 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
   await page.keyboard.press('Enter');
   await expect(dismissBtn).toHaveClass(/\barmed\b/);
   await expect(dismissBtn).toHaveAttribute('aria-pressed', 'true');
-  await expect(dismissBtn).toHaveText('Dismiss? Tap again');
+  await expect(dismissBtn).toHaveText('Confirm dismissal');
   expect(await dismissBtn.evaluate(el => el === Reflect.get(window, '__dismissBtnBefore') && document.activeElement === el)).toBe(true);
 
   // Arming the second deck's Dismiss immediately disarms the first deck's button in place (never two armed buttons).
@@ -997,7 +997,7 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
   await dismissActionBtn.click();
   await expect(dismissEl).toHaveClass(/\bis-open\b/);
   await expect(dismissActionBtn).toHaveClass(/\barmed\b/);
-  await expect(dismissActionBtn).toHaveText('Dismiss? Tap again');
+  await expect(dismissActionBtn).toHaveText('Confirm dismissal');
   await dismissActionBtn.click();
 
   await expect(dismissEl).toHaveClass(/\bis-dismissed\b/);

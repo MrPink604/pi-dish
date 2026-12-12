@@ -108,14 +108,14 @@ test('the composer fast-mode bolt follows live state: hidden when ineligible, fi
   await expect(page.locator('#sessionFast')).toHaveClass(/\bon\b/);
   await expect(page.locator('#sessionFast')).not.toHaveClass(/\bultra\b/);
   await expect(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.locator('#sessionFast')).toHaveAttribute('title', /priority service tier.*click to switch to ultrafast/);
+  await expect(page.locator('#sessionFast')).toHaveAttribute('title', /priority tier active.*click to switch to ultrafast/);
 
   await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id,
     { fastMode: { available: true, enabled: true, active: true, mode: 'ultrafast', ultrafastAvailable: true } }));
   await expect(page.locator('#sessionFast')).toHaveClass(/\bon\b/);
   await expect(page.locator('#sessionFast')).toHaveClass(/\bultra\b/);
   await expect(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.locator('#sessionFast')).toHaveAttribute('title', /ultrafast service tier.*click to disable/);
+  await expect(page.locator('#sessionFast')).toHaveAttribute('title', /Ultrafast tier active.*click to disable/);
 
   // A model change to an ineligible one withdraws the toggle entirely.
   await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id,

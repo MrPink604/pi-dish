@@ -70,7 +70,7 @@ export function createBounce(options: {
         <h3>${escapeHtml(hostDisplayLabel(state.host))}</h3>
         ${state.supported
           ? `<div class="bounce-preview"></div><div class="bounce-operations"></div>`
-          : '<p class="bounce-help">Update this host to enable bouncing.</p>'}
+          : '<p class="bounce-help">Update pi-dish on this host to use Bounce.</p>'}
       </section>`).join('');
     for (const state of bounceHosts) {
       if (!state.supported) continue;
@@ -176,7 +176,7 @@ export function createBounce(options: {
         state.actionNotice = 'Snapshot queued on this host.';
         await reconcileBounceRestarts(state, [operation], true);
       } catch (error) {
-        state.actionNotice = `Queue request failed: ${errorMessage(error)}. Acceptance may be unknown; check recent operations before selecting again.`;
+        state.actionNotice = `Queue not confirmed. Check recent operations before retrying. ${errorMessage(error)}`;
       }
       renderBounceOperations(state);
     }));
@@ -243,10 +243,10 @@ export function createBounce(options: {
       const updated = decodeBounceOperation(record(data) ? data.operation : null);
       ++state.readSeq;
       state.operations = state.operations.map(op => op.id === operation.id ? updated : op);
-      state.actionNotice = 'Waiting targets cancelled. Executing targets continue.';
+      state.actionNotice = 'Queued actions cancelled. Running actions continue.';
       await reconcileBounceRestarts(state, [updated]);
     } catch (error) {
-      state.actionNotice = `Cancellation failed: ${errorMessage(error)}. Check status before trying again.`;
+      state.actionNotice = `Cancellation not confirmed. Check recent operations before retrying. ${errorMessage(error)}`;
     }
     state.cancelling.delete(operation.id);
     renderBounceOperations(state);

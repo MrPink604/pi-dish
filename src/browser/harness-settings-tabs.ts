@@ -66,7 +66,7 @@ export function renderHarnessSettingsPane(list: HarnessSettingsList, escapeHtml:
       group = next;
       const label = labelOf(setting.key);
       const override = setting.override
-        ? `<small class="model-role-override">project override: ${escapeHtml(shown(setting.override.value))} (.omp/config.yml wins here)</small>` : '';
+        ? `<small class="model-role-override">Project override (.omp/config.yml): ${escapeHtml(shown(setting.override.value))}</small>` : '';
       const search = `${setting.key} ${label} ${setting.description}`.toLowerCase();
       return `${heading}<div class="hs-setting-row hs-setting-${escapeHtml(setting.type)}" data-key="${escapeHtml(setting.key)}" data-search="${escapeHtml(search)}">
         <div class="hs-setting-label">

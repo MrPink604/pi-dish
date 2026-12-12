@@ -27,7 +27,7 @@ async function openStats(page) {
     const close = fleet.row(fleet.peer).locator('.session-close-btn');
     await (0, fixtures_js_1.expect)(close).toHaveAttribute('title', 'Stop this agent and its children (transcript stays resumable)');
     await close.click();
-    await (0, fixtures_js_1.expect)(close).toHaveText('close?');
+    await (0, fixtures_js_1.expect)(close).toHaveText('Stop agent + children?');
     await (0, fixtures_js_1.expect)(close).toHaveAttribute('title', 'Tap again: Stop this agent and its children (transcript stays resumable)');
     await openStats(page);
     await (0, fixtures_js_1.expect)(page.locator('#statsClose')).toContainText('Close session');
@@ -76,7 +76,7 @@ async function openStats(page) {
         await dialog.accept();
     }));
     await page.locator('#sessionRestartBtn').click();
-    (0, fixtures_js_1.expect)(await warning).toBe('Restart this agent? This stops the root and its children, aborting any work in progress, then resumes the root in the same pane. The transcript is kept; other root agents keep running.');
+    (0, fixtures_js_1.expect)(await warning).toBe('Restart this agent in the same pane? This stops its children and aborts ongoing work. The transcript stays; other root agents keep running.');
     const route = await restart.received;
     (0, fixtures_js_1.expect)(route.request().method()).toBe('POST');
     await (0, fixtures_js_1.expect)(page.locator('#sessionRestartBtn')).toBeDisabled();
@@ -91,11 +91,11 @@ async function openStats(page) {
     const close = fleet.row(fleet.peer).locator('.session-close-btn');
     await (0, fixtures_js_1.expect)(close).toHaveAttribute('title', 'Detach client');
     await close.click();
-    await (0, fixtures_js_1.expect)(close).toHaveText('detach?');
+    await (0, fixtures_js_1.expect)(close).toHaveText('Detach?');
     await (0, fixtures_js_1.expect)(close).toHaveAttribute('title', 'Tap again: Detach client');
     await openStats(page);
     await (0, fixtures_js_1.expect)(page.locator('#sessionCloseBtn')).toHaveText('Detach client');
-    await (0, fixtures_js_1.expect)(page.locator('#statsClose')).toContainText('Disconnects this client. The logical agent continues independently.');
+    await (0, fixtures_js_1.expect)(page.locator('#statsClose')).toContainText('Disconnects this client. The agent keeps running.');
     await (0, fixtures_js_1.expect)(page.locator('#sessionRestartBtn')).toHaveCount(0);
 });
 (0, fixtures_js_1.test)('unowned session with close capability disabled exposes no close control', async ({ page, fleet }) => {

@@ -71,7 +71,7 @@ test('disposing submit retires late side-chat effects while preserving the next 
 });
 test.describe('a live session', () => {
   test.use({ liveSessions: true });
-  test('a refused prompt keeps its reason on the status line and above the composer at phone width until a prompt is accepted', async ({ page, fleet }) => {
+  test('a refused prompt keeps its reason only above the composer at phone width until a prompt is accepted', async ({ page, fleet }) => {
     const refusal = 'Oh My Pi did not accept the message: not signed in to google';
     let answer: { status: number; json: Record<string, unknown> } = { status: 409, json: { error: refusal } };
     await page.route(`${fleet.self.base}/api/sessions/*/prompt`, route => route.fulfill(answer));
@@ -81,9 +81,9 @@ test.describe('a live session', () => {
     const note = page.locator('#composerNote');
     await input.fill('hello');
     await page.evaluate(() => fixtureApp.features.composerSubmit.sendPrompt());
-    await expect(note).toContainText(`Error: ${refusal}`);
+    await expect(note).toContainText(`Couldn’t send: ${refusal}`);
     await expect(note).toBeInViewport();
-    await expect(page.locator('#status')).toHaveText(`Error: ${refusal}`);
+    await expect(page.locator('#status')).toHaveText('');
     await expect(input).toHaveValue('hello');
     expect(await page.evaluate(() => fixtureApp.features.sessionActivity.turn)).toBe(false);
 

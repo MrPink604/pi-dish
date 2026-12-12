@@ -57,6 +57,7 @@ function recordPinRequests(page) {
     // Even alone, a host other than this one is named.
     await (0, fixtures_js_1.expect)(unlockHost).toBeVisible();
     await (0, fixtures_js_1.expect)(page.locator('#privateUnlockHide')).toBeVisible();
+    await (0, fixtures_js_1.expect)(page.locator('#privateUnlockHide')).toHaveText('Hide on all hosts and reload');
     // Hide sits on its own row and leaves the PIN field its width.
     (0, fixtures_js_1.expect)((await page.locator('#privateUnlockPin').boundingBox())?.width).toBeGreaterThan(200);
     await page.locator('#privateUnlockPin').fill('5678');

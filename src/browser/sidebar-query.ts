@@ -60,7 +60,7 @@ export function createSidebarQuery(options: {
   function renderChips() {
     if (disposed) return; chipEvents.abort(); chipEvents = new AbortController(); const { signal } = chipEvents;
     const html = filters.map(filter => `<button class="scope-chip${scopes.has(filter.name) ? ' active' : ''}" data-name="${escapeHtml(filter.name)}" title="${escapeHtml(filter.query)}">${escapeHtml(filter.name)}</button>`);
-    if (query.trim()) html.push('<button class="scope-chip scope-add" title="Save the current query as a reusable filter">+ save filter</button>', '<button class="scope-chip search-open-chip" title="Open this query in the full search view">⤢ full search</button>');
+    if (query.trim()) html.push('<button class="scope-chip scope-add" title="Save the current query as a reusable filter">Save filter</button>', '<button class="scope-chip search-open-chip" title="Open this query in the full search view">Full search</button>');
     chips.innerHTML = html.join(''); chips.style.display = html.length ? '' : 'none';
     for (const button of Array.from(chips.querySelectorAll<HTMLElement>('button'))) {
       const name = button.dataset.name, captured = query;
@@ -73,7 +73,7 @@ export function createSidebarQuery(options: {
   function switchTab(next: string) {
     if (disposed) return; tab = next === 'all' ? 'all' : 'active'; cancelDebounce();
     document.getElementById('tabActive')?.classList.toggle('active', tab === 'active'); document.getElementById('tabAll')?.classList.toggle('active', tab === 'all');
-    input.placeholder = tab === 'active' ? 'Filter active sessions...' : 'Search all sessions...'; options.render(); void options.reload(query || undefined);
+    input.placeholder = tab === 'active' ? 'Filter active sessions' : 'Search all sessions'; options.render(); void options.reload(query || undefined);
   }
   function onInput() {
     if (disposed) return; cancelDebounce(); query = input.value.trim(); options.invalidateLists(); renderChips(); options.render();

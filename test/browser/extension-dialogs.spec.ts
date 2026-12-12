@@ -76,6 +76,7 @@ test('dismissing a yes/no select answers No so the host stops re-asking', async 
   fleet.self.emit('turn_start', {});
   fleet.self.emit('extension_ui_request', { method: 'select', id: 'early-reset',
     title: 'Spend a saved rate-limit reset?\nalice: a saved reset expires in 6d 23h', options: ['Yes', 'No'] });
+  await expect(page.locator('.ext-ui-dialog-close')).toHaveAccessibleName('Answer No');
   await page.locator('.ext-ui-dialog-close').click();
   await expect.poll(() => responses(fleet.self)).toEqual([{ id: 'early-reset', value: 'No', cancelled: undefined }]);
   await expect(page.locator('.ext-ui-dialog-modal')).toHaveCount(0);
@@ -235,6 +236,7 @@ test('auth cancel posts cancelled and non-http urls are not links', async ({ pag
   await expect(card.locator('.ext-ui-auth-user-code')).toHaveText('ABCD-1234');
   await expect(card.locator('.ext-ui-auth-waiting')).toBeVisible();
   await expect(card.locator('a')).toHaveCount(0);
+  await expect(card.locator('.ext-ui-dialog-close')).toHaveAccessibleName('Cancel');
   await card.locator('.ext-ui-dialog-close').click();
   await expect.poll(() => responses(fleet.self)).toEqual([{ id: 'step-x', value: undefined, cancelled: true }]);
   await expect(page.locator('.ext-ui-dialog-modal')).toHaveCount(0);

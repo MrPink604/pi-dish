@@ -822,7 +822,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await page.keyboard.press('Enter');
     await (0, fixtures_js_1.expect)(dismissBtn).toHaveClass(/\barmed\b/);
     await (0, fixtures_js_1.expect)(dismissBtn).toHaveAttribute('aria-pressed', 'true');
-    await (0, fixtures_js_1.expect)(dismissBtn).toHaveText('Dismiss? Tap again');
+    await (0, fixtures_js_1.expect)(dismissBtn).toHaveText('Confirm dismissal');
     (0, fixtures_js_1.expect)(await dismissBtn.evaluate(el => el === Reflect.get(window, '__dismissBtnBefore') && document.activeElement === el)).toBe(true);
     // Arming the second deck's Dismiss immediately disarms the first deck's button in place (never two armed buttons).
     await dismissDeckBtn.focus();
@@ -894,7 +894,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await dismissActionBtn.click();
     await (0, fixtures_js_1.expect)(dismissEl).toHaveClass(/\bis-open\b/);
     await (0, fixtures_js_1.expect)(dismissActionBtn).toHaveClass(/\barmed\b/);
-    await (0, fixtures_js_1.expect)(dismissActionBtn).toHaveText('Dismiss? Tap again');
+    await (0, fixtures_js_1.expect)(dismissActionBtn).toHaveText('Confirm dismissal');
     await dismissActionBtn.click();
     await (0, fixtures_js_1.expect)(dismissEl).toHaveClass(/\bis-dismissed\b/);
     await (0, fixtures_js_1.expect)(dismissEl.locator('.review-receipt-title')).toHaveText('Dismissed · Optional check to dismiss');

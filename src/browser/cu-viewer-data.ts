@@ -321,8 +321,8 @@ export function cuSeatPresentation(
   if (context?.desktopAccessLost) {
     return {
       tone: 'waiting',
-      badge: 'Desktop access lost — restart session',
-      detail: 'Desktop lease was lost; restart this session to restore desktop access',
+      badge: 'Desktop access lost',
+      detail: 'Restart this session to reconnect.',
       ownControl: false,
     };
   }
@@ -335,14 +335,14 @@ export function cuSeatPresentation(
     };
   }
   if (!status) {
-    return { tone: 'idle', badge: 'Connecting…', detail: 'Checking seat status', ownControl: false };
+    return { tone: 'idle', badge: 'Connecting…', detail: 'Checking desktop control', ownControl: false };
   }
   const ownControl = isOwnHumanLease(status, localLease);
   const expiresAt = status.lease?.expiresAt ?? (ownControl ? localLease?.expiresAt ?? null : null);
   const remaining = formatExpiryRemaining(expiresAt, nowMs);
 
   if (status.state === 'idle') {
-    return { tone: 'idle', badge: 'Idle', detail: 'Desktop available (view-only)', ownControl: false };
+    return { tone: 'idle', badge: 'Idle', detail: 'Desktop available', ownControl: false };
   }
   if (status.state === 'human') {
     if (ownControl) {
@@ -426,8 +426,8 @@ export function cuSessionListCue(
       state: status && status.state !== 'idle' ? status.state : 'agent',
       holderKind: 'agent',
       tone: 'waiting',
-      label: 'desktop access lost — restart session',
-      title: 'Desktop access lost — restart session to restore desktop access',
+      label: 'desktop access lost',
+      title: 'Restart this session to restore desktop access.',
     };
   }
   if (context?.desktopChecking) {
@@ -441,7 +441,7 @@ export function cuSessionListCue(
         holderKind: 'human',
         tone: 'self',
         label: 'desktop: you',
-        title: 'Desktop seat held by you (host-level)',
+        title: 'You control this host’s desktop.',
       };
     }
     const holder = formatLeaseHolder(status.lease, 'human');
@@ -450,7 +450,7 @@ export function cuSessionListCue(
       holderKind: 'human',
       tone: 'human',
       label: 'desktop: human',
-      title: `Desktop seat held by ${holder} (host-level)`,
+      title: `${holder} controls this host’s desktop.`,
     };
   }
   const hasOwnerSignal = context?.sessionScoped === true && !!(status.lease?.ownerId || context.cuOwnerId);
@@ -464,7 +464,7 @@ export function cuSessionListCue(
         tone: isThis ? 'waiting' : 'agent',
         owner: isThis ? 'this' : 'other',
         label: isThis ? 'desktop: waiting' : 'agent: other session',
-        title: isThis ? 'This session is waiting for human input on the desktop' : 'Desktop seat held by another session',
+        title: isThis ? 'This session needs input on the desktop.' : 'Another session controls the desktop.',
       };
     }
     return {
@@ -472,7 +472,7 @@ export function cuSessionListCue(
       holderKind: 'agent',
       tone: 'waiting',
       label: 'desktop: waiting',
-      title: `Desktop waiting for you (${holder}, host-level)`,
+      title: `${holder} needs input on this host’s desktop.`,
     };
   }
   if (hasOwnerSignal) {
@@ -483,7 +483,7 @@ export function cuSessionListCue(
       tone: 'agent',
       owner: isThis ? 'this' : 'other',
       label: isThis ? 'agent: this session' : 'agent: other session',
-      title: isThis ? 'Desktop seat held by this session' : 'Desktop seat held by another session',
+      title: isThis ? 'This session controls the desktop.' : 'Another session controls the desktop.',
     };
   }
   const holder = formatLeaseHolder(status.lease, 'agent');
@@ -492,7 +492,7 @@ export function cuSessionListCue(
     holderKind: 'agent',
     tone: 'agent',
     label: 'desktop: agent',
-    title: `Desktop seat held by ${holder} (host-level)`,
+    title: `${holder} controls this host’s desktop.`,
   };
 }
 

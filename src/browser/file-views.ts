@@ -94,7 +94,7 @@ export function createFileViews(options: {
     row.style.display = ''; row.innerHTML = 'Published: ' + `<button type="button" class="stats-copy stats-share-link" title="Click to copy">${escapeHtml(link)}</button><button type="button" class="btn-small btn-danger" id="filePageRevoke">Unpublish</button>`;
     row.querySelector('.stats-copy')!.addEventListener('click', () => {
       if (!current()) return;
-      void options.copy(link).then(() => { if (current()) options.status('Page link copied'); }, () => { if (current()) options.status('Copy failed (clipboard blocked)', 'error'); });
+      void options.copy(link).then(() => { if (current()) options.status('Page link copied'); }, () => { if (current()) options.status('Couldn’t copy', 'error'); });
     }, { signal: events.signal });
     const revoke = row.querySelector<HTMLButtonElement>('#filePageRevoke')!;
     revoke.addEventListener('click', () => {
@@ -128,7 +128,7 @@ export function createFileViews(options: {
     void options.copy(raw).then(() => {
       if (!current()) return; button.textContent = '✓';
       const timer = setTimeout(() => { timers.delete(timer); if (current()) button.textContent = '⧉'; }, 1200); timers.add(timer);
-    }, () => { if (current()) options.status('Copy failed (clipboard blocked)', 'error'); });
+    }, () => { if (current()) options.status('Couldn’t copy', 'error'); });
   }
   async function openFile(mention: string) {
     if (disposed || !sessionState.currentSession) return;
@@ -166,12 +166,12 @@ export function createFileViews(options: {
               body: JSON.stringify({ message: 'Proceed with the plan.' }),
             }));
             if (!ownsFile(id, generation)) return;
-            options.status('Proceed sent');
+            options.status('Approval sent');
             closeFile();
           } catch (e) {
             if (ownsFile(id, generation)) {
               proceedBtn.disabled = false;
-              options.status('Proceed failed: ' + errorMessage(e), 'error');
+              options.status('Approval failed: ' + errorMessage(e), 'error');
             }
           }
         }, { signal: fileEvents.signal });

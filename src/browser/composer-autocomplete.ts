@@ -54,11 +54,14 @@ export function createComposerAutocomplete(options: {
   }
   function showCommands(value: unknown) {
     const rows = decodeSlashCommands(value);
-    render(rows.map(command => ({ choice: { kind: 'command', name: command.name }, icon: command.source === 'builtin' || command.source === 'host' ? '⚙️' : command.source === 'extension' ? '🧩' : command.source === 'skill' ? '📚' : '📝', nameHtml: '/' + escapeHtml(command.name) + (command.args ? ` <span class="autocomplete-args">${escapeHtml(command.args)}</span>` : ''), description: command.description })));
+    render(rows.map(command => {
+      const source = command.source === 'builtin' || command.source === 'host' ? 'Command' : command.source === 'extension' ? 'Extension' : command.source === 'skill' ? 'Skill' : 'Template';
+      return { choice: { kind: 'command', name: command.name }, icon: `<abbr title="${source}" aria-label="${source}">${source[0]}</abbr>`, nameHtml: '/' + escapeHtml(command.name) + (command.args ? ` <span class="autocomplete-args">${escapeHtml(command.args)}</span>` : ''), description: command.description };
+    }));
   }
   function showFiles(value: unknown, owner = capture()) {
     const labels: Record<string, string> = { modified: '± modified', untracked: '+ new', staged: '● staged' };
-    render(decodeFileCompletions(value).map(file => ({ choice: { kind: 'file', path: file.path, directory: file.isDir }, icon: file.isDir ? '📁' : '📄', nameHtml: escapeHtml(file.path) + (file.isDir ? '/' : ''), description: Object.hasOwn(labels, file.gitStatus) ? labels[file.gitStatus]! : '' })), owner);
+    render(decodeFileCompletions(value).map(file => ({ choice: { kind: 'file', path: file.path, directory: file.isDir }, icon: file.isDir ? '<span aria-label="Folder">▸</span>' : '<span aria-label="File">▤</span>', nameHtml: escapeHtml(file.path) + (file.isDir ? '/' : ''), description: Object.hasOwn(labels, file.gitStatus) ? labels[file.gitStatus]! : '' })), owner);
   }
   function showRefs(token: string) {
     const current = sessionState.currentSession; if (!current) { hide(); return; }

@@ -135,7 +135,7 @@ export function createSkills(options: {
         <a class="skills-back" data-skills-action="back">‹ Skills</a>
         <h1 class="skills-detail-title">${escapeHtml(skill.name)} ${chips}</h1>
         <div class="skills-header-spacer"></div>
-        <button class="btn refine-btn" data-skills-action="refine"${skillsDetail?.skill === skillsDetailPath ? '' : ' disabled'}>✎ Refine with an agent</button>
+        <button class="btn refine-btn" data-skills-action="refine"${skillsDetail?.skill === skillsDetailPath ? '' : ' disabled'}>Draft refinement</button>
         <button class="btn-icon" data-skills-action="refresh" title="Refresh">⟳</button>
         <button class="btn-icon" data-skills-action="close" title="Close (Esc)">✕</button>`;
     } else {
@@ -204,7 +204,7 @@ export function createSkills(options: {
         <div class="stat"><b>${s.advertised}</b><span>advertised · catalog ~${fmtTok(s.catalogTokensEst)} tok est</span></div>
         <div class="stat"><b>${s.activations30d}</b><span>activations · 30d</span></div>
         <div class="stat"><b>${s.quiet60d}</b><span>quiet &gt; 60d</span></div>
-        <span class="badge-inferred" title="Usage is inferred from mined read/bash tool calls, not telemetry">inferred from tool calls</span>
+        <span class="badge-inferred">Estimated from read and bash calls.</span>
       </div>
       <div class="sk-controls">
         <input id="skillsFilterInput" placeholder="Filter skills…" value="${escapeHtml(skillsFilter)}">
@@ -215,8 +215,7 @@ export function createSkills(options: {
           <div>Skill</div><div>Source</div><div class="num">~Tok est</div><div>12 weeks</div><div class="num">30d</div><div style="text-align:right">Last used</div>
         </div>
         ${rows || '<div class="usage-state">No skills match.</div>'}
-      </div>
-      <div class="sk-foot">GET /api/skills · GET /api/skills/activations — NDJSON, filters: skill, since, cwd, kind</div>`;
+      </div>`;
 
     const filt = element<HTMLInputElement>('skillsFilterInput');
     filt.addEventListener('input', () => { if (!owns(seq)) return; skillsFilter = filt.value; renderSkillsDirectory(d); }, { signal: bodyEvents.signal });
@@ -284,9 +283,7 @@ export function createSkills(options: {
     if (cov.numMapped === 0) {
       coverageHtml = `<div class="cov-cap">No ranged reads recorded since this file was last edited${cov.excludedBeforeMtime ? ` (${countLabel(cov.excludedBeforeMtime, 'older read')} predate it)` : ''}.</div>`;
     } else if (cov.flatFullRead) {
-      coverageHtml = `<div class="cov-flat">This skill is short enough that every one of the last
-        ${countLabel(cov.numMapped, 'read')} loaded it in full — nothing has been
-        skipped, so there is no partial-coverage map to show.</div>`;
+      coverageHtml = `<div class="cov-flat">${cov.numMapped === 1 ? 'The mapped read' : `All ${cov.numMapped} mapped reads`} covered the full file.</div>`;
     } else {
       const secRows = cov.sections.map((sec, i) => {
         const pct = Math.round(sec.fraction * 100);
@@ -304,9 +301,7 @@ export function createSkills(options: {
         <div class="cov-headline"><b>~${fmtTok(cov.unreadTokensEst)} tok</b> (est) never entered context across the last ${countLabel(cov.numMapped, 'read')}</div>
         <div class="cov-cap">${countLabel(cov.numMapped, 'ranged read')} mapped · ${countLabel(cov.targetedTouches, 'targeted access', 'targeted accesses')} (counted as touches, not mapped)${cov.excludedBeforeMtime ? ` · ${countLabel(cov.excludedBeforeMtime, 'older read')} predate this version` : ''}</div>
         ${secRows}
-        <div class="d-note">Coverage maps ranged reads against the current file version only —
-          activations before the last edit count toward totals but aren't mapped. A short skill
-          that's always read in full shows a single line here instead of a map.</div>`;
+        <div class="d-note">Only reads since the last edit are mapped. Older activations still count.</div>`;
     }
 
     const kinds = cov.kindSplit || {};
@@ -347,22 +342,22 @@ export function createSkills(options: {
         <div class="ws-line">${wsLine}</div>
         ${latestHtml}
 
-        <div class="d-sec">The primitive</div>
-        <div class="api-box" data-copy="${escapeHtml(apiUrl)}"><span class="copy-hint">⧉</span><span class="c"># activations, NDJSON</span>
+        <div class="d-sec">API details</div>
+        <div class="d-note">GET /api/skills · GET /api/skills/activations — NDJSON, filters: skill, since, cwd, kind</div>
+        <div class="api-box" data-copy="${escapeHtml(apiUrl)}" title="Copy activations URL"><span class="copy-hint">⧉</span><span class="c"># Copy activations URL</span>
   ${escapeHtml(apiUrl)}
 
   <span class="c"># current coverage rollup</span>
   ${escapeHtml(covUrl)}</div>
-        <div class="d-note">The ✎ button opens a new session with a drafted prompt carrying this
-          evidence (path, stats, cold sections) — the refinement methodology itself is pluggable.</div>
+        <div class="d-note">Draft refinement opens New session with a draft based on this skill’s usage and coverage.</div>
       </div>
     </div></div>`;
 
     body.querySelector('.d-path')?.addEventListener('click', () => {
-      if (!owns(seq)) return; options.copy(cov.skill); options.status('Skill path copied');
+      if (!owns(seq)) return; options.copy(cov.skill); options.status('Copy requested: skill path');
     }, { signal: bodyEvents.signal });
     body.querySelector('.api-box')?.addEventListener('click', () => {
-      if (!owns(seq)) return; options.copy(apiUrl); options.status('Activations URL copied');
+      if (!owns(seq)) return; options.copy(apiUrl); options.status('Copy requested: activations URL');
     }, { signal: bodyEvents.signal });
     body.querySelector('.skill-activation')?.addEventListener('click', () => {
       if (owns(seq) && cov.latest) void openSkillActivation(cov.latest.sessionId, cov.latest.entryId);

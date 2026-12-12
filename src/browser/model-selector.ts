@@ -114,7 +114,7 @@ export function mountModelSelector(root: HTMLElement, actions: ModelSelectorActi
           element('span', 'model-option-context', model.contextWindow ? `${formatTokens(model.contextWindow)} context` : 'context unknown'));
         row.append(copy);
         if (model.free) row.append(element('span', 'model-badge free', 'free'));
-        if (model.reasoning) row.append(element('span', 'model-badge reasoning', '🧠'));
+        if (model.reasoning) row.append(element('span', 'model-badge reasoning', 'Reasoning'));
         fragment.append(row);
       }
     }
@@ -134,7 +134,7 @@ export function mountModelSelector(root: HTMLElement, actions: ModelSelectorActi
     } else {
       if (hidden) footer.append(element('span', 'model-footer-info', `${hidden} hidden`));
       if (harnessId === 'pi') {
-        const edit = button('⚙ Edit models', 'edit', 'true');
+        const edit = button('Edit models', 'edit', 'true');
         edit.title = 'Choose which models are enabled (pi scoped models)';
         footer.append(edit);
       }

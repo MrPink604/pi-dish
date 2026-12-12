@@ -36,6 +36,7 @@ const routines = async ({ desktop, check, CWD, base }) => {
     check(await desktop.locator('.rt-version-row').count() === 2, 'the versions block lists both prompt versions');
     await desktop.click('.rt-version-restore[data-restore="1"]');
     check(await desktop.inputValue('#rtPrompt') === 'smoke routine prompt v1', 'restore writes the older prompt back into the editor (a save would make it a new version)');
+    check(await desktop.locator('#rtNotice').textContent() === 'Restored v1 · not saved', 'restore identifies the source version and warns that the prompt is unsaved');
     await desktop.fill('#rtPrompt', 'smoke routine prompt v2');
     // Run now: a real spawn through the fake RPC pi, observed to completion.
     await desktop.click('#rtRunBtn');

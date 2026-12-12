@@ -33,7 +33,7 @@ export function createPromptHistory(options: {
     const copy = element('button', 'btn-small prompt-copy', 'Copy'); copy.type = 'button'; copy.title = 'Copy prompt';
     copy.addEventListener('click', event => {
       event.stopPropagation();
-      options.copy(text).then(() => { if (!signal.aborted) { copy.textContent = 'Copied'; options.status('Prompt copied'); } }, () => { if (!signal.aborted) options.status('Copy failed', 'error'); });
+      options.copy(text).then(() => { if (!signal.aborted) copy.textContent = 'Copied'; }, () => { if (!signal.aborted) options.status('Couldn’t copy', 'error'); });
     }, { signal });
     return copy;
   }
@@ -52,7 +52,7 @@ export function createPromptHistory(options: {
     if (disposed) return; close(); const captured = drafts.key; if (!captured) return;
     const prompts = drafts.prompts(captured).reverse(); if (!prompts.length) { update(); return; }
     owner = captured; events = new AbortController(); const { signal } = events, version = generation;
-    const header = element('div', 'prompt-history-header'); header.append(element('strong', '', 'Sent prompts'), element('small', '', 'Tap to insert into the composer'));
+    const header = element('div', 'prompt-history-header'); header.append(element('strong', '', 'Sent prompts'), element('small', '', 'Insert a prompt'));
     const list = element('ol', 'prompt-history-list');
     for (const prompt of prompts) {
       const row = element('li', 'prompt-history-item'), insert = element('button', 'prompt-history-text'); insert.type = 'button'; insert.title = 'Insert into composer';

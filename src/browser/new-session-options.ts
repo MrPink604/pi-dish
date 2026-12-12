@@ -41,7 +41,8 @@ export function createNewSessionPreferences(options: {
     const selected = options.rows().find(row => catalogModelSelector(row) === model);
     let levels: readonly string[] = Object.keys(NS_THINKING_LABELS);
     let disabled = selected?.reasoning === false;
-    let note = disabled ? 'The selected model does not support configurable thinking' : '';
+    const unavailable = 'This model has no adjustable thinking level.';
+    let note = disabled ? unavailable : '';
     if (harness === 'agy') {
       // The agy catalog lists ACP base models with their `thought_level`
       // ladder; without a model the union is what any session may pick. A
@@ -50,15 +51,13 @@ export function createNewSessionPreferences(options: {
       levels = selected ? selected.thinking || []
         : catalogLevels.length ? catalogLevels : AGY_THINKING_LEVEL_NAMES;
       disabled = !!selected && levels.length === 0;
-      note = !selected ? `Valid for Antigravity: ${levels.map(thinkingLabel).join(', ')}`
-        : levels.length ? `Valid for this model: ${levels.map(thinkingLabel).join(', ')}`
-          : 'This model has no configurable thinking levels';
+      note = !selected ? `Valid for Antigravity: ${levels.map(thinkingLabel).join(', ')}. `
+        : disabled ? `${unavailable} ` : '';
+      note += 'By default, Antigravity runs with permission checks skipped.';
     } else if (harness === 'omp') {
       levels = selected?.thinking || [];
       disabled = !selected || levels.length === 0;
-      if (!selected) note = 'Select a model to choose an explicit thinking level';
-      else if (!levels.length) note = 'This model has no configurable thinking levels';
-      else note = `Valid for this model: ${levels.map(thinkingLabel).join(', ')}`;
+      note = !selected ? 'Choose a model first' : disabled ? unavailable : '';
     }
     options.thinking.innerHTML = '<option value="">(default)</option>' + levels.map(level =>
       `<option value="${escapeHtml(level)}">${escapeHtml(thinkingLabel(level))}</option>`).join('');

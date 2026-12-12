@@ -601,7 +601,7 @@ export function createSidebarControls(options: {
           if (!current() || !el.contains(item)) return;
           const label = item.querySelector('.context-menu-label'); if (label) label.textContent = 'Copied'; item.classList.add('copied');
           later(() => { if (current()) closeMenu(); }, 700);
-        }, () => { if (current()) { closeMenu(); options.status('Copy failed (clipboard blocked)', 'error'); } });
+        }, () => { if (current()) { closeMenu(); options.status('Couldn’t copy', 'error'); } });
       }, { signal });
     }
     document.addEventListener('scroll', closeMenu, { capture: true, signal }); window.addEventListener('resize', closeMenu, { signal });

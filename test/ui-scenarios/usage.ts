@@ -13,7 +13,7 @@ const usage: UiScenario = async ({ desktop, check, SESSION_ID }) => {
   await desktop.click('[data-usage-tab="cache"]');
   await desktop.waitForSelector('.usage-total-line', { timeout: 5000 });
   check(await desktop.evaluate(() =>
-    document.getElementById('usageViewBody')?.textContent?.includes('prompt cache hit') &&
+    document.getElementById('usageViewBody')?.textContent?.includes('of prompt tokens cached') &&
     !document.querySelector('#usageChart') &&
     document.querySelector('[data-usage-tab="cache"]')?.getAttribute('aria-selected') === 'true'),
     'cache tab isolates prompt cache statistics and measured response timings from the spend chart');
@@ -50,7 +50,7 @@ const usage: UiScenario = async ({ desktop, check, SESSION_ID }) => {
     'partially priced model rows show their subtotal and unpriced count');
   check(await desktop.evaluate(() =>
     document.querySelector('#usageViewBody .usage-notice')?.textContent
-      .includes('Known priced usage only')),
+      .includes('* Subtotal excludes')),
     'usage notice explains the partial-estimate marker');
   await desktop.waitForSelector('#usageChart svg', { timeout: 5000 });
   check(await desktop.locator('#usageChart .usage-col').count() >= 2,

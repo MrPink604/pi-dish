@@ -112,12 +112,12 @@ const fixtures_js_1 = require("./fixtures.js");
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveClass(/\bon\b/);
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).not.toHaveClass(/\bultra\b/);
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'true');
-    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('title', /priority service tier.*click to switch to ultrafast/);
+    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('title', /priority tier active.*click to switch to ultrafast/);
     await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id, { fastMode: { available: true, enabled: true, active: true, mode: 'ultrafast', ultrafastAvailable: true } }));
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveClass(/\bon\b/);
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveClass(/\bultra\b/);
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('aria-pressed', 'true');
-    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('title', /ultrafast service tier.*click to disable/);
+    await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toHaveAttribute('title', /Ultrafast tier active.*click to disable/);
     // A model change to an ineligible one withdraws the toggle entirely.
     await page.evaluate(() => window.fixtureSessionListPatch(fixtureCurrentSession().id, { fastMode: { available: false, enabled: false, active: false, mode: 'off', ultrafastAvailable: false } }));
     await (0, fixtures_js_1.expect)(page.locator('#sessionFast')).toBeHidden();

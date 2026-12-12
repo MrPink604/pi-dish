@@ -62,7 +62,7 @@ export function createComposerSpeech(options: {
     catch (error) {
       if (take !== entry) return;
       retire(entry); if (!owns(owner)) { updateButton(); return; } const name = errorName(error);
-      options.showNote(name === 'NotAllowedError' ? "Microphone access was denied. Allow the microphone for this site in the browser's site settings and try again." : name === 'NotFoundError' ? 'No microphone found.' : `Microphone error: ${name}`); updateButton(); return;
+      options.showNote(name === 'NotAllowedError' ? 'Allow microphone access in this site’s browser settings.' : name === 'NotFoundError' ? 'No microphone found.' : `Microphone error: ${name}`); updateButton(); return;
     }
     if (take !== entry || !owns(owner)) { stopTracks(stream); if (take === entry) retire(entry); updateButton(); return; }
     entry.stream = stream;
@@ -94,7 +94,7 @@ export function createComposerSpeech(options: {
     const entry = take; if (!entry || entry.recorder !== recorder) return;
     const chunks = [...entry.chunks], owner = entry.owner, mime = recorder.mimeType || 'audio/webm'; retire(entry); updateButton();
     if (!owns(owner)) return;
-    const blob = new Blob(chunks, { type: mime }); if (blob.size < 1024) { options.status(''); options.showNote('Nothing was recorded.'); return; }
+    const blob = new Blob(chunks, { type: mime }); if (blob.size < 1024) { options.status(''); options.showNote('Recording too short'); return; }
     void transcribe(blob, mime, owner);
   }
   async function transcribe(blob: Blob, mime: string, owner = capture()) {

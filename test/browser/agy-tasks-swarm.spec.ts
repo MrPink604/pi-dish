@@ -516,6 +516,7 @@ test('Interactive Swarm and Tasks controls inside Subagents view dispatch coordi
   await expect(page.locator('#swarmMentionMenu')).toBeVisible();
   await page.keyboard.press('Enter');
   await expect(page.locator('#swarmPromptInput')).toHaveValue('Check @narrator ');
+  await expect(page.locator('#swarmPromptInput')).toHaveAccessibleDescription(/Enter to send, Shift\+Enter for a new line/);
 
   // + Add worker drawer validates duplicate name, Esc dismisses drawer before closing view.
   await page.locator('#subagentsAddWorkerBtn').click();
@@ -523,7 +524,7 @@ test('Interactive Swarm and Tasks controls inside Subagents view dispatch coordi
   await page.locator('#subagentsAddName').fill('builder');
   await page.locator('#subagentsAddBrief').fill('Duplicate check');
   await page.locator('#subagentsAddSubmitBtn').click();
-  await expect(page.locator('#subagentsAddError')).toContainText('already exists');
+  await expect(page.locator('#subagentsAddError')).toContainText('@builder has already been used in this swarm.');
 
   await page.keyboard.press('Escape');
   await expect(page.locator('#subagentsAddDrawer')).toBeHidden();

@@ -128,7 +128,7 @@ export function modelSelectOptionsHtml(models: readonly Readonly<CatalogModel>[]
   return { html, enabled, hidden: models.length - enabled.length };
 }
 export function modelHiddenNote(hidden: number): string {
-  return hidden > 0 ? `${countLabel(hidden, 'model')} hidden (not enabled)` : '';
+  return hidden > 0 ? `${countLabel(hidden, 'disabled model')} hidden` : '';
 }
 
 export function catalogModelSelector(model: Readonly<CatalogModel>): string {

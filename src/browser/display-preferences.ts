@@ -41,19 +41,20 @@ export function createDisplayPreferences(options: {
     const seq = sequence, endpoint = Object.freeze({ ...options.host() });
     const owns = () => seq === sequence && isOpen() && endpoint.base === options.host().base && (endpoint.token || '') === (options.host().token || '');
     const listener = { signal: events.signal };
-  body.innerHTML = `<div class="preference-row"><label for="settingsTheme"><strong>Theme</strong><small>Stored on this device. Built-ins plus any token files in <code>~/.pi/dish/themes/</code>.</small></label>
+  body.innerHTML = `<strong>This device</strong>
+    <div class="preference-row"><label for="settingsTheme"><strong>Theme</strong><small>Custom themes: <code>~/.pi/dish/themes/</code></small></label>
     <select id="settingsTheme"></select></div>
-    <div class="preference-row"><label for="sidebarContextMetric"><strong>Session list context readout</strong><small>Stored on this device. Which number each sidebar row shows for context use.</small></label>
+    <div class="preference-row"><label for="sidebarContextMetric"><strong>Sidebar context</strong></label>
     <select id="sidebarContextMetric"><option value="percent">Percent of context</option><option value="tokens">Token count</option></select></div>
-    <div class="preference-row"><label for="responseMetadataMode"><strong>Response metadata</strong><small>Stored on this device. “Effective speed” includes time to first token and JSONL append.</small></label>
+    <div class="preference-row"><label for="responseMetadataMode"><strong>Response metadata</strong><small>Timing runs from request start through transcript write, including the wait for the first token.</small></label>
     <select id="responseMetadataMode"><option value="hidden">Hidden</option><option value="compact">Compact</option><option value="performance">Performance</option><option value="performance-cost">Performance + estimated cost</option></select></div>
     <div id="settingsEdgeHandle"></div>
-    <div class="preference-row"><label for="monthlyBudget"><strong>Monthly budget warning (USD)</strong><small>Server-global: applies to every device. Estimates use each session harness's catalog pricing; blank clears.</small></label><div class="budget-save"><input id="monthlyBudget" type="number" min="0.01" step="0.01" placeholder="No warning"><button class="btn-small" id="saveBudget">Save</button></div><small id="budgetStatus"></small></div>
+    <div class="preference-row"><label for="monthlyBudget"><strong>Monthly budget warning (USD)</strong><small>All devices on this server. Uses catalog estimates. Leave blank to clear.</small></label><div class="budget-save"><input id="monthlyBudget" type="number" min="0.01" step="0.01" placeholder="No warning"><button class="btn-small" id="saveBudget">Save</button></div><small id="budgetStatus"></small></div>
     <div id="settingsNotifications"></div>
     <div id="settingsPrivateSessions"></div>
     <div id="settingsOmpModels"></div>
-    <div class="preference-row"><label><strong>Hosts, bounce and recovery</strong><small>Fleet-wide controls live in the Fleet view, beside each host's load.</small></label><button class="btn-small" id="settingsOpenFleet">Open Fleet</button></div>
-    <div class="preference-row"><label><strong>Saved sidebar filters</strong><small>Server-global. Chips under the sidebar filter toggle these per device; type a query there and hit “+ save filter” to add one.</small></label><div id="savedFiltersList" class="saved-filters-list"></div></div>
+    <div class="preference-row"><label><strong>Hosts, bounce and recovery</strong></label><button class="btn-small" id="settingsOpenFleet">Open Fleet</button></div>
+    <div class="preference-row"><label><strong>Saved sidebar filters</strong><small>Saved on the server; selected per device. Use Save filter in the sidebar.</small></label><div id="savedFiltersList" class="saved-filters-list"></div></div>
     <div id="settingsSentPrompts"></div>`;
 
     const modeSelect = body.querySelector<HTMLSelectElement>('#responseMetadataMode')!; modeSelect.value = mode;

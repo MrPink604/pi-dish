@@ -108,6 +108,8 @@ export function createTranscript(options: {
     if (!loaded || loaded.key !== sessionRefKey(owner.selection) || loaded.base !== owner.endpoint.base) { void load(owner.selection); return; }
     const lines = Number(button.dataset.capLines), chars = Number(button.dataset.capChars);
     let next = label;
+    const reason = button.nextElementSibling;
+    if (reason) reason.textContent = '';
     button.disabled = true; button.textContent = 'Loading…';
     try {
       const prefix: unknown = JSON.parse(button.dataset.capPrefix || 'null');
@@ -124,14 +126,17 @@ export function createTranscript(options: {
       delete pre.dataset.videosEnhanced; options.finalize(container, { stripLive: false, inserted: [message] });
       button.dataset.copy = '1'; next = 'Copy full output';
     } catch (error) {
-      if (owns(owner) && container.contains(button)) next = `Failed: ${errorMessage(error)} — retry`;
+      if (owns(owner) && container.contains(button)) {
+        next = 'Retry loading';
+        if (reason) reason.textContent = ' ' + errorMessage(error);
+      }
     } finally { button.disabled = false; button.textContent = next; }
   }
   container.addEventListener('click', event => {
     const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('.tool-output-btn') : null;
     if (button && container.contains(button) && !button.disabled) void showFullOutput(button);
   }, { signal: lifecycle.signal });
-  function barHtml() { return cursors.hasOlder ? `<div class="load-older-bar" id="loadOlderBar"><button class="load-older-btn">Load older messages (${cursors.oldestIndex ?? 0} earlier)</button></div>` : ''; }
+  function barHtml() { return cursors.hasOlder ? `<div class="load-older-bar" id="loadOlderBar"><button class="load-older-btn">Load older messages (${cursors.oldestIndex ?? 0} earlier)</button><span></span></div>` : ''; }
   function bindBar() {
     barEvents.abort(); barEvents = new AbortController(); const owner = capture(), button = container.querySelector<HTMLButtonElement>('#loadOlderBar .load-older-btn');
     if (!owner) return;
@@ -250,7 +255,7 @@ export function createTranscript(options: {
     } catch (error) {
       if (owns(owner) && container.contains(gap)) {
         const label = gap.querySelector('span');
-        if (label) label.textContent = `Failed: ${errorMessage(error)} — retry`;
+        if (label) label.textContent = `Couldn’t load messages: ${errorMessage(error)}`;
       }
     } finally {
       delete gap.dataset.loading;
@@ -349,7 +354,9 @@ export function createTranscript(options: {
     return flight;
   }
   async function fetchOlderPage(owner: Owner, operation: symbol, before: number) {
-    const bar = container.querySelector<HTMLElement>('#loadOlderBar'), button = bar?.querySelector<HTMLElement>('.load-older-btn'); if (button) button.textContent = 'Loading...';
+    const bar = container.querySelector<HTMLElement>('#loadOlderBar'), button = bar?.querySelector<HTMLElement>('.load-older-btn');
+    if (button) button.textContent = 'Loading…';
+    if (button?.nextElementSibling) button.nextElementSibling.textContent = '';
     const anchor = container.querySelector<HTMLElement>(':scope > .message, :scope > details.tool-group'), offset = anchor?.getBoundingClientRect().top || 0;
     try {
       const data = await page(owner, 'limit=50&before=' + before); if (!owns(owner) || older !== operation) return;
@@ -358,7 +365,12 @@ export function createTranscript(options: {
         if (!document.getElementById('moodIndicator')) options.updateMood(data.messages);
         if (anchor?.isConnected && container.contains(anchor)) container.scrollTop += anchor.getBoundingClientRect().top - offset;
       } else if (cursors.oldestIndex === before) { cursors.hasOlder = false; container.querySelector('#loadOlderBar')?.remove(); bindBar(); }
-    } catch (error) { if (owns(owner) && older === operation && button?.isConnected) button.textContent = `Failed: ${errorMessage(error)} — retry`; }
+    } catch (error) {
+      if (owns(owner) && older === operation && button?.isConnected) {
+        button.textContent = 'Retry loading';
+        if (button.nextElementSibling) button.nextElementSibling.textContent = ' ' + errorMessage(error);
+      }
+    }
   }
   // Fill unused slots; on overflow keep at least half for the reader. The
   // rest is an explicit, bidirectionally pageable gap, not a pending drain.

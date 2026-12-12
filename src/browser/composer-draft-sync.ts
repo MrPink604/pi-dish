@@ -98,7 +98,7 @@ export function createDraftSync(ports: DraftSyncPorts): DraftSync {
     retireOffer();
     const at = server.updatedAt ? ` at ${new Date(server.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
     const id = ports.offer(`A newer draft was saved from another device${at}.`, [
-      { label: 'Use it', run: () => { offered = null; baselines.set(owner, server); ports.replace(owner, server.text); } },
+      { label: 'Use newer draft', run: () => { offered = null; baselines.set(owner, server); ports.replace(owner, server.text); } },
       { label: 'Keep mine', run: () => { offered = null; baselines.set(owner, server); void save(owner); } },
     ]);
     offered = id ? { owner, rev: server.rev, id } : null;

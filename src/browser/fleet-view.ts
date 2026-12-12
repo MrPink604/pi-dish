@@ -250,7 +250,7 @@ export function createFleetView(options: FleetViewOptions) {
     let body: string;
     const identityFailure = host.self ? options.selfIdentityFailure?.() : null;
     if (identityFailure) body = `<div class="fleet-host-note error">${identityFailure === 'auth'
-      ? "Can't reach host — signed out. Reload or sign in."
+      ? 'Signed out. Sign in again.'
       : "Can't reach host. Reload to try again."}</div>`;
     else if (health) body = fleetHealthHtml(health);
     else if (offline) body = '';

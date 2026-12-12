@@ -72,6 +72,7 @@ async function select(fleet, page, host) {
     fleet.self.emit('turn_start', {});
     fleet.self.emit('extension_ui_request', { method: 'select', id: 'early-reset',
         title: 'Spend a saved rate-limit reset?\nalice: a saved reset expires in 6d 23h', options: ['Yes', 'No'] });
+    await (0, fixtures_js_1.expect)(page.locator('.ext-ui-dialog-close')).toHaveAccessibleName('Answer No');
     await page.locator('.ext-ui-dialog-close').click();
     await fixtures_js_1.expect.poll(() => responses(fleet.self)).toEqual([{ id: 'early-reset', value: 'No', cancelled: undefined }]);
     await (0, fixtures_js_1.expect)(page.locator('.ext-ui-dialog-modal')).toHaveCount(0);
@@ -220,6 +221,7 @@ function responses(host) {
     await (0, fixtures_js_1.expect)(card.locator('.ext-ui-auth-user-code')).toHaveText('ABCD-1234');
     await (0, fixtures_js_1.expect)(card.locator('.ext-ui-auth-waiting')).toBeVisible();
     await (0, fixtures_js_1.expect)(card.locator('a')).toHaveCount(0);
+    await (0, fixtures_js_1.expect)(card.locator('.ext-ui-dialog-close')).toHaveAccessibleName('Cancel');
     await card.locator('.ext-ui-dialog-close').click();
     await fixtures_js_1.expect.poll(() => responses(fleet.self)).toEqual([{ id: 'step-x', value: undefined, cancelled: true }]);
     await (0, fixtures_js_1.expect)(page.locator('.ext-ui-dialog-modal')).toHaveCount(0);

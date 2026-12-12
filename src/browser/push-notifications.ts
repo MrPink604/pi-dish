@@ -12,7 +12,7 @@ interface InstallPrompt extends Event { prompt(): Promise<void> }
 
 /** Why Web Push cannot work in this browser context, or null when it can. */
 export function pushUnavailableReason(window: Window): string | null {
-  if (!window.isSecureContext) return 'Notifications need a secure origin: open pi-dish over https (e.g. tailscale serve) or on localhost.';
+  if (!window.isSecureContext) return 'Notifications require HTTPS or localhost.';
   if (!('serviceWorker' in window.navigator) || !('PushManager' in window) || !('Notification' in window)) return 'This browser does not support Web Push.';
   return null;
 }
@@ -155,7 +155,7 @@ export function createPushNotifications(options: {
       const text = !entry ? 'Not registered yet' : entry.state === 'failed' ? entry.message : entry.state === 'on' ? 'On' : 'Registering…';
       return `<li class="push-host${entry?.state === 'failed' ? ' failed' : ''}"><span>${escapeHtml(options.label(host))}</span><small>${escapeHtml(text)}</small></li>`;
     }).join('') : '';
-    container.innerHTML = `<div class="preference-row push-row"><label><strong>Notifications</strong><small>Stored on this device. Each host notifies when one of its sessions finishes or waits for an answer, or when its vault listener needs an approval, unless pi-dish is focused.</small></label>
+    container.innerHTML = `<div class="preference-row push-row"><label><strong>Notifications</strong><small>On this device, get alerts for finished turns, questions, reviews and vault approvals when pi-dish isn’t focused.</small></label>
       <div class="push-controls">${unavailable ? '' : `<button class="btn-small" id="pushToggle">${on ? 'Turn off' : 'Turn on'}</button>${on ? '<button class="btn-small" id="pushTest">Send test</button>' : ''}`}${installPrompt ? '<button class="btn-small" id="pushInstall">Install app</button>' : ''}</div>
       ${rows ? `<ul class="push-hosts">${rows}</ul>` : ''}<small id="pushStatus">${unavailable ? escapeHtml(unavailable) : ''}</small></div>`;
     const status = container.querySelector<HTMLElement>('#pushStatus')!;

@@ -292,7 +292,7 @@ const OSBG_SPEC = {
         return route.continue();
     });
     await submit.click();
-    await (0, fixtures_js_1.expect)(status).toContainText('Retrying sends this same submission');
+    await (0, fixtures_js_1.expect)(status).toContainText('Status unknown. Retry uses the same submission ID.');
     (0, fixtures_js_1.expect)(prompts()).toHaveLength(0);
     await form.locator('.pdf-actions button', { hasText: 'Retry' }).click();
     await (0, fixtures_js_1.expect)(status).toHaveText(/delivered to the agent$/);
@@ -333,7 +333,7 @@ const OSBG_SPEC = {
         [keys.draft]: { fingerprint, revision: 0, answers: { ...base, notes: 'edit against revision 0' } },
     });
     await tab.reload();
-    await (0, fixtures_js_1.expect)(status).toContainText('from another view is the current one. The form changed since you started editing; check your answers.');
+    await (0, fixtures_js_1.expect)(status).toContainText('Delivered. Revision 2 from another view is newer. The form changed since you started editing; check your answers.');
     await (0, fixtures_js_1.expect)(form, 'the older receipt does not move the form back').toHaveAttribute('data-submitted', '2');
     await (0, fixtures_js_1.expect)(notes, 'the edit stays in the controls').toHaveValue('edit against revision 0');
     (0, fixtures_js_1.expect)(await storedPending()).toBeNull();
@@ -431,7 +431,7 @@ const pendingIn = (tab, token) => tab.evaluate(key => {
     await fixtures_js_1.expect.poll(() => prompts().length).toBe(1);
     const id = await pendingIn(tab, published.token);
     await tab.reload();
-    await (0, fixtures_js_1.expect)(status).toContainText('could not be checked yet');
+    await (0, fixtures_js_1.expect)(status).toContainText('Status unknown. Retry uses the same submission ID.');
     (0, fixtures_js_1.expect)(await pendingIn(tab, published.token), 'an unknown answer is not a miss').toBe(id);
     await (0, fixtures_js_1.expect)(kitchenB).toBeChecked();
     // The server now says it is still delivering, until the poll gives up.
@@ -441,7 +441,7 @@ const pendingIn = (tab, token) => tab.evaluate(key => {
         body: JSON.stringify({ receipt: { id, state: 'delivering', revision: 1, acceptedAt: Date.now(), finishedAt: null, error: null } }),
     }));
     await actions.locator('button', { hasText: 'Check again' }).click();
-    await fixtures_js_1.expect.poll(async () => { await tab.clock.fastForward(30_000); return status.textContent(); }, { timeout: 15_000 }).toContain('Still delivering');
+    await fixtures_js_1.expect.poll(async () => { await tab.clock.fastForward(30_000); return status.textContent(); }, { timeout: 15_000 }).toContain('Delivery pending.');
     await notes.fill('typed while it was unsettled');
     await tab.unroute('**/receipts/**');
     await actions.locator('button', { hasText: 'Check again' }).click();

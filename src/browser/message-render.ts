@@ -96,7 +96,7 @@ function videoBlocksHtml(content: unknown) {
 // messages have one.
 function messageLinkBtnHtml(msg: RenderMessage) {
   if (!msg.id || inPeek || options.sessionState.currentSession?.capabilities?.export === false) return '';
-  return `<button type="button" class="msg-link-btn" data-entry-id="${escapeHtml(msg.id)}" title="Copy share link to this message">
+  return `<button type="button" class="msg-link-btn" data-entry-id="${escapeHtml(msg.id)}" title="Copy session link at this message">
     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
       <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
@@ -447,7 +447,7 @@ function renderToolResult(msg: RenderMessage, attrs = '') {
   const videosHtml = videoBlocksHtml(msg.content);
   // The full read must reproduce the capped prefix and counts before it replaces anything. JSON keeps the prefix
   // lossless: the HTML parser would normalise its CR/CRLF in an attribute and drop a leading LF inside <pre>.
-  const capBar = cap && msg.id ? `<div class="tool-output-cap"><button type="button" class="tool-output-btn" data-entry-id="${escapeHtml(msg.id)}" data-cap-lines="${cap.lines}" data-cap-chars="${cap.chars}" data-cap-prefix="${escapeHtml(JSON.stringify(content))}">Show full output (${lineCount.toLocaleString()} lines)</button></div>` : '';
+  const capBar = cap && msg.id ? `<div class="tool-output-cap"><button type="button" class="tool-output-btn" data-entry-id="${escapeHtml(msg.id)}" data-cap-lines="${cap.lines}" data-cap-chars="${cap.chars}" data-cap-prefix="${escapeHtml(JSON.stringify(content))}">Show full output (${lineCount.toLocaleString()} lines)</button><span></span></div>` : '';
   // A wait snapshot reads as job rows (status, run time, output) instead of
   // the model-facing markdown dump of the same data.
   const outputHtml = formatted ? formatted.html : `<pre>${escapeHtml(truncate(content, 2000))}</pre>${capBar}`;

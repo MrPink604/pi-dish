@@ -482,6 +482,7 @@ test('cold deep links replace to `/` without pushing, peer /hosts/<name> compani
     // Error state on `/forms/<missing>` still offers `← Back`.
     const errFormTab = await openStandaloneWindow(launcher, `${self.base}/forms/missing-token-12345`);
     await expect(errFormTab.locator('.pdf-error')).toBeVisible();
+    await expect(errFormTab.locator('.pdf-error')).toContainText('Form unavailable.');
     await expect(errFormTab.locator('.pdf-app-nav .pdf-back')).toBeVisible();
     await errFormTab.close();
     await coldFormTab.close();

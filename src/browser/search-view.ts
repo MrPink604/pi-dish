@@ -256,10 +256,12 @@ export function createSearchView(options: {
 
     body.innerHTML = `
       ${renderSearchFacetsHtml()}
-      ${d.indexing ? '<div class="usage-notice">History is indexing; results will refresh…</div>' : ''}
-      ${d.hostErrors?.length ? `<div class="usage-notice">Not searched: ${escapeHtml(d.hostErrors.join(', '))} did not answer.</div>` : ''}
+      ${d.indexing ? '<div class="usage-notice">Indexing history… Results update automatically.</div>' : ''}
+      ${d.hostErrors?.length ? `<div class="usage-notice">Search incomplete — no response from ${escapeHtml(d.hostErrors.join(', '))}</div>` : ''}
       ${d.hostPending?.length ? `<div class="usage-notice">Still searching ${escapeHtml(d.hostPending.join(', '))}…</div>` : ''}
-      <div class="search-count-line">${shown.length === 1 ? '1 session' : `${shown.length} sessions`}${d.total > d.results.length ? ` — showing the ${d.results.length} ${tokens.length ? 'best matches' : 'most recent'}, narrow the query for the rest` : ''}</div>
+      <div class="search-count-line">${d.total > shown.length
+        ? (tokens.length ? `Top ${shown.length} matches` : `${shown.length} most recent · Refine search for more`)
+        : countLabel(shown.length, 'session')}</div>
       ${cards || '<div class="usage-state">No matching sessions.</div>'}
       ${scopesHidden > 0 ? `<div class="scope-hidden-note">${scopesHidden} hidden by scopes</div>` : ''}
       ${automationHidden > 0 ? `<div class="scope-hidden-note">${countLabel(automationHidden, 'automation run')} hidden (is:automation shows them)</div>` : ''}

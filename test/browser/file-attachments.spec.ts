@@ -91,7 +91,7 @@ test('a peer session receives its files on its own host, with progress shown and
   // A second send waits for the upload instead of overtaking it.
   await page.locator('#promptInput').fill('second');
   await page.evaluate(() => fixtureApp.features.composerSubmit.sendPrompt());
-  await expect(page.locator('#status')).toContainText('Wait for the attachments to finish uploading');
+  await expect(page.locator('#status')).toContainText('Uploading attachments…');
   await held.continue();
 
   await expect.poll(() => sentPrompts(fleet.peer).length).toBe(1);

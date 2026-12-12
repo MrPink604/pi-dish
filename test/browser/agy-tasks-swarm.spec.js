@@ -493,13 +493,14 @@ const lineagePayload = {
     await (0, fixtures_js_1.expect)(page.locator('#swarmMentionMenu')).toBeVisible();
     await page.keyboard.press('Enter');
     await (0, fixtures_js_1.expect)(page.locator('#swarmPromptInput')).toHaveValue('Check @narrator ');
+    await (0, fixtures_js_1.expect)(page.locator('#swarmPromptInput')).toHaveAccessibleDescription(/Enter to send, Shift\+Enter for a new line/);
     // + Add worker drawer validates duplicate name, Esc dismisses drawer before closing view.
     await page.locator('#subagentsAddWorkerBtn').click();
     await (0, fixtures_js_1.expect)(page.locator('#subagentsAddDrawer')).toBeVisible();
     await page.locator('#subagentsAddName').fill('builder');
     await page.locator('#subagentsAddBrief').fill('Duplicate check');
     await page.locator('#subagentsAddSubmitBtn').click();
-    await (0, fixtures_js_1.expect)(page.locator('#subagentsAddError')).toContainText('already exists');
+    await (0, fixtures_js_1.expect)(page.locator('#subagentsAddError')).toContainText('@builder has already been used in this swarm.');
     await page.keyboard.press('Escape');
     await (0, fixtures_js_1.expect)(page.locator('#subagentsAddDrawer')).toBeHidden();
     await (0, fixtures_js_1.expect)(page.locator('.main')).toHaveClass(/\bsubagents-open\b/);

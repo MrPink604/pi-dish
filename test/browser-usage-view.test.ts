@@ -69,7 +69,7 @@ test('cache lifetimes decode defensively and explain the first failing gate', ()
   const status = cacheLifetimeStatus(unknown);
   assert.equal(status.label, 'Learning');
   assert.equal(status.detail, 'Never seen cold · warm after 15m · no countdown yet');
-  assert.equal(cacheLifetimeStatus(learned).detail, '43 probes · 100% warm inside');
+  assert.equal(cacheLifetimeStatus(learned).detail, '43 probes · 100% warm within window');
   assert.equal(formatGap(45_000), '45s'); assert.equal(formatGap(7_200_000), '2h');
   const html = cacheLifetimesHtml([{ hostKey: 'h1', hostLabel: 'one', rows }], { hostKey: null, open: new Set([learned.key]) });
   assert.ok(html.includes('glm&lt;b&gt;') && !html.includes('glm<b>'), 'model names are escaped');
@@ -105,7 +105,7 @@ test('plan-limit breakdown renders weekly bars only, handover share, external re
     },
   }];
   const oldHtml = context.PiDishHelpers.usageLimitsHtml(entries, { now });
-  assert.ok(oldHtml.includes('Claude 7 Day') && !oldHtml.includes('Estimated breakdown'));
+  assert.ok(oldHtml.includes('Claude 7 Day') && !oldHtml.includes('plan-limit-breakdown'));
   assert.ok(!oldHtml.includes('usage-limit-eta'), 'older reports without forecasts keep the bare reset countdown');
   const planLimits = present(decodePlanLimits({
     generatedAt: now, indexing: false,
@@ -124,7 +124,7 @@ test('plan-limit breakdown renders weekly bars only, handover share, external re
     }],
   }));
   const html = context.PiDishHelpers.usageLimitsHtml(entries, { now, planLimits, openBreakdowns: new Set(['default:anthropic:anthropic:7d']) });
-  assert.equal((html.match(/Estimated breakdown/g) || []).length, 1, 'breakdown attaches to weekly bar only, never 5h');
+  assert.equal((html.match(/Estimated quota/g) || []).length, 1, 'breakdown attaches to weekly bar only, never 5h');
   assert.ok(html.includes('incl. 1.5% handover'));
   assert.ok(html.includes('External / unattributed'));
   assert.ok(html.includes('phone sleeping'));

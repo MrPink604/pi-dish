@@ -208,7 +208,7 @@ async function openStandalone(opener, url) {
     (0, fixtures_js_1.expect)(state).toMatch(/piDishReviewView/);
     // An id no listing confirms stays out of the URL too.
     await page.goto(`${self.base}/?review=${self.hostId}~rv_0123456789abcdef`);
-    await (0, fixtures_js_1.expect)(view.locator('.review-view-note')).toContainText('not available');
+    await (0, fixtures_js_1.expect)(view.locator('.review-view-note')).toContainText('Review unavailable.');
     await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
     await view.locator('[data-review-view="close"]').click();
 });
@@ -237,7 +237,7 @@ async function openStandalone(opener, url) {
     await (0, fixtures_js_1.expect)(requester).toBeHidden();
     await (0, fixtures_js_1.expect)(view).not.toContainText(name);
     await (0, fixtures_js_1.expect)(view).not.toContainText('salary');
-    await (0, fixtures_js_1.expect)(view.locator('.review-view-note')).toContainText('not available');
+    await (0, fixtures_js_1.expect)(view.locator('.review-view-note')).toContainText('Review unavailable.');
     gate.resolve();
 });
 (0, fixtures_js_1.test)('an inactive public session keeps its draft across a reload, and a send-back reason survives ‹ ›', async ({ page, fleet }) => {
@@ -435,7 +435,7 @@ for (const width of [390, 1440])
     const receipt = page.locator('.review-status');
     await (0, fixtures_js_1.expect)(receipt).toHaveText('Already closed elsewhere');
     await (0, fixtures_js_1.expect)(page.locator('.review-view')).toBeHidden();
-    await (0, fixtures_js_1.expect)(inbox.locator('.review-inbox-empty')).toHaveText('Nothing waiting.');
+    await (0, fixtures_js_1.expect)(inbox.locator('.review-inbox-empty')).toHaveText('No pending reviews reported.');
     await (0, fixtures_js_1.expect)(inbox).toBeVisible();
     await (0, fixtures_js_1.expect)(page).toHaveURL(`${self.base}/`);
     await inbox.getByRole('button', { name: 'Close reviews' }).click({ timeout: 1500 });

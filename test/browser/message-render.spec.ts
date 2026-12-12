@@ -123,7 +123,7 @@ test('tool grouping preserves the later page anchor and open state when adjacent
     const anchor = fixtureDetails(root.querySelector(':scope > details:last-child'), 'tool group anchor'); PiDishBrowser.groupToolActivity(root); PiDishBrowser.groupToolActivity(root);
     return { count: root.children.length, anchor: root.firstElementChild === anchor, open: anchor.open, messages: anchor.querySelectorAll('[data-msg-index]').length, summary: fixtureElement(anchor.querySelector('.tool-group-label'), '.tool-group-label').textContent };
   });
-  expect(result).toEqual({ count: 1, anchor: true, open: true, messages: 2, summary: '⚡ 1 tool use' });
+  expect(result).toEqual({ count: 1, anchor: true, open: true, messages: 2, summary: '1 tool use' });
 });
 test('metadata disposal retires delegated buttons and live custom renderer disposal retires DOM updates', async ({ page, fleet }) => {
   await fleet.select(fleet.self);

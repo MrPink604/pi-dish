@@ -165,7 +165,7 @@ test('loaded empty assistant rows never become gaps or visible thinking groups',
   expect(restored).toBe(true);
   await expect(page.locator('#messages .transcript-gap')).toHaveCount(0);
   await expect(page.locator('#messages > details.tool-group')).toHaveCount(2);
-  await expect(page.locator('#messages .tool-group-label')).toHaveText(['⚡ 1 tool use', '⚡ 1 tool use']);
+  await expect(page.locator('#messages .tool-group-label')).toHaveText(['1 tool use', '1 tool use']);
   await page.locator('#messages > details.tool-group > summary').first().click();
   await expect(page.locator('#messages [data-msg-index="0"]')).toBeVisible();
   await expect(page.locator('#messages [data-msg-index="1"]')).toBeHidden();

@@ -229,7 +229,7 @@ test('a private review is PIN-gated and never named in the URL', async ({ page, 
 
   // An id no listing confirms stays out of the URL too.
   await page.goto(`${self.base}/?review=${self.hostId}~rv_0123456789abcdef`);
-  await expect(view.locator('.review-view-note')).toContainText('not available');
+  await expect(view.locator('.review-view-note')).toContainText('Review unavailable.');
   await expect(page).toHaveURL(`${self.base}/`);
   await view.locator('[data-review-view="close"]').click();
 });
@@ -260,7 +260,7 @@ test('a PIN change hides a private review\u2019s requester at once, while the si
   await expect(requester).toBeHidden();
   await expect(view).not.toContainText(name);
   await expect(view).not.toContainText('salary');
-  await expect(view.locator('.review-view-note')).toContainText('not available');
+  await expect(view.locator('.review-view-note')).toContainText('Review unavailable.');
   gate.resolve();
 });
 
@@ -466,7 +466,7 @@ test('a send-back the server finds already answered says so instead of claiming 
   const receipt = page.locator('.review-status');
   await expect(receipt).toHaveText('Already closed elsewhere');
   await expect(page.locator('.review-view')).toBeHidden();
-  await expect(inbox.locator('.review-inbox-empty')).toHaveText('Nothing waiting.');
+  await expect(inbox.locator('.review-inbox-empty')).toHaveText('No pending reviews reported.');
   await expect(inbox).toBeVisible();
   await expect(page).toHaveURL(`${self.base}/`);
   await inbox.getByRole('button', { name: 'Close reviews' }).click({ timeout: 1500 });

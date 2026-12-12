@@ -129,7 +129,7 @@ function fieldHtml(field: FormField, index: number): string {
       `<label class="ext-ui-form-choice"><input type="${type}" name="f${index}" value="${optionIndex}"${option.checked ? ' checked' : ''}${option.disabled ? ' disabled' : ''}>
         <span>${spansHtml(option.label) || escapeHtml(option.value)}</span></label>`).join('')}${field.other
       ? `<label class="ext-ui-form-choice"><input type="${type}" name="f${index}" value="other"> <span>Other</span></label>
-        <input class="ext-ui-dialog-input ext-ui-form-other" data-field-index="${index}" type="text" placeholder="Other (type your own)">` : ''}</div>`;
+        <input class="ext-ui-dialog-input ext-ui-form-other" data-field-index="${index}" type="text" placeholder="Other answer">` : ''}</div>`;
   }
   return `<div class="ext-ui-form-field">${label}${control}<div class="ext-ui-ask-error" data-field-error="${index}" hidden></div></div>`;
 }

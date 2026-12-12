@@ -329,7 +329,7 @@ function renderTreeNodeContent(node: TranscriptTreeNode) {
     const link = header?.querySelector<HTMLElement>('.msg-link-btn') ?? null, branch = header?.querySelector<HTMLElement>('.msg-branch-btn') ?? null;
     const entryId = branch?.dataset.entryId, role = branch?.dataset.role || '';
     const items: [string, string][] = [];
-    if (link) items.push(['copy', 'Copy share link']);
+    if (link) items.push(['copy', 'Copy session link at this message']);
     if (entryId) items.push(['branch', role === 'user' ? 'Edit & resend from here' : 'Continue from here'], ['locate', 'Show in tree']);
     if (!items.length) return;
     const { el, signal, current } = showMessageMenu(button, items.map(([act, label]) =>

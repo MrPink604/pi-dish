@@ -190,7 +190,12 @@ export function createAnchoredComments(options: {
   }
   function renderChips() {
     const active = owns(listOwner) ? listOwner.kind === 'file' ? 'fileViewComments' : 'diffViewComments' : null;
-    for (const id of ['fileViewComments', 'diffViewComments']) { const chip = element(id); chip.style.display = id === active && comments.length ? '' : 'none'; chip.textContent = `💬 ${comments.length}`; }
+    for (const id of ['fileViewComments', 'diffViewComments']) {
+      const chip = element(id); chip.style.display = id === active && comments.length ? '' : 'none';
+      chip.innerHTML = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M2 2h12v9H7l-4 3v-3H2z"/></svg> ${comments.length}`;
+      chip.title = `Open ${comments.length} ${comments.length === 1 ? 'comment' : 'comments'} for the agent`;
+      chip.setAttribute('aria-label', chip.title);
+    }
     if (!comments.length || !active) closeList(); else if (isListOpen()) renderList();
   }
   function closeList() { listEvents.abort(); const popover = element('commentListPopover'); popover.style.display = 'none'; popover.innerHTML = ''; }

@@ -85,7 +85,7 @@ function defaultSessionStorage(doc: Document): Pick<Storage, 'getItem' | 'setIte
  * Display-only computer-use session panel and per-host sidebar seat-cue monitor.
  *
  * Step A invariant: this module is strictly view-only. It never acquires,
- * heartbeats, or releases a human lease; clicking Take Over opens the
+ * heartbeats, or releases a human lease; clicking Open desktop opens the
  * standalone Desktop pane (slice-1 control flow) and does nothing else.
  */
 export function createCuSessionPanel(options: CuSessionPanelOptions) {
@@ -275,10 +275,10 @@ export function createCuSessionPanel(options: CuSessionPanelOptions) {
             '</div>' +
             '<div class="cu-seat-status" id="cuPanelSeatStatus" role="status" aria-live="polite">' +
               '<span class="cu-seat-badge" id="cuPanelSeatBadge" data-tone="idle">Connecting…</span>' +
-              '<span class="cu-seat-detail" id="cuPanelSeatDetail">Checking seat status</span>' +
+              '<span class="cu-seat-detail" id="cuPanelSeatDetail">Checking desktop control</span>' +
             '</div>' +
             '<div class="cu-viewer-actions" id="cuPanelActions">' +
-              '<button type="button" class="btn btn-small btn-primary" id="cuPanelTakeoverBtn">Take Over</button>' +
+              '<button type="button" class="btn btn-small btn-primary" id="cuPanelTakeoverBtn">Open desktop</button>' +
               '<button type="button" class="btn-icon" id="cuPanelRefreshBtn" title="Refresh desktop" aria-label="Refresh desktop">' +
                 '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 11-2.636-6.364"/><path d="M21 3v6h-6"/></svg>' +
               '</button>' +
@@ -576,7 +576,7 @@ export function createCuSessionPanel(options: CuSessionPanelOptions) {
       } catch (error) {
         if (!hostEntryAlive(entry, entryGen) || entry.connGen !== reqConnGen) return null;
         if (panelOpen && panelHostKey === entry.hostKey) {
-          panelNotice = `Could not reach computer-use broker: ${errorMessage(error)}`;
+          panelNotice = `Desktop service unreachable: ${errorMessage(error)}`;
           renderPanelHeader();
         }
         return null;
@@ -672,13 +672,13 @@ export function createCuSessionPanel(options: CuSessionPanelOptions) {
         return;
       }
       if (!response.ok) {
-        panelIframeError = responseError(response, data, `Viewer ticket failed (${response.status})`);
+        panelIframeError = responseError(response, data, `Couldn’t open desktop (HTTP ${response.status})`);
         showPanelPlaceholder(panelIframeError);
         return;
       }
       const ticket = decodeCuTicket(data);
       if (!ticket) {
-        panelIframeError = 'Invalid viewer ticket response';
+        panelIframeError = 'Invalid desktop access ticket.';
         showPanelPlaceholder(panelIframeError);
         return;
       }

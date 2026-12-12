@@ -211,7 +211,7 @@ function start(root: HTMLElement, token: string): void {
     }
     const data = await readJson(response);
     if (response.status === 404) {
-      return notice('There is no form to answer here: the page was unpublished, has no form, or its host\'s pi-dish cannot take answers yet.', 'error');
+      return notice('Form unavailable. The page may be unpublished, have no form, or use an older host.', 'error');
     }
     if (!response.ok) return notice(`The form could not be loaded: ${responseError(response, data)}`, 'error');
     const state = decodeState(data);
@@ -239,7 +239,7 @@ function start(root: HTMLElement, token: string): void {
       return;
     }
     if (!state.form || !state.fingerprint) {
-      root.append(element('p', 'pdf-error', 'This form has no session to deliver answers to.'));
+      root.append(element('p', 'pdf-error', 'No session can receive these answers.'));
       return;
     }
     mount(state, state.form, state.fingerprint);
@@ -426,7 +426,7 @@ function start(root: HTMLElement, token: string): void {
       if (receipt.state === 'delivered') {
         form.dataset.submitted = String(Math.max(revision, receipt.revision));
         if (receipt.revision < revision) {
-          setStatus(`${submitted(receipt.acceptedAt, receipt.revision)} — delivered; revision ${revision} from another view is the current one.${changedNote()}`, 'ok');
+          setStatus(`Delivered. Revision ${revision} from another view is newer.${changedNote()}`, 'ok');
         } else {
           // Equal: the view loaded after this very submission landed.
           if (receipt.revision > revision) {
@@ -448,7 +448,7 @@ function start(root: HTMLElement, token: string): void {
       } else if (receipt.state === 'failed') {
         setStatus(`Not sent: ${receipt.error || 'the agent did not take it'}`, 'error');
       } else {
-        setStatus(`Delivery uncertain: ${receipt.error || 'no answer from the agent'}. It may already have these answers; check the session before sending again.`, 'warn');
+        setStatus(`May already have arrived. Check the session before resending. ${receipt.error || 'No answer from the agent.'}`, 'warn');
         action('Send again anyway', () => { void begin(); });
       }
       refresh();
@@ -464,7 +464,7 @@ function start(root: HTMLElement, token: string): void {
         if (found && found !== 'missing') receipt = found;
       }
       if (receipt.state === 'delivering') {
-        setStatus('Still delivering; the agent has not taken it yet.', 'warn');
+        setStatus('Delivery pending.', 'warn');
         action('Check again', () => { void follow(sent, receipt); });
         return;
       }
@@ -490,7 +490,7 @@ function start(root: HTMLElement, token: string): void {
       // Until the server confirms or refuses this id, every retry reuses it:
       // the server answers a known id with its receipt, so it is never sent twice.
       const unconfirmed = (why: string) => {
-        setStatus(`${why}. Retrying sends this same submission, never a second copy.`, 'error');
+        setStatus(`Status unknown. Retry uses the same submission ID. ${why}`, 'error');
         action('Retry', () => { void send(sent); });
       };
       let response: Response;
@@ -512,7 +512,7 @@ function start(root: HTMLElement, token: string): void {
         // A success without a receipt, a proxy's page or a server error: ask whether this id was taken.
         const known = await lookup(sent.submissionId);
         if (known && known !== 'missing') return follow(sent, known);
-        return unconfirmed(`Not confirmed: ${responseError(response, body)}`);
+        return unconfirmed(responseError(response, body));
       }
       pending = null;
       clearPending(sent.submissionId);
@@ -562,7 +562,7 @@ function start(root: HTMLElement, token: string): void {
     async function resume(sent: Pending): Promise<void> {
       const found = await lookup(sent.submissionId);
       if (found === null) {
-        setStatus('The last submission could not be checked yet; it is kept and will never be sent twice.', 'warn');
+        setStatus('Status unknown. Retry uses the same submission ID.', 'warn');
         action('Check again', () => { void resume(sent); });
       } else if (found === 'missing') {
         await send(sent);
@@ -576,7 +576,7 @@ function start(root: HTMLElement, token: string): void {
       const current = refresh();
       const missing = questions.filter(item => item.required && isEmpty(current[item.id] ?? null));
       if (missing.length) {
-        setStatus(`Answer the required ${missing.length === 1 ? 'field' : 'fields'}: ${missing.map(item => item.id).join(', ')}`, 'error');
+        setStatus(`Required: ${missing[0].label} (${missing[0].id})${missing.length > 1 ? ` + ${missing.length - 1} more` : ''}`, 'error');
         fieldsets.get(missing[0].id)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
         return;
       }
@@ -645,8 +645,8 @@ function start(root: HTMLElement, token: string): void {
       setStatus(`A submission from ${new Date(unresolved.acceptedAt).toLocaleString()} is still being delivered…`, 'warn');
       void watch(unresolved);
     } else if (unresolved) {
-      setStatus(`The submission from ${new Date(unresolved.acceptedAt).toLocaleString()} may not have reached the agent: `
-        + `${unresolved.error || 'delivery was cut off'}. Check the session before sending again.`, 'warn');
+      setStatus(`Submission from ${new Date(unresolved.acceptedAt).toLocaleString()}: May already have arrived. `
+        + `Check the session before resending. ${unresolved.error || 'Delivery was cut off.'}`, 'warn');
       action('Send again anyway', () => { void begin(); });
     }
 

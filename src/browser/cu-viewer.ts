@@ -150,8 +150,8 @@ export function createCuViewer(options: CuViewerOptions) {
             '<span class="cu-seat-detail" id="cuSeatDetail"></span>' +
           '</div>' +
           '<div class="cu-viewer-actions" id="cuViewerActions">' +
-            '<button type="button" class="btn btn-small btn-primary" id="cuTakeoverBtn">Take Over</button>' +
-            '<button type="button" class="btn btn-small btn-primary" id="cuHandBackBtn" hidden>Hand Back</button>' +
+            '<button type="button" class="btn btn-small btn-primary" id="cuTakeoverBtn">Take control</button>' +
+            '<button type="button" class="btn btn-small btn-primary" id="cuHandBackBtn" hidden>Release control</button>' +
           '</div>' +
         '</div>' +
         '<div class="cu-viewer-notice" id="cuViewerNotice" role="alert" hidden></div>' +
@@ -322,6 +322,7 @@ export function createCuViewer(options: CuViewerOptions) {
     if (handBackBtn) {
       handBackBtn.hidden = !presentation.ownControl;
       handBackBtn.disabled = actionBusy;
+      handBackBtn.textContent = status?.preempted ? 'Return to agent' : 'Release control';
       handBackBtn.title = status?.preempted
         ? 'Release control and hand back to the paused agent'
         : 'Release control and return to view-only';
@@ -489,7 +490,7 @@ export function createCuViewer(options: CuViewerOptions) {
       return status;
     } catch (error) {
       if (!owns(ownerGen, ownerHostKey)) return null;
-      notice = { kind: 'error', text: `Could not reach computer-use broker: ${errorMessage(error)}` };
+      notice = { kind: 'error', text: `Desktop service unreachable: ${errorMessage(error)}` };
       renderHeaderAndControls();
       return null;
     }
@@ -522,13 +523,13 @@ export function createCuViewer(options: CuViewerOptions) {
           handleLocalLeaseLost(ownerGen, ownerHostKey, endpoint, decodeCuBusyError(data, 'Interactive lease unavailable'));
           return;
         }
-        iframeError = responseError(response, data, `Viewer ticket failed (${response.status})`);
+        iframeError = responseError(response, data, `Couldn’t open desktop (HTTP ${response.status})`);
         showPlaceholder(iframeError);
         return;
       }
       const ticket = decodeCuTicket(data);
       if (!ticket) {
-        iframeError = 'Invalid viewer ticket response';
+        iframeError = 'Invalid desktop access ticket.';
         showPlaceholder(iframeError);
         return;
       }
@@ -628,7 +629,7 @@ export function createCuViewer(options: CuViewerOptions) {
         if (busy.code === 'transition_pending') {
           notice = {
             kind: 'busy',
-            text: busy.message || 'Seat transition in progress — try again shortly',
+            text: busy.message || 'Control is changing. Try again shortly.',
           };
           renderHeaderAndControls();
           return;
@@ -657,7 +658,7 @@ export function createCuViewer(options: CuViewerOptions) {
         notice = {
           kind: 'error',
           text: isUncertain
-            ? 'Take over outcome is uncertain — refresh desktop state before retrying'
+            ? 'Takeover not confirmed. Refresh desktop before retrying.'
             : isShuttingDown
               ? 'Computer-use broker is restarting — try again shortly'
               : responseError(response, data, `Take over failed (${response.status})`),
@@ -754,7 +755,7 @@ export function createCuViewer(options: CuViewerOptions) {
             void loadViewerTicket(ownerGen, ownerHostKey, endpoint, 'view-only');
             return;
           }
-          notice = { kind: 'busy', text: busy.message || 'Seat transition in progress — retry hand back' };
+          notice = { kind: 'busy', text: busy.message || 'Control is changing. Try again shortly.' };
           renderHeaderAndControls();
           return;
         }
@@ -768,7 +769,7 @@ export function createCuViewer(options: CuViewerOptions) {
         notice = {
           kind: 'error',
           text: isUncertain
-            ? 'Hand back outcome is uncertain — refresh desktop state before retrying'
+            ? 'Release not confirmed. Refresh desktop before retrying.'
             : isShuttingDown
               ? 'Computer-use broker is restarting — try again shortly'
               : responseError(response, data, `Hand back failed (${response.status})`),

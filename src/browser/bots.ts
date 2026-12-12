@@ -520,7 +520,7 @@ export function createBots(options: {
     disarm(); options.render();
     const target = resolveHost();
     if (!target) {
-      options.status('Retire failed: Bots host is unavailable', 'error');
+      options.status('Can’t retire: bot host unavailable.', 'error');
       return;
     }
     try {
@@ -539,7 +539,7 @@ export function createBots(options: {
     if (!botId || !revision) return;
     const target = resolveHost();
     if (!target) {
-      options.status('Undo failed: Bots host is unavailable', 'error');
+      options.status('Can’t undo: bot host unavailable.', 'error');
       return;
     }
     button.disabled = true;
@@ -675,7 +675,7 @@ export function createBots(options: {
       const data = await jsonResponse(response);
       if (notesRequest !== controller) return;
       if (!record(data) || typeof data.notebook !== 'string') throw new Error('Unexpected response');
-      body.textContent = data.notebook || 'No context notes saved yet.';
+      body.textContent = data.notebook || 'No context notes.';
     } catch (error) {
       if (notesRequest === controller) body.textContent = `Could not load context notes: ${errorMessage(error)}`;
     }
@@ -700,12 +700,12 @@ export function createBots(options: {
       <div class="modal-header"><h3>${bot ? `Edit ${escapeHtml(bot.name)}` : 'New bot'}</h3><button type="button" class="btn-icon" id="botCancelBtn" title="Cancel">✕</button></div>
       <div class="bot-form-body">
         <label>Name <input id="botName" required maxlength="80" autocomplete="off" value="${escapeHtml(bot?.name ?? '')}"></label>
-        <label>Identity <textarea id="botIdentity" required rows="6" placeholder="You are … the standing contact for …">${escapeHtml(bot?.identity ?? '')}</textarea></label>
+        <label>Identity <textarea id="botIdentity" required rows="6" placeholder="Role, responsibilities and boundaries">${escapeHtml(bot?.identity ?? '')}</textarea></label>
         <label>Model <input id="botModel" value="${escapeHtml(bot?.model ?? 'claude-code/claude-opus-5-5')}" autocomplete="off"></label>
         <label>Thinking <select id="botThinking"><option value="">default</option>${thinking}</select></label>
         <label>Parent <select id="botParent"><option value="">none (top level)</option>${parents.map(row => `<option value="${escapeHtml(row.id)}"${bot?.parentId === row.id ? ' selected' : ''}>${escapeHtml(row.name)}</option>`).join('')}</select></label>
         <label>Places <textarea id="botPlaces" rows="3" placeholder="notes: ~/notes&#10;services: tycho:/srv">${escapeHtml(bot ? formatPlaces(bot.places) : '')}</textarea></label>
-        ${bot ? '<p class="bot-form-note">A new model restarts the bot. A new identity, places or thinking level take effect at its next context window. A new parent moves the bot with its sub-bots, and its room becomes its new family\'s.</p>' : ''}
+        ${bot ? '<p class="bot-form-note">Model changes restart the bot. Identity, places and thinking change at the next context window. Changing parent moves this bot and its sub-bots to the new family and switches its room.</p>' : ''}
         <div class="bot-form-error" id="botFormError" role="alert"></div>
       </div>
       <div class="modal-footer"><button type="submit" class="btn" id="botCreateBtn">${bot ? 'Save' : 'Create and start'}</button></div>
@@ -721,7 +721,7 @@ export function createBots(options: {
       error.textContent = '';
       const current = resolveHost();
       if (!current || current.hostId !== captured.hostId || current.base !== captured.base) {
-        error.textContent = 'Bots host changed; reopen the form.';
+        error.textContent = 'Bot host changed. Reopen the form.';
         return;
       }
       let body: Record<string, unknown>;

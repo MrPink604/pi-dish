@@ -132,12 +132,11 @@ function showPendingSessionView(spawnId: string) {
   const targetLabel = spawn.target ? 'tmux' : 'the headless session';
   element('messages').innerHTML = `<div class="empty-state pending-session-state" style="padding: 48px;">
     <p>Starting ${escapeHtml(harnessLabel)} in ${targetLabel}…</p>
-    <small>You can write your prompt while it starts.</small>
   </div>`;
 
   options.drafts.restore(pendingComposerKey(spawnId));
   options.drafts.waiting(true);
-  options.status(`${harnessLabel} is starting — your draft will be ready when it connects`, 'working');
+  options.status('');
   options.render();
   element('promptInput').focus();
 }
@@ -147,11 +146,9 @@ function showPendingSessionFailure(spawnId: string, message: string, spawn?: Pic
   const harnessLabel = spawn?.harnessLabel || 'Agent';
   element('sessionName').textContent = 'Session failed to start';
   element('messages').innerHTML = `<div class="empty-state pending-session-state" style="padding: 48px;">
-    <p>${escapeHtml(harnessLabel)} could not start.</p>
+    <p>${escapeHtml(harnessLabel)} could not start. Copy your draft below.</p>
     <small>${escapeHtml(message)}</small>
   </div>`;
-  const input = element<HTMLTextAreaElement>('promptInput');
-  input.placeholder = 'Your draft is preserved here so you can copy it';
   const btn = element<HTMLButtonElement>('btnSend');
   btn.disabled = true;
   btn.title = message;

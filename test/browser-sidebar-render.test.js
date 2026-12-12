@@ -53,7 +53,8 @@ test('bots have their own group, each under its parent, and their sessions leave
     const group = html.slice(html.indexOf('bots-segment'), html.indexOf('Ordinary work'));
     assert.match(group, /\+ New bot/);
     assert.deepEqual([...group.matchAll(/data-bot-id="(\w+)" style="padding-left:(\d+)px"/g)].map(match => [match[1], match[2]]), [['fleet', '0'], ['hosts', '14'], ['disks', '28']], 'nested under their parents; a retired bot is not listed');
-    assert.match(group, /Disks<\/span><span class="bot-item-state">not running<\/span><button class="bot-edit-btn" data-bot-id="disks"[^>]*>edit<\/button><button class="bot-retire-btn confirm"[^>]*>retire\?</);
+    assert.match(group, /Disks<\/span><span class="bot-item-state">not running<\/span><button class="bot-edit-btn" data-bot-id="disks"[^>]*>edit<\/button><button class="bot-retire-btn confirm"[^>]*>Retire\?</);
+    assert.match(group, />Stop and archive Disks; move sub-bots up one level\.</);
     assert.match(group, /<button class="bot-edit-btn" data-bot-id="fleet"[^>]*>edit<\/button><button class="bot-retire-btn"/, 'a running bot\u2019s row has both');
     assert.equal(html.split('data-id="route-fleet"').length, 2, 'a bot\u2019s session row appears once, in the group');
 });
@@ -602,7 +603,7 @@ test('sidebar renders per-session opaque ownerId cues with full-string matching 
     }), memo);
     assert.match(rendered.html, /data-id="s-cu-1"[\s\S]*?data-owner="this"[^>]*>agent: this session<\/span>/);
     assert.match(rendered.html, /data-id="s-cu-2"[\s\S]*?data-owner="other"[^>]*>agent: other session<\/span>/, 'near-miss prefix ownerId must NOT match');
-    assert.match(rendered.html, /data-id="s-cu-3"[\s\S]*?data-tone="waiting"[^>]*>desktop access lost — restart session<\/span>/);
+    assert.match(rendered.html, /data-id="s-cu-3"[\s\S]*?data-tone="waiting"[^>]*>desktop access lost<\/span>/);
     const idleStatus = {
         state: 'idle',
         epoch: 6,
@@ -615,7 +616,7 @@ test('sidebar renders per-session opaque ownerId cues with full-string matching 
         cuSeat: (hostId, ctx) => hostId === CU ? cuSessionListCue(idleStatus, null, ctx) : null,
     }), memo);
     assert.notEqual(idleRendered, rendered, 'changing to idle invalidates memo');
-    assert.match(idleRendered.html, /data-id="s-cu-3"[\s\S]*?data-tone="waiting"[^>]*>desktop access lost — restart session<\/span>/, 'desktop-access-lost cue stays visible even when host seat is idle');
+    assert.match(idleRendered.html, /data-id="s-cu-3"[\s\S]*?data-tone="waiting"[^>]*>desktop access lost<\/span>/, 'desktop-access-lost cue stays visible even when host seat is idle');
     // Checking state before startup reconcile holds the sidebar cue (no transient access_lost or other-session flash)
     // and renders "Checking…" in cuSeatPresentation.
     const checkingActive = [

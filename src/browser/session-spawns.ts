@@ -101,7 +101,7 @@ export function createSessionSpawns(options: {
           if (showing) { options.status('Session created'); options.selectSession(sessionId, spawn.host); }
           return;
         }
-        if (options.current() === key) options.status('Session created — connecting the UI…', 'working');
+        if (options.current() === key) options.status('Connecting…', 'working');
         await options.delay(attempt);
       }
     } catch (error) {

@@ -303,7 +303,7 @@ export function createUsageView(options: {
         body: JSON.stringify({ accountGroup: provider, ...(account === 'default' ? {} : { account }) }),
       });
       const data: unknown = await response.json().catch(() => null);
-      if (response.ok) notice = { group, text: `Learning restarted for ${provider}; estimates return after new meter ticks.`, error: false };
+      if (response.ok) notice = { group, text: `Learning restarted for ${account === 'default' ? provider : group}. Estimates return after enough new readings.`, error: false };
       else if (response.status === 404) notice = { group, text: 'This pi-dish host cannot reset plan-limit learning; update it first.', error: true };
       else notice = { group, text: `Reset failed: ${data && typeof data === 'object' && 'error' in data && typeof data.error === 'string' ? data.error : `HTTP ${response.status}`}`, error: true };
     } catch (error) {
@@ -612,12 +612,12 @@ export function createUsageView(options: {
         <span class="usage-row-meta">${formatCacheStat(model.tokens?.cacheRead, model.tokens?.cacheWrite, model.tokens?.input)} · ${timing(model)}</span>
       </div>`).join('');
     body.innerHTML = `<div class="usage-ranges">${usageRangesHtml()}</div>
-      ${d.indexing ? '<div class="usage-notice">History is indexing; totals will refresh…</div>' : ''}
-      ${usageHostErrors.length ? `<div class="usage-notice">Not counted: ${escapeHtml(usageHostErrors.join(', '))} did not answer.</div>` : ''}
+      ${d.indexing ? '<div class="usage-notice">Indexing history… Totals update automatically.</div>' : ''}
+      ${usageHostErrors.length ? `<div class="usage-notice">Totals exclude ${escapeHtml(usageHostErrors.join(', '))} (no response)</div>` : ''}
       ${usageHostPending.length ? `<div class="usage-notice">Still counting ${escapeHtml(usageHostPending.join(', '))}…</div>` : ''}
-      <div class="usage-total-line"><strong>${formatTokens(totals.tokens?.cacheRead)} cached read</strong> · ${formatTokens(totals.tokens?.cacheWrite)} cache write · ${prompt(totals.tokens) ? Math.round((totals.tokens?.cacheRead || 0) / prompt(totals.tokens) * 100) : 0}% prompt cache hit</div>
+      <div class="usage-total-line"><strong>${formatTokens(totals.tokens?.cacheRead)} cached read</strong> · ${formatTokens(totals.tokens?.cacheWrite)} cache write · ${prompt(totals.tokens) ? Math.round((totals.tokens?.cacheRead || 0) / prompt(totals.tokens) * 100) : 0}% of prompt tokens cached</div>
       <div class="usage-token-line">${formatTokens(totals.tokens?.input)} uncached input · ${timing(totals)}</div>
-      <div class="usage-notice">Response timings include generation and overhead, not just prompt-cache lookup. The index does not record cache lookup latency separately.</div>
+      <div class="usage-notice">Times cover the whole response. Cache lookup time isn’t measured separately.</div>
       ${usageModelFilter.size ? '<div class="usage-filter-note">Model filter from Usage applies here.</div>' : ''}
       <section class="usage-section"><h4>By model</h4>${rows || '<small class="usage-empty">No usage in this range.</small>'}</section>
       <div id="usageCacheLifetimes"></div>`;
@@ -641,7 +641,7 @@ export function createUsageView(options: {
     const kpis = [['Today', 'today'], ['Last 7 days', 'days7'], ['Last 30 days', 'days30'], ['This month', 'month']]
       .map(([label, key]) => {
         const title = [usageCostBreakdown(hbb[key]),
-          hu[key] ? `${hu[key]} unpriced calls are omitted from this estimate` : null].filter(Boolean).join('\n');
+          hu[key] ? `Excludes ${countLabel(hu[key], 'unpriced call')}` : null].filter(Boolean).join('\n');
         return `<div class="usage-kpi"${title ? ` title="${escapeHtml(title)}"` : ''}><small>${label}</small><strong>${formatUsageCost(h[key], hu[key])}</strong></div>`;
       }).join('');
 
@@ -650,16 +650,16 @@ export function createUsageView(options: {
       if (finite(h.month)) {
         const pct = Math.min(100, h.month / budget * 100);
         const cls = pct >= 100 ? ' over' : pct >= 80 ? ' warn' : '';
-        const partial = hu.month ? ` · ${hu.month} unpriced calls omitted` : '';
-        budgetHtml = `<div class="usage-budget${cls}"><div class="usage-budget-track"><div class="usage-budget-fill" style="width:${pct.toFixed(1)}%"></div></div><small>${formatUsageCost(h.month, hu.month)} of ~$${Number(budget).toFixed(2)} monthly budget${partial}${pct >= 100 ? ' — over budget' : ''}</small></div>`;
+        const partial = hu.month ? ` · ${countLabel(hu.month, 'unpriced call')} omitted` : '';
+        budgetHtml = `<div class="usage-budget${cls}"><div class="usage-budget-track"><div class="usage-budget-fill" style="width:${pct.toFixed(1)}%"></div></div><small>${formatUsageCost(h.month, hu.month)} of $${Number(budget).toFixed(2)} monthly budget${partial}${pct >= 100 ? ' · budget reached' : ''}</small></div>`;
       }
       else {
-        budgetHtml = `<div class="usage-budget"><small>Budget tracking unavailable${hu.month ? ` — ${hu.month} calls have unavailable pricing` : ''}.</small></div>`;
+        budgetHtml = `<div class="usage-budget"><small>Budget tracking unavailable${hu.month ? ` — ${countLabel(hu.month, 'unpriced call')}` : ''}.</small></div>`;
       }
     }
 
     const perfSummary = bucketPerfTooltip(t);
-    const summary = `<div class="usage-total-line"><strong>${formatUsageCost(t.costs?.total, t.costUnavailable?.total)}</strong> · ${t.calls || 0} calls · ${formatTokens(usageDisplayTokens(t.tokens))} tokens in ${USAGE_RANGE_LABELS[d.range || ''] || 'the selected range'}</div>` +
+    const summary = `<div class="usage-total-line"><strong>${formatUsageCost(t.costs?.total, t.costUnavailable?.total)}</strong> · ${countLabel(t.calls || 0, 'call')} · ${formatTokens(usageDisplayTokens(t.tokens))} tokens in ${USAGE_RANGE_LABELS[d.range || ''] || 'the selected range'}</div>` +
       `<div class="usage-token-line">${formatTokens(t.tokens?.input)} in · ${formatTokens(t.tokens?.output)} out · cache ${formatCacheStat(t.tokens?.cacheRead, t.tokens?.cacheWrite, t.tokens?.input)}</div>` +
       (perfSummary ? `<div class="usage-perf-line">${escapeHtml(perfSummary)}</div>` : '');
     const filterNote = usageModelFilter.size
@@ -691,8 +691,8 @@ export function createUsageView(options: {
     body.innerHTML = `
       <div class="usage-kpis">${kpis}</div>
       ${budgetHtml}
-      ${d.indexing ? '<div class="usage-notice">History is indexing; totals will refresh…</div>' : ''}
-      ${usageHostErrors.length ? `<div class="usage-notice">Not counted: ${escapeHtml(usageHostErrors.join(', '))} did not answer.</div>` : ''}
+      ${d.indexing ? '<div class="usage-notice">Indexing history… Totals update automatically.</div>' : ''}
+      ${usageHostErrors.length ? `<div class="usage-notice">Totals exclude ${escapeHtml(usageHostErrors.join(', '))} (no response)</div>` : ''}
       ${usageHostPending.length ? `<div class="usage-notice">Still counting ${escapeHtml(usageHostPending.join(', '))}…</div>` : ''}
       <div class="usage-ranges">${usageRangesHtml()}${sortCtl}${stackCtl}</div>
       ${(t.calls || 0) === 0 ? '<div class="usage-state">No usage in this range.</div>' : summary}
@@ -707,7 +707,7 @@ export function createUsageView(options: {
         ${usageGroupListHtml('Workspaces', d.groups?.workspaces, 'workspace', metric)}
         ${usageGroupListHtml(d.botsSeparated ? 'Interactive sessions' : 'Sessions', d.groups?.sessions, 'session', metric)}
       </div>
-      ${d.unpricedModelCalls ? `<div class="usage-notice">* Known priced usage only; ${countLabel(d.unpricedModelCalls, 'call')} ${d.unpricedModelCalls === 1 ? 'has' : 'have'} unavailable pricing and ${d.unpricedModelCalls === 1 ? 'is' : 'are'} omitted.</div>` : ''}
+      ${d.unpricedModelCalls ? `<div class="usage-notice">* Subtotal excludes ${countLabel(d.unpricedModelCalls, 'call')} without prices.</div>` : ''}
     `;
     wireRangeButtons(body, owns);
     body.querySelectorAll<HTMLElement>('[data-sort]').forEach(button => button.addEventListener('click', () => {
@@ -1004,7 +1004,7 @@ export function createUsageView(options: {
       const toggleAttrs = canToggle
         ? ` data-provider-models="${escapeHtml(refs.join(','))}" role="button" tabindex="0" aria-pressed="${on}"`
         : '';
-      return `<div class="usage-row usage-bar-row usage-provider-row${canToggle ? ` model-toggle${filtered ? (on ? ' on' : ' off') : ''}` : ''}"${toggleAttrs} title="${escapeHtml(tooltip)}${canToggle ? ' — click to toggle provider filter' : ''}">
+      return `<div class="usage-row usage-bar-row usage-provider-row${canToggle ? ` model-toggle${filtered ? (on ? ' on' : ' off') : ''}` : ''}"${toggleAttrs} title="${escapeHtml(tooltip)}${canToggle ? ' — Toggle provider filter' : ''}">
         <span class="usage-row-name"><strong>${escapeHtml(name)}</strong>${badges.length ? `<small class="usage-provider-badges">${escapeHtml(badges.join(' · '))}</small>` : ''}</span>
         <span class="usage-row-meta">${pct} · ${p.calls || 0} calls${perfMeta} · ${formatTokens(usageDisplayTokens(p.tokens))} tok${detail} · ${escapeHtml(spend)}</span>
         <span class="usage-row-bar" style="width:${(val(p) / maxV * 100).toFixed(1)}%"></span>
@@ -1080,7 +1080,7 @@ export function createUsageView(options: {
       const perfMeta = perf.length ? ` · ${perf.join(' · ')}` : '';
       const breakdown = usageCostBreakdown(m.costs);
       const perfTip = bucketPerfTooltip(m);
-      return `<div class="usage-row model-toggle${filtered ? (on ? ' on' : ' off') : ''}" data-model-ref="${escapeHtml(m.key)}" role="button" tabindex="0" aria-pressed="${on}" title="${escapeHtml([m.key, perfTip, breakdown].filter(Boolean).join('\n'))} — click to toggle model filter">
+      return `<div class="usage-row model-toggle${filtered ? (on ? ' on' : ' off') : ''}" data-model-ref="${escapeHtml(m.key)}" role="button" tabindex="0" aria-pressed="${on}" title="${escapeHtml([m.key, perfTip, breakdown].filter(Boolean).join('\n'))} — Toggle model filter">
         <i class="swatch ${on ? usageSlot(m.key) : 'soff'}"></i>
         <span class="usage-row-name">${escapeHtml(shortModelName(m.model || m.key))}<small>${escapeHtml(m.provider || '')}</small></span>
         <span class="usage-row-meta">${pct} · ${m.calls} calls${perfMeta} · ${formatTokens(usageDisplayTokens(m.tokens))} tok${detail} · ${escapeHtml(spend)}</span>
@@ -1150,7 +1150,7 @@ export function createUsageView(options: {
     }).join('');
     const capped = all.botCount > bots.length ? `<h4 data-bots-capped>Top ${bots.length} of ${all.botCount} bots</h4>` : '';
     const partial = d.botsSeparated ? '' : '<div class="usage-notice" data-bots-partial>Partial: some hosts list their bots among sessions.</div>';
-    return `<section class="usage-section usage-bots"><h4>Bots <small class="usage-hint">their own model calls; workers they start are listed as sessions</small></h4>
+    return `<section class="usage-section usage-bots"><h4>Bots <small class="usage-hint">Bot calls only. Workers appear under sessions.</small></h4>
       <div class="usage-token-line"><strong>${escapeHtml(spend(all))}</strong> · ${countLabel(all.calls, 'call')} · ${formatTokens(usageDisplayTokens(all.tokens))} tok · ${share}% of ${USAGE_METRIC_LABELS[metric].toLowerCase()} in range</div>
       ${partial}
       <div class="usage-token-line">${byModel}</div>

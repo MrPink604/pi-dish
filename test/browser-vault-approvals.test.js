@@ -56,7 +56,7 @@ test('an in-flight decision disables only that request', () => {
 test('a create card names the folder and offers no window', () => {
     const [request] = decodeVaultOverview({ ...wire, pending: [{ ...wire.pending[0], action: 'create', item: 'grafana', folder: '<i>agent-created</i>', fields: ['password', 'uri'] }] }).pending;
     const html = vaultCardsHtml([request], { ...options, inSession: true });
-    assert.match(html, /➕ Create grafana/);
+    assert.match(html, /Create grafana/);
     assert.match(html, /&lt;i&gt;agent-created&lt;\/i&gt;/);
     assert.ok(!html.includes('approve-window'));
 });
@@ -66,7 +66,7 @@ test('the listener line says why an approval would not release anything', () => 
     assert.match(vaultListenerText({ state: 'locked', account: '', stale: false }), /locked/);
     assert.equal(vaultListenerText({ state: 'ready', account: 'me@example.com', stale: false }), 'Vault ready (me@example.com)');
 });
-test('cards show origin, match badge, policy name, and hide Approve 15 min when allowWindow is false', () => {
+test('cards show origin, match badge, policy name, and hide timed approval when allowWindow is false', () => {
     const policyWire = {
         ...wire,
         pending: [

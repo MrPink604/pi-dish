@@ -369,6 +369,7 @@ fixtures_js_1.test.describe('computer-use desktop viewer at phone width (390x844
         await page.locator('#cuTakeoverBtn').click();
         await (0, fixtures_js_1.expect)(page.locator('#cuSeatBadge')).toHaveText('You have control');
         await (0, fixtures_js_1.expect)(page.locator('#cuViewerModePill')).toHaveText('Interactive');
+        await (0, fixtures_js_1.expect)(page.locator('#cuHandBackBtn')).toHaveText('Release control');
         await (0, fixtures_js_1.expect)(page.locator('iframe.cu-viewer-frame')).toHaveAttribute('src', /#ticket=interactive-epoch-10/);
         // Now release the stale epoch-9 view-only ticket AND dispatch an older-epoch SSE event -> neither may undo interactive control!
         releaseDelayedViewTicket();

@@ -2,8 +2,8 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 const fixtures_js_1 = require("./fixtures.js");
-const OFFLINE = "Can't reach server. Tap to reload.";
-const SIGN_IN = 'Sign-in expired. Tap to sign in again.';
+const OFFLINE = "Server unreachable. Reload";
+const SIGN_IN = 'Sign-in expired. Sign in again';
 fixtures_js_1.test.use({ instrumentApp: false });
 (0, fixtures_js_1.test)('an initial auth redirect blocks the app until the origin recovers', async ({ page, fleet }) => {
     const sessions = `${fleet.self.base}/api/sessions?*`;
@@ -63,7 +63,7 @@ for (const kind of ['abort', 'html502']) {
     await page.unroute(sessions);
     await Promise.all([
         page.waitForRequest(request => request.isNavigationRequest() && new URL(request.url()).search === '?source=pwa'),
-        page.getByRole('button', { name: 'Tap to sign in again.' }).click(),
+        page.getByRole('button', { name: 'Sign in again' }).click(),
     ]);
     await (0, fixtures_js_1.expect)(page).toHaveURL(url);
     await (0, fixtures_js_1.expect)(page.locator('#reachabilitySignIn')).toBeHidden();
@@ -178,7 +178,7 @@ fixtures_js_1.test.describe('live sessions', () => {
         await page.reload();
         await fleet.select(fleet.self);
         await page.locator('#btnTerminal').click();
-        await (0, fixtures_js_1.expect)(page.locator('#terminalStatus')).toContainText('disconnected');
+        await (0, fixtures_js_1.expect)(page.locator('#terminalStatus')).toContainText('Reconnecting');
         await (0, fixtures_js_1.expect)(overlay).toBeHidden();
         // 2nd close with healthy /api/host does not flash the sign-in modal.
         await page.clock.runFor(1100);

@@ -235,9 +235,9 @@ for (const change of ['route', 'token'])
     await (0, fixtures_js_1.expect)(page.locator('#usageChart svg')).toBeVisible();
     await (0, fixtures_js_1.expect)(page.locator('.cache-lifetimes')).toHaveCount(0);
     await page.locator('[data-usage-tab="cache"]').click();
-    await (0, fixtures_js_1.expect)(page.locator('#usageViewBody')).toContainText('40% prompt cache hit');
+    await (0, fixtures_js_1.expect)(page.locator('#usageViewBody')).toContainText('40% of prompt tokens cached');
     await (0, fixtures_js_1.expect)(page.locator('#usageViewBody')).toContainText('3.0s average · 4.0s slowest');
-    await (0, fixtures_js_1.expect)(page.locator('#usageViewBody')).toContainText('not just prompt-cache lookup');
+    await (0, fixtures_js_1.expect)(page.locator('#usageViewBody')).toContainText('Cache lookup time isn’t measured separately.');
     await (0, fixtures_js_1.expect)(page.locator('.cache-lifetimes')).toContainText('retained-model');
     await page.locator('.cl-row').first().click();
     await (0, fixtures_js_1.expect)(page.locator('.cl-detail')).toContainText('Probes in window');
@@ -501,6 +501,7 @@ for (const change of ['route', 'token'])
     await (0, fixtures_js_1.expect)(first).toContainText('phone sleeping');
     await (0, fixtures_js_1.expect)(first).toContainText('~14.5%');
     await (0, fixtures_js_1.expect)(page.locator('.plan-limit-breakdown').nth(2)).toContainText('Learning… (2/5 intervals)');
+    await (0, fixtures_js_1.expect)(page.locator('.plan-limit-breakdown').nth(2)).toContainText('100% of observed spend');
     const codexBreakdown = page.locator('.plan-limit-breakdown').nth(1);
     await codexBreakdown.locator('.plan-limit-summary').click();
     await (0, fixtures_js_1.expect)(codexBreakdown.locator('.plan-limit-meta')).toHaveText('~$3.33/1% · fast ~$1.67/1% · 8 intervals');
@@ -628,14 +629,15 @@ for (const change of ['route', 'token'])
     await page.locator('[data-usage-tab="limits"]').click();
     const breakdown = page.locator('.plan-limit-breakdown');
     await breakdown.locator('.plan-limit-summary').click();
-    await breakdown.getByRole('button', { name: 'Reset learning' }).click();
-    await (0, fixtures_js_1.expect)(breakdown).toContainText('Forget every learned openai-codex estimate?');
+    await breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' }).click();
+    await (0, fixtures_js_1.expect)(breakdown).toContainText('Reset all openai-codex estimates?');
+    await (0, fixtures_js_1.expect)(breakdown).toContainText('This does not reset quota.');
     (0, fixtures_js_1.expect)(await page.locator('#usageViewBody').evaluate(body => body.scrollWidth <= body.clientWidth)).toBe(true);
     await breakdown.getByRole('button', { name: 'Cancel' }).click();
-    await (0, fixtures_js_1.expect)(breakdown.getByRole('button', { name: 'Reset learning' })).toBeVisible();
+    await (0, fixtures_js_1.expect)(breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' })).toBeVisible();
     (0, fixtures_js_1.expect)(posts).toHaveLength(0);
-    await breakdown.getByRole('button', { name: 'Reset learning' }).click();
-    await breakdown.getByRole('button', { name: 'Reset', exact: true }).click();
+    await breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' }).click();
+    await breakdown.getByRole('button', { name: 'Reset estimates', exact: true }).click();
     await (0, fixtures_js_1.expect)(breakdown).toContainText('Learning restarted for openai-codex');
     await (0, fixtures_js_1.expect)(breakdown.locator('.plan-limit-meta')).toContainText('Learning… (0/5 intervals) · reset');
     (0, fixtures_js_1.expect)(posts).toEqual([{ body: { accountGroup: 'openai-codex' }, client: '1' }]);
@@ -643,9 +645,9 @@ for (const change of ['route', 'token'])
         await page.screenshot({ path: process.env.PI_DISH_SHOT });
     // A hub from before resets answers 404: the control explains instead of failing silently.
     resetStatus = 404;
-    await breakdown.getByRole('button', { name: 'Reset learning' }).click();
-    await breakdown.getByRole('button', { name: 'Reset', exact: true }).click();
+    await breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' }).click();
+    await breakdown.getByRole('button', { name: 'Reset estimates', exact: true }).click();
     await (0, fixtures_js_1.expect)(breakdown.locator('.plan-limit-note-error')).toContainText('cannot reset plan-limit learning');
-    await (0, fixtures_js_1.expect)(breakdown.getByRole('button', { name: 'Reset learning' })).toBeVisible();
+    await (0, fixtures_js_1.expect)(breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' })).toBeVisible();
     (0, fixtures_js_1.expect)(errors).toEqual([]);
 });

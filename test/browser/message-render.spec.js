@@ -143,7 +143,7 @@ const fixtures_js_1 = require("./fixtures.js");
         PiDishBrowser.groupToolActivity(root);
         return { count: root.children.length, anchor: root.firstElementChild === anchor, open: anchor.open, messages: anchor.querySelectorAll('[data-msg-index]').length, summary: fixtureElement(anchor.querySelector('.tool-group-label'), '.tool-group-label').textContent };
     });
-    (0, fixtures_js_1.expect)(result).toEqual({ count: 1, anchor: true, open: true, messages: 2, summary: '⚡ 1 tool use' });
+    (0, fixtures_js_1.expect)(result).toEqual({ count: 1, anchor: true, open: true, messages: 2, summary: '1 tool use' });
 });
 (0, fixtures_js_1.test)('metadata disposal retires delegated buttons and live custom renderer disposal retires DOM updates', async ({ page, fleet }) => {
     await fleet.select(fleet.self);

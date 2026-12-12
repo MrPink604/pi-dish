@@ -81,7 +81,7 @@ export function updateToolGroupSummary(group: HTMLElement) {
     [...group.querySelectorAll('.tool-call-name')].map(el => (el.textContent || '').trim())
   )];
   group.querySelector('.tool-group-label')!.textContent =
-    n ? `⚡ ${countLabel(n, 'tool use')}` : '🧠 thinking';
+    n ? countLabel(n, 'tool use') : 'Thinking';
   group.querySelector('.tool-group-preview')!.textContent =
     names.slice(0, 4).join(', ') + (names.length > 4 ? '…' : '');
 }

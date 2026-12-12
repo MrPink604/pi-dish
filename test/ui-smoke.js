@@ -1045,7 +1045,7 @@ let remoteHost = null;
                 const chip = document.getElementById('fileViewComments');
                 if (chip === null)
                     throw new Error('Missing chip');
-                return chip.style.display !== 'none' && chip.textContent === '💬 1';
+                return chip.style.display !== 'none' && chip.getAttribute('aria-label') === 'Open 1 comment for the agent';
             }, { timeout: 5000 });
             await desktop.click('#fileViewBody mark.comment-mark');
             await desktop.waitForSelector('#commentBubble', { state: 'visible', timeout: 2000 });
@@ -1150,7 +1150,7 @@ let remoteHost = null;
             await desktop.waitForSelector('#diffViewBody .diff-line.comment-line', { timeout: 5000 });
             check(await desktop.evaluate(() => [...document.querySelectorAll('#diffViewBody .diff-line.comment-line')]
                 .every((el) => el.textContent === '+two')), 'the diff comment tints exactly its anchored row');
-            check(await desktop.locator('#diffViewComments').textContent() === '💬 1', 'diff view header chips the open comment count');
+            check(await desktop.locator('#diffViewComments').getAttribute('aria-label') === 'Open 1 comment for the agent', 'diff view header chips the open comment count');
             await desktop.keyboard.press('Escape');
             await desktop.waitForFunction(() => fixtureElement(document.getElementById('messages'), "document.getElementById('messages')").offsetParent !== null, { timeout: 2000 });
             check(await desktop.locator('#btnDiff.active').count() === 0, 'Escape closes the diff view and restores the transcript');
@@ -1398,7 +1398,7 @@ let remoteHost = null;
             check(await desktop.locator('#harnessAgentsBody .hs-agent-row').count() === 3, 'every discovered task agent gets a row');
             check(await desktop.isChecked('.hs-agent-enabled[data-agent="scout"]') &&
                 !(await desktop.isChecked('.hs-agent-enabled[data-agent="sonic"]')), 'the enable toggle initializes from the global disabled list');
-            check((await desktop.locator('.hs-agent-row[data-agent="scout"]').textContent() ?? '').includes('project override'), 'an agent the project disables here is flagged as a project override');
+            check((await desktop.locator('.hs-agent-row[data-agent="scout"]').textContent() ?? '').includes('Project override (.omp/config.yml)'), 'an agent the project disables here is flagged as a project override');
             check(await pickedModel('.hs-agent-model[data-agent="scout"]') === 'zai/glm-5.2' &&
                 await desktop.inputValue('.hs-agent-model[data-agent="scout"]') === 'GLM-5.2' &&
                 await desktop.inputValue('.hs-agent-advisor[data-agent="reviewer"]') === 'on' &&
@@ -1416,7 +1416,7 @@ let remoteHost = null;
             check(await desktop.locator('.model-role-row').count() >= 10, 'every canonical OMP role gets a row');
             check(await pickedModel('.model-role-select[data-role="smol"]') === 'zai/glm-5.2', 'role pickers initialize from the global record');
             check(await pickedModel('.model-role-select[data-role="vision"]') === '', 'a project-only assignment leaves the global picker unset');
-            check((await desktop.locator('.model-role-row[data-role="vision"]').textContent() ?? '').includes('project override'), 'a differing effective value is flagged as a project override');
+            check((await desktop.locator('.model-role-row[data-role="vision"]').textContent() ?? '').includes('Project override (.omp/config.yml)'), 'a differing effective value is flagged as a project override');
             await desktop.click('.model-role-select[data-role="plan"]');
             check(await desktop.locator('.model-role-row[data-role="plan"] .cwd-option[data-key="fixture-missing/offline-model"]').count() === 1, 'role models use the authoritative OMP catalog without credential guesses');
             await desktop.keyboard.press('Escape');
@@ -1448,7 +1448,7 @@ let remoteHost = null;
             await desktop.click('.hs-tab[data-tab="settings:appearance"]');
             await desktop.waitForSelector('.hs-setting-row[data-key="symbolPreset"]');
             check(await desktop.locator('.hs-setting-row[data-key="bash.patterns"]').isHidden() &&
-                (await desktop.locator('.hs-setting-row[data-key="statusLine.showHookStatus"]').textContent() ?? '').includes('project override'), 'a settings tab shows only its rows and calls out project overrides');
+                (await desktop.locator('.hs-setting-row[data-key="statusLine.showHookStatus"]').textContent() ?? '').includes('Project override (.omp/config.yml)'), 'a settings tab shows only its rows and calls out project overrides');
             await desktop.selectOption('.hs-setting-input[data-key="symbolPreset"]', 'ascii');
             await desktop.uncheck('.hs-setting-input[data-key="statusLine.showHookStatus"]');
             await desktop.fill('#hsSettingsSearch', 'patterns');
@@ -1552,7 +1552,7 @@ let remoteHost = null;
             await desktop.fill('#promptInput', startupDraft);
             await desktop.keyboard.press('Enter');
             check(await desktop.inputValue('#promptInput') === startupDraft &&
-                (await desktop.locator('#status').textContent() ?? '').includes('still starting'), 'typing and Enter preserve the prompt while Pi starts');
+                (await desktop.locator('#status').textContent() ?? '').includes('Still starting. Message not sent.'), 'typing and Enter preserve the prompt while Pi starts');
             await desktop.waitForTimeout(400); // debounced provisional draft save
             const provisionalKey = await desktop.evaluate(() => (id => 'spawn:' + id)(fixtureApp.features.sessionView.spawnId));
             check(await desktop.evaluate((key) => localStorage.getItem(fixtureApp.features.composerDrafts.draftKey(key)), provisionalKey) === startupDraft, 'provisional composer owns its draft before registration');
@@ -1662,7 +1662,7 @@ let remoteHost = null;
             await dictation.click('#btnMic');
             await dictation.waitForSelector('#btnMic.recording', { timeout: 5000 });
             // Long enough that the encoder emits a container worth transcribing (a
-            // sub-1KB blob is treated as "nothing was recorded").
+            // sub-1KB blob is treated as too short).
             await dictation.waitForTimeout(1500);
             await dictation.click('#btnMic');
             await dictation.waitForFunction(() => fixtureInput(document.getElementById('promptInput'), "document.getElementById('promptInput')").value.includes('transcribed hello'), { timeout: 20000 });
@@ -1792,7 +1792,7 @@ let remoteHost = null;
             await desktop.fill('#promptInput', '');
             await desktop.type('#promptInput', 'send after compaction');
             await desktop.click('#btnSend');
-            await desktop.waitForFunction(() => /Queued — will send when compaction finishes/.test(document.getElementById('status')?.textContent || ''), { timeout: 3000 });
+            await desktop.waitForFunction(() => /Queued until compaction ends/.test(document.getElementById('status')?.textContent || ''), { timeout: 3000 });
             fakeCompacting = false;
             emit('compaction_end', { reason: 'manual', result: { tokensBefore: 90000 } });
             flushBufferedPrompt();
@@ -2767,7 +2767,7 @@ let remoteHost = null;
             await desktop.evaluate(() => fixtureApp.features.searchViewController.open('boundary-contract'));
             await desktop.waitForFunction((id) => document.querySelectorAll('.search-result').length === 100 &&
                 !document.querySelector(`.search-result[data-id="${id}"]`) &&
-                document.querySelector('.search-count-line')?.textContent.includes('showing the 100 best matches'), BETA_ID, { timeout: 10000 });
+                document.querySelector('.search-count-line')?.textContent.includes('Top 100 matches'), BETA_ID, { timeout: 10000 });
             await desktop.evaluate(() => fixtureApp.features.searchViewController.close());
             await desktop.click('.scope-chip[data-name="Beta only"]');
             await desktop.waitForSelector('.scope-chip[data-name="Beta only"].active', { timeout: 5000 });
@@ -2778,7 +2778,7 @@ let remoteHost = null;
             await desktop.waitForFunction((id) => document.querySelectorAll('.search-result').length === 1 &&
                 document.querySelector(`.search-result[data-id="${id}"]`) &&
                 document.querySelector('#searchViewBody .scope-hidden-note')?.textContent === '100 hidden by scopes', BETA_ID, { timeout: 10000 });
-            check(!await desktop.evaluate(() => fixtureElement(document.querySelector('.search-count-line'), "document.querySelector('.search-count-line')").textContent.includes('showing the 100 best matches')), 'scoped total and cap messaging describe the post-scope result set');
+            check(!await desktop.evaluate(() => fixtureElement(document.querySelector('.search-count-line'), "document.querySelector('.search-count-line')").textContent.includes('Top 100 matches')), 'scoped total and cap messaging describe the post-scope result set');
             await desktop.evaluate(() => fixtureApp.features.searchViewController.close());
             await desktop.fill('#filterInput', 'beta');
             await desktop.waitForSelector('.search-open-chip', { timeout: 2000 });

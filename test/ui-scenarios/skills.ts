@@ -11,7 +11,7 @@ const skills: UiScenario = async ({ desktop, check }) => {
   check(await desktop.evaluate(() => fixtureElement(document.getElementById('sessionView'), "document.getElementById('sessionView')").offsetParent === null),
     'session view hidden while the skills takeover is open');
   check(await desktop.evaluate(() =>
-    /inferred from tool calls/.test(document.querySelector('.sk-summary')?.textContent || '') &&
+    /Estimated from read and bash calls/.test(document.querySelector('.sk-summary')?.textContent || '') &&
     /catalog ~\d/.test(document.querySelector('.sk-summary')?.textContent || '')),
     'directory summary badges inferred usage and the estimated catalog footprint');
   // Open the detail page for the fixture skill.
@@ -28,6 +28,8 @@ const skills: UiScenario = async ({ desktop, check }) => {
     'coverage map flags a never-read section');
   check(await desktop.evaluate(() => !!document.querySelector('.spark-lg') && document.querySelectorAll('.spark-lg i').length === 26),
     'side column renders the 26-week sparkline');
+  check((await desktop.locator('.api-box').textContent())?.includes('Copy activations URL') === true,
+    'the two-URL block identifies the activations URL as the copy target');
   // Refine launcher: prefills the new-session takeover with a draft (never sends).
   await desktop.click('.refine-btn');
   await desktop.waitForFunction(() =>

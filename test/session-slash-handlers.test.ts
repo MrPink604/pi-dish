@@ -101,7 +101,7 @@ test('a relay that does not report where it reads its sign-in is refused before 
     const started: SignInProfile[] = [];
     const answer = await run(ports({ 'bot-route': bot.session }, started), '/login');
     assert.equal(answer.status, 409, JSON.stringify(registryClaim));
-    assert.match(String(answer.body.error), /does not report where it reads its sign-in/);
+    assert.match(String(answer.body.error), /Restart the bot in Fleet → Bounce agents, then run \/login again/);
     assert.deepEqual(started, []);
   }
 });
@@ -111,6 +111,6 @@ test('a Claude Code bot is told where its sign-in lives, and no session is start
   const started: SignInProfile[] = [];
   const answer = await run(ports({ 'bot-route': bot.session }, started), '/login');
   assert.equal(answer.status, 409);
-  assert.match(String(answer.body.error), /^Claude Code bots use the claude CLI's sign-in on .+: run claude there and sign in with its \/login, then come back and \/retry\.$/);
+  assert.match(String(answer.body.error), /^Run claude on .+ and sign in with \/login, then come back and \/retry\.$/);
   assert.deepEqual(started, []);
 });

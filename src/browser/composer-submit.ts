@@ -39,10 +39,11 @@ export function createComposerSubmit(options: {
       result: { queued: record(data.result) && data.result.queued === true },
     };
   }
-  /** A refusal of something typed: the status line is the next event's to overwrite, so the reason also stays in the note. */
+  /** Older cached pages without a composer note still need the reason in the status line. */
   function refuse(text: string) {
-    options.status(text, 'error');
     refusalNote = options.note.show(text);
+    if (refusalNote) options.status('');
+    else options.status(text, 'error');
   }
   /** A command or side-chat ask went through: the refusal note it may have left is out of date, any other note is not. */
   function accepted() {
@@ -184,8 +185,8 @@ async function sendPrompt() {
     if (message || composerDrafts.images.current().length) {
       const starting = options.spawnPending();
       options.status(starting
-        ? 'Pi is still starting — your prompt is saved'
-        : 'Pi did not start — your prompt is preserved', starting ? 'working' : 'error');
+        ? 'Still starting. Message not sent.'
+        : 'Start failed. Copy your draft below.', starting ? 'working' : 'error');
     }
     return;
   }
@@ -199,21 +200,21 @@ async function sendPrompt() {
   const endpoint = Object.freeze({ ...options.endpoint(owner.host) }), sequence = ++feedbackSequence;
   const owns = () => !disposed && sequence === feedbackSequence && sessionState.ownsSelection(owner) && options.endpoint(owner.host).base === endpoint.base;
   if (sessionActivity.isAborting(ownerKey)) {
-    options.status('Wait for the current turn to finish stopping', 'working');
+    options.status('Stopping turn…', 'working');
     return;
   }
   if (preparing) {
-    options.status('Wait for the attachments to finish preparing', 'working');
+    options.status('Preparing attachments…', 'working');
     return;
   }
   if (composerDrafts.images.isUploading(composerDrafts.ownerKey(ownerKey))) {
-    options.status('Wait for the attachments to finish uploading', 'working');
+    options.status('Uploading attachments…', 'working');
     return;
   }
   // The side chat is independent of the main turn: /btw and follow-ups must
   // never be delivered as a prompt, steer, or slash command.
   const route = sideChatQuestion(message);
-  if (route === 'usage') { refuse('usage: /btw <question>'); return; }
+  if (route === 'usage') { refuse('Add a question after /btw.'); return; }
   if (route) { await askInSideChat(route, message, input, ownerKey, owns); return; }
 
   if (sessionState.currentSession.harnessId === 'omp' && OMP_MODEL_MENTION.test(message) && sessionActivity.compacting) {
@@ -307,7 +308,7 @@ async function sendPrompt() {
       // Raise compacting before clearing the turn so the strip/status don't blank.
       sessionActivity.setCompacting(true);
       sessionActivity.setTurn(false);
-      options.status('Queued — will send when compaction finishes', 'working');
+      options.status('Queued until compaction ends', 'working');
       delivery.render(delivery.queue);
     }
   } catch (error) {
@@ -317,7 +318,7 @@ async function sendPrompt() {
     if (owns()) {
       // Ending the turn clears the status line, so the reason goes up after it and stays in the note.
       sessionActivity.setTurn(false);
-      refuse(`Error: ${e.message}`);
+      refuse(`Couldn’t send: ${e.message}`);
     }
   }
 }
@@ -331,8 +332,8 @@ async function sendQueuedMessage(kind: 'steer' | 'followUp') {
     if (message || composerDrafts.images.current().length) {
       const starting = options.spawnPending();
       options.status(starting
-        ? 'Pi is still starting — your prompt is saved'
-        : 'Pi did not start — your prompt is preserved', starting ? 'working' : 'error');
+        ? 'Still starting. Message not sent.'
+        : 'Start failed. Copy your draft below.', starting ? 'working' : 'error');
     }
     return;
   }
@@ -346,21 +347,21 @@ async function sendQueuedMessage(kind: 'steer' | 'followUp') {
   const endpoint = Object.freeze({ ...options.endpoint(owner.host) }), sequence = ++feedbackSequence;
   const owns = () => !disposed && sequence === feedbackSequence && sessionState.ownsSelection(owner) && options.endpoint(owner.host).base === endpoint.base;
   if (sessionActivity.isAborting(ownerKey)) {
-    options.status('Wait for the current turn to finish stopping', 'working');
+    options.status('Stopping turn…', 'working');
     return;
   }
   if (preparing) {
-    options.status('Wait for the attachments to finish preparing', 'working');
+    options.status('Preparing attachments…', 'working');
     return;
   }
   if (composerDrafts.images.isUploading(composerDrafts.ownerKey(ownerKey))) {
-    options.status('Wait for the attachments to finish uploading', 'working');
+    options.status('Uploading attachments…', 'working');
     return;
   }
   // Both Steer and Follow-up use this path, so an open side chat (or /btw)
   // must claim the text here before it becomes a steer or queued prompt.
   const route = sideChatQuestion(message);
-  if (route === 'usage') { refuse('usage: /btw <question>'); return; }
+  if (route === 'usage') { refuse('Add a question after /btw.'); return; }
   if (route) { await askInSideChat(route, message, input, ownerKey, owns); return; }
   // A bot's model never takes slash text: /retry and /login are commands whichever gesture sent them.
   if (sessionState.currentSession.harnessId === 'bot' && message.startsWith('/')) {
@@ -402,7 +403,7 @@ async function sendQueuedMessage(kind: 'steer' | 'followUp') {
   try {
     const resp = await send(endpoint, `/api/sessions/${encodeURIComponent(sessionId)}${steer ? '/steer' : '/prompt'}`, body);
     if (!owns()) return;
-    if (resp?.result?.queued) options.status('Queued — will send when compaction finishes');
+    if (resp?.result?.queued) options.status('Queued until compaction ends');
     else options.status(steer ? 'Steered' : 'Queued for after this turn');
   } catch (error) {
     if (disposed) return; const e = { message: errorMessage(error) };

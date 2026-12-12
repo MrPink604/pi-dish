@@ -66,18 +66,18 @@ export function createComposerDrafts(options: {
     const btnSend = document.getElementById('btnSend') as HTMLButtonElement | null;
     if (btnSend) {
       btnSend.disabled = waitPending || preparing;
-      btnSend.title = waitPending ? 'Your draft will be preserved until Pi connects'
+      btnSend.title = waitPending ? 'Available when connected'
         : preparing ? 'Preparing attachments…' : 'Send';
     }
     const btnSteer = document.getElementById('btnSteer') as HTMLButtonElement | null;
     if (btnSteer) {
       btnSteer.disabled = preparing;
-      btnSteer.title = preparing ? 'Preparing attachments…' : 'Steer (Ctrl+Enter)';
+      btnSteer.title = preparing ? 'Preparing attachments…' : 'Steer current turn (Ctrl+Enter)';
     }
     const btnFollowUp = document.getElementById('btnFollowUp') as HTMLButtonElement | null;
     if (btnFollowUp) {
       btnFollowUp.disabled = preparing;
-      btnFollowUp.title = preparing ? 'Preparing attachments…' : 'Queue after agent finishes';
+      btnFollowUp.title = preparing ? 'Preparing attachments…' : 'Queue follow-up after this turn';
     }
   }
   function insertTokensIntoInput(el: HTMLTextAreaElement, tokens: readonly string[]) {
@@ -163,7 +163,7 @@ export function createComposerDrafts(options: {
   }
   function waiting(value: boolean) {
     waitPending = value;
-    input().placeholder = value ? 'Write your prompt while Pi starts…' : 'Send a message...';
+    input().placeholder = value ? 'Draft a message…' : 'Message the agent';
     syncSendDisabled();
   }
   function flush() {

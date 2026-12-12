@@ -298,7 +298,7 @@ for (const viewport of [
     await (0, fixtures_js_1.expect)(page.locator('.omp-model-row[data-index="2"] .omp-model-input')).toHaveValue('deepseek/*');
     await (0, fixtures_js_1.expect)(page.locator('#ompModelsSha')).toContainText(SHA_2.slice(0, 7));
     await (0, fixtures_js_1.expect)(page.locator('.omp-models-banner')).not.toContainText('temporary git fetch failure');
-    await (0, fixtures_js_1.expect)(page.locator('.omp-models-banner')).toContainText('kept your edits');
+    await (0, fixtures_js_1.expect)(page.locator('.omp-models-banner')).toContainText('Edits kept; review again');
     await (0, fixtures_js_1.expect)(page.locator('.omp-banner-retry')).toHaveCount(0);
     // Review again against SHA_2, Apply hits locked -> Retry hits Mac non-connectivity failure -> classified as 'error' (not 'warn')
     await page.locator('#ompModelsReview').click();
@@ -532,6 +532,7 @@ for (const viewport of [
     // 409 apply_in_progress -> shows "Another apply is running", keeps draft dirty, invalidates review, NEVER shows Applied
     await page.locator('#ompModelsApply').click();
     await (0, fixtures_js_1.expect)(page.locator('.omp-models-banner')).toContainText('Another apply is running');
+    await (0, fixtures_js_1.expect)(page.locator('.omp-models-banner')).toContainText('Your draft wasn’t applied');
     await (0, fixtures_js_1.expect)(page.locator('#ompModelsApplyResult')).toHaveCount(0);
     await (0, fixtures_js_1.expect)(page.locator('#ompModelsReviewPanel')).toHaveCount(0);
     await (0, fixtures_js_1.expect)(page.locator('#ompModelsApply')).toBeDisabled();

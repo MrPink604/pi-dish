@@ -156,7 +156,7 @@ export function createReviewView(options: {
       if (generation !== loads) return;
       authorized = loaded;
       const locked = !options.unlocked(shown.host);
-      if (!loaded) setNote(locked ? 'This review is not available. If it belongs to a private session, unlock private sessions first.' : 'This review is not available.', locked);
+      if (!loaded) setNote(locked ? 'Review unavailable. For private reviews, unlock private sessions.' : 'Review unavailable.', locked);
       renderHeader();
     })();
   }

@@ -241,9 +241,9 @@ test('usage subtabs show scoped cache and response timings', async ({ page, flee
   await expect(page.locator('#usageChart svg')).toBeVisible();
   await expect(page.locator('.cache-lifetimes')).toHaveCount(0);
   await page.locator('[data-usage-tab="cache"]').click();
-  await expect(page.locator('#usageViewBody')).toContainText('40% prompt cache hit');
+  await expect(page.locator('#usageViewBody')).toContainText('40% of prompt tokens cached');
   await expect(page.locator('#usageViewBody')).toContainText('3.0s average · 4.0s slowest');
-  await expect(page.locator('#usageViewBody')).toContainText('not just prompt-cache lookup');
+  await expect(page.locator('#usageViewBody')).toContainText('Cache lookup time isn’t measured separately.');
   await expect(page.locator('.cache-lifetimes')).toContainText('retained-model');
   await page.locator('.cl-row').first().click();
   await expect(page.locator('.cl-detail')).toContainText('Probes in window');
@@ -511,6 +511,7 @@ test('weekly plan-limit breakdown fits 390x844 mobile, excludes 5h bars, and sur
   await expect(first).toContainText('phone sleeping');
   await expect(first).toContainText('~14.5%');
   await expect(page.locator('.plan-limit-breakdown').nth(2)).toContainText('Learning… (2/5 intervals)');
+  await expect(page.locator('.plan-limit-breakdown').nth(2)).toContainText('100% of observed spend');
   const codexBreakdown = page.locator('.plan-limit-breakdown').nth(1);
   await codexBreakdown.locator('.plan-limit-summary').click();
   await expect(codexBreakdown.locator('.plan-limit-meta')).toHaveText('~$3.33/1% · fast ~$1.67/1% · 8 intervals');
@@ -644,15 +645,16 @@ test('Reset learning confirms, posts one account group to the hub, shows learnin
   await page.locator('[data-usage-tab="limits"]').click();
   const breakdown = page.locator('.plan-limit-breakdown');
   await breakdown.locator('.plan-limit-summary').click();
-  await breakdown.getByRole('button', { name: 'Reset learning' }).click();
-  await expect(breakdown).toContainText('Forget every learned openai-codex estimate?');
+  await breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' }).click();
+  await expect(breakdown).toContainText('Reset all openai-codex estimates?');
+  await expect(breakdown).toContainText('This does not reset quota.');
   expect(await page.locator('#usageViewBody').evaluate(body => body.scrollWidth <= body.clientWidth)).toBe(true);
   await breakdown.getByRole('button', { name: 'Cancel' }).click();
-  await expect(breakdown.getByRole('button', { name: 'Reset learning' })).toBeVisible();
+  await expect(breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' })).toBeVisible();
   expect(posts).toHaveLength(0);
 
-  await breakdown.getByRole('button', { name: 'Reset learning' }).click();
-  await breakdown.getByRole('button', { name: 'Reset', exact: true }).click();
+  await breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' }).click();
+  await breakdown.getByRole('button', { name: 'Reset estimates', exact: true }).click();
   await expect(breakdown).toContainText('Learning restarted for openai-codex');
   await expect(breakdown.locator('.plan-limit-meta')).toContainText('Learning… (0/5 intervals) · reset');
   expect(posts).toEqual([{ body: { accountGroup: 'openai-codex' }, client: '1' }]);
@@ -660,9 +662,9 @@ test('Reset learning confirms, posts one account group to the hub, shows learnin
 
   // A hub from before resets answers 404: the control explains instead of failing silently.
   resetStatus = 404;
-  await breakdown.getByRole('button', { name: 'Reset learning' }).click();
-  await breakdown.getByRole('button', { name: 'Reset', exact: true }).click();
+  await breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' }).click();
+  await breakdown.getByRole('button', { name: 'Reset estimates', exact: true }).click();
   await expect(breakdown.locator('.plan-limit-note-error')).toContainText('cannot reset plan-limit learning');
-  await expect(breakdown.getByRole('button', { name: 'Reset learning' })).toBeVisible();
+  await expect(breakdown.getByRole('button', { name: 'Relearn openai-codex estimates' })).toBeVisible();
   expect(errors).toEqual([]);
 });

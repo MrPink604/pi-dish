@@ -132,11 +132,13 @@ test('a failed, retargeted or same-id replaced full read never replaces the prev
   const row = result(page, 0), button = row.locator('.tool-output-btn'), pre = row.locator('.tool-result-content > pre');
   await row.locator('summary.tool-result-header').click();
   await button.click();
-  await expect(button).toHaveText(/^Failed: .*disk unavailable.* — retry$/);
+  await expect(button).toHaveText('Retry loading');
+  await expect(button.locator('+ span')).toContainText('disk unavailable');
   expect(await pre.textContent()).toBe(PREVIEW);
   for (const reply of ['other', 'preview', 'tail', 'lines', 'chars']) {
     await button.click();
-    await expect(button, reply).toHaveText('Failed: this output has changed; reload the session — retry');
+    await expect(button, reply).toHaveText('Retry loading');
+    await expect(button.locator('+ span'), reply).toHaveText('this output has changed; reload the session');
     expect(await pre.textContent(), reply).toBe(PREVIEW);
     await expect.poll(() => replies[0], reply).not.toBe(reply);
   }

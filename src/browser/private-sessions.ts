@@ -49,7 +49,7 @@ export function createPrivateSessions(options: {
   const hostSelect = options.document.createElement('select');
   hostSelect.id = 'privateUnlockHost'; hostSelect.className = 'private-unlock-host'; hostSelect.setAttribute('aria-label', 'Host');
   const hide = options.document.createElement('button');
-  hide.type = 'button'; hide.id = 'privateUnlockHide'; hide.className = 'btn'; hide.textContent = 'Hide private sessions';
+  hide.type = 'button'; hide.id = 'privateUnlockHide'; hide.className = 'btn'; hide.textContent = 'Hide on all hosts and reload';
   form.prepend(hostSelect); status.before(hide);
   let busy = false;
 
@@ -76,7 +76,7 @@ export function createPrivateSessions(options: {
     const unlocked = tokens.size > 0;
     button.classList.toggle('unlocked', unlocked);
     button.title = !unlocked ? 'Show private sessions (PIN)'
-      : lockedHosts().length ? 'Private sessions shown: click to hide them or unlock another host' : 'Private sessions shown: click to hide them';
+      : lockedHosts().length ? 'Private sessions: unlock another host or hide on all hosts and reload' : 'Hide private sessions on all hosts and reload';
     button.setAttribute('aria-pressed', String(unlocked));
   }
 
@@ -120,7 +120,7 @@ export function createPrivateSessions(options: {
   function renderSettings(container: HTMLElement, signal: AbortSignal): void {
     const hosts = options.hosts();
     if (!hosts.length) { container.innerHTML = ''; return; }
-    container.innerHTML = `<div class="preference-row private-pin-row"><label><strong>Private sessions PIN</strong><small>Enforced by each host: private sessions stay out of lists, search and the API until the PIN is entered from the sidebar. ${hosts.length > 1 ? 'Each host has its own PIN, and only the host chosen here receives it' : 'Saving applies to this host'}; changing a PIN needs the current one.</small></label>
+    container.innerHTML = `<div class="preference-row private-pin-row"><label><strong>Private sessions PIN</strong><small>Unlock in the sidebar to include private sessions in lists, search and the API. Only the selected host receives its PIN. Changes require the current PIN.</small></label>
       <div class="private-pin-fields"><select id="privatePinHost" aria-label="Host" style="display:none"></select><input type="password" id="privatePinCurrent" inputmode="numeric" autocomplete="off" placeholder="Current PIN" aria-label="Current PIN" style="display:none">
       <input type="password" id="privatePinNew" inputmode="numeric" autocomplete="new-password" placeholder="New PIN (4–12 digits)" aria-label="New PIN">
       <button class="btn-small" id="privatePinSave">Save PIN</button></div><small id="privatePinStatus"></small></div>`;
@@ -161,7 +161,7 @@ export function createPrivateSessions(options: {
       save.disabled = false;
       if (failure) { pinStatus.textContent = failure; return; }
       pinSet.set(host.base, true); current.value = ''; next.value = ''; showState();
-      pinStatus.textContent = 'PIN saved. Enter it from the sidebar to show private sessions.';
+      pinStatus.textContent = 'PIN saved. Unlock this host in the sidebar.';
     }, { signal });
   }
 

@@ -211,7 +211,7 @@ test('localhost peer without bots renders and manages Bots from a fleet hub, inc
     await expect(menu.getByRole('menuitem', { name: 'Context notes' })).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(notesTitle).toHaveText('Fleet · Context notes');
-    await expect(page.locator('#botNotesBody')).toHaveText('No context notes saved yet.');
+    await expect(page.locator('#botNotesBody')).toHaveText('No context notes.');
     expect(botResponses).toContainEqual({ url: `${desktop.localhostBase}/hosts/beelink/api/bots/${fleet!.id}/context-notes`, status: 200 });
     await page.keyboard.press('Escape');
     await expect(page.locator('#botNotesBody')).toBeHidden();

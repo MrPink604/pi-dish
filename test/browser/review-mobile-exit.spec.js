@@ -430,6 +430,7 @@ async function openStandaloneWindow(opener, url) {
         // Error state on `/forms/<missing>` still offers `← Back`.
         const errFormTab = await openStandaloneWindow(launcher, `${self.base}/forms/missing-token-12345`);
         await (0, fixtures_js_1.expect)(errFormTab.locator('.pdf-error')).toBeVisible();
+        await (0, fixtures_js_1.expect)(errFormTab.locator('.pdf-error')).toContainText('Form unavailable.');
         await (0, fixtures_js_1.expect)(errFormTab.locator('.pdf-app-nav .pdf-back')).toBeVisible();
         await errFormTab.close();
         await coldFormTab.close();

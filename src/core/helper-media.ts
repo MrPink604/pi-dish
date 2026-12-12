@@ -56,7 +56,7 @@ export function mediaFileName(rawPath: unknown, fallback = 'video'): string {
 /** Shared native disclosure for app and standalone file previews. */
 export function renderVideoSummary(fileName: string, detail = ''): string {
   const label = escapeHtml(fileName);
-  return `<summary class="video-summary"><span class="video-icon" aria-hidden="true">🎞</span>`
+  return `<summary class="video-summary"><span class="video-icon" aria-hidden="true">▷</span>`
     + `<span class="video-meta"><span class="video-filename" title="${label}">${label}</span>`
     + ` <span class="video-detail">${escapeHtml(detail)}</span> <span class="video-resolution"></span></span>`
     + `<span class="video-chevron" aria-hidden="true">▶</span></summary>`;

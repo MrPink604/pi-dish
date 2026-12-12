@@ -284,7 +284,7 @@ export function createPushNotifier(ports: PushNotifierPorts): PushNotifier {
       const subscription = decodeSubscription(value, now);
       if (!subscription) return { ok: false, status: 400, error: 'Invalid push subscription.' };
       if (publicKey !== readVapidKeys().publicKey) {
-        return { ok: false, status: 409, error: 'This host signs with a different VAPID key. Copy ~/.pi/dish/vapid.json from the host you installed the app from.' };
+        return { ok: false, status: 409, error: 'Push keys differ. The host administrator must sync ~/.pi/dish/vapid.json with the installation host.' };
       }
       save([...subscriptions().filter(entry => entry.endpoint !== subscription.endpoint), subscription]);
       return { ok: true };

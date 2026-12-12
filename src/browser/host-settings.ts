@@ -6,7 +6,7 @@ import type { createHostDiscovery } from './host-discovery';
 import { decodeHostDescriptor } from './host-discovery';
 import { normalizeHostBase } from './host-catalog';
 
-export const hostSettingsHtml = `<div class="preference-row"><label><strong>Hosts</strong><small>Added hosts are stored on this device (with their token). Entries this server publishes — and this host itself — are read-only.</small></label>
+export const hostSettingsHtml = `<div class="preference-row"><label><strong>Hosts</strong><small>Added hosts and tokens stay on this device. This host and server-provided entries are read-only.</small></label>
       <div class="hosts-list" id="hostsList"></div>
       <div class="host-add">
         <input id="addHostBase" class="cwd-input" type="text" placeholder="http://tycho:3333" spellcheck="false" autocomplete="off">
@@ -97,7 +97,7 @@ export function createHostSettings(options: HostSettingsOptions) {
     if (!owner) return;
     const entry = directory.catalog.find(item => (item.hostId || item.base) === key);
     if (!entry) {
-      status(owner, 'That host comes from this server’s config — set its token there.');
+      status(owner, 'Set the token in this server’s config.');
       return;
     }
     const token = options.promptToken(displayLabel(entry));
@@ -117,7 +117,7 @@ export function createHostSettings(options: HostSettingsOptions) {
     const base = normalizeHostBase(raw);
     if (!base) { status(owner, 'That is not a usable host URL.', true); return; }
     if (options.protocol() === 'https:' && base.startsWith('http://')) {
-      status(owner, 'This page is https, so the browser will block plain-http hosts. Serve that host over https (tailscale serve) or open pi-dish over http.', true);
+      status(owner, 'This HTTPS page can’t connect to an HTTP host. Use the host’s HTTPS address.', true);
       return;
     }
     const token = owner.token.value.trim();
@@ -125,9 +125,9 @@ export function createHostSettings(options: HostSettingsOptions) {
     const owns = () => view === owner && owner.root.isConnected && sequence === requestSequence;
     status(owner, 'Checking…');
     checking = true;
-    let descriptor;
+    let descriptor, response;
     try {
-      const response = await options.request(Object.freeze({ base, token: token || null }), '/api/host');
+      response = await options.request(Object.freeze({ base, token: token || null }), '/api/host');
       if (!owns()) return;
       if (response.status === 401) throw new Error('that host needs a token');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -136,7 +136,11 @@ export function createHostSettings(options: HostSettingsOptions) {
       descriptor = decodeHostDescriptor(data);
       if (!descriptor) throw new Error('no host descriptor');
     } catch (error) {
-      if (owns()) status(owner, `Could not reach that host: ${errorMessage(error)}. A host on another origin must allowlist this one (allowedOrigins in its settings).`, true);
+      if (owns()) {
+        const help = !response && !base.startsWith('/') && new URL(base).origin !== location.origin
+          ? ' Check that the host lists this origin in allowedOrigins.' : '';
+        status(owner, `Could not add host: ${errorMessage(error)}.${help}`, true);
+      }
       return;
     } finally {
       if (owns()) checking = false;
@@ -167,7 +171,7 @@ export function createHostSettings(options: HostSettingsOptions) {
       const version = host.version ? `v${host.version}` : '';
       const detail = [host.self ? 'this server' : host.base, version].filter(Boolean).join(' · ');
       const actions = [];
-      if (state === 'blocked') actions.push(`<button class="btn-small host-token-btn" data-key="${escapeHtml(host.key)}">token?</button>`);
+      if (state === 'blocked') actions.push(`<button class="btn-small host-token-btn" data-key="${escapeHtml(host.key)}">${host.source === 'user' ? 'Set token' : 'Server-managed token'}</button>`);
       if (host.source === 'user') actions.push(`<button class="btn-icon host-remove-btn" data-key="${escapeHtml(host.key)}" title="Remove host">✕</button>`);
       // Color picker: `<input type="color">` only speaks concrete hex, so an
       // auto (var(--chart-N)) color is resolved through a probe element first.

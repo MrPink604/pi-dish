@@ -91,11 +91,11 @@ export function createSlashCommandHandler(ports: SlashCommandPorts) {
     // A relay from before bot commands cannot /retry.
     const then = liveSessionSupports(bot, 'commands') ? ', then come back and /retry' : '';
     if (provider === 'claude-code') {
-      throw httpError(`Claude Code bots use the claude CLI's sign-in on ${hostIdentity.getHostLabel()}: run claude there and sign in with its /login${then}.`, 409);
+      throw httpError(`Run claude on ${hostIdentity.getHostLabel()} and sign in with /login${then}.`, 409);
     }
     const profile = relaySignInProfile(bot.registryClaim);
     if (!profile) {
-      throw httpError(`This bot's relay does not report where it reads its sign-in, so pi-dish cannot sign it in. Restart the bot (Fleet → Bounce agents), then /login again.`, 409);
+      throw httpError('Restart the bot in Fleet → Bounce agents, then run /login again.', 409);
     }
     const sessionId = await ports.startSignInSession(profile);
     const opened = `pi session "${profile.name}" on ${hostIdentity.getHostLabel()} (${shortSessionRef(sessionId)})`;

@@ -69,7 +69,7 @@ export function createSessionSearch(options: {
       if (matches.length) await jump(); else if (closeIfEmpty) { close(); return; }
       if (owns()) updateCount();
     } catch (error) {
-      if (owns()) { updateCount('search failed'); console.error('Session search failed:', error); }
+      if (owns()) { updateCount('Search failed'); console.error('Session search failed:', error); }
     }
   }
   async function jump(): Promise<void> {
@@ -97,7 +97,7 @@ export function createSessionSearch(options: {
       clearMarks(); el.classList.add('search-current'); markSearchTokens(el, tokens);
       options.stopFollowing(); el.scrollIntoView({ block: 'center' }); options.updateJumpButton(container); updateCount();
     } catch (error) {
-      if (owns()) { updateCount('load failed'); console.error('Search navigation failed:', error); }
+      if (owns()) { updateCount('Couldn’t load match'); console.error('Search navigation failed:', error); }
     } finally { if (navigation === active) navigation = null; finish(); }
   }
   async function move(delta: number): Promise<void> {

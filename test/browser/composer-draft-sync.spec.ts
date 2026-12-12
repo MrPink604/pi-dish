@@ -43,7 +43,7 @@ test('a draft typed on the laptop continues on the phone, and a conflicting edit
   await expect(note).toContainText('A newer draft was saved from another device');
   await expect(page.locator('#promptInput')).toHaveValue('Started on the laptop, with laptop edits');
   expect(await stored(fleet.self)).toBe('Started on the laptop, finished on the phone');
-  await note.getByRole('button', { name: 'Use it' }).click();
+  await note.getByRole('button', { name: 'Use newer draft' }).click();
   await expect(page.locator('#promptInput')).toHaveValue('Started on the laptop, finished on the phone');
   await expect(note).toBeHidden();
 
@@ -107,10 +107,10 @@ test('tabs sharing localStorage each save only against the revision they adopted
   await expect(note).toContainText('A newer draft was saved from another device');
   await expect(page.locator('#promptInput')).toHaveValue('Tab A edit');
   expect(await stored(fleet.self)).toBe('Other tab edit');
-  await note.getByRole('button', { name: 'Use it' }).click();
+  await note.getByRole('button', { name: 'Use newer draft' }).click();
   await expect(page.locator('#promptInput')).toHaveValue('Other tab edit');
 
-  // A staged attachment is local work: the next draft from elsewhere is offered, and Use it keeps the file staged.
+  // A staged attachment is local work: the next draft from elsewhere is offered, and Use newer draft keeps the file staged.
   await page.evaluate(png => {
     const owner = fixtureElement(fixtureApp.features.composerDrafts.key, 'composer owner');
     fixtureApp.features.composerDrafts.images.replace(owner, [{ data: png, mimeType: 'image/png' }]);
@@ -120,7 +120,7 @@ test('tabs sharing localStorage each save only against the revision they adopted
   await expect.poll(() => stored(fleet.self)).toBe('Other tab, second edit');
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(note).toContainText('A newer draft was saved from another device');
-  await note.getByRole('button', { name: 'Use it' }).click();
+  await note.getByRole('button', { name: 'Use newer draft' }).click();
   await expect(page.locator('#promptInput')).toHaveValue('Other tab, second edit');
   await expect(page.locator('.attachment-thumb')).toHaveCount(1);
   await tab.close();

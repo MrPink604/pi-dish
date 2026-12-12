@@ -580,7 +580,7 @@ export function createSubagentsView(options: {
       if (lineage.truncated) {
         const note = document.createElement('div');
         note.className = 'lineage-truncated';
-        note.textContent = 'This family is too large to show in full — the tree is truncated.';
+        note.textContent = 'Showing part of the session tree.';
         body.appendChild(note);
       }
     } else if (!agy || (!swarmData.hasSwarm && !tasksData.tasks.length && !tasksData.plan.length && !showStartSwarmRow)) {
@@ -628,7 +628,7 @@ export function createSubagentsView(options: {
       };
 
       sec.appendChild(makeRow(
-        swarmData.hasSwarm ? '⬡ Board' : '⬡ Start Swarm',
+        swarmData.hasSwarm ? '⬡ Board' : '⬡ Start swarm',
         swarmData.hasSwarm ? `#${swarmData.head}` : '',
         selection?.kind === 'swarm-board',
         () => selectSwarmBoard(),
@@ -885,7 +885,7 @@ export function createSubagentsView(options: {
       note.textContent = !target.isActive && !target.subagentLive
         ? 'This session has ended — open it to resume or branch from it.'
         : target.subagentLive && !target.isActive
-          ? 'A native subagent of a live parent — pi-dish has no direct control path to it.'
+          ? 'This subagent is controlled through its parent.'
           : 'This session is not accepting input.';
     }
     element<HTMLButtonElement>('subagentsSendBtn').style.display = canPrompt ? '' : 'none';
@@ -993,7 +993,7 @@ export function createSubagentsView(options: {
   async function killMember(member: SwarmMember) {
     if (!owns() || member.name === 'coordinator' || member.state === 'killed') return;
     const warnings: string[] = [
-      `Permanently kill @${member.name}? Killed workers cannot be revived and their name cannot be reused.`,
+      `Permanently stop @${member.name}? You can’t restart it or reuse its name.`,
     ];
     if (member.workspaceMode === 'share' || member.workspaceMode === 'branch') {
       warnings.push(`WARNING: This will DELETE @${member.name}'s "${member.workspaceMode}" workspace! Make sure its changes are landed first.`);
@@ -1005,7 +1005,7 @@ export function createSubagentsView(options: {
     await dispatchCoordinatorText(
       `Kill swarm worker "${member.name}" using swarm(action:"kill", name:${JSON.stringify(member.name)}).`,
       'auto',
-      { successText: `Requested kill for @${member.name}` },
+      { successText: `Permanent stop requested for @${member.name}` },
     );
   }
 
@@ -1073,7 +1073,7 @@ export function createSubagentsView(options: {
     const fork = forkEl.value.trim();
 
     if (!WORKER_NAME_RE.test(name)) {
-      errEl.textContent = 'Name must be lowercase letters/digits/-/_ (1–24 chars, starting with a-z or 0-9).';
+      errEl.textContent = 'Use 1–24 characters: a–z, 0–9, - or _. Start with a letter or digit.';
       nameEl.focus();
       return;
     }
@@ -1083,12 +1083,12 @@ export function createSubagentsView(options: {
       return;
     }
     if (swarmData.members.some(m => m.name.toLowerCase() === name)) {
-      errEl.textContent = `"@${name}" already exists (or was previously killed) in this swarm.`;
+      errEl.textContent = `@${name} has already been used in this swarm.`;
       nameEl.focus();
       return;
     }
     if (!brief) {
-      errEl.textContent = 'Enter a brief describing what this worker owns.';
+      errEl.textContent = 'Enter the task and completion criteria.';
       briefEl.focus();
       return;
     }
@@ -1215,11 +1215,11 @@ export function createSubagentsView(options: {
         if (keepStartCard && keepStartCard.parentElement === container) return;
         const card = document.createElement('div');
         card.className = 'swarm-start-card';
-        const heading = document.createElement('div'); heading.className = 'swarm-overview-heading'; heading.textContent = 'Start a Swarm';
-        const desc = document.createElement('div'); desc.className = 'swarm-overview-line'; desc.textContent = 'Coordinate parallel Antigravity workers on a shared board in this session.';
+        const heading = document.createElement('div'); heading.className = 'swarm-overview-heading'; heading.textContent = 'Antigravity swarm';
+        const desc = document.createElement('div'); desc.className = 'swarm-overview-line'; desc.textContent = 'Workers share this session’s board.';
         const ta = document.createElement('textarea'); ta.id = 'swarmStartInput'; ta.rows = 3; ta.placeholder = 'Describe the goal to split across workers…';
         const actions = document.createElement('div'); actions.className = 'swarm-start-actions';
-        const startBtn = document.createElement('button'); startBtn.type = 'button'; startBtn.id = 'swarmStartBtn'; startBtn.className = 'btn btn-small btn-primary'; startBtn.textContent = 'Start Swarm';
+        const startBtn = document.createElement('button'); startBtn.type = 'button'; startBtn.id = 'swarmStartBtn'; startBtn.className = 'btn btn-small btn-primary'; startBtn.textContent = 'Start swarm';
         const launch = async () => {
           if (swarmStartCard !== card) return;
           const submitted = ta.value;
@@ -1387,7 +1387,8 @@ export function createSubagentsView(options: {
     menu.setAttribute('role', 'listbox'); menu.style.display = 'none';
     const textarea = document.createElement('textarea');
     textarea.id = 'swarmPromptInput'; textarea.rows = 2;
-    textarea.placeholder = 'Message coordinator… (@ to mention, Enter to send, Shift+Enter for newline)';
+    textarea.placeholder = 'Message coordinator · @ to mention';
+    textarea.setAttribute('aria-description', 'Enter to send, Shift+Enter for a new line.');
     textarea.value = boardDraft;
     wrap.append(menu, textarea);
 
@@ -1736,7 +1737,7 @@ export function createSubagentsView(options: {
           const res = await options.request(viewEndpoint, `/api/sessions/${encodeURIComponent(viewOwner.id)}/abort`, { method: 'POST' });
           const payload: unknown = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(responseError(res, payload));
-          if (owns()) { options.status('Turn abort requested', 'success'); scheduleRapidRefresh(false); }
+          if (owns()) { options.status('Stop requested', 'success'); scheduleRapidRefresh(false); }
         } catch (err) { if (owns()) options.status(errorMessage(err), 'error'); }
       }, { signal: auxEvents.signal });
       actions.appendChild(abortBtn);
@@ -1804,7 +1805,7 @@ export function createSubagentsView(options: {
 
     if (canStdin && (!keptStdin || keptStdin.parentElement !== container)) {
       const stdinBar = document.createElement('div'); stdinBar.className = 'tasks-stdin-bar'; stdinBar.id = 'tasksStdinBar';
-      const input = document.createElement('input'); input.type = 'text'; input.id = 'tasksStdinInput'; input.placeholder = 'Send stdin line to running task…';
+      const input = document.createElement('input'); input.type = 'text'; input.id = 'tasksStdinInput'; input.placeholder = 'Send a line to the task’s stdin';
       const sendBtn = document.createElement('button'); sendBtn.type = 'button'; sendBtn.id = 'tasksStdinSendBtn'; sendBtn.className = 'btn btn-small'; sendBtn.textContent = 'Send';
       const entry = { taskId: task.id, fullTaskId: task.fullTaskId || task.id, root: stdinBar, input };
       const submitStdin = async () => {

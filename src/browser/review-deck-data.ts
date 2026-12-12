@@ -399,7 +399,7 @@ export function firstMissingRequired(review: ClientReview, draft: ReviewDraft, o
       if (question.type !== 'text' || !question.required) continue;
       const value = draft.answers[question.id]?.value;
       if (typeof value !== 'string' || !value.trim()) {
-        return { cardIndex, questionId: question.id, message: `Please answer "${question.prompt}" before continuing.` };
+        return { cardIndex, questionId: question.id, message: `Answer required: ${question.prompt}` };
       }
     }
   }

@@ -1380,12 +1380,12 @@ test('usageLimitsHtml renders the merged provider quota view', () => {
         entry('host-a', [withCredits([shared, { title: 'Gone', expiresAt: now - 1 }])]),
         entry('host-b', [withCredits([shared, { title: 'Second', expiresAt: now + 3600000 }])]),
     ], { now });
-    assert.ok(/Resets available<\/span><small>3<\/small>/.test(resets), 'one grant seen by two hosts counts once; expired grants drop');
+    assert.ok(/Quota reset credits<\/span><small>3<\/small>/.test(resets), 'one grant seen by two hosts counts once; expired grants drop');
     assert.ok(resets.includes('2× Launch &lt;reset&gt;') && resets.includes('expires in 8d'));
     assert.ok(!resets.includes('Gone'));
     assert.ok(/Second<\/span><small>expires in 1h · [^<]* · host-b</.test(resets), 'a grant only one host holds names it');
     assert.ok(resets.indexOf('Second') < resets.indexOf('Launch'), 'soonest expiry first');
-    assert.ok(!H.usageLimitsHtml([entry('host-a', [withCredits([{ title: 'Gone', expiresAt: now - 1 }])])], { now }).includes('Resets available'));
+    assert.ok(!H.usageLimitsHtml([entry('host-a', [withCredits([{ title: 'Gone', expiresAt: now - 1 }])])], { now }).includes('Quota reset credits'));
     assert.equal(H.usageLimitsHtml([], { now }), '');
     assert.equal(H.usageLimitsHtml([entry('host-a', [])], { now }), '', 'a host with no supporting harness contributes no section');
 });
@@ -1770,13 +1770,13 @@ test('sttUnavailableReason reports the first blocking condition, secure origin f
     const insecure = (0, test_types_js_1.present)(H.sttUnavailableReason({ ...ok, isSecureContext: false, hasGetUserMedia: false, hasMediaRecorder: false }));
     assert.equal(insecure.code, 'insecure');
     assert.match(insecure.message, /http:\/\/pi:3333/);
-    assert.match(insecure.message, /unsafely-treat-insecure-origin-as-secure/);
-    assert.match(insecure.message, /iOS Safari/);
+    assert.match(insecure.message, /HTTPS or localhost/);
+    assert.doesNotMatch(insecure.message, /chrome:\/\/flags/);
     assert.deepEqual(H.sttUnavailableReason({ ...ok, hasGetUserMedia: false }), { code: 'no-getusermedia', message: 'This browser exposes no microphone API.' });
     assert.deepEqual(H.sttUnavailableReason({ ...ok, hasMediaRecorder: false }), { code: 'no-recorder', message: "This browser can't record audio (no MediaRecorder)." });
     // Called with nothing known: still a reason, never a crash.
     assert.equal((0, test_types_js_1.present)(H.sttUnavailableReason()).code, 'insecure');
-    assert.match((0, test_types_js_1.present)(H.sttUnavailableReason({ isSecureContext: false })).message, /this origin/);
+    assert.match((0, test_types_js_1.present)(H.sttUnavailableReason({ isSecureContext: false })).message, /This origin isn’t secure/);
 });
 test('insertAtCaret pads only where the neighbours would run into the text', () => {
     assert.deepEqual(H.insertAtCaret('', 0, 0, 'hello'), { value: 'hello', caret: 5 });

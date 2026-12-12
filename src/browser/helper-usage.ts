@@ -481,10 +481,10 @@ function planLimitResetHtml(win: PlanLimitWindowView, state: PlanLimitResetState
   const notice = state.notice?.group === group
     ? `<div class="plan-limit-note${state.notice.error ? ' plan-limit-note-error' : ''}" role="status">${escapeHtml(state.notice.text)}</div>` : '';
   if (state.armed !== group) {
-    return `${notice}<div class="plan-limit-reset"><span class="plan-limit-row-sub">Plan changed? Relearn ${escapeHtml(name)} from now.</span><button type="button" class="plan-limit-reset-btn" data-pl-reset="${escapeHtml(group)}">Reset learning</button></div>`;
+    return `${notice}<div class="plan-limit-reset"><button type="button" class="plan-limit-reset-btn" data-pl-reset="${escapeHtml(group)}">Relearn ${escapeHtml(name)} estimates</button></div>`;
   }
   const busy = state.busy === group;
-  return `${notice}<div class="plan-limit-reset plan-limit-reset-armed"><span class="plan-limit-row-sub">Forget every learned ${escapeHtml(name)} estimate? Stored meter ticks stay on disk but are no longer fitted.</span><span class="plan-limit-reset-actions"><button type="button" class="plan-limit-reset-btn" data-pl-reset-cancel="${escapeHtml(group)}"${busy ? ' disabled' : ''}>Cancel</button><button type="button" class="plan-limit-reset-btn plan-limit-reset-confirm" data-pl-reset-confirm="${escapeHtml(group)}"${busy ? ' disabled' : ''}>${busy ? 'Resetting…' : 'Reset'}</button></span></div>`;
+  return `${notice}<div class="plan-limit-reset plan-limit-reset-armed"><span class="plan-limit-row-sub">Reset all ${escapeHtml(name)} estimates? Previous readings stay saved but won’t count. This does not reset quota.</span><span class="plan-limit-reset-actions"><button type="button" class="plan-limit-reset-btn" data-pl-reset-cancel="${escapeHtml(group)}"${busy ? ' disabled' : ''}>Cancel</button><button type="button" class="plan-limit-reset-btn plan-limit-reset-confirm" data-pl-reset-confirm="${escapeHtml(group)}"${busy ? ' disabled' : ''}>${busy ? 'Resetting…' : 'Reset estimates'}</button></span></div>`;
 }
 
 function planLimitBreakdownHtml(
@@ -515,24 +515,24 @@ function planLimitBreakdownHtml(
     const sub = subParts.length || tag ? `<span class="plan-limit-row-sub">${tag}${escapeHtml((tag && subParts.length ? ' · ' : '') + subParts.join(' · '))}</span>` : '';
     const primary = row.estFraction != null
       ? formatPlanLimitPct(row.estFraction)
-      : `${Math.round(row.shareOfObserved * 100)}% share`;
+      : `${Math.round(row.shareOfObserved * 100)}% of observed spend`;
     const val = `<span class="plan-limit-row-val"><strong>${escapeHtml(primary)}</strong><small>${escapeHtml(formatUsdShort(row.spendUsd))}</small></span>`;
     const inner = `<span class="plan-limit-row-main"><span class="plan-limit-row-name">${escapeHtml(row.name)}</span>${sub}</span>${val}`;
     if (row.isPrivateAggregate) return `<div class="plan-limit-row plan-limit-row-muted">${inner}</div>`;
     return `<button type="button" class="plan-limit-row plan-limit-row-btn" data-pl-session-id="${escapeHtml(row.id)}" data-pl-session-host="${escapeHtml(row.hostId)}">${inner}</button>`;
   }).join('');
   const otherTag = win.otherRow ? fastTag(win.otherRow.spendUsd, win.otherRow.fastSpendUsd) : '';
-  const otherHtml = win.otherRow ? `<div class="plan-limit-row plan-limit-row-muted"><span class="plan-limit-row-main"><span class="plan-limit-row-name">Other sessions (${win.otherRow.count})</span>${otherTag ? `<span class="plan-limit-row-sub">${otherTag}</span>` : ''}</span><span class="plan-limit-row-val"><strong>${escapeHtml(win.otherRow.estFraction != null ? formatPlanLimitPct(win.otherRow.estFraction) : `${Math.round(win.otherRow.shareOfObserved * 100)}% share`)}</strong><small>${escapeHtml(formatUsdShort(win.otherRow.spendUsd))}</small></span></div>` : '';
+  const otherHtml = win.otherRow ? `<div class="plan-limit-row plan-limit-row-muted"><span class="plan-limit-row-main"><span class="plan-limit-row-name">Other sessions (${win.otherRow.count})</span>${otherTag ? `<span class="plan-limit-row-sub">${otherTag}</span>` : ''}</span><span class="plan-limit-row-val"><strong>${escapeHtml(win.otherRow.estFraction != null ? formatPlanLimitPct(win.otherRow.estFraction) : `${Math.round(win.otherRow.shareOfObserved * 100)}% of observed spend`)}</strong><small>${escapeHtml(formatUsdShort(win.otherRow.spendUsd))}</small></span></div>` : '';
   const hostHints = unattributedHosts.map(h => `${h.label} ${h.reason}`).join(', ');
   const extSub = hostHints ? `other clients or ${hostHints}` : 'other clients or unindexed hosts';
   const extVal = calibrated && win.externalFraction != null
     ? `<strong>${escapeHtml(formatPlanLimitPct(win.externalFraction))}</strong>`
-    : '<small>pending calibration</small>';
+    : '<small>Learning…</small>';
   const externalHtml = `<div class="plan-limit-row plan-limit-row-external"><span class="plan-limit-row-main"><span class="plan-limit-row-name">External / unattributed</span><span class="plan-limit-row-sub">${escapeHtml(extSub)}</span></span><span class="plan-limit-row-val">${extVal}</span></div>`;
   const emptyNote = !win.rows.length ? '<div class="plan-limit-note">No indexed spend in this weekly window yet.</div>' : '';
   const key = `${win.account}:${win.provider}:${win.limitId}`;
   const resetHtml = options.reset ? planLimitResetHtml(win, options.reset) : '';
-  return `<details class="plan-limit-breakdown" data-pl-key="${escapeHtml(key)}"${options.open ? ' open' : ''}><summary class="plan-limit-summary"><span class="plan-limit-toggle">Estimated breakdown</span><span class="plan-limit-meta">${escapeHtml(meta)}</span></summary><div class="plan-limit-body">${rowsHtml}${otherHtml}${emptyNote}${externalHtml}${resetHtml}</div></details>`;
+  return `<details class="plan-limit-breakdown" data-pl-key="${escapeHtml(key)}"${options.open ? ' open' : ''}><summary class="plan-limit-summary"><span class="plan-limit-toggle">${calibrated ? 'Estimated quota' : 'Observed spend'}</span><span class="plan-limit-meta">${escapeHtml(meta)}</span></summary><div class="plan-limit-body">${rowsHtml}${otherHtml}${emptyNote}${externalHtml}${resetHtml}</div></details>`;
 }
 
 function depletionHtml(eta: number | null | undefined, reset: number | null | undefined, now: number): string {
@@ -576,7 +576,7 @@ export function usageLimitsHtml(
     const available = report.resetCredits.length
       ? credits.reduce((sum, credit) => sum + (credit.remainingCount ?? 1), 0)
       : report.availableCount ?? 0;
-    const resets = available ? `<div class="usage-limit-resets"><div class="usage-limit-head"><span>Resets available</span><small>${available}</small></div>${credits.map(credit => {
+    const resets = available ? `<div class="usage-limit-resets"><div class="usage-limit-head"><span>Quota reset credits</span><small>${available}</small></div>${credits.map(credit => {
       const count = (credit.remainingCount ?? 1) > 1 ? `${credit.remainingCount}× ` : '';
       const expires = credit.expiresAt != null
         ? `expires ${formatLimitReset(credit.expiresAt, now)} · ${new Date(credit.expiresAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`
@@ -599,5 +599,5 @@ export function usageLimitsHtml(
   if (!reports.length && !passive.size && !errors.length && !noUsageBody) return '';
   const errHtml = errors.map(e =>
     `<div class="usage-limits-error">${escapeHtml(e.harnessLabel)} on ${escapeHtml(e.hostLabel)}: ${escapeHtml(e.error)}</div>`).join('');
-  return `<section class="usage-section usage-limits"><h4>Subscription limits <span class="usage-hint">reported by the harness CLI — quota, not spend</span></h4>${body}${passiveBody}${noUsageBody}${errHtml}</section>`;
+  return `<section class="usage-section usage-limits"><h4>Subscription limits <span class="usage-hint">Provider quota, not spend</span></h4>${body}${passiveBody}${noUsageBody}${errHtml}</section>`;
 }

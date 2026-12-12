@@ -397,7 +397,7 @@ for (const [label, viewport] of [
     expect(fx.heartbeatCount).toBe(0);
     expect(fx.releaseCount).toBe(0);
 
-    // Clicking "Take Over" inside the panel opens the standalone Desktop pane and NEVER calls takeover/heartbeat/release itself.
+    // Opening the standalone Desktop pane NEVER calls takeover/heartbeat/release itself.
     await page.locator('#cuPanelTakeoverBtn').click();
     await expect(page.locator('.main')).toHaveClass(/cu-viewer-open/);
     await expect(page.locator('#cuViewerView')).toBeVisible();
@@ -417,6 +417,7 @@ for (const [label, viewport] of [
     await expect(page.locator('#cuSeatBadge')).toHaveText('You have control');
     await expect(page.locator('#cuViewerModePill')).toHaveText('Interactive');
     await expect(page.locator('#cuHandBackBtn')).toBeVisible();
+    await expect(page.locator('#cuHandBackBtn')).toHaveText('Return to agent');
     expect(fx.takeoverCount).toBe(1);
     expect(fx.takeoverPayload).toEqual({ label: 'pi-dish', ttlSec: 600 });
     expect(fx.seatState).toBe('human');
@@ -915,7 +916,7 @@ test('Slice 2 phone (390x844): per-session full ownerId badges, desktop-access-l
   await expect(page.locator('#cuPanelSummary')).toHaveAttribute('data-owner', 'this');
 
   // Re-adopted/expired session with cuDesktopAccessLost on rowTwo shows honest
-  // "desktop access lost — restart session" badge even when broker seat is idle.
+  // "desktop access lost" badge even when broker seat is idle.
   seatState = 'idle';
   epoch = 1;
   rowTwoAccessLost = true;
@@ -934,11 +935,11 @@ test('Slice 2 phone (390x844): per-session full ownerId badges, desktop-access-l
     }));
   });
   await page.evaluate(() => fixtureApp.features.sidebarLists.refresh());
-  await expect(page.locator('#cuPanelSummary')).toHaveText('desktop access lost — restart session');
+  await expect(page.locator('#cuPanelSummary')).toHaveText('desktop access lost');
   await page.locator('#cuSessionPanelToggle').click();
-  await expect(page.locator('#cuPanelSeatBadge')).toHaveText('Desktop access lost — restart session');
+  await expect(page.locator('#cuPanelSeatBadge')).toHaveText('Desktop access lost');
   await page.getByRole('button', { name: 'Open session list' }).filter({ visible: true }).click();
-  await expect(rowTwo.locator('.cu-seat-cue')).toHaveText('desktop access lost — restart session');
+  await expect(rowTwo.locator('.cu-seat-cue')).toHaveText('desktop access lost');
 
   // While startup reconcile is still checking, cuDesktopChecking holds the sidebar badge
   // (no transient desktop-access-lost flash) and shows "Checking…" in the open panel header.

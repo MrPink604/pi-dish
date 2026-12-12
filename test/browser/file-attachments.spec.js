@@ -85,7 +85,7 @@ async function chips(page) {
     // A second send waits for the upload instead of overtaking it.
     await page.locator('#promptInput').fill('second');
     await page.evaluate(() => fixtureApp.features.composerSubmit.sendPrompt());
-    await (0, fixtures_js_1.expect)(page.locator('#status')).toContainText('Wait for the attachments to finish uploading');
+    await (0, fixtures_js_1.expect)(page.locator('#status')).toContainText('Uploading attachments…');
     await held.continue();
     await fixtures_js_1.expect.poll(() => sentPrompts(fleet.peer).length).toBe(1);
     const [movie] = attachedPaths(fleet.peer);

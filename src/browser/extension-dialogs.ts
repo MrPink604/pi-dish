@@ -40,14 +40,14 @@ function dialogTitle(req: ExtensionRequest): string {
 function dialogCollapsedLabel(req: ExtensionRequest): string {
   if (req.method === 'ask') {
     return req.questions.length === 1
-      ? `Question pending: ${req.questions[0]?.question || ''}`
-      : `${req.questions.length} questions pending — click to answer`;
+      ? `Question: ${req.questions[0]?.question || ''}`
+      : `Answer ${req.questions.length} questions`;
   }
   if (req.method === 'form') {
     const summary = req.form ? formSummary(req.form) : '';
-    return summary ? `Question pending: ${summary}` : 'Question pending — click to answer';
+    return summary ? `Question: ${summary}` : 'Answer question';
   }
-  return `${dialogTitle(req)} pending — click to answer`;
+  return `Continue ${dialogTitle(req)}`;
 }
 /**
  * Closing a Yes/No select answers No: hosts that persist only a received choice
@@ -209,15 +209,14 @@ export function createExtensionDialogs(options: {
     updateExtDialogDock();
   }
 
-  // Minimize backgrounds the card; close cancels.
-  function buildExtDialogCard(requestId: string, events: AbortController, { title, bodyHtml, footerHtml, collapsedLabel, onClose }: { title: string; bodyHtml: string; footerHtml?: string; collapsedLabel: string; onClose: () => void }) {
+  function buildExtDialogCard(requestId: string, events: AbortController, { title, bodyHtml, footerHtml, collapsedLabel, closeLabel = 'Cancel', onClose }: { title: string; bodyHtml: string; footerHtml?: string; collapsedLabel: string; closeLabel?: 'Answer No' | 'Cancel'; onClose: () => void }) {
     const card = document.createElement('div');
     card.className = 'ext-ui-dialog-modal ext-ui-docked-dialog';
     card.innerHTML = `
       <div class="ext-ui-dialog-head">
         <div class="ext-ui-dialog-title">${escapeHtml(title)}</div>
-        <button class="ext-ui-dialog-min" title="Background — keep the composer usable and answer later">–</button>
-        <button class="ext-ui-dialog-close" title="Dismiss (cancel)">×</button>
+        <button class="ext-ui-dialog-min" title="Minimize to answer later" aria-label="Minimize to answer later">–</button>
+        <button class="ext-ui-dialog-close">${closeLabel}</button>
       </div>
       <div class="ext-ui-dialog-body">${bodyHtml}</div>
       ${footerHtml ? `<div class="ext-ui-dialog-foot">${footerHtml}</div>` : ''}
@@ -242,7 +241,7 @@ export function createExtensionDialogs(options: {
     const { endpoint, dialogKey } = opened;
     const questions = req.questions;
     if (!questions.length) {
-      options.toast('Ask dialog had no valid questions', 'warning');
+      options.toast('No valid questions to display.', 'warning');
       return;
     }
 
@@ -273,7 +272,7 @@ export function createExtensionDialogs(options: {
               }).join('')}
             </div>
             <input class="ext-ui-dialog-input ext-ui-ask-custom" data-question-index="${questionIndex}"
-              type="text" placeholder="Other (type your own)">
+              type="text" placeholder="Other answer">
             <input class="ext-ui-dialog-input ext-ui-ask-note" data-question-index="${questionIndex}"
               type="text" placeholder="Optional note">
             <div class="ext-ui-ask-error" hidden>Choose an option or enter your own answer.</div>
@@ -454,11 +453,13 @@ export function createExtensionDialogs(options: {
 
     const title = dialogTitle(req);
     const events = new AbortController();
+    const closeResponse = dialogCloseResponse(req);
     const card = buildExtDialogCard(dialogKey, events, {
       title,
       bodyHtml,
       collapsedLabel: dialogCollapsedLabel(req),
-      onClose: () => sendExtDialogResponse(dialogKey, dialogCloseResponse(req), card),
+      closeLabel: 'value' in closeResponse ? 'Answer No' : 'Cancel',
+      onClose: () => sendExtDialogResponse(dialogKey, closeResponse, card),
     });
 
     card.querySelectorAll<HTMLButtonElement>('.ext-ui-dialog-option').forEach(btn => {
@@ -530,7 +531,7 @@ export function createExtensionDialogs(options: {
           <button class="ext-ui-dialog-btn primary" data-action="submit">Submit</button>
         </div>`;
         // Host instructions already explain the paste fallback; otherwise say it here.
-        if (prompt.kind === 'code' && !auth.instructions) bodyHtml += '<div class="ext-ui-auth-hint">Signing in on another device, like your phone? If sign-in ends on a page that won’t load, copy that page’s full address and paste it here.</div>';
+        if (prompt.kind === 'code' && !auth.instructions) bodyHtml += '<div class="ext-ui-auth-hint">If the final sign-in page won’t load, paste its full address here.</div>';
       }
     } else if (auth.url || auth.userCode) bodyHtml += '<div class="ext-ui-auth-waiting">Waiting for sign-in to finish…</div>';
     bodyHtml += '<div class="ext-ui-auth-submitting" hidden>Submitting…</div>';
@@ -538,7 +539,7 @@ export function createExtensionDialogs(options: {
     const title = req.title || 'Log in';
     const events = new AbortController();
     const card = buildExtDialogCard(dialogKey, events, {
-      title, bodyHtml, collapsedLabel: `${title} pending — click to continue`,
+      title, bodyHtml, collapsedLabel: `Continue ${title}`,
       onClose: () => sendExtDialogResponse(dialogKey, { cancelled: true }, card),
     });
     card.classList.add('ext-ui-auth-dialog');

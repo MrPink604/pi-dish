@@ -210,7 +210,7 @@ async function initial(page) { await page.evaluate(() => { window.transcriptLoad
     (0, fixtures_js_1.expect)(restored).toBe(true);
     await (0, fixtures_js_1.expect)(page.locator('#messages .transcript-gap')).toHaveCount(0);
     await (0, fixtures_js_1.expect)(page.locator('#messages > details.tool-group')).toHaveCount(2);
-    await (0, fixtures_js_1.expect)(page.locator('#messages .tool-group-label')).toHaveText(['⚡ 1 tool use', '⚡ 1 tool use']);
+    await (0, fixtures_js_1.expect)(page.locator('#messages .tool-group-label')).toHaveText(['1 tool use', '1 tool use']);
     await page.locator('#messages > details.tool-group > summary').first().click();
     await (0, fixtures_js_1.expect)(page.locator('#messages [data-msg-index="0"]')).toBeVisible();
     await (0, fixtures_js_1.expect)(page.locator('#messages [data-msg-index="1"]')).toBeHidden();

@@ -188,7 +188,7 @@ export function createReviewInbox(options: {
     if (total) total.textContent = entries.length ? String(entries.length) : '';
     if (!body) return;
     const wanted = entries.map(entry => { const key = keyOf(entry); return { key, html: entryHtml(entry, key) }; });
-    if (!wanted.length) wanted.push({ key: 'empty', html: '<p class="review-inbox-empty" data-review-inbox-key="empty">Nothing waiting.</p>' });
+    if (!wanted.length) wanted.push({ key: 'empty', html: '<p class="review-inbox-empty" data-review-inbox-key="empty">No pending reviews reported.</p>' });
     const silent = options.hosts().filter(host => !options.supports(host));
     if (silent.length) {
       const labels = silent.map(host => escapeHtml(options.hostLabel(host.hostId || null))).join(', ');

@@ -219,8 +219,8 @@ export function createHarnessSettings(options: {
     const callout = root.ownerDocument.createElement('div');
     callout.className = 'hs-omp-allowlist-callout';
     callout.innerHTML = `<div class="hs-omp-allowlist-copy">
-      <strong>Fleet model allow-list (<code>enabledModels</code>)</strong>
-      <small>Managed in <code>fleet.yml</code> (overrides <code>~/.omp/agent/config.yml</code> across hosts).</small>
+      <strong>Fleet model allow-list</strong>
+      <small>Fleet setting: <code>enabledModels</code> in <code>fleet.yml</code> overrides <code>~/.omp/agent/config.yml</code> on every host.</small>
     </div>${known === false
       ? '<small class="omp-models-unavailable-hint">Unavailable on this host</small>'
       : '<button type="button" class="btn-small" id="hsOpenOmpModels">Edit allow-list</button>'}`;
@@ -245,7 +245,7 @@ export function createHarnessSettings(options: {
           <strong>${escapeHtml(row.name)}</strong>
           <code class="model-role-key">${escapeHtml(row.key)}</code>
           <small>${escapeHtml(row.description)}</small>
-          ${row.override ? `<small class="model-role-override">project override: ${escapeHtml(row.override)} (.omp/config.yml wins here)</small>` : ''}
+          ${row.override ? `<small class="model-role-override">Project override (.omp/config.yml): ${escapeHtml(row.override)}</small>` : ''}
         </div>
         ${modelPickerHtml('model-role-select', `data-role="${escapeHtml(row.key)}" aria-label="${escapeHtml(`${row.name} model`)}"`, model, '(unset)')}
         <select class="model-role-level" data-role="${escapeHtml(row.key)}" data-initial="${escapeHtml(level)}"
@@ -325,7 +325,7 @@ export function createHarnessSettings(options: {
           <span class="hs-agent-source hs-agent-source-${escapeHtml(agent.source || 'bundled')}">${escapeHtml(agent.source || 'bundled')}</span>
           ${definition ? `<code class="hs-agent-definition">${escapeHtml(definition)}</code>` : ''}
           <small>${escapeHtml(agent.description || '')}</small>
-          ${overrides.length ? `<small class="model-role-override">project override: ${escapeHtml(overrides.join(', '))} (.omp/config.yml wins here)</small>` : ''}
+          ${overrides.length ? `<small class="model-role-override">Project override (.omp/config.yml): ${escapeHtml(overrides.join(', '))}</small>` : ''}
         </div>
         <div class="hs-agent-controls">
           <div class="hs-agent-field hs-agent-model-field"><span>Model</span>
