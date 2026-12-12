@@ -632,21 +632,29 @@ function estimateDepletion(
   const { r: reset, u: used, t } = latest;
   if (reset == null || reset <= now || t > now || !(used > 0 && used < 1)) return;
   const start = (sliding ? t : reset) - duration;
+  if (t < start) return;
   let anchor: MeterReading | undefined;
+  let canUseWindowStart = !sliding;
   if (history) for (let i = history.length - 1; i >= 0; i--) {
     const entry = history[i];
     const sample = 'sample' in entry ? entry.sample : entry;
     if (sample.t >= t) continue;
-    if (sample.t < start || isNewEpoch(sample, anchor ?? latest, sliding)) break;
-    if (sample.plan && latest.plan && sample.plan !== latest.plan) break;
-    if (!sliding && sample.r != null && Math.abs(sample.r - reset) > RESET_SHIFT_MS) break;
+    if (sample.t < start) break;
+    if (isNewEpoch(sample, anchor ?? latest, sliding)
+      || (sample.plan && latest.plan && sample.plan !== latest.plan)
+      || (!sliding && sample.r != null && Math.abs(sample.r - reset) > RESET_SHIFT_MS)) {
+      // A credit or plan change invalidates the nominal window's zero baseline.
+      canUseWindowStart = false;
+      break;
+    }
     anchor = sample;
   }
   // A single reading can still anchor a fixed window at zero. A sliding
   // window's reset moves with usage, so it needs an observed net increase.
   if (anchor && t - anchor.t < DEDUP_MS) anchor = undefined;
-  if (!anchor && sliding) return;
-  const elapsed = t - (anchor?.t ?? start);
+  if (!anchor && !canUseWindowStart) return;
+  // Include idle time since the last meter tick in this window's average.
+  const elapsed = now - (anchor?.t ?? start);
   const delta = used - (anchor?.u ?? 0);
   if (elapsed < DEDUP_MS || delta < 0.0001) return;
   return Math.min(reset, now + Math.round((1 - used) * elapsed / delta));
@@ -670,6 +678,7 @@ export function projectUsageReport(report: {
     const history = weekly && provider ? getStore(now).samples.get(keyOf({
       account: DEFAULT_ACCOUNT, provider, limitId: weeklyLimitId(provider, limit.id),
     })) : undefined;
+    limit.resetsAt = normalizeResetMs(limit.resetsAt);
     const eta = estimateDepletion({ t, u: limit.usedFraction, r: limit.resetsAt, plan: report.planType },
       now, limit.durationMs ?? (weekly ? WEEK_MS : FIVE_HOURS_MS), history, provider === 'google-antigravity');
     if (eta != null) limit.depletesAt = eta;

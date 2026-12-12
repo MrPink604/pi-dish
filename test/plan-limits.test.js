@@ -121,6 +121,11 @@ test('depletion uses the whole current meter epoch, independently of spend calib
     const current = makeSample({ t: NOW, u: 0.5, r });
     assert.equal(eta(makeSample({ t: start - HOUR, u: 0.9, r: start }), first, makeSample({ t: NOW - HOUR, u: 0.5, r }), current), NOW + 2 * DAY, 'steady burn despite a flat last hour');
     assert.equal(eta(makeSample({ t: start + HOUR, u: 0.7, r }), { ...first, u: 0.1 }, current), NOW + 30 * HOUR, 'a redeemed credit discards pre-drop samples');
+    const creditReset = NOW + 2 * DAY;
+    assert.equal(eta(makeSample({ t: NOW - 2 * HOUR, u: 0.9, r: creditReset }), makeSample({ t: NOW, u: 0.3, r: creditReset })), undefined, 'a first post-credit reading cannot use the preceding five days');
+    assert.equal(eta({ ...first, r: r + HOUR }, current), undefined, 'a different reset invalidates the zero baseline');
+    assert.equal(eta(first, { ...current, t: NOW - 12 * HOUR }), NOW + 2 * DAY, 'idle hours count in the average');
+    assert.equal(eta({ ...first, plan: 'pro' }, { ...current, plan: 'max' }), undefined, 'do not measure across plans');
     assert.equal(eta({ ...first, u: 0.45 }, current), r, 'capped at reset');
     assert.equal(eta({ ...first, u: 0.5 }, current), undefined, 'flat meter is not a fallback');
     assert.equal(eta({ ...first, u: 0.499999 }, current), undefined, 'negligible gain');
@@ -133,6 +138,9 @@ test('depletion uses the whole current meter epoch, independently of spend calib
     const gemini = { ...current, provider: 'google-antigravity', limitId: 'gemini-weekly' };
     assert.equal(eta(gemini), undefined, 'a moving reset cannot anchor one reading');
     assert.equal(eta({ ...gemini, t: NOW - DAY, r: r - DAY, u: 0.25 }, gemini), NOW + 2 * DAY);
+    assert.equal(eta({ ...gemini, t: NOW - 5 * DAY, u: 0.3 }, { ...gemini, u: 0.8 }), NOW + 2 * DAY, 'sliding history extends back a week from the reading, not the upcoming reset');
+    assert.equal(eta({ ...gemini, t: NOW - plan_limits_js_1.WEEK_MS - 6 * HOUR, u: 0.3 }, { ...gemini, t: NOW - 12 * HOUR, u: 0.8 }), NOW + (plan_limits_js_1.WEEK_MS + 6 * HOUR) * 0.4, 'a stale sliding meter selects history at sample time but averages through now');
+    assert.equal(eta({ ...gemini, t: NOW - plan_limits_js_1.WEEK_MS - HOUR, u: 0.25 }, gemini), undefined, 'older sliding readings are excluded');
 });
 test('five-hour forecasts use elapsed window time without collecting weekly samples', () => {
     const limit = { id: 'provider:5h', windowLabel: '5 hours', label: 'Requests', resetsAt: NOW + 3 * HOUR };
@@ -140,10 +148,12 @@ test('five-hour forecasts use elapsed window time without collecting weekly samp
         provider: 'provider', fetchedAt: NOW, planType: null, limits: [
             { ...limit, usedFraction: 0.8 }, { ...limit, usedFraction: 0.4 }, { ...limit, usedFraction: 0 },
             { ...limit, id: 'daily', windowLabel: 'daily', usedFraction: 0.8 },
+            { ...limit, resetsAt: limit.resetsAt / 1000, usedFraction: 0.8 },
         ],
     };
     (0, plan_limits_js_1.projectUsageReport)(report, NOW);
-    assert.deepEqual(report.limits.map(l => l.depletesAt), [NOW + HOUR / 2, NOW + 3 * HOUR, undefined, undefined]);
+    assert.deepEqual(report.limits.map(l => l.depletesAt), [NOW + HOUR / 2, NOW + 3 * HOUR, undefined, undefined, NOW + HOUR / 2]);
+    assert.equal(report.limits[4].resetsAt, limit.resetsAt, 'the countdown and forecast both use milliseconds');
 });
 test('calibration handles resets, reset-credit drops, Antigravity sliding decay, external skew and conservation', () => {
     // 1) Scheduled reset + mid-epoch reset-credit drop + external skew resistance

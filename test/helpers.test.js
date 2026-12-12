@@ -1293,13 +1293,15 @@ test('mergeUsageLimits collapses agreeing rows and qualifies differing ones', ()
     const report = (limits, { planType = 'pro', fetchedAt = now, provider = 'fakeprov' } = {}) => ({ provider, planType, fetchedAt, limits });
     let merged = H.mergeUsageLimits([
         entry('host-a', [report([limit(0.42, now + 86400000)])]),
-        entry('host-b', [report([limit(0.43, now + 86400000 + 5 * 60000)], { fetchedAt: now - 60000 })]),
+        entry('host-b', [report([limit(0.43, now + 86400000 + 5 * 60000, { depletesAt: now + 3600000 })], { fetchedAt: now - 60000 })]),
+        entry('host-c', [report([limit(0.42, now + 86400000, { depletesAt: now + 7200000 })], { fetchedAt: now - 120000 })]),
     ]);
     assert.equal(merged.reports.length, 1);
     const shared = (0, test_types_js_1.present)(merged.reports[0]), sharedLimit = (0, test_types_js_1.present)(shared.limits[0]);
     assert.equal(shared.limits.length, 1, 'near-identical rows collapse');
     assert.equal(sharedLimit.hosts, null, 'a fleet-wide row carries no qualifier');
     assert.equal(sharedLimit.usedFraction, 0.42, 'the freshest report wins');
+    assert.equal(sharedLimit.depletesAt, now + 3600000, 'the freshest available forecast survives an older-version representative');
     assert.equal(shared.planType, 'pro');
     merged = H.mergeUsageLimits([
         entry('host-a', [report([limit(0.1, now + 86400000)])]),

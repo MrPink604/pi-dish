@@ -414,14 +414,17 @@ export function mergeUsageLimits(entries: readonly UsageLimitEntry[] | null | un
     const limits = [...prov.groups.values()].flatMap(group => {
       // Freshest first; each row joins the first cluster whose representative
       // it agrees with, else founds its own.
-      const clusters: { rep: HostUsageLimit; hosts: string[] }[] = [];
+      const clusters: { rep: HostUsageLimit; hosts: string[]; depletesAt?: number | null }[] = [];
       for (const row of [...group.rows].sort((a, b) => b.fetchedAt - a.fetchedAt)) {
         const cluster = clusters.find(c => equivalent(c.rep, row));
-        if (cluster) cluster.hosts.push(row.hostLabel);
-        else clusters.push({ rep: row, hosts: [row.hostLabel] });
+        if (cluster) {
+          cluster.hosts.push(row.hostLabel);
+          // The freshest host may predate forecasts. Keep the first one in this cluster.
+          cluster.depletesAt ??= row.depletesAt;
+        } else clusters.push({ rep: row, hosts: [row.hostLabel], depletesAt: row.depletesAt });
       }
       return clusters.map(c => ({
-        ...c.rep,
+        ...c.rep, depletesAt: c.depletesAt,
         hosts: c.hosts.length >= hostCount ? null : [...new Set(c.hosts)].sort(),
       }));
     });
