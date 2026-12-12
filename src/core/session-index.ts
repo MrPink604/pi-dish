@@ -68,8 +68,9 @@ interface MetaEntry extends CacheStamp {
   info: IndexedSessionInfo; profileId: string; profileVersion: number; pricingRevision: string; cacheRetentionRevision: string;
   ctimeMs?: number; dev?: number; ino?: number;
 }
-interface TextEntry extends CacheStamp { text: string; endsNl: boolean; tree: boolean; leafId: string | null }
+interface TextEntry extends CacheStamp { text: string | TextRange; endsNl: boolean; tree: boolean; leafId: string | null }
 interface SkillsEntry extends CacheStamp { records: SkillActivation[]; state: SkillState | null }
+type IndexEntry = MetaEntry | TextEntry | SkillsEntry;
 interface IndexState {
   metaLog: NdjsonLog; textLog: NdjsonLog; skillsLog: NdjsonLog;
   meta: Map<string, MetaEntry>; text: Map<string, TextEntry>; skills: Map<string, SkillsEntry>;
@@ -84,6 +85,8 @@ function persistedFlag(value: unknown): boolean {
 
 const SYNC_BUDGET_DEFAULT = 20;
 const FLUSH_MS = 500;
+const FLUSH_BYTES = 1024 * 1024;
+const SEARCH_IDLE_MS = 60_000;
 const COMPACT_MIN_DEAD_BYTES = 1_000_000;
 // Bumping a schema version re-indexes stale entries through the bounded backlog.
 const META_SCHEMA_VERSION = 18;
@@ -102,84 +105,191 @@ export function setSkillRoots(skillFilePaths: readonly string[] | null | undefin
   skillCtx = { roots };
 }
 
+/** Byte positions belong to one generation of the log, never to its replacement. */
+interface LogFile { filePath: string; dev: number; ino: number }
+function logFile(filePath: string, fd: number): LogFile {
+  const { dev, ino } = fs.fstatSync(fd);
+  return { filePath, dev, ino };
+}
+
+class TextRange {
+  constructor(readonly log: LogFile, readonly offset: number, readonly bytes: number) {}
+
+  read(file: string, entry: TextEntry): string {
+    const line = readByteRange(this.log.filePath, this.offset, this.offset + this.bytes, this.log);
+    const row: unknown = JSON.parse(line);
+    if (!isRecord(row) || row.f !== file || row.m !== entry.mtimeMs || row.s !== entry.size ||
+        (row.ver ?? 0) !== entry.version || typeof row.t !== 'string') throw new Error('Stale search text range');
+    return row.t;
+  }
+}
+
+// A typed query usually scans the same files on consecutive keystrokes. Reuse
+// those decodes for the burst, not for the lifetime of the server. Dirty text
+// lives on the entry itself and is never discarded by this timer.
+let hotText = new WeakMap<TextRange, string>();
+let idleTimer: NodeJS.Timeout | undefined;
+function clearHotText() {
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+  hotText = new WeakMap();
+}
+function searchText(file: string, entry: TextEntry): string {
+  const text = entry.text;
+  if (typeof text === 'string') return text;
+  if (idleTimer) idleTimer.refresh();
+  else idleTimer = setTimeout(clearHotText, SEARCH_IDLE_MS).unref();
+  let value = hotText.get(text);
+  if (value === undefined) {
+    value = text.read(file, entry);
+    hotText.set(text, value);
+  }
+  return value;
+}
+
+/** Keep only the incomplete record across reads. Decode after finding the LF
+ * byte, including when a UTF-8 character straddles two reads. */
+function* logLines(fd: number) {
+  let data = Buffer.allocUnsafe(256 * 1024);
+  let tail = 0, offset = 0;
+  for (;;) {
+    if (tail === data.length) {
+      const larger = Buffer.allocUnsafe(data.length * 2);
+      data.copy(larger);
+      data = larger;
+    }
+    const n = fs.readSync(fd, data, tail, data.length - tail, null);
+    if (!n) {
+      if (tail) yield { line: data.toString('utf8', 0, tail), offset, bytes: tail, last: true };
+      return;
+    }
+    const chunk = data.subarray(0, tail + n);
+    let start = 0;
+    for (let end = chunk.indexOf(10, tail); end >= 0; end = chunk.indexOf(10, start)) {
+      yield { line: chunk.toString('utf8', start, end), offset: offset + start, bytes: end - start, last: false };
+      start = end + 1;
+    }
+    tail = chunk.length - start;
+    if (start && tail) chunk.copyWithin(0, start);
+    offset += start;
+  }
+}
+
+interface PendingLine { line: string; bytes: number; entry?: TextEntry; size?: number }
+
 /** One append-only NDJSON file: load-latest-wins, buffered appends, compaction. */
 class NdjsonLog {
-  filePath: string;
-  buffer: string[];
-  flushTimer: NodeJS.Timeout | null;
-  liveBytes: number;
-  deadBytes: number;
-  constructor(filePath: string) {
-    this.filePath = filePath;
-    this.buffer = [];
-    this.flushTimer = null;
-    this.liveBytes = 0;
-    this.deadBytes = 0;
-  }
+  buffer: PendingLine[] = [];
+  bufferedBytes = 0;
+  flushTimer: NodeJS.Timeout | null = null;
+  liveBytes = 0;
+  deadBytes = 0;
+  private unterminated = false;
+  constructor(readonly filePath: string) {}
 
-  /** Latest line per file wins; an unparseable (torn) line is counted dead and re-indexed by the scan. */
-  load() {
+  /** Latest line per file wins; an unparseable (torn) line is counted dead. */
+  load(coldText = false) {
     const entries = new Map<string, LogRow>();
-    let raw;
-    try { raw = fs.readFileSync(this.filePath, 'utf-8'); } catch { return entries; }
-    this.liveBytes = 0; this.deadBytes = 0;
-    for (const line of raw.split('\n')) {
-      if (!line) continue;
-      let obj: unknown;
-      try { obj = JSON.parse(line); } catch { this.deadBytes += line.length; continue; }
-      if (!isRecord(obj) || typeof obj.f !== 'string') { this.deadBytes += line.length; continue; }
-      const prev = entries.get(obj.f);
-      if (prev) this.deadBytes += prev._bytes;
-      if (obj.del) {
-        entries.delete(obj.f);
-        this.deadBytes += line.length;
-      } else {
-        entries.set(obj.f, { ...obj, f: obj.f, _bytes: line.length });
+    let fd;
+    try {
+      fd = fs.openSync(this.filePath, 'r');
+      const log = logFile(this.filePath, fd);
+      for (const { line, offset, bytes, last } of logLines(fd)) {
+        this.unterminated = last;
+        if (!line) continue;
+        let obj: unknown;
+        try { obj = JSON.parse(line); } catch { this.deadBytes += bytes; continue; }
+        if (!isRecord(obj) || typeof obj.f !== 'string') { this.deadBytes += bytes; continue; }
+        const prev = entries.get(obj.f);
+        if (prev) this.deadBytes += prev._bytes;
+        if (obj.del) {
+          entries.delete(obj.f);
+          this.deadBytes += bytes;
+        } else {
+          if (coldText && typeof obj.t === 'string') obj.t = new TextRange(log, offset, bytes);
+          entries.set(obj.f, { ...obj, f: obj.f, _bytes: bytes });
+        }
       }
+      for (const e of entries.values()) this.liveBytes += e._bytes;
+    } catch {
+      entries.clear();
+      this.deadBytes = 0;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
-    for (const e of entries.values()) this.liveBytes += e._bytes;
     return entries;
   }
 
-  append(obj: unknown): number {
+  append(obj: unknown, entry?: IndexEntry): number {
     const line = JSON.stringify(obj);
-    this.buffer.push(line);
-    this.liveBytes += line.length;
-    if (!this.flushTimer) {
-      this.flushTimer = setTimeout(() => this.flush(), FLUSH_MS);
-      this.flushTimer.unref?.();
-    }
-    return line.length;
+    const bytes = Buffer.byteLength(line);
+    if (this.bufferedBytes + bytes > FLUSH_BYTES) this.flush();
+    const pending: PendingLine = { line, bytes };
+    if (entry && 'text' in entry) { pending.entry = entry; pending.size = entry.size; }
+    this.buffer.push(pending);
+    this.bufferedBytes += bytes + 1;
+    this.liveBytes += bytes;
+    if (!this.flushTimer) this.flushTimer = setTimeout(() => this.flush(), FLUSH_MS).unref();
+    return bytes;
   }
 
   flush() {
     if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null; }
     if (!this.buffer.length) return;
-    const chunk = this.buffer.join('\n') + '\n';
-    this.buffer = [];
+    const chunk = this.buffer.length === 1 ? this.buffer[0]!.line + '\n' : this.buffer.map(p => p.line).join('\n') + '\n';
+    let fd;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-      fs.appendFileSync(this.filePath, chunk);
+      fd = fs.openSync(this.filePath, 'a');
+      const stats = fs.fstatSync(fd);
+      const log = { filePath: this.filePath, dev: stats.dev, ino: stats.ino };
+      let offset = stats.size;
+      if (this.unterminated) { fs.writeFileSync(fd, '\n'); offset++; }
+      fs.writeFileSync(fd, chunk);
+      this.unterminated = false;
+      for (const { entry, bytes, size } of this.buffer) {
+        // An in-memory extension can outrun the delayed write of its base.
+        if (entry && entry.size === size) entry.text = new TextRange(log, offset, bytes);
+        offset += bytes + 1;
+      }
     } catch (e) {
+      this.unterminated = true;
       console.error(`session-index: append to ${this.filePath} failed:`, errorMessage(e));
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+      this.buffer = [];
+      this.bufferedBytes = 0;
     }
   }
 
-  /** Rewrite the log to only the given entries (temp-file + rename). */
-  compact<T>(entries: Map<string, T>, encode: Encoder<T>): void {
+  /** Publish new offsets only after the whole replacement is visible. */
+  compact<T extends IndexEntry>(entries: Map<string, T>, encode: Encoder<T>): void {
     this.flush();
-    const lines = [];
+    const tmp = this.filePath + '.tmp';
     let bytes = 0;
-    for (const [file, entry] of entries) {
-      const line = JSON.stringify(encode(file, entry));
-      bytes += line.length;
-      lines.push(line);
-    }
+    const sizes: number[] = [];
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-      const tmp = this.filePath + '.tmp';
-      fs.writeFileSync(tmp, lines.length ? lines.join('\n') + '\n' : '');
+      const fd = fs.openSync(tmp, 'w');
+      let log;
+      try {
+        log = logFile(this.filePath, fd);
+        for (const [file, entry] of entries) {
+          const line = JSON.stringify(encode(file, entry));
+          const size = Buffer.byteLength(line);
+          fs.writeFileSync(fd, line + '\n');
+          sizes.push(size);
+          bytes += size;
+        }
+      } finally { fs.closeSync(fd); }
       fs.renameSync(tmp, this.filePath);
+      let offset = 0, i = 0;
+      for (const entry of entries.values()) {
+        entry._bytes = sizes[i++]!;
+        if ('text' in entry) entry.text = new TextRange(log, offset, entry._bytes);
+        offset += entry._bytes + 1;
+      }
+      this.unterminated = false;
       this.liveBytes = bytes;
       this.deadBytes = 0;
     } catch (e) {
@@ -230,8 +340,8 @@ function getState(): IndexState {
         cacheRetentionRevision: typeof e.cr === 'string' ? e.cr : '', _bytes: e._bytes,
       });
     }
-    for (const [f, e] of st.textLog.load()) {
-      if (!finite(e.m) || !finite(e.s) || typeof e.t !== 'string' ||
+    for (const [f, e] of st.textLog.load(true)) {
+      if (!finite(e.m) || !finite(e.s) || !(e.t instanceof TextRange) ||
           !persistedFlag(e.nl) ||
           !persistedFlag(e.tr) ||
           !(e.l === undefined || e.l === null || typeof e.l === 'string')) { st.textLog.markDead(e._bytes); continue; }
@@ -260,8 +370,9 @@ function getState(): IndexState {
 
 const encodeMeta = (f: string, e: MetaEntry) => ({ f, m: e.mtimeMs, s: e.size, c: e.ctimeMs, d: e.dev, i: e.ino, ver: META_SCHEMA_VERSION, p: e.profileId, pv: e.profileVersion, pr: e.pricingRevision, cr: e.cacheRetentionRevision, v: e.info });
 const encodeText = (f: string, e: TextEntry) => ({
-  f, m: e.mtimeMs, s: e.size, ver: TEXT_SCHEMA_VERSION,
-  nl: e.endsNl ? 1 : 0, tr: e.tree ? 1 : 0, l: e.leafId || undefined, t: e.text,
+  f, m: e.mtimeMs, s: e.size, ver: e.version,
+  nl: e.endsNl ? 1 : 0, tr: e.tree ? 1 : 0, l: e.leafId || undefined,
+  t: typeof e.text === 'string' ? e.text : e.text.read(f, e),
 });
 const encodeSkills = (f: string, e: SkillsEntry) => ({ f, m: e.mtimeMs, s: e.size, ver: SKILLS_SCHEMA_VERSION, st: e.state || undefined, r: e.records });
 
@@ -412,9 +523,11 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
     delta = readByteRange(file, meta.size, stats.size);
     entries = parseSessionEntries(delta);
     extension = extendSearchIndexFromEntries(entries, text.tree, text.leafId);
-    if (extension) checkSearchLeaf(extension);
+    if (!extension) return null;
+    checkSearchLeaf(extension);
+    // An extension is not persisted, so retain its base even for a text-free delta.
+    if (typeof text.text !== 'string') text.text = hotText.get(text.text) ?? text.text.read(file, text);
   } catch { return null; }
-  if (!extension) return null;
   try {
     extendSessionInfoFromEntries(meta.info, entries, stats.mtime, candidate, ctx.cacheConfig);
     const agyBrainProbes = candidate.harnessId === 'agy' && candidate.profileId !== AGY_BRAIN_PROFILE_ID
@@ -454,10 +567,10 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
   return meta.info;
 }
 
-function setEntry<T extends CacheStamp>(map: Map<string, T>, log: NdjsonLog, file: string, entry: T, encode: Encoder<T>): void {
+function setEntry<T extends IndexEntry>(map: Map<string, T>, log: NdjsonLog, file: string, entry: T, encode: Encoder<T>): void {
   const prev = map.get(file);
   if (prev) log.markDead(prev._bytes || 0);
-  entry._bytes = log.append(encode(file, entry));
+  entry._bytes = log.append(encode(file, entry), entry);
   map.set(file, entry);
   if (log.needsCompaction()) log.compact(map, encode);
 }
@@ -563,14 +676,15 @@ export function getSearchText(input: SessionSource): string {
       meta.profileId === candidate.profileId && meta.profileVersion === candidate.profileVersion &&
       meta.ctimeMs === stats.ctimeMs && meta.dev === stats.dev && meta.ino === stats.ino &&
       cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
-    return cached.text;
+    try { return searchText(file, cached); } catch { /* Log removed or replaced: rebuild from JSONL. */ }
   }
   // Freshness inputs are loaded only by the rebuild paths below: a fresh entry
   // would otherwise stat settings.json and re-hash the pricing catalog.
   const ctx = scanContext();
-  if (tryExtendIndexEntry(st, candidate, stats, ctx)) return st.text.get(file)!.text;
-  try { indexFile(st, candidate, stats, ctx); } catch { return ''; }
-  return st.text.get(file)!.text;
+  try {
+    if (!tryExtendIndexEntry(st, candidate, stats, ctx)) indexFile(st, candidate, stats, ctx);
+    return searchText(file, st.text.get(file)!);
+  } catch { return ''; }
 }
 
 /** Throws when the file is unreadable. */
@@ -591,12 +705,21 @@ export function getSessionInfo(input: SessionSource): SessionInfo {
   return pub;
 }
 
-function readByteRange(file: string, start: number, end: number): string {
+function readByteRange(file: string, start: number, end: number, generation?: LogFile): string {
   const fd = fs.openSync(file, 'r');
   try {
-    const buf = Buffer.alloc(end - start);
-    const n = fs.readSync(fd, buf, 0, buf.length, start);
-    return buf.toString('utf-8', 0, n);
+    if (generation) {
+      const stats = fs.fstatSync(fd);
+      if (stats.dev !== generation.dev || stats.ino !== generation.ino) throw new Error('Replaced search log');
+    }
+    const buf = Buffer.allocUnsafe(end - start);
+    let n = 0;
+    while (n < buf.length) {
+      const count = fs.readSync(fd, buf, n, buf.length - n, start + n);
+      if (!count) throw new Error('Short index read');
+      n += count;
+    }
+    return buf.toString('utf-8');
   } finally {
     fs.closeSync(fd);
   }
@@ -624,6 +747,7 @@ export function getSkillActivations(filter: { skill?: string; sinceMs?: number; 
 
 /** Test hook: flush pending appends and forget in-memory state. */
 export function resetForTests(): void {
+  clearHotText();
   for (const st of states.values()) {
     st.backlog.clear();
     st.metaLog.flush(); st.textLog.flush(); st.skillsLog.flush();

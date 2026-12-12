@@ -134,6 +134,81 @@ test('index persists: a zero-budget scan after state reset still serves entries'
     assert.ok((0, test_types_js_1.present)(infos.get(file)).lastActivity instanceof Date, 'lastActivity revived as Date');
     assert.ok(index.getSearchText(sourceForFile(file)).includes('persisted needle'), 'search text survived too');
 });
+test('a warm catalog leaves prose on disk; searches reuse it only until idle', t => {
+    const one = sourceForFile(writeSession([userMsg('find this café')]));
+    const two = sourceForFile(writeSession([userMsg('other file')]));
+    index.scanSessions([one, two]);
+    index.resetForTests();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const log = path.join(indexDir, 'text.ndjson');
+    const opens = t.mock.method(fs, 'openSync');
+    const reads = (file) => opens.mock.calls.filter(call => call.arguments[0] === file).length;
+    assert.equal(withBudget(0, () => index.scanSessions([one, two])).indexing, false);
+    const replay = reads(log);
+    assert.equal(index.getSessionInfo(one).messageCount, 1);
+    assert.equal(reads(log), replay);
+    assert.equal(index.getSearchText(one), 'find this café');
+    assert.equal(reads(log), replay + 1, 'only the requested text was loaded');
+    assert.equal(index.getSearchText(one), 'find this café');
+    assert.equal(reads(log), replay + 1, 'repeated searches share the decoded row');
+    t.mock.timers.tick(120_000);
+    assert.equal(index.getSearchText(one), 'find this café');
+    assert.equal(reads(log), replay + 2, 'idle search text was released');
+    assert.equal(reads(one.file), 0, 'cold search did not reparse the session');
+    index.resetForTests();
+});
+test('replay preserves multi-byte ranges through compaction and separates new rows from torn tails', () => {
+    const a = sourceForFile(writeSession([userMsg('résumé')]));
+    const b = sourceForFile(writeSession([userMsg('second needle')]));
+    index.scanSessions([a, b]);
+    index.resetForTests();
+    const log = path.join(indexDir, 'text.ndjson');
+    const rows = readRecords(log);
+    const large = { ...lastLiveRecord(rows, a.file), t: '漢'.repeat(190_000) + ' lumière' };
+    const second = lastLiveRecord(rows, b.file);
+    // Force a replay-time rewrite with different byte offsets for both live rows.
+    fs.appendFileSync(log, [large, large, large, second].map(row => JSON.stringify(row)).join('\n') + '\n');
+    assert.equal(withBudget(0, () => index.scanSessions([a, b])).indexing, false);
+    assert.equal(index.getSearchText(a), large.t, 'served the compacted range, not a JSONL rebuild');
+    assert.equal(index.getSearchText(b), 'second needle');
+    index.resetForTests();
+    assert.equal(readRecords(log).filter(row => row.f === a.file).length, 1);
+    fs.appendFileSync(log, '{"f":"torn');
+    const c = sourceForFile(writeSession([userMsg('after torn tail')]));
+    index.scanSessions([c]);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([c])).indexing, false);
+    assert.equal(index.getSearchText(c), 'after torn tail');
+    // Remove the synthetic large row and malformed line before other log fixtures.
+    index.resetForTests();
+    fs.writeFileSync(log, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+});
+test('a replaced text log cannot supply a different row at a cached offset', () => {
+    const source = sourceForFile(writeSession([userMsg('genuine')]));
+    index.scanSessions([source]);
+    index.resetForTests();
+    const log = path.join(indexDir, 'text.ndjson');
+    assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+    fs.writeFileSync(log + '.new', fs.readFileSync(log, 'utf8').replace('"t":"genuine"', '"t":"invalid"'));
+    fs.renameSync(log + '.new', log);
+    assert.equal(index.getSearchText(source), 'genuine');
+});
+test('a delayed flush cannot discard an unlogged append; cold extensions survive idle', t => {
+    index.resetForTests();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const base = sourceForFile(writeSession([userMsg('base')]));
+    const cold = sourceForFile(writeSession([userMsg('cold')]));
+    index.scanSessions([base, cold]);
+    fs.appendFileSync(base.file, JSON.stringify(userMsg('early')) + '\n');
+    assert.equal(withBudget(0, () => index.scanSessions([base])).indexing, false);
+    t.mock.timers.tick(1000);
+    fs.appendFileSync(cold.file, JSON.stringify(userMsg('late')) + '\n');
+    assert.equal(withBudget(0, () => index.scanSessions([cold])).indexing, false);
+    t.mock.timers.tick(120_000);
+    assert.equal(index.getSearchText(base), 'base early');
+    assert.equal(index.getSearchText(cold), 'cold late');
+    index.resetForTests();
+});
 test('versionless metadata is queued for reindex instead of being served stale', async () => {
     const file = writeSession([
         userMsg('fresh metadata'),
