@@ -130,18 +130,12 @@ test('plan-limit breakdown renders weekly bars only, handover share, external re
   assert.ok(!html.includes('plan-limit-fast') && !html.includes('fast ~$'), 'an older server without tier fields shows no fast spend');
   assert.equal(formatCostPlanLimits(planLimits.rates, 'claude-code', 'claude-opus-5-5', 2.5), '~0.25% of Claude 7 Day');
   const clamped = present(estimateSessionPlanLimitsFromRates(
-    [{ provider: 'claude-code', model: 'claude-opus-5-5', totalCostUsd: 2500, currentWeekCostUsd: 800, handoverCostUsd: 500, currentWeekHandoverCostUsd: 400, totalQuotaCostUsd: 2500, currentWeekQuotaCostUsd: 800 }],
+    [{ provider: 'claude-code', model: 'claude-opus-5-5', totalCostUsd: 2500, currentWeekCostUsd: 800, handoverCostUsd: 500, currentWeekHandoverCostUsd: 400 }],
     10,
     planLimits.rates,
   ));
   assert.equal(clamped[0].currentWeekFraction, 0.31, 'browser helper clamps currentWeekFraction to window usedFraction');
   assert.equal(clamped[0].handoverFraction, 0.31, 'browser helper clamps handoverFraction to currentWeekFraction');
-  const quota = present(estimateSessionPlanLimitsFromRates(
-    [{ provider: 'claude-code', model: 'claude-opus-5-5', totalCostUsd: 10, currentWeekCostUsd: 10, handoverCostUsd: 0, currentWeekHandoverCostUsd: 0, totalQuotaCostUsd: 20, currentWeekQuotaCostUsd: 20 }],
-    1,
-    planLimits.rates,
-  ));
-  assert.equal(quota[0].currentWeekFraction, 0.02, 'rates apply to quota-equivalent $');
 
   const codexWindow = {
     account: 'default', provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', planType: null,

@@ -2,7 +2,10 @@
 export type PlanProvider = 'anthropic' | 'openai-codex' | 'google-antigravity';
 /** Speed tier a turn was served at: OMP's `serviceTier` priority (Fast) or ultrafast; anything else is normal. */
 export type PlanServiceTier = 'normal' | 'fast' | 'ultrafast';
-/** `cost` is standard-rate notional $; `fastCost`/`ultrafastCost` are the parts of it served at those tiers. */
+/**
+ * `cost` is standard-rate notional $; `fastCost`/`ultrafastCost` are the parts of it served at those tiers.
+ * `unpricedCalls` counts turns with no known standard price (not counted as free).
+ */
 export interface UsageSlotBucket {
     cost: number;
     calls: number;
@@ -10,6 +13,7 @@ export interface UsageSlotBucket {
     rolloverCalls?: number;
     fastCost?: number;
     ultrafastCost?: number;
+    unpricedCalls?: number;
 }
 export interface PlanLimitSample {
     t: number;
@@ -153,12 +157,13 @@ export declare function planTierOf(value: unknown): PlanServiceTier | null;
 export declare function planTierMultiplier(provider: unknown, model: unknown, tier: PlanServiceTier): number | null;
 /**
  * Quota-equivalent $ for one model's slot sums: standard $ with Fast/Ultrafast turns scaled by their multiplier.
- * `known` is false when such a turn's multiplier is missing; that spend is then counted at 1x.
+ * `known` is false when a turn had no standard price or such a turn's multiplier is missing (counted at 1x).
  */
 export declare function quotaSpend(provider: unknown, model: unknown, s: {
     cost: number;
     fastCost: number;
     ultrafastCost: number;
+    unpricedCalls?: number;
 }): {
     usd: number;
     known: boolean;
@@ -198,6 +203,7 @@ export declare function sumSlotsInRange(slots: Readonly<Record<string, unknown>>
     rolloverCost: number;
     fastCost: number;
     ultrafastCost: number;
+    unpricedCalls: number;
 };
 /** Passively harvest weekly claude-code.rate-limit diagnostics during indexing. */
 export declare function extractRateLimitSamples(entries: readonly unknown[]): PlanLimitSample[];
@@ -224,8 +230,8 @@ export declare function resetPlanLimitLearning(scope: Omit<PlanLimitReset, 'at'>
 export declare function flushPlanLimits(): void;
 export declare function resetPlanLimitsForTests(): void;
 /**
- * `spendInRange` returns quota-equivalent $ (`quotaSpend`), or null for an interval holding Fast/Ultrafast spend whose
- * multiplier is unknown; such intervals are left out so they cannot shift the normal-mode $/%.
+ * `spendInRange` returns quota-equivalent $ (`quotaSpend`), or null for an interval holding unpriced turns or
+ * Fast/Ultrafast spend whose multiplier is unknown; such intervals are left out so they cannot shift the normal-mode $/%.
  */
 export declare function calibrateLimit(rawSamples: readonly PlanLimitSample[], spendInRange: (fromMs: number, toMs: number) => number | null, { sliding, now, since }: {
     sliding: boolean;
@@ -270,8 +276,6 @@ export declare function estimateSessionPlanLimits(models: readonly {
     handoverCostUsd: number;
     currentWeekHandoverCostUsd?: number;
     slots?: Readonly<Record<string, UsageSlotBucket>>;
-    /** Quota-equivalent lifetime $ (`quotaSpend`); falls back to `totalCostUsd`. */
-    totalQuotaCostUsd?: number;
 }[], turns: number, rates?: readonly PlanLimitRate[], now?: number): SessionPlanLimitEntry[] | null;
 /** 15-min background usage poller: runs ONLY while a session is working, with no overlap. */
 export declare function createPlanLimitsPoller(ports: {

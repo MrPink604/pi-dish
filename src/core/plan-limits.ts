@@ -11,9 +11,13 @@ import { finite, record as isRecord } from './helper-values';
 export type PlanProvider = 'anthropic' | 'openai-codex' | 'google-antigravity';
 /** Speed tier a turn was served at: OMP's `serviceTier` priority (Fast) or ultrafast; anything else is normal. */
 export type PlanServiceTier = 'normal' | 'fast' | 'ultrafast';
-/** `cost` is standard-rate notional $; `fastCost`/`ultrafastCost` are the parts of it served at those tiers. */
+/**
+ * `cost` is standard-rate notional $; `fastCost`/`ultrafastCost` are the parts of it served at those tiers.
+ * `unpricedCalls` counts turns with no known standard price (not counted as free).
+ */
 export interface UsageSlotBucket {
   cost: number; calls: number; rolloverCost?: number; rolloverCalls?: number; fastCost?: number; ultrafastCost?: number;
+  unpricedCalls?: number;
 }
 export interface PlanLimitSample {
   t: number; account: string; provider: PlanProvider; limitId: string; label: string;
@@ -104,14 +108,17 @@ export function planTierMultiplier(provider: unknown, model: unknown, tier: Plan
 
 /**
  * Quota-equivalent $ for one model's slot sums: standard $ with Fast/Ultrafast turns scaled by their multiplier.
- * `known` is false when such a turn's multiplier is missing; that spend is then counted at 1x.
+ * `known` is false when a turn had no standard price or such a turn's multiplier is missing (counted at 1x).
  */
 export function quotaSpend(
-  provider: unknown, model: unknown, s: { cost: number; fastCost: number; ultrafastCost: number },
+  provider: unknown, model: unknown, s: { cost: number; fastCost: number; ultrafastCost: number; unpricedCalls?: number },
 ): { usd: number; known: boolean } {
   const fast = s.fastCost > 0 ? planTierMultiplier(provider, model, 'fast') : 1;
   const ultra = s.ultrafastCost > 0 ? planTierMultiplier(provider, model, 'ultrafast') : 1;
-  return { usd: s.cost + s.fastCost * ((fast ?? 1) - 1) + s.ultrafastCost * ((ultra ?? 1) - 1), known: fast != null && ultra != null };
+  return {
+    usd: s.cost + s.fastCost * ((fast ?? 1) - 1) + s.ultrafastCost * ((ultra ?? 1) - 1),
+    known: fast != null && ultra != null && !(s.unpricedCalls && s.unpricedCalls > 0),
+  };
 }
 
 export const DEFAULT_ACCOUNT = 'default';
@@ -222,6 +229,7 @@ export function sanitizeHostPlanLimitSlice(
         const fastCost = finite(rawBucket.fastCost) && rawBucket.fastCost > 0 ? rawBucket.fastCost : 0;
         const ultrafastCost = finite(rawBucket.ultrafastCost) && rawBucket.ultrafastCost > 0 ? rawBucket.ultrafastCost : 0;
         if (fastCost + ultrafastCost > rawBucket.cost * (1 + 1e-9)) continue;
+        const unpricedCalls = finite(rawBucket.unpricedCalls) && rawBucket.unpricedCalls > 0 ? rawBucket.unpricedCalls : 0;
         slots[slotKey] = {
           cost: rawBucket.cost,
           calls: rawBucket.calls,
@@ -229,6 +237,7 @@ export function sanitizeHostPlanLimitSlice(
           ...(finite(rawBucket.rolloverCalls) && rawBucket.rolloverCalls > 0 ? { rolloverCalls: rawBucket.rolloverCalls } : {}),
           ...(fastCost ? { fastCost } : {}),
           ...(ultrafastCost ? { ultrafastCost } : {}),
+          ...(unpricedCalls ? { unpricedCalls } : {}),
         };
         hasSlot = true;
       }
@@ -256,10 +265,10 @@ export function sanitizeHostPlanLimitSlice(
 }
 
 export function sumSlotsInRange(slots: Readonly<Record<string, unknown>>, fromMs: number, toMs: number): {
-  cost: number; calls: number; rolloverCost: number; fastCost: number; ultrafastCost: number;
+  cost: number; calls: number; rolloverCost: number; fastCost: number; ultrafastCost: number; unpricedCalls: number;
 } {
-  let cost = 0, calls = 0, rolloverCost = 0, fastCost = 0, ultrafastCost = 0;
-  if (!(toMs > fromMs) || !isRecord(slots)) return { cost, calls, rolloverCost, fastCost, ultrafastCost };
+  let cost = 0, calls = 0, rolloverCost = 0, fastCost = 0, ultrafastCost = 0, unpricedCalls = 0;
+  if (!(toMs > fromMs) || !isRecord(slots)) return { cost, calls, rolloverCost, fastCost, ultrafastCost, unpricedCalls };
   for (const [key, b] of Object.entries(slots)) {
     if (!isRecord(b)) continue;
     const start = parseUtcSlotMs(key);
@@ -272,8 +281,9 @@ export function sumSlotsInRange(slots: Readonly<Record<string, unknown>>, fromMs
     if (finite(b.rolloverCost) && b.rolloverCost > 0) rolloverCost += b.rolloverCost * w;
     if (finite(b.fastCost) && b.fastCost > 0) fastCost += b.fastCost * w;
     if (finite(b.ultrafastCost) && b.ultrafastCost > 0) ultrafastCost += b.ultrafastCost * w;
+    if (finite(b.unpricedCalls) && b.unpricedCalls > 0) unpricedCalls += b.unpricedCalls * w;
   }
-  return { cost, calls, rolloverCost, fastCost, ultrafastCost };
+  return { cost, calls, rolloverCost, fastCost, ultrafastCost, unpricedCalls };
 }
 
 function normalizeResetMs(raw: unknown): number | null {
@@ -604,8 +614,8 @@ function isNewEpoch(prev: PlanLimitSample, next: PlanLimitSample, sliding: boole
 }
 
 /**
- * `spendInRange` returns quota-equivalent $ (`quotaSpend`), or null for an interval holding Fast/Ultrafast spend whose
- * multiplier is unknown; such intervals are left out so they cannot shift the normal-mode $/%.
+ * `spendInRange` returns quota-equivalent $ (`quotaSpend`), or null for an interval holding unpriced turns or
+ * Fast/Ultrafast spend whose multiplier is unknown; such intervals are left out so they cannot shift the normal-mode $/%.
  */
 export function calibrateLimit(
   rawSamples: readonly PlanLimitSample[],
@@ -832,8 +842,6 @@ export function estimateSessionPlanLimits(
   models: readonly {
     provider: string; model: string; totalCostUsd: number; currentWeekCostUsd: number; handoverCostUsd: number;
     currentWeekHandoverCostUsd?: number; slots?: Readonly<Record<string, UsageSlotBucket>>;
-    /** Quota-equivalent lifetime $ (`quotaSpend`); falls back to `totalCostUsd`. */
-    totalQuotaCostUsd?: number;
   }[],
   turns: number,
   rates: readonly PlanLimitRate[] = getCachedPlanLimitRates(),
@@ -850,7 +858,7 @@ export function estimateSessionPlanLimits(
     for (const m of models) {
       if (!modelMatchesWeeklyLimit(m.provider, m.model, rate.limitId, siblings)) continue;
       matched = true;
-      totalCost += finite(m.totalQuotaCostUsd) ? m.totalQuotaCostUsd : m.totalCostUsd;
+      totalCost += m.totalCostUsd;
       if (m.slots) {
         const range = sumSlotsInRange(m.slots, weekStart, now);
         weekCost += quotaSpend(m.provider, m.model, range).usd;

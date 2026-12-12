@@ -324,7 +324,7 @@ test('operation estimators preserve rate precedence and reprice cached transcrip
         assert.equal(pricing.createUsageCostEstimator('prime')('fixture', 'priced', { input: 1 }), undefined);
         for (const provider of providers) {
             assert.equal(omp(provider, 'zero', { input: 1 })?.total, provider === 'opencode-zen' ? 0 : undefined);
-            assert.equal(pi(provider, 'zero', { input: 1 })?.total, provider.startsWith('zai') ? undefined : 0);
+            assert.equal(pi(provider, 'zero', { input: 1 })?.total, provider.startsWith('zai') || provider === 'openai-codex' ? undefined : 0);
         }
         const file = path.join(home, 'pricing.jsonl');
         fs.writeFileSync(file, JSON.stringify({ type: 'message', message: {

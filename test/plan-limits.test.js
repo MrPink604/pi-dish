@@ -47,6 +47,7 @@ const remoteHosts = __importStar(require("../lib/remote-hosts.js"));
 const harness_feature_commands_js_1 = require("../lib/harness-feature-commands.js");
 const harnesses_js_1 = require("../lib/harnesses.js");
 const feature_handlers_js_1 = require("../lib/feature-handlers.js");
+const harness_pricing_js_1 = require("../lib/harness-pricing.js");
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const NOW = Date.parse('2026-12-06T20:00:00.000Z');
@@ -834,7 +835,7 @@ test('reset markers older than the sample horizon expire at load and in the fit'
             process.env.HOME = prevHome;
     }
 });
-test('assistant turns record their served tier; Fast/Ultrafast spend lands in its slot share at the standard rate', () => {
+test('assistant turns record their served tier; reported-only Fast/Ultrafast cost is unpriced', () => {
     const none = null;
     assert.equal(SF.assistantPlanTier({ serviceTier: 'priority' }, 'openai-codex', none), 'fast');
     assert.equal(SF.assistantPlanTier({ serviceTier: 'ultrafast' }, 'openai-codex', none), 'ultrafast');
@@ -855,7 +856,9 @@ test('assistant turns record their served tier; Fast/Ultrafast spend lands in it
         turn(undefined, 4),
     ].map(e => JSON.stringify(e)).join('\n') + '\n';
     const usage = SF.buildIndexedUsageFromContent(content);
-    assert.deepEqual(usage.models['openai-codex/gpt-6.3-astra'].slots?.[(0, plan_limits_js_1.utcSlotKey)(ts)], { cost: 7, calls: 3, fastCost: 2, ultrafastCost: 4 });
+    // No estimator: the normal turn keeps its reported cost, while a Fast/Ultrafast reported cost already carries the
+    // harness multiplier, so those turns are unpriced rather than scaled again.
+    assert.deepEqual(usage.models['openai-codex/gpt-6.3-astra'].slots?.[(0, plan_limits_js_1.utcSlotKey)(ts)], { cost: 1, calls: 3, unpricedCalls: 2 });
 });
 test('Fast spend is converted to quota-equivalent $, so mixing it in leaves the normal-mode $/% unchanged', () => {
     // True normal budget $10 per 1%; Codex Fast on gpt-6.3-astra draws 2x the allowance per standard $.
@@ -916,8 +919,65 @@ test('Fast spend crosses peers and the session estimate at its allowance multipl
                 ] }] }, { hostId: 'peer', hostLabel: 'Peer', now: NOW });
     assert.deepEqual(peer?.sessions[0].models.map(m => m.slots[slot]), [{ cost: 10, calls: 1, fastCost: 4, ultrafastCost: 2 }]);
     const rate = { account: 'default', provider: 'openai-codex', limitId: 'openai-codex:primary', label: '7 days', fractionPerUsd: 0.001, usdPerPercent: 10, intervals: 8, totalDelta: 0.5, resetsAt: RESET, usedFraction: 0.9, windowStart: NOW - DAY, calibrated: true };
-    const est = (0, plan_limits_js_1.estimateSessionPlanLimits)([{ provider: 'openai-codex', model: 'gpt-6.1-sol', totalCostUsd: 10, totalQuotaCostUsd: 30, currentWeekCostUsd: 10, handoverCostUsd: 0, slots: peer.sessions[0].models[0].slots }], 1, [rate], NOW);
+    const est = (0, plan_limits_js_1.estimateSessionPlanLimits)([{ provider: 'openai-codex', model: 'gpt-6.1-sol', totalCostUsd: 30, currentWeekCostUsd: 30, handoverCostUsd: 0, slots: peer.sessions[0].models[0].slots }], 1, [rate], NOW);
     // 4 normal + 4 Fast x2.5 + 2 Ultrafast x8 = 30 quota-equivalent $.
     assert.ok(Math.abs((est?.[0].currentWeekFraction ?? 0) - 0.030) < 1e-9);
     assert.ok(Math.abs((est?.[0].estimatedFraction ?? 0) - 0.030) < 1e-9);
+});
+test('zero-cost OMP Fast Astra turns are priced at the standard rate; unpriced turns stay out of the fit', () => {
+    const home = (0, test_env_js_1.createTestTempDir)('pi-dish-plfast-');
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    (0, harness_pricing_js_1.resetForTests)();
+    try {
+        const ts = NOW - HOUR;
+        // OMP writes Codex plan turns with an all-zero cost; Astra 6.3 is zero-rated in its catalog too.
+        const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+        const turn = (model, serviceTier, usage) => JSON.stringify({
+            type: 'message', timestamp: new Date(ts).toISOString(),
+            message: { role: 'assistant', provider: 'openai-codex', model, serviceTier, content: [], usage },
+        });
+        const content = [
+            turn('gpt-6.3-astra', 'priority', { input: 100_000, output: 10_000, cacheRead: 1_000_000, cacheWrite: 0, cost: zero }),
+            turn('gpt-6.3-astra', 'default', { input: 50_000, output: 0, cacheRead: 0, cacheWrite: 0, cost: zero }),
+            turn('gpt-9-nova', 'default', { input: 1000, output: 10, cacheRead: 0, cacheWrite: 0, cost: zero }),
+            // A Fast turn priced only by OMP's reported cost already carries OMP's multiplier: unknown, not counted twice.
+            turn('gpt-9-nova', 'priority', { input: 1000, output: 10, cacheRead: 0, cacheWrite: 0, cost: { ...zero, input: 5, total: 5 } }),
+        ].join('\n') + '\n';
+        const candidate = { harnessId: 'omp', profileId: 'omp-v1', profileVersion: 1 };
+        const usage = SF.buildIndexedUsageFromContent(content, candidate);
+        const slot = (0, plan_limits_js_1.utcSlotKey)(ts);
+        // $8/M input, $40/M output, $0.40/M cached: 0.8 + 0.4 + 0.4 Fast, then 0.4 normal.
+        const astra = usage.models['openai-codex/gpt-6.3-astra'].slots[slot];
+        assert.ok(Math.abs(astra.cost - 2) < 1e-9 && Math.abs((astra.fastCost ?? 0) - 1.6) < 1e-9, JSON.stringify(astra));
+        assert.equal(astra.unpricedCalls, undefined);
+        assert.deepEqual(usage.models['openai-codex/gpt-9-nova'].slots[slot], { cost: 0, calls: 2, unpricedCalls: 2 });
+        const astraQuota = (0, plan_limits_js_1.quotaSpend)('openai-codex', 'gpt-6.3-astra', (0, plan_limits_js_1.sumSlotsInRange)(usage.models['openai-codex/gpt-6.3-astra'].slots, ts - HOUR, ts + HOUR));
+        assert.ok(astraQuota.known && Math.abs(astraQuota.usd - 3.6) < 1e-9, 'Fast Astra counts 2x toward the allowance');
+        const file = path.join(home, 'astra.jsonl');
+        fs.writeFileSync(file, content);
+        const spends = SF.getSessionStats({ ...candidate, file }).planModelSpends ?? [];
+        const astraSpend = spends.find(m => m.model === 'gpt-6.3-astra');
+        assert.ok(Math.abs(astraSpend.totalCostUsd - 2) < 1e-9 && Math.abs(astraSpend.fastCostUsd - 1.6) < 1e-9);
+        assert.equal(spends.find(m => m.model === 'gpt-9-nova').slots[slot].unpricedCalls, 2);
+    }
+    finally {
+        (0, harness_pricing_js_1.resetForTests)();
+        if (prevHome === undefined)
+            delete process.env.HOME;
+        else
+            process.env.HOME = prevHome;
+    }
+    // An interval holding an unpriced turn is excluded from the fit instead of being read as free.
+    const t0 = NOW - 8 * HOUR;
+    const samples = [];
+    const slots = {};
+    for (let i = 0; i <= 7; i++) {
+        samples.push(codex({ t: t0 + i * HOUR, u: 0.1 + 0.04 * i }));
+        if (i < 7)
+            slots[(0, plan_limits_js_1.utcSlotKey)(t0 + i * HOUR + 15 * 60_000)] = { cost: 40, calls: 2, ...(i === 3 ? { unpricedCalls: 1 } : {}) };
+    }
+    const win = (0, plan_limits_js_1.computePlanLimits)({ slices: [makeSlice([{ id: 's', name: 'S', harnessId: 'omp', isBot: false, models: [{ provider: 'openai-codex', model: 'gpt-6.3-astra', slots }] }])], samples, now: NOW }).windows[0];
+    assert.equal(win.calibration.intervals, 6);
+    assert.ok(Math.abs((win.calibration.usdPerPercent ?? 0) - 10) < 1e-9);
 });

@@ -857,10 +857,25 @@ function addReportedCosts(bucket: UsageBucket, cost: Partial<UsageCosts> | undef
   }
 }
 
+/**
+ * Standard-rate cost of a turn for plan slots: the rate-card estimate, else the reported cost of a normal-tier turn.
+ * Null when unknown, including a Fast/Ultrafast turn priced only by its reported cost (OMP has already applied its
+ * tier multiplier there).
+ */
+function planStandardCost(candidate: SessionFileProfile | undefined, provider: unknown, model: unknown, usage: unknown,
+  estimateCost: UsageCostEstimator, tier: PlanServiceTier): number | null {
+  const estimated = estimateCost(provider, model, usage);
+  if (estimated) return estimated.total;
+  if (tier !== 'normal') return null;
+  const total = reportedCost(candidate?.harnessId, provider, usage)?.total;
+  return typeof total === 'number' && Number.isFinite(total) ? total : null;
+}
+
+/** A null `costTotal` (unknown standard price) is counted in `unpricedCalls`, which keeps that slot out of the fit. */
 function recordPlanSlot(
   slots: Record<string, UsageSlotBucket>,
   tsMs: number,
-  costTotal: number,
+  costTotal: number | null,
   isRollover: boolean,
   tier: PlanServiceTier = 'normal',
 ): void {
@@ -868,14 +883,15 @@ function recordPlanSlot(
   const key = utcSlotKey(tsMs);
   const slot = slots[key] ||= { cost: 0, calls: 0 };
   slot.calls += 1;
-  if (Number.isFinite(costTotal) && costTotal > 0) {
+  if (costTotal == null) slot.unpricedCalls = (slot.unpricedCalls || 0) + 1;
+  else if (Number.isFinite(costTotal) && costTotal > 0) {
     slot.cost += costTotal;
     if (tier === 'fast') slot.fastCost = (slot.fastCost || 0) + costTotal;
     else if (tier === 'ultrafast') slot.ultrafastCost = (slot.ultrafastCost || 0) + costTotal;
   }
   if (isRollover) {
     slot.rolloverCalls = (slot.rolloverCalls || 0) + 1;
-    if (Number.isFinite(costTotal) && costTotal > 0) slot.rolloverCost = (slot.rolloverCost || 0) + costTotal;
+    if (costTotal != null && Number.isFinite(costTotal) && costTotal > 0) slot.rolloverCost = (slot.rolloverCost || 0) + costTotal;
   }
 }
 
@@ -916,7 +932,7 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
   const tiers: { value: ServiceTierContinuity } = { value: null };
   type PlanSpendRow = { -readonly [K in keyof SessionPlanModelSpend]: K extends 'slots' ? Record<string, UsageSlotBucket> : SessionPlanModelSpend[K] };
   const planSpends = new Map<string, PlanSpendRow>();
-  const addPlanSpend = (provider: unknown, modelId: unknown, costTotal: number | undefined, tsMs: number, isRollover: boolean, tier: PlanServiceTier = 'normal') => {
+  const addPlanSpend = (provider: unknown, modelId: unknown, costTotal: number | null, tsMs: number, isRollover: boolean, tier: PlanServiceTier = 'normal') => {
     const canon = canonicalPlanProvider(provider);
     if (!canon) return;
     const mid = typeof modelId === 'string' && modelId ? modelId : 'unknown';
@@ -928,7 +944,7 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
     if (isRollover) row.handoverCostUsd += amount;
     if (tier === 'fast') row.fastCostUsd += amount;
     else if (tier === 'ultrafast') row.ultrafastCostUsd += amount;
-    recordPlanSlot(row.slots, tsMs, amount, isRollover, tier);
+    recordPlanSlot(row.slots, tsMs, costTotal == null ? null : amount, isRollover, tier);
   };
   for (const raw of readSessionFileEntries(filePath, stats, candidate.profileId).entries) {
     const entry = fields(raw);
@@ -946,7 +962,7 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
       reasoningTokens += tokenAmount(u.reasoning);
       const c = usageCost(candidate, p, mid, u, estimateCost, false);
       addReportedCosts(costBucket, c);
-      addPlanSpend(p, mid, c?.total, entryDate(entry.timestamp).getTime(), true);
+      addPlanSpend(p, mid, c?.total ?? null, entryDate(entry.timestamp).getTime(), true);
       continue;
     }
     if (entry.type === 'compaction') { compactions++; continue; }
@@ -964,8 +980,7 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
       if (provider && providers.size < 16) providers.add(provider);
       const api = assistantApiName(m, provider);
       if (api && apis.size < 16) apis.add(api);
-      const underFast = providerUnderFastTier(provider, tiers.value);
-      if (underFast) fastCalls++;
+      if (providerUnderFastTier(provider, tiers.value)) fastCalls++;
       const u = m.usage ? fields(m.usage) : null;
       if (u) {
         tokens.input += tokenAmount(u.input);
@@ -978,9 +993,8 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
       const c = messageUsageCost(candidate, m, model, estimateCost, tiers.value);
       addReportedCosts(costBucket, c);
       const planModel = m.responseModel || m.model || model.model;
-      // Plan spend stays at the standard rate; its tier carries the allowance multiplier.
-      const planCost = underFast ? usageCost(candidate, provider, planModel, m.usage, estimateCost, false) : c;
-      addPlanSpend(provider, planModel, planCost?.total, tsMs, false, assistantPlanTier(m, provider, tiers.value));
+      const tier = assistantPlanTier(m, provider, tiers.value);
+      addPlanSpend(provider, planModel, planStandardCost(candidate, provider, planModel, m.usage, estimateCost, tier), tsMs, false, tier);
       const gen = assistantGenStats(entry);
       const out = tokenAmount(gen.outputTokens);
       if (gen.durationMs && gen.outputTokens) {
@@ -1099,7 +1113,7 @@ function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, ca
       add(modelBucket, u, 0, 0, 0, undefined, 0, 0, false);
       add(modelBucket.days[day] ||= {}, u, 0, 0, 0, undefined, 0, 0, false);
       if (canonicalPlanProvider(p) && Number.isFinite(tsMs)) {
-        recordPlanSlot(modelBucket.slots ||= {}, tsMs, cost?.total ?? 0, true);
+        recordPlanSlot(modelBucket.slots ||= {}, tsMs, cost?.total ?? null, true);
         touchedSlotModels.add(ref);
       }
       continue;
@@ -1139,9 +1153,8 @@ function accumulateIndexedUsage(usage: IndexedUsage, entries: SessionEntries, ca
     add(modelBucket, u, duration, genPairMs, genPairOut, stepTtft, streamPairMs, streamPairOut, fast);
     add(modelBucket.days[day] ||= {}, u, duration, genPairMs, genPairOut, stepTtft, streamPairMs, streamPairOut, fast);
     if (canonicalPlanProvider(p) && Number.isFinite(tsMs)) {
-      // Plan spend stays at the standard rate; its tier carries the allowance multiplier.
-      const planCost = fast ? usageCost(candidate, p, mid, m.usage, estimateCost, false) : cost;
-      recordPlanSlot(modelBucket.slots ||= {}, tsMs, planCost?.total ?? 0, false, assistantPlanTier(m, p, tiers.value));
+      const tier = assistantPlanTier(m, p, tiers.value);
+      recordPlanSlot(modelBucket.slots ||= {}, tsMs, planStandardCost(candidate, p, mid, m.usage, estimateCost, tier), false, tier);
       touchedSlotModels.add(ref);
     }
   }

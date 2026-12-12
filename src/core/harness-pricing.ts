@@ -47,7 +47,7 @@ const PRICED_HARNESSES: Readonly<Record<string, true>> = { pi: true, omp: true, 
 // free tiers, which keep their authoritative $0).
 const ZAI_PLAN_PROVIDERS: Readonly<Record<string, true>> = { zai: true, 'zai-coding-cn': true };
 const PLAN_PROVIDERS: Readonly<Record<string, Readonly<Record<string, true>> | undefined>> = {
-  pi: ZAI_PLAN_PROVIDERS,
+  pi: { ...ZAI_PLAN_PROVIDERS, 'openai-codex': true },
   omp: { ...ZAI_PLAN_PROVIDERS, 'kimi-code': true, 'google-antigravity': true, 'openai-codex': true },
   // An Antigravity subscription bills nothing per request: known models use the
   // API-equivalent rate card below, while unknown zero-rated rows remain unpriced.
@@ -92,6 +92,13 @@ const AGY_API_RATE_CARD: readonly CatalogModel[] = [
 ];
 const AGY_API_RATE_CARD_LIST: CatalogModel[] = [...AGY_API_RATE_CARD];
 const AGY_API_RATE_CARD_REVISION = crypto.createHash('sha256').update(JSON.stringify(AGY_API_RATE_CARD_LIST)).digest('hex').slice(0, 16);
+// Standard-speed USD list prices (per million tokens) for Codex models whose harness catalog is zero-rated, from
+// OpenAI's USD usage-based billing rates (learn.chatgpt.com/docs/pricing, read 2026-12-12). A nonzero catalog or
+// models.yml rate wins.
+const CODEX_STANDARD_RATE_CARD: CatalogModel[] = [
+  { provider: 'openai-codex', id: 'gpt-6.3-astra', cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 } },
+];
+const CODEX_STANDARD_RATE_CARD_REVISION = crypto.createHash('sha256').update(JSON.stringify(CODEX_STANDARD_RATE_CARD)).digest('hex').slice(0, 16);
 // Antigravity brain transcripts append `-<level>` to the base model id
 // (e.g. `gemini-4-neon-xhigh`, `gemini-3.8-flash-low`).
 const AGY_LEVEL_SUFFIX_RE = /-(?:minimal|low|medium|high|xhigh|max)$/;
@@ -259,7 +266,7 @@ export function pricingRevision(harnessId?: HarnessInput): string {
     const overrides = loadAgyOverrides();
     return overrides.length ? `${AGY_API_RATE_CARD_REVISION}+${revisionFor(overrides)}` : AGY_API_RATE_CARD_REVISION;
   }
-  const base = loadState(harnessId).snapshot?.revision || 'missing';
+  const base = `${loadState(harnessId).snapshot?.revision || 'missing'}+${CODEX_STANDARD_RATE_CARD_REVISION}`;
   // Override edits must re-price the index through the normal revision
   // mismatch, even while the harness snapshot itself is unchanged.
   const overrides = loadModelOverrides(harnessId);
@@ -286,10 +293,15 @@ export function createUsageCostEstimator(harnessId: HarnessInput): UsageCostEsti
   }
   const overrides = indexRates(loadModelOverrides(harnessId));
   const catalog = indexRates(loadState(harnessId).snapshot?.models);
+  const codex = indexRates(CODEX_STANDARD_RATE_CARD);
   return (provider, model, usage) => {
     const selector = typeof model === 'string' && model.includes('/') ? model : `${provider}/${model}`;
     const rates = overrides?.get(selector) || catalog?.get(selector);
-    return rates ? costAtRates(harnessId, provider, model, usage, rates) : undefined;
+    const listed = rates ? costAtRates(harnessId, provider, model, usage, rates) : undefined;
+    if (listed) return listed;
+    // A zero-rated (unpriced) plan row falls back to the built-in standard rate.
+    const standard = codex?.get(selector);
+    return standard ? costAtRates(harnessId, provider, model, usage, standard) : undefined;
   };
 }
 

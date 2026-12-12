@@ -116,7 +116,8 @@ function usageSlotBucket(value: unknown): value is UsageSlotBucket {
     (value.rolloverCost === undefined || finite(value.rolloverCost)) &&
     (value.rolloverCalls === undefined || finite(value.rolloverCalls)) &&
     (value.fastCost === undefined || finite(value.fastCost)) &&
-    (value.ultrafastCost === undefined || finite(value.ultrafastCost));
+    (value.ultrafastCost === undefined || finite(value.ultrafastCost)) &&
+    (value.unpricedCalls === undefined || finite(value.unpricedCalls));
 }
 function usageModel(value: unknown): value is UsageModel {
   return isRecord(value) && usageBucket(value) &&

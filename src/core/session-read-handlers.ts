@@ -628,16 +628,15 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       const planModelSpendsWire = planModelSpends?.length
         ? planModelSpends.map(m => {
           const week = sumSlotsInRange(m.slots, now - WEEK_MS, now);
+          // Cost fields are quota-equivalent $ (Fast/Ultrafast turns scaled): only plan-limit rates consume them,
+          // including older cached pages.
           return {
             provider: m.provider,
             model: m.model,
-            totalCostUsd: m.totalCostUsd,
-            currentWeekCostUsd: week.cost,
+            totalCostUsd: quotaSpend(m.provider, m.model, { cost: m.totalCostUsd, fastCost: m.fastCostUsd, ultrafastCost: m.ultrafastCostUsd }).usd,
+            currentWeekCostUsd: quotaSpend(m.provider, m.model, week).usd,
             handoverCostUsd: m.handoverCostUsd,
             currentWeekHandoverCostUsd: week.rolloverCost,
-            // Allowance-equivalent $ (Fast/Ultrafast turns scaled); what plan-limit rates apply to.
-            totalQuotaCostUsd: quotaSpend(m.provider, m.model, { cost: m.totalCostUsd, fastCost: m.fastCostUsd, ultrafastCost: m.ultrafastCostUsd }).usd,
-            currentWeekQuotaCostUsd: quotaSpend(m.provider, m.model, week).usd,
           };
         })
         : null;

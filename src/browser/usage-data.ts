@@ -119,8 +119,6 @@ export interface SessionPlanModelSpendView {
   readonly provider: string; readonly model: string; readonly totalCostUsd: number;
   readonly currentWeekCostUsd: number; readonly handoverCostUsd: number;
   readonly currentWeekHandoverCostUsd: number;
-  /** Allowance-equivalent $ (Fast/Ultrafast turns scaled), what rates apply to. */
-  readonly totalQuotaCostUsd: number; readonly currentWeekQuotaCostUsd: number;
 }
 export interface SessionPlanLimitEstimateView {
   readonly provider: string; readonly limitId: string; readonly label: string; readonly calibrated: boolean;
@@ -220,8 +218,8 @@ export function estimateSessionPlanLimitsFromRates(
     for (const m of models) {
       if (!rateMatchesModel(rate, siblings, m.provider, m.model)) continue;
       matched = true;
-      totalCost += m.totalQuotaCostUsd;
-      weekCost += m.currentWeekQuotaCostUsd;
+      totalCost += m.totalCostUsd;
+      weekCost += m.currentWeekCostUsd;
       weekHandover += m.currentWeekHandoverCostUsd;
     }
     if (!matched) continue;
