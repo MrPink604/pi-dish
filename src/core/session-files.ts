@@ -860,7 +860,7 @@ function addReportedCosts(bucket: UsageBucket, cost: Partial<UsageCosts> | undef
 /**
  * Standard-rate cost of a turn for plan slots: the rate-card estimate, else the reported cost of a normal-tier turn.
  * Null when unknown, including a Fast/Ultrafast turn priced only by its reported cost (OMP has already applied its
- * tier multiplier there).
+ * tier multiplier there), and a zero reported total from a subscription provider (a plan turn, not a free one).
  */
 function planStandardCost(candidate: SessionFileProfile | undefined, provider: unknown, model: unknown, usage: unknown,
   estimateCost: UsageCostEstimator, tier: PlanServiceTier): number | null {
@@ -868,7 +868,9 @@ function planStandardCost(candidate: SessionFileProfile | undefined, provider: u
   if (estimated) return estimated.total;
   if (tier !== 'normal') return null;
   const total = reportedCost(candidate?.harnessId, provider, usage)?.total;
-  return typeof total === 'number' && Number.isFinite(total) ? total : null;
+  if (typeof total !== 'number' || !Number.isFinite(total)) return null;
+  if (total === 0 && (canonicalPlanProvider(provider) || isPlanProvider(candidate?.harnessId, provider))) return null;
+  return total;
 }
 
 /** A null `costTotal` (unknown standard price) is counted in `unpricedCalls`, which keeps that slot out of the fit. */

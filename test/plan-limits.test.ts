@@ -856,6 +856,13 @@ test('assistant turns record their served tier; reported-only Fast/Ultrafast cos
   // No estimator: the normal turn keeps its reported cost, while a Fast/Ultrafast reported cost already carries the
   // harness multiplier, so those turns are unpriced rather than scaled again.
   assert.deepEqual(usage.models['openai-codex/gpt-6.3-astra'].slots?.[utcSlotKey(ts)], { cost: 1, calls: 3, unpricedCalls: 2 });
+
+  // A normal-tier subscription turn with an unknown model and only a zero reported total is unpriced, not free.
+  const zeroTotal = SF.buildIndexedUsageFromContent(JSON.stringify({
+    type: 'message', timestamp: new Date(ts).toISOString(),
+    message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-9-nova', content: [], usage: { input: 1000, output: 10, cost: { total: 0 } } },
+  }) + '\n');
+  assert.deepEqual(zeroTotal.models['openai-codex/gpt-9-nova'].slots?.[utcSlotKey(ts)], { cost: 0, calls: 1, unpricedCalls: 1 });
 });
 
 test('Fast spend is converted to quota-equivalent $, so mixing it in leaves the normal-mode $/% unchanged', () => {
