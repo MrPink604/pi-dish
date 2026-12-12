@@ -1,12 +1,12 @@
 import type { Page, Route } from '@playwright/test';
 import type { UsageHost } from '../../src/browser/usage-view.js';
-import { test, expect, ROOT, CHILD, requiredRoute } from './fixtures.js';
+import { test, expect, ROOT, CHILD, requiredRoute, heldRoute } from './fixtures.js';
 const bucket = { calls: 2, measured: 2, durationMs: 6000, slowestMs: 4000, tokens: { input: 20, output: 10, cacheRead: 20, cacheWrite: 10 }, costs: { total: 0.5, input: 0.3, output: 0.2 } };
 const summary = (range = '30', indexing = false) => ({ range, indexing, totals: bucket, groups: {
   models: [{ ...bucket, key: 'fixture/model', provider: 'fixture', model: 'model' }],
   sessions: [{ ...bucket, id: ROOT, name: 'Shared usage session', workspace: '/fixture/project' }], workspaces: [],
 }, daily: ['2026-09-08', '2026-09-09'].map(day => ({ ...bucket, day, models: [{ ref: 'fixture/model', model: 'model', cost: 0.5, calls: 2 }] })) });
-const limits = (label: string) => ({ harnesses: [{ harness: 'omp', reports: [{ provider: label, limits: [{ label: 'Weekly', usedFraction: 0.25 }] }] }] });
+const limits = (label: string, usedFraction = 0.25) => ({ harnesses: [{ harness: 'omp', reports: [{ provider: label, limits: [{ label: 'Weekly', usedFraction }] }] }] });
 
 async function mockSummary(page: Page, indexing = false) {
   await page.route('**/api/usage-summary?*', (route: Route) => route.fulfill({ json: summary(new URL(route.request().url()).searchParams.get('days') ?? undefined, indexing) }));
@@ -28,7 +28,7 @@ test('limits load once per open and late responses cannot enter the reopened vie
       self: source.self === true, capabilities: { usageLimits: true },
     });
     window.testUsage = PiDishBrowser.createUsageView({ root: fixtureElement(document.querySelector<HTMLElement>('.main'), '.main'), storage: localStorage,
-      hosts: () => [host], host: () => host, fleetReady: async () => {}, multiHost: () => false,
+      hosts: () => [host], allHosts: () => [host], isBlocked: () => false, host: () => host, fleetReady: async () => {}, multiHost: () => false,
       connection: () => {}, closeOtherViews: () => {}, selectSession: async () => {}, findSession: () => true, loadHostPrevious: async () => {},
       request: async (endpoint, url, options) => {
         if (!url.startsWith('/api/usage-limits')) return fixtureApp.features.apiTransport.request(endpoint, url, options);
@@ -59,6 +59,128 @@ test('limits load once per open and late responses cannot enter the reopened vie
   await page.locator('[data-usage-tab="usage"]').click();
   await expect(page.locator('[data-range="7"]')).toHaveClass(/active/);
 });
+
+test('same-label limits retain both providers in fleet order and qualify only differing windows', async ({ page, fleet }) => {
+  await mockSummary(page);
+  await page.route(`${fleet.self.base}/api/host`, async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), label: fleet.peer.label } });
+  });
+  await page.reload();
+  await page.locator('#tabAll').click();
+  await expect(fleet.row(fleet.peer)).toBeVisible();
+  const self = heldRoute(), peer = heldRoute();
+  await page.route(`${fleet.self.base}/api/usage-limits`, self.hold);
+  await page.route(`${fleet.peer.base}/api/usage-limits`, peer.hold);
+  await page.locator('[title="Usage and spend"]').click();
+  await page.locator('#usageTabLimits').click();
+  const body = page.locator('#usageViewBody');
+  const report = (provider: string, usedFraction: number) => ({ harnesses: [{ harness: 'omp', reports: [
+    { provider, limits: [{ label: 'Weekly', usedFraction }] },
+    { provider: 'shared', limits: [{ label: 'Weekly', usedFraction }, { label: 'Daily', usedFraction: 0.5 }] },
+  ] }] });
+  const peerLabel = `peer (${fleet.peer.hostId.slice(0, 8)})`, selfLabel = `peer (${fleet.self.hostId.slice(0, 8)})`;
+  await (await peer.received).fulfill({ json: report('openai-codex', 0.12) });
+  await expect(body).toContainText('12% used');
+  await expect(body.getByRole('status')).toContainText(selfLabel);
+  await (await self.received).fulfill({ json: report('anthropic', 0.84) });
+  await expect(body.locator('.usage-limits-provider-name')).toHaveText(['anthropic', 'shared', 'openai-codex']);
+  await expect(body.locator('.usage-limit-row small')).toHaveText(['84% used', `84% used · ${selfLabel}`, `12% used · ${peerLabel}`, '50% used', '12% used']);
+  await expect(body.getByRole('status')).toHaveCount(0);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const refreshed = heldRoute();
+  await page.route(`${fleet.peer.base}/api/usage-limits`, refreshed.hold);
+  await page.route(`${fleet.self.base}/api/usage-limits`, route => route.fulfill({ json: limits('anthropic', 0.86) }));
+  await page.locator('#usageView [title="Refresh"]').click();
+  await expect(body).toContainText('86% used');
+  await expect(body).toContainText('12% used');
+  await expect(body.getByRole('status')).toContainText(/Last report: .*:\d\d/);
+  await (await refreshed.received).fulfill({ status: 503, body: 'private upstream detail' });
+  await expect(body.getByRole('status')).toHaveText(`Could not load limits: ${peerLabel} (HTTP 503)`);
+  await expect(body).not.toContainText('12% used');
+  await expect(body).toContainText('86% used');
+  expect(await body.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test('failed limits are distinct from empty results on a phone and refresh clears errors', async ({ page, fleet }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockSummary(page);
+  let fail = true;
+  await page.route('**/api/usage-limits', route => route.fulfill(fail
+    ? { status: 503, body: 'upstream detail' } : { json: { harnesses: [] } }));
+  await page.evaluate(() => fixtureApp.features.usageController.open());
+  await page.locator('#usageTabLimits').click();
+  const body = page.locator('#usageViewBody');
+  await expect(body.locator('.usage-limits-error')).toHaveText([/Could not load limits: .* \(HTTP 503\)/, 'Could not load limits: peer (HTTP 503)']);
+  await expect(body).not.toContainText('No subscription limits');
+  await expect(body).not.toContainText('upstream detail');
+  expect(await body.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  if (process.env.PI_DISH_SHOT) await page.screenshot({ path: process.env.PI_DISH_SHOT });
+  fail = false;
+  await page.locator('#usageView [title="Refresh"]').click();
+  await expect(body).toHaveText('No subscription limits reported.');
+});
+
+test('limits keep blocked peers distinct from network and invalid responses', async ({ page, fleet }) => {
+  await mockSummary(page);
+  let peerReads = 0;
+  const first = heldRoute();
+  await page.route(`${fleet.peer.base}/api/usage-limits`, route => { peerReads++; first.hold(route); });
+  await page.route(`${fleet.self.base}/api/usage-limits`, route => route.abort());
+  await page.evaluate(() => fixtureApp.features.usageController.open());
+  await expect(page.locator('.usage-kpis')).toBeVisible();
+  await page.locator('#usageTabLimits').click();
+  const body = page.locator('#usageViewBody');
+  await (await first.received).fulfill({ status: 401, body: 'authorization failed' });
+  await expect(body.locator('.usage-limits-error')).toHaveText([/Could not load limits:/, 'Could not load limits: peer (token required)']);
+  const retry = heldRoute();
+  await page.route(`${fleet.self.base}/api/usage-limits`, retry.hold);
+  await page.locator('#usageView [title="Refresh"]').click();
+  await expect(body).toContainText('Loading subscription limits');
+  await (await retry.received).fulfill({ json: { error: 'invalid envelope' } });
+  await expect(body.locator('.usage-limits-error')).toHaveCount(2);
+  await expect(body).toContainText('peer (token required)');
+  expect(peerReads).toBe(1);
+});
+
+for (const change of ['route', 'token']) test(`limits ignore a late report when the host ${change} changes`, async ({ page, fleet }) => {
+  await mockSummary(page);
+  const peer = heldRoute();
+  await page.route(`${fleet.peer.base}/api/usage-limits`, peer.hold);
+  await page.route(`${fleet.self.base}/api/usage-limits`, route => route.fulfill({ json: limits('local') }));
+  await page.evaluate(() => fixtureApp.features.usageController.open());
+  await page.locator('#usageTabLimits').click();
+  const body = page.locator('#usageViewBody');
+  await expect(body).toContainText('local');
+  const pending = await peer.received;
+  await page.evaluate(change => {
+    const directory = fixtureApp.features.hostDirectory;
+    directory.replaceCatalog(directory.catalog.map(entry => change === 'route'
+      ? { ...entry, base: '/hosts/studio' } : { ...entry, token: 'new-token' }));
+  }, change);
+  await pending.fulfill({ json: limits('retired-provider') });
+  await expect(body).toContainText('Host changed');
+  await expect(body).not.toContainText('retired-provider');
+  await expect(body).toContainText('local');
+});
+
+test('older hosts without the limits capability are not queried', async ({ page, fleet }) => {
+  let reads = 0;
+  await page.route('**/api/host', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { hostId: (await response.json()).hostId, capabilities: {} } });
+  });
+  await page.route('**/api/usage-limits', route => { reads++; return route.abort(); });
+  await page.reload();
+  await page.locator('#tabAll').click();
+  await expect(fleet.row(fleet.peer)).toBeVisible();
+  await page.locator('[title="Usage and spend"]').click();
+  await page.locator('#usageTabLimits').click();
+  await expect(page.locator('#usageViewBody')).toHaveText('No connected host supports subscription limits.');
+  expect(reads).toBe(0);
+});
+
 test('limits responses leave the active usage chart mounted', async ({ page, fleet }) => {
   await mockSummary(page);
   const pending: Route[] = [];

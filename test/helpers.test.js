@@ -1325,6 +1325,18 @@ test('mergeUsageLimits collapses agreeing rows and qualifies differing ones', ()
     assert.deepEqual(merged.errors, [{ hostLabel: 'host-b', harnessLabel: 'Oh My Pi', error: 'boom' }]);
     assert.equal((0, test_types_js_1.present)((0, test_types_js_1.present)(merged.reports[0]).limits[0]).hosts, null, 'the surviving row needs no qualifier');
 });
+test('duplicate quota windows from one host do not count as agreement from a namesake', () => {
+    const entry = (hostId, fractions) => ({
+        hostId, hostLabel: 'hub', payload: { harnesses: [{ reports: [{
+                            provider: 'shared', limits: fractions.map(usedFraction => ({ label: 'Weekly', usedFraction })),
+                            resetCredits: { credits: [{ title: hostId, expiresAt: null }] },
+                        }] }] },
+    });
+    const merged = H.mergeUsageLimits([entry('first', [0.84, 0.84]), entry('second', [0.12])]);
+    const report = (0, test_types_js_1.present)(merged.reports[0]);
+    assert.deepEqual(report.limits.map(row => [row.usedFraction, row.hosts]), [[0.84, ['hub']], [0.12, ['hub']]]);
+    assert.deepEqual(report.resetCredits.map(credit => credit.hosts), [['hub'], ['hub']]);
+});
 test('usageLimitsHtml renders the merged provider quota view', () => {
     const now = 1700000000000;
     const entry = (hostLabel, harnesses) => {

@@ -373,7 +373,9 @@ export function formatLimitReset(resetsAt: unknown, now = Date.now()) {
  * different accounts. Reset credits dedupe by title+expiry.
  */
 export function mergeUsageLimits(entries: readonly UsageLimitEntry[] | null | undefined, { fractionTolerance = 0.02, resetToleranceMs = 15 * 60000 } = {}) {
-  const providers = new Map<string, { provider: string; planTypes: Set<string>; groups: Map<string, { rows: HostUsageLimit[] }>; credits: Map<string, { credit: UsageResetCredit; hosts: Set<string> }>; availableCount: number | null }>();
+  const providers = new Map<string, { provider: string; planTypes: Set<string>; groups: Map<string, { rows: HostUsageLimit[] }>; credits: Map<string, { credit: UsageResetCredit; hosts: Map<string, string> }>; availableCount: number | null }>();
+  // Standalone helper callers predating fleet identity supply only labels.
+  const hostKey = (row: Pick<UsageLimitEntry, 'hostId' | 'hostLabel'>) => row.hostId ?? row.hostLabel;
   const errors: { hostLabel: string; harnessLabel: string | undefined; error: string }[] = [];
   const withoutUsage = new Set<string>();
   for (const entry of entries || []) {
@@ -387,8 +389,8 @@ export function mergeUsageLimits(entries: readonly UsageLimitEntry[] | null | un
         for (const credit of report.resetCredits?.credits || []) {
           const key = `${credit.title || ''}\u0000${credit.expiresAt ?? ''}`;
           let merged = prov.credits.get(key);
-          if (!merged) prov.credits.set(key, merged = { credit, hosts: new Set() });
-          merged.hosts.add(entry.hostLabel);
+          if (!merged) prov.credits.set(key, merged = { credit, hosts: new Map() });
+          merged.hosts.set(hostKey(entry), entry.hostLabel);
         }
         const available = report.resetCredits?.availableCount;
         if (available != null) prov.availableCount = Math.max(prov.availableCount ?? 0, available);
@@ -398,7 +400,7 @@ export function mergeUsageLimits(entries: readonly UsageLimitEntry[] | null | un
           if (!group) prov.groups.set(key, group = { rows: [] });
           group.rows.push({
             ...limit, planType: report.planType || null,
-            fetchedAt: report.fetchedAt || 0, hostLabel: entry.hostLabel,
+            fetchedAt: report.fetchedAt || 0, hostId: entry.hostId, hostLabel: entry.hostLabel,
           });
         }
       }
@@ -410,30 +412,27 @@ export function mergeUsageLimits(entries: readonly UsageLimitEntry[] | null | un
     && (a.resetsAt == null && b.resetsAt == null
       || (a.resetsAt != null && b.resetsAt != null && Math.abs(a.resetsAt - b.resetsAt) <= resetToleranceMs));
   const reports = [...providers.values()].map(prov => {
-    const hostCount = new Set([...prov.groups.values()].flatMap(g => g.rows.map(r => r.hostLabel))).size;
+    const hostCount = new Set([...prov.groups.values()].flatMap(g => g.rows.map(hostKey))).size;
+    const qualifier = (hosts: Map<string, string>) => hosts.size >= hostCount ? null : [...hosts.values()].sort();
     const limits = [...prov.groups.values()].flatMap(group => {
       // Freshest first; each row joins the first cluster whose representative
       // it agrees with, else founds its own.
-      const clusters: { rep: HostUsageLimit; hosts: string[]; depletesAt?: number | null }[] = [];
+      const clusters: { rep: HostUsageLimit; hosts: Map<string, string>; depletesAt?: number | null }[] = [];
       for (const row of [...group.rows].sort((a, b) => b.fetchedAt - a.fetchedAt)) {
-        const cluster = clusters.find(c => equivalent(c.rep, row));
-        if (cluster) {
-          cluster.hosts.push(row.hostLabel);
-          // The freshest host may predate forecasts. Keep the first one in this cluster.
-          cluster.depletesAt ??= row.depletesAt;
-        } else clusters.push({ rep: row, hosts: [row.hostLabel], depletesAt: row.depletesAt });
+        let cluster = clusters.find(c => equivalent(c.rep, row));
+        if (!cluster) clusters.push(cluster = { rep: row, hosts: new Map() });
+        cluster.hosts.set(hostKey(row), row.hostLabel);
+        // The freshest host may predate forecasts. Keep the first one in this cluster.
+        cluster.depletesAt ??= row.depletesAt;
       }
-      return clusters.map(c => ({
-        ...c.rep, depletesAt: c.depletesAt,
-        hosts: c.hosts.length >= hostCount ? null : [...new Set(c.hosts)].sort(),
-      }));
+      return clusters.map(c => ({ ...c.rep, depletesAt: c.depletesAt, hosts: qualifier(c.hosts) }));
     });
     return {
       provider: prov.provider,
       planType: prov.planTypes.size === 1 ? [...prov.planTypes][0] : null,
       limits,
       resetCredits: [...prov.credits.values()]
-        .map(({ credit, hosts }) => ({ ...credit, hosts: hosts.size >= hostCount ? null : [...hosts].sort() }))
+        .map(({ credit, hosts }) => ({ ...credit, hosts: qualifier(hosts) }))
         .sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity)),
       availableCount: prov.availableCount,
     };

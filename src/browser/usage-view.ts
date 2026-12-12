@@ -2,7 +2,7 @@ import { errorMessage, responseError, sameCapturedHost, type ApiRequest, type Ho
 import type { HostConnectionEvent } from './host-connections';
 import { requiredElement } from './dom';
 import type { HelperHost } from '../core/helper-types';
-import type { Costs, Tokens, UsageBucket, UsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry } from './shared-helper-types';
+import type { Costs, Tokens, UsageBucket, UsageModel, UsageDay, UsageGroup, UsageSummary, HostUsageSummary, UsageLimitEntry, UsageLimitReport } from './shared-helper-types';
 import { escapeHtml } from '../core/helper-format';
 import { countLabel, formatEstimatedCost, formatUsageCost, formatTokens, formatCacheStat, formatLatency, formatTokSpeed, shortCwd } from './helper-format';
 import { hostDisplayLabel } from './helper-identity';
@@ -15,10 +15,17 @@ import type { CacheLifetimeHost } from './cache-lifetimes';
 export type UsageHost = Readonly<HostEndpoint & HelperHost & { hostId: string | null }>;
 export type UsageMetric = 'cost' | 'tokens' | 'calls';
 export type UsageRange = '1' | '7' | '30' | 'all';
+type LimitObservation = { payload: NonNullable<UsageLimitEntry['payload']>; observedAt: number };
+type LimitResult = { state: 'pending'; previous?: LimitObservation }
+  | { state: 'ok'; observation: LimitObservation }
+  | { state: 'failed'; reason: string }
+  | { state: 'blocked' };
+interface LimitSlot { host: UsageHost; hostLabel: string; result: LimitResult }
 interface UsageChart { readonly buckets: readonly UsageDay[]; readonly seriesRefs: readonly string[]; readonly metric: UsageMetric; readonly activeModelCount: number; readonly stack: 'models' | 'buckets' }
 export function createUsageView(options: {
   root: HTMLElement; request: ApiRequest; storage: Pick<Storage, 'getItem' | 'setItem'>;
   fleetReady: () => Promise<unknown>; hosts: () => readonly UsageHost[]; host: (id: string | null) => UsageHost | null;
+  allHosts: () => readonly UsageHost[]; isBlocked: (host: UsageHost) => boolean;
   multiHost: () => boolean; closeOtherViews: () => void;
   connection: (host: UsageHost, event: HostConnectionEvent) => void;
   selectSession: (id: string, options: { host: string | null }) => Promise<unknown>;
@@ -39,7 +46,8 @@ export function createUsageView(options: {
   let usageTab: 'usage' | 'cache' | 'limits' = 'usage';
   let usageData: UsageSummary | null = null, usageChart: UsageChart | null = null, usageSelectedDay: string | null = null;
   let usageHostErrors: string[] = [], usageHostPending: string[] = [], usageError: string | null = null;
-  let usageLimitsEntries: UsageLimitEntry[] = [], usageLimitsLoading = false, usageFetchSeq = 0, limitsFetchSeq = 0, planLimitsSeq = 0, usageNavigation = 0;
+  let usageFetchSeq = 0, limitsFetchSeq = 0, planLimitsSeq = 0, usageNavigation = 0;
+  let limitSlots = new Map<string, LimitSlot>(), awaitingFleet = false;
   let planLimitsData: PlanLimitsView | null = null;
   // The hub that answered planLimitsData; resets go to it, and only when it advertises them.
   let planLimitsHost: UsageHost | null = null;
@@ -179,43 +187,80 @@ export function createUsageView(options: {
     loadUsageView();
   }
 
-  // Each host runs its harness usage CLI, so limits load on open/Refresh only;
-  // hosts that stop answering drop out when the fan-out ends.
+  // Only the Limits pane shows previous readings, with their observation time.
+  // Never carry a reading across a route or credential change.
+  function limitEntries(includePrevious: boolean): UsageLimitEntry[] {
+    const entries: UsageLimitEntry[] = [];
+    if (awaitingFleet) return entries;
+    for (const { host, hostLabel, result } of limitSlots.values()) {
+      const reading = result.state === 'ok' ? result.observation
+        : includePrevious && result.state === 'pending' ? result.previous : null;
+      if (reading && sameHost(host)) entries.push({ hostId: host.hostId ?? host.base, hostLabel, payload: reading.payload });
+    }
+    return entries;
+  }
+
+  async function fetchLimits(host: UsageHost): Promise<LimitResult> {
+    try {
+      const response = await options.request(host, '/api/usage-limits', { timeoutMs: 20000 });
+      if (response.status === 401) return { state: 'blocked' };
+      if (!response.ok) return { state: 'failed', reason: `HTTP ${response.status}` };
+      const payload = decodeUsageLimits(await response.json());
+      return { state: 'ok', observation: { payload, observedAt: Date.now() } };
+    } catch {
+      return { state: 'failed', reason: '' };
+    }
+  }
+
+  // One CLI read per pollable host on open/Refresh. Seed every slot before
+  // dispatch so neither completion order nor duplicate labels can change owners.
   async function loadUsageLimits(): Promise<void> {
     const fetchSeq = ++limitsFetchSeq;
     const stale = () => fetchSeq !== limitsFetchSeq || !isUsageViewOpen();
-    usageLimitsLoading = true;
-    if (usageTab === 'limits') renderLimitsTab();
-    await options.fleetReady();
-    if (stale()) return;
-    const hosts = options.hosts().filter(host => host.capabilities?.usageLimits).map(host => Object.freeze({ ...host }));
-    const entries = new Map(usageLimitsEntries.map(entry => [entry.hostLabel, entry]));
-    const answered = new Set<string>();
     const publish = () => {
-      usageLimitsEntries = [...entries.values()].sort((a, b) => a.hostLabel.localeCompare(b.hostLabel));
       if (usageTab === 'limits') renderLimitsTab();
       else if (usageTab === 'usage') renderProvidersSlot();
     };
-    await Promise.all(hosts.map(async host => {
+    awaitingFleet = true;
+    if (usageTab === 'limits') renderLimitsTab();
+    await options.fleetReady();
+    if (stale()) return;
+    awaitingFleet = false;
+    const pollable = new Set(options.hosts().map(host => host.hostId ?? host.base));
+    const slots = new Map<string, LimitSlot>();
+    const labels = new Map<string, number>(), prefixes = new Map<string, number>();
+    for (const host of options.allHosts()) {
+      if (!host.capabilities?.usageLimits) continue;
+      const key = host.hostId ?? host.base;
       const hostLabel = hostDisplayLabel(host);
-      let payload: UsageLimitEntry['payload'] | null = null;
-      try {
-        const response = await options.request(host, '/api/usage-limits', { timeoutMs: 20000 });
-        if (response.status === 401) { if (sameHost(host)) options.connection(host, 'blocked'); throw new Error('needs a token'); }
-        const data: unknown = await response.json();
-        if (response.ok && sameHost(host)) payload = decodeUsageLimits(data);
-      } catch { /* Limits are supplementary; unavailable hosts add no rows. */ }
+      labels.set(hostLabel, (labels.get(hostLabel) || 0) + 1);
+      const prefix = key.slice(0, 8);
+      prefixes.set(prefix, (prefixes.get(prefix) || 0) + 1);
+      const old = limitSlots.get(key);
+      const prior = old && sameCapturedHost(host, old.host) ? old.result : null;
+      const previous = prior?.state === 'ok' ? prior.observation : prior?.state === 'pending' ? prior.previous : undefined;
+      const result: LimitResult = pollable.has(key) ? { state: 'pending', previous }
+        : options.isBlocked(host) ? { state: 'blocked' } : { state: 'failed', reason: 'offline' };
+      slots.set(key, { host: Object.freeze({ ...host }), hostLabel, result });
+    }
+    for (const [key, slot] of slots) {
+      if (labels.get(slot.hostLabel) === 1) continue;
+      const prefix = key.slice(0, 8);
+      slot.hostLabel += ` (${prefixes.get(prefix) === 1 ? prefix || 'self' : key})`;
+    }
+    limitSlots = slots;
+    publish();
+    const pending = [...slots.values()].filter(slot => slot.result.state === 'pending');
+    await Promise.all(pending.map(async slot => {
+      const result = await fetchLimits(slot.host);
       if (stale()) return;
-      answered.add(hostLabel);
-      if (payload?.harnesses?.length) entries.set(hostLabel, { hostLabel, payload });
-      else entries.delete(hostLabel);
+      if (sameHost(slot.host)) {
+        slot.result = result;
+        if (result.state === 'blocked') options.connection(slot.host, 'blocked');
+      }
       publish();
     }));
-    if (stale()) return;
-    for (const hostLabel of entries.keys()) if (!answered.has(hostLabel)) entries.delete(hostLabel);
-    usageLimitsLoading = false;
-    publish();
-    if (hosts.length) void loadPlanLimits();
+    if (!stale() && pending.length) void loadPlanLimits();
   }
   async function loadPlanLimits(): Promise<void> {
     const fetchSeq = ++planLimitsSeq;
@@ -478,10 +523,31 @@ export function createUsageView(options: {
     const listener = { signal: bodyEvents.signal };
     const body = element('usageViewBody');
     body.classList.remove('usage-refreshing');
-    body.innerHTML = usageLimitsHtml(usageLimitsEntries, {
-      planLimits: planLimitsData, openBreakdowns: planLimitsOpen, multiHost: isMultiHost(),
+    const notices: string[] = [];
+    if (awaitingFleet) notices.push('<div class="usage-state">Loading subscription limits…</div>');
+    else for (const { host, hostLabel, result } of limitSlots.values()) {
+      if (!sameHost(host)) {
+        notices.push('<div class="usage-notice">Host changed. Refresh limits.</div>');
+        continue;
+      }
+      if (result.state === 'ok') continue;
+      const label = escapeHtml(hostLabel);
+      if (result.state === 'pending') {
+        const time = result.previous?.payload.harnesses?.length && result.previous.observedAt;
+        const previous = time ? ` Last report: ${new Date(time).toLocaleString()}.` : '';
+        notices.push(`<div class="usage-notice">Loading subscription limits: ${label}…${escapeHtml(previous)}</div>`);
+      } else {
+        const reason = result.state === 'blocked' ? 'token required' : result.reason;
+        notices.push(`<div class="usage-limits-error">Could not load limits: ${label}${reason ? ` (${escapeHtml(reason)})` : ''}</div>`);
+      }
+    }
+    const entries = limitEntries(true);
+    const limits = usageLimitsHtml(entries, {
+      planLimits: planLimitsHost && sameHost(planLimitsHost) ? planLimitsData : null, openBreakdowns: planLimitsOpen, multiHost: isMultiHost(),
       planReset: planLimitsHost?.capabilities?.planLimitsReset ? planReset : null,
-    }) || `<div class="usage-state">${usageLimitsLoading ? 'Loading subscription limits…' : 'No subscription limits reported by connected hosts.'}</div>`;
+    });
+    body.innerHTML = (notices.length ? `<div role="status">${notices.join('')}</div>` : '') + limits
+      || `<div class="usage-state">${entries.length ? 'No subscription limits reported.' : 'No connected host supports subscription limits.'}</div>`;
     body.querySelectorAll<HTMLButtonElement>('[data-pl-reset]').forEach(button => button.addEventListener('click', () => {
       if (!owns() || planReset.busy) return;
       const key = button.closest<HTMLElement>('.plan-limit-breakdown')?.dataset.plKey;
@@ -858,13 +924,11 @@ export function createUsageView(options: {
     holder.querySelector('[data-close-day]')?.addEventListener('click', () => { if (generation === renderGeneration && day === usageSelectedDay) toggleUsageDay(day); }, { signal: detailEvents.signal });
   }
 
-  function providerMetadata(provider: string) {
-    const { reports } = mergeUsageLimits(usageLimitsEntries);
-    const limitReport = reports.find(r => r.provider === provider);
+  function providerMetadata(provider: string, limitReport: Pick<UsageLimitReport, 'planType' | 'limits'> | undefined) {
     const planType = limitReport?.planType || null;
     let quota: string | null = null;
-    if (limitReport?.limits.length) {
-      const top = [...limitReport.limits].sort((a, b) => b.usedFraction - a.usedFraction)[0];
+    if (limitReport?.limits?.length) {
+      const top = limitReport.limits.reduce((a, b) => b.usedFraction > a.usedFraction ? b : a);
       quota = `${Math.round(top.usedFraction * 100)}% ${top.windowLabel || top.label} quota`;
     }
     const ttls = new Set<string>();
@@ -910,13 +974,14 @@ export function createUsageView(options: {
     const active = providers.filter(p => isOn(refsFor(p)));
     const total = active.reduce((s, p) => s + val(p), 0);
     const maxV = Math.max(1e-9, ...providers.map(val));
+    const { reports } = mergeUsageLimits(limitEntries(false));
     const rows = providers.map(p => {
       const name = p.provider || p.key || 'unknown';
       const refs = refsFor(p);
       const on = isOn(refs);
       const share = on && total > 0 ? val(p) / total : 0;
       const pct = share > 0 ? (share * 100 < 1 ? (share * 100).toFixed(1) : Math.round(share * 100)) + '%' : '—';
-      const extra = providerMetadata(name);
+      const extra = providerMetadata(name, reports.find(report => report.provider === name));
       const badges: string[] = [];
       if (extra.planType) badges.push(extra.planType);
       if (p.apis?.length) badges.push(p.apis.map(shortApiLabel).join(', '));

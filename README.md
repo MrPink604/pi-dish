@@ -136,7 +136,8 @@ Rules of thumb:
   Where a harness CLI can report them (OMP's `usage`), Limits shows each
   provider account's quota windows (5-hour, weekly, …), percent used, and
   reset countdown — no running session needed, and account identifiers
-  never leave the server.
+  never leave the server. Limits lists hosts that couldn’t report alongside
+  the available results. Hosts with the same name are distinguished by ID.
 - **Reading tools** — in-session search (Ctrl+F) jumps directly to a bounded
   window around the match, with explicit controls for unloaded history gaps;
   focus mode hides tool noise, and messages have copy buttons.

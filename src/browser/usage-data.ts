@@ -65,7 +65,7 @@ export function decodeUsageSummary(value: unknown, host: { hostId: string | null
     monthlyBudgetUsd: finite(value.monthlyBudgetUsd) ? value.monthlyBudgetUsd : null };
 }
 export function decodeUsageLimits(value: unknown): NonNullable<UsageLimitEntry['payload']> {
-  if (!record(value) || !Array.isArray(value.harnesses)) return { harnesses: [] };
+  if (!record(value) || !Array.isArray(value.harnesses)) throw new Error('Invalid usage limits');
   return { harnesses: value.harnesses.flatMap((harness: unknown) => {
     if (!record(harness)) return [];
     return [{ harness: text(harness.harness), label: text(harness.label), error: text(harness.error), reports: Array.isArray(harness.reports) ? harness.reports.flatMap((report: unknown) => {

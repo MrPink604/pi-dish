@@ -1065,6 +1065,7 @@ const skillsController: ReturnType<typeof createSkills> = createSkills({
 const usageController: ReturnType<typeof createUsageView> = createUsageView({
   root: document.querySelector<HTMLElement>('.main')!, request, storage: localStorage,
   fleetReady: () => hostFleetReady, hosts: pollableHosts, host: hostEntryFor, multiHost: isMultiHost,
+  allHosts: effectiveHosts, isBlocked: host => hostConnections.stateOf(host) === 'blocked',
   closeOtherViews: () => mainPane.beforeTakeover('usage'),
   connection: noteHost,
   selectSession,

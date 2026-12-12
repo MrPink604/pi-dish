@@ -10153,10 +10153,9 @@ button.fleet-working { background: none; border: 0; padding: 0; font: inherit; t
 .usage-limits-provider-name small { color: var(--text-muted); font-weight: 400; }
 .usage-limit-row { margin-top: 6px; }
 .usage-limit-head { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; }
-.usage-limit-head small { color: var(--text-muted); font-size: 11px; white-space: nowrap; }
+.usage-limit-head small { color: var(--text-muted); font-size: 11px; text-align: right; overflow-wrap: anywhere; }
 .usage-limit-row .usage-limit-head { flex-wrap: wrap; align-items: baseline; row-gap: 1px; overflow-wrap: anywhere; }
 .usage-limit-row .usage-limit-head > span { flex: auto; }
-.usage-limit-row .usage-limit-head small { white-space: normal; }
 .usage-limit-head .usage-limit-eta { margin-left: auto; font-variant-numeric: tabular-nums; }
 .usage-limit-head .usage-limit-eta.warn { color: var(--warning); }
 .usage-limit-track { height: 5px; border-radius: 3px; background: color-mix(in srgb, var(--accent) 18%, var(--bg-card)); margin-top: 3px; }
@@ -10166,7 +10165,8 @@ button.fleet-working { background: none; border: 0; padding: 0; font: inherit; t
 .usage-limit-resets { margin-top: 8px; }
 .usage-reset-credit { margin-top: 2px; }
 .usage-reset-credit span { color: var(--text-muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.usage-limits-error { margin-top: 8px; font-size: 11px; color: var(--text-muted); }
+.usage-limits-error { margin-top: 8px; font-size: 12px; color: var(--warning); }
+.usage-view-body [role="status"], .usage-limits-error { overflow-wrap: anywhere; }
 
 /* Weekly plan-limit estimated breakdown under each weekly quota bar. */
 .plan-limit-breakdown { margin-top: 6px; border-radius: 4px; }
