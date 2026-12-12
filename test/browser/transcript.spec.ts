@@ -272,13 +272,26 @@ test('live catchup fills a search window ahead of the live cursor without reorde
   await reply(page, 0, { messages: [{ index: 100, role: 'user', content: 'tail' }], firstIndex: 100, lastIndex: 100, totalMessages: 101, hasMore: true });
   await page.evaluate(() => window.transcriptLoad);
   await page.evaluate(() => { window.newPage = window.ownedTranscript.ensureMessage(200, () => true); });
-  await reply(page, 1, { messages: Array.from({ length: 50 }, (_, offset) => ({ index: offset + 151, role: 'user', content: `new hit context ${offset + 151}` })), firstIndex: 151, lastIndex: 200, totalMessages: 211 });
+  const hit = { index: 200, role: 'assistant', content: 'already mounted answer' };
+  await reply(page, 1, { messages: [...Array.from({ length: 49 }, (_, offset) => ({ index: offset + 151, role: 'user', content: `new hit context ${offset + 151}` })), hit], firstIndex: 151, lastIndex: 200, totalMessages: 211 });
   await page.evaluate(() => window.newPage);
   expect(await page.evaluate(() => window.ownedTranscript.lastIndex)).toBe(100);
-  await page.evaluate(() => { window.newCatchup = window.ownedTranscript.catchup(); });
+  const offset = await page.evaluate(() => {
+    const root = fixtureElement(document.getElementById('messages'), 'messages');
+    // Filling the gap replaces one bar above the reader with 50 messages.
+    root.style.overflowAnchor = 'none';
+    const reader = fixtureElement(root.querySelector('[data-msg-index="161"]'), 'reader');
+    root.scrollTop += reader.getBoundingClientRect().top - root.getBoundingClientRect().top + 5;
+    root.insertAdjacentHTML('beforeend', fixtureApp.features.messageRenderer.assistant({ role: 'assistant', content: 'still awaiting persistence' }, ''));
+    window.newCatchup = window.ownedTranscript.catchup();
+    return reader.getBoundingClientRect().top;
+  });
   expect(await page.evaluate(() => fixtureElement(window.transcriptReplies[2], 'live catchup').path)).toContain(`/api/sessions/${ROOT}/messages?after=100&`);
-  await reply(page, 2, { messages: Array.from({ length: 110 }, (_, offset) => ({ index: offset + 101, role: 'user', content: `live output ${offset + 101}` })), firstIndex: 101, lastIndex: 210, totalMessages: 211 });
+  await reply(page, 2, { messages: Array.from({ length: 110 }, (_, offset) => offset + 101 === hit.index ? hit : { index: offset + 101, role: 'user', content: `live output ${offset + 101}` }), firstIndex: 101, lastIndex: 210, totalMessages: 211 });
   await page.evaluate(() => window.newCatchup);
+  const current = await page.locator('#messages [data-msg-index="161"]').evaluate(el => el.getBoundingClientRect().top);
+  expect(Math.abs(current - offset)).toBeLessThan(2);
+  await expect(page.locator('#messages .message.assistant:not([data-msg-index])')).toContainText('still awaiting persistence');
   expect(await page.evaluate(() => ({
     indices: Array.from(document.querySelectorAll<HTMLElement>('#messages [data-msg-index]'), node => Number(node.dataset.msgIndex)),
     last: window.ownedTranscript.lastIndex, gaps: document.querySelectorAll('#messages .transcript-gap').length,
@@ -419,6 +432,21 @@ test('a delayed catch-up preserves the next turn, then replaces it with the pers
   await expect(page.locator('[data-msg-index="12"]')).toContainText('final answer');
 });
 
+test('a prompt arriving during catch-up does not keep completed tool panels alive', async ({ page, fleet }) => {
+  await setup(page, fleet); await initial(page);
+  await page.evaluate(() => {
+    fixtureApp.features.liveToolsController.append({ toolCallId: 'old-read', toolName: 'read', args: { path: 'notes' } });
+    window.newCatchup = window.ownedTranscript.catchup();
+    const root = fixtureElement(document.getElementById('messages'), 'messages');
+    root.insertAdjacentHTML('beforeend', fixtureApp.features.messageRenderer.user({ role: 'user', content: 'next prompt' }, ''));
+  });
+  await expect(page.locator('#messages .live-tool-panel')).toHaveCount(1);
+  await reply(page, 1, { messages: [{ index: 11, role: 'toolResult', content: 'done' }], lastIndex: 11 });
+  await page.evaluate(() => window.newCatchup);
+  await expect(page.locator('#messages .live-tool-panel')).toHaveCount(0);
+  await expect(page.locator('#messages .message.user:not([data-msg-index])')).toContainText('next prompt');
+});
+
 test('a rewritten cursor reloads instead of joining different histories', async ({ page, fleet }) => {
   await setup(page, fleet);
   await page.evaluate(() => { window.transcriptLoad = window.ownedTranscript.load(); });
@@ -461,7 +489,12 @@ test('a large live catch-up stays bounded and keeps the tail for a scrolled-away
         if (after != null) {
           const start = Number(after) + 1;
           // A pre-tailLimit server returns all rows, regardless of the requested budget.
-          return new Response(JSON.stringify({ messages: Array.from({ length: 1000 }, (_, offset) => ({ index: start + offset, role: 'user', content: `live ${start + offset}` })),
+          return new Response(JSON.stringify({ messages: Array.from({ length: 1000 }, (_, offset) => {
+            const index = start + offset;
+            if (offset === 40) return { index, role: 'user', content: 'pending prompt' };
+            if (offset === 41) return { index, role: 'assistant', content: [{ type: 'toolCall', name: 'set_mood', arguments: { description: 'Reading' } }] };
+            return { index, role: 'user', content: `live ${index}` };
+          }),
             firstIndex: start, lastIndex: start + 999, totalMessages: start + 1000 }));
         }
         const end = Number(params.get('before') || 900), start = Math.max(0, end - 50);
@@ -476,8 +509,10 @@ test('a large live catch-up stays bounded and keeps the tail for a scrolled-away
       for (let i = 0; i < 6; i++) await transcript.loadOlder();
       root.scrollTop = 0; // the reader left the bottom before live output arrived
       const beforeMounted = mounted();
+      const pending = fixtureApp.features.promptDelivery.add(sessionRefKey(fixtureCurrentSession()), 'pending prompt', null);
       await transcript.catchup();
       const bounded = { mounted: mounted(), last: transcript.lastIndex ?? -1, jumps, tail: !!root.querySelector('[data-msg-index="1899"]'),
+        pending: fixtureApp.features.promptDelivery.has(pending), mood: document.getElementById('moodIndicator')?.textContent,
         rendered, retained: indices().filter(index => index >= 900),
         sorted: indices().every((index, i, all) => i === 0 || index > all[i - 1]!) };
       await transcript.ensureMessage(725, () => true);
@@ -487,6 +522,8 @@ test('a large live catch-up stays bounded and keeps the tail for a scrolled-away
   expect(result.beforeMounted).toBeLessThanOrEqual(300);
   expect(result.bounded.mounted).toBeLessThanOrEqual(300);
   expect(result.bounded.last).toBe(1899);
+  expect(result.bounded.pending).toBe(false);
+  expect(result.bounded.mood).toBe('reading');
   expect(result.bounded.rendered).toEqual(result.bounded.retained);
   expect(result.bounded.tail).toBe(true);
   expect(result.bounded.sorted).toBe(true);

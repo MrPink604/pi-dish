@@ -210,10 +210,10 @@ export function createTranscript(options: {
   }
   /** Insert only the missing portion; move neither retained nodes nor the live tail. */
   function insertWindow(messages: readonly RenderMessage[], catchup?: {
-    stripLive: boolean; liveTail: HTMLElement | null; indexed: HTMLElement[]; contiguous: boolean; reader?: HTMLElement;
+    stripLive: boolean; liveTail: HTMLElement | null; indexed: HTMLElement[]; existing: ReadonlySet<number>; contiguous: boolean; reader?: HTMLElement;
   }) {
     const indexed = catchup?.indexed ?? Array.from(container.querySelectorAll<HTMLElement>('[data-msg-index]'));
-    const existing = new Set(indexed.map(node => Number(node.dataset.msgIndex)));
+    const existing = catchup?.existing ?? new Set(indexed.map(node => Number(node.dataset.msgIndex)));
     let next = 0, anchor: HTMLElement | null = null, html = '', inserted: HTMLElement[] = [];
     const flush = () => {
       if (!html) return;
@@ -398,11 +398,12 @@ export function createTranscript(options: {
       sessionState.mergeCurrentSession(owner.selection, data.session);
       if (data.totalMessages != null) cursors.total = data.totalMessages;
       if (!data.messages.length) return;
+      const existing = new Set(indexed.map(node => Number(node.dataset.msgIndex)));
       let assistant = applySkipped(id, meta?.skipped);
       if (drop > 0) assistant = applySkipped(id, catchupEffects(raw.messages, 0, drop, echoes)) || assistant;
       for (const message of data.messages) {
         if (message.role === 'user') options.consumeEcho(id, message.content);
-        if (message.role === 'assistant') assistant = true;
+        if (message.role === 'assistant' && (message.index == null || !existing.has(message.index))) assistant = true;
       }
       options.updateMood(data.messages);
       const pinned = options.pinned(container);
@@ -414,15 +415,17 @@ export function createTranscript(options: {
       // reconcile bubbles already present when it was requested.
       let liveTail: HTMLElement | null = null;
       for (const el of container.querySelectorAll<HTMLElement>(liveSelector)) {
-        if (!priorLive.has(el)) preserveLive = true;
-        if (!priorLive.has(el) || (preserveLive && (el.dataset.streaming === 'true' || el.classList.contains('live-tool-panel')))) {
+        const arrived = !priorLive.has(el);
+        const active = el.dataset.streaming === 'true' || el.classList.contains('live-tool-panel');
+        if (arrived && active) preserveLive = true;
+        if (arrived || (preserveLive && active)) {
           liveTail ??= el;
         } else if (el.classList.contains('message') && (assistant || !el.classList.contains('assistant'))) el.remove();
       }
       // Protect the whole admitted tail during eviction, including overlapping
       // search hits. It is at most half the budget when eviction is needed.
       if (first != null && last != null) protectedRange = { start: first, end: last };
-      try { insertWindow(data.messages, { indexed, stripLive: !preserveLive, liveTail, contiguous, reader }); }
+      try { insertWindow(data.messages, { indexed, existing, stripLive: !preserveLive, liveTail, contiguous, reader }); }
       finally { protectedRange = null; }
       if (last != null && last > after) { cursors.lastIndex = last; cursors.lastId = data.messages.at(-1)?.id; }
       if (reader?.isConnected && offset != null) container.scrollTop += reader.getBoundingClientRect().top - offset;
