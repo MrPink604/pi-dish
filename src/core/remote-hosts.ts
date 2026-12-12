@@ -209,21 +209,20 @@ function sameEndpoint(a: Remote, b: Remote): boolean {
 function slotFor(remote: Remote): ProbeSlot {
   const captured = capturedSlots.get(remote);
   if (captured) return captured;
-  const slot = bindSlot(fleetSlots(), remote);
+  // A caller-supplied remote owns observations but cannot rebind a fleet alias.
+  const slot = {
+    remote, probe: null, probeUntil: 0, inFlight: null,
+    failures: 0, reachableSince: 0, lastWorkAt: 0,
+  };
   capturedSlots.set(remote, slot);
   return slot;
 }
 
 function bindSlot(fleet: Map<string, ProbeSlot>, remote: Remote): ProbeSlot {
-  let slot = fleet.get(remote.name);
-  if (!slot || !sameEndpoint(slot.remote, remote)) {
-    slot = {
-      remote: Object.freeze(remote), probe: null, probeUntil: 0, inFlight: null,
-      failures: 0, reachableSince: 0, lastWorkAt: 0,
-    };
-    fleet.set(remote.name, slot);
-    capturedSlots.set(remote, slot);
-  }
+  const current = fleet.get(remote.name);
+  if (current && sameEndpoint(current.remote, remote)) return current;
+  const slot = slotFor(Object.freeze(remote));
+  fleet.set(remote.name, slot);
   return slot;
 }
 

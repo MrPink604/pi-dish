@@ -19,6 +19,8 @@
 import test = require('node:test');
 import { present, record, records } from './test-types.js';
 import type { ChildProcess } from 'node:child_process';
+import childProcess = require('node:child_process');
+import { PassThrough } from 'node:stream';
 import assert = require('node:assert');
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -452,13 +454,16 @@ test('equivalent endpoints share probes, but a credential change retires even a 
     writeSettings(home, { remotes: [original] });
     assert.equal((await remoteHosts.probe('lab')).reachable, true);
     remoteHosts.noteTransportFailure(old, 'timeout');
+    const detached = { ...old, token: ECHO_TOKEN };
+    remoteHosts.noteTransportFailure(detached, 'timeout');
+    assert.equal(remoteHosts.reachability(detached)?.reachable, false);
     assert.equal((await remoteHosts.probe('lab')).reachable, true);
-    assert.equal(calls, 3, 'the late failure cannot evict the replacement probe');
+    assert.equal(calls, 3, 'neither a late failure nor a detached object can evict the replacement probe');
   });
 });
 
-test('a new SSH destination, bind address, port or deployment starts with a fresh breaker', () => {
-  withHome({}, home => {
+test('a new SSH destination, bind address, port or deployment starts with a fresh breaker', async t => {
+  await withHomeAsync({}, async home => {
     const ssh = { sshDest: 'first', remotePort: 8123 };
     for (const endpoint of [
       { url: 'http://127.0.0.1:8123' }, ssh, { ...ssh, sshDest: 'second' },
@@ -475,6 +480,75 @@ test('a new SSH destination, bind address, port or deployment starts with a fres
     assert.equal(remoteHosts.getRemote('lab'), null);
     writeSettings(home, { remotes: [{ name: 'lab', ...ssh, deploy: true }] });
     assert.equal(remoteHosts.reachability('lab'), null);
+
+    // Keep old connections alive after unlink, and deliver the old child's
+    // exit after replacement. Real ssh can drain or exit in either order.
+    const sockets: http.Server[] = [];
+    const point = (sshDest: string, deploy = false) =>
+      writeSettings(home, { remotes: [{ name: 'lab', ...ssh, sshDest, deploy }] });
+    let fail = false;
+    t.mock.method(childProcess, 'spawn', (_command: string, args: string[]) => {
+      const child = new EventEmitter();
+      const dest = args.at(-1);
+      if (fail) process.nextTick(() => child.emit('exit', 255));
+      else {
+        const server = http.createServer((_req, res) => res.end(dest));
+        sockets.push(server);
+        server.listen(remoteHosts.socketPathFor('lab'));
+      }
+      return Object.assign(child, {
+        stderr: new PassThrough(),
+        kill: () => process.nextTick(() => child.emit('exit', null, 'SIGTERM')),
+      });
+    });
+    const readPeer = async () => {
+      const req = await remoteHosts.request('lab');
+      const response = EventEmitter.once(req, 'response');
+      req.end();
+      const [res] = await response;
+      assert.ok(res instanceof http.IncomingMessage);
+      let body = '';
+      for await (const chunk of res) body += chunk;
+      return body;
+    };
+    try {
+      point('first');
+      assert.equal(await readPeer(), 'first');
+      point('second', true);
+      assert.equal(remoteHosts.isAwake('lab'), false, 'the old forward cannot wake a different satellite');
+      point('first');
+      const opening = remoteHosts.request('lab').then(req => {
+        req.on('error', () => {});
+        req.destroy();
+      });
+      point('second');
+      const next = readPeer();
+      await assert.rejects(opening, /ssh_failed/, 'a closed forward cannot open a request on the replacement socket');
+      assert.equal(await next, 'second', 'an idle keep-alive connection must not follow the alias');
+
+      await withFakeClock(async advance => {
+        fail = true;
+        point('third');
+        await assert.rejects(readPeer(), /ssh_failed/);
+        advance(remoteHosts.BACKOFF_LADDER[0] + 1);
+        fail = false;
+        assert.equal(await readPeer(), 'third', 'the closed child exit does not add a failure');
+        fail = true;
+        point('fourth');
+        await assert.rejects(readPeer(), /ssh_failed/);
+        point('fifth');
+        await assert.rejects(readPeer(), /ssh_failed/);
+        advance(remoteHosts.BACKOFF_LADDER[0] + 1);
+        fail = false;
+        assert.equal(await readPeer(), 'fifth', 'a different destination restarts the forward ladder');
+      });
+    } finally {
+      remoteHosts.shutdown();
+      for (const server of sockets) {
+        server.closeAllConnections();
+        server.close();
+      }
+    }
   });
 });
 
@@ -483,12 +557,13 @@ test('repointing an alias retires warm and pending descriptors for listing, rout
   const token = 'RepointFormToken000001';
   let hold = false;
   const capable = JSON.stringify({ hostId: 'A', capabilities: { pageFormsV2: true } });
-  const a = http.createServer((_req, res) => {
-    if (!hold) res.end(capable);
+  const formCalls: string[] = [];
+  const a = http.createServer((req, res) => {
+    if (req.url === `/api/page-forms/${token}`) formCalls.push('A');
+    if (!hold || req.url !== '/api/host') res.end(capable);
   });
-  let formCalls = 0;
   const b = http.createServer((req, res) => {
-    if (req.url === `/api/page-forms/${token}`) formCalls++;
+    if (req.url === `/api/page-forms/${token}`) formCalls.push('B');
     res.end(JSON.stringify({ hostId: 'B', capabilities: {} }));
   });
   closables.push(a, b);
@@ -530,7 +605,17 @@ test('repointing an alias retires warm and pending descriptors for listing, rout
   const answer = await post(`page-forms/${token}`, { answers: {} });
   assert.equal(answer.status, 404);
   assert.match(String(record(await answer.json()).error), /cannot take form answers/);
-  assert.equal(formCalls, 0);
+  assert.deepEqual(formCalls, []);
+
+  point(portA);
+  const probing = EventEmitter.once(a, 'request');
+  const submitting = post(`page-forms/${token}`, { answers: {} });
+  const [req, probe] = await probing;
+  assert.equal(req.url, '/api/host');
+  point(portB);
+  probe.end(capable);
+  assert.equal((await submitting).status, 502);
+  assert.deepEqual(formCalls, [], 'neither host receives an answer admitted against a retired endpoint');
 });
 
 // --- fleet over real servers ---------------------------------------------
