@@ -194,7 +194,7 @@ test('a replaced text log cannot supply a different row at a cached offset', () 
     fs.renameSync(log + '.new', log);
     assert.equal(index.getSearchText(source), 'genuine');
 });
-test('compaction skips a lost range and retains the following searchable rows', () => {
+test('compaction skips a lost range and retains the following searchable rows', t => {
     const lost = sourceForFile(writeSession([userMsg('lost range')]));
     const kept = sourceForFile(writeSession([userMsg('kept range')]));
     const big = sourceForFile(writeSession(Array.from({ length: 12 }, () => userMsg('x'.repeat(95_000)))));
@@ -210,7 +210,12 @@ test('compaction skips a lost range and retains the following searchable rows', 
     assert.ok(!rows.some(row => row.f === lost.file));
     assert.equal(lastLiveRecord(rows, kept.file).t, 'kept range');
     assert.equal(index.getSearchText(kept), 'kept range');
+    const warm = withBudget(0, () => index.scanSessions([lost, kept]));
+    assert.equal(warm.infos.has(lost.file), false, 'the discarded range cannot satisfy an in-memory scan');
+    assert.ok(warm.infos.has(kept.file));
+    const opens = t.mock.method(fs, 'openSync');
     assert.equal(index.getSearchText(lost), 'lost range', 'rebuilds from JSONL');
+    assert.equal(opens.mock.calls.filter(call => call.arguments[0] === lost.file).length, 1);
     index.resetForTests();
     assert.equal(withBudget(0, () => index.scanSessions([lost, kept, big])).indexing, false);
 });
