@@ -1109,6 +1109,7 @@ export function createReviewDecks(options: {
   // Auto-advance can leave the requester off screen; inactive sessions also
   // have no event stream. Read the receipt only, never POST again or claim /wait.
   function followDelivery(host: string | null, review: ClientReview, signal: AbortSignal, settled?: (review: ClientReview) => void): void {
+    if (signal.aborted) return;
     const state = reviewDelivery(review)?.state;
     if (state !== 'pending' && state !== 'delivering') return;
     const endpoint = options.host(host);
@@ -1116,7 +1117,7 @@ export function createReviewDecks(options: {
     const captured = { ...endpoint };
     const path = withReviewModes(`/api/sessions/${encodeURIComponent(review.sessionId)}/reviews/${encodeURIComponent(review.id)}`);
     const controller = new AbortController();
-    const current = () => !controller.signal.aborted && sameEndpoint(options.host(host), captured);
+    const current = () => !signal.aborted && !controller.signal.aborted && sameEndpoint(options.host(host), captured);
     let timer: number;
     const expiry = setTimeout(stop, 30_000);
     function stop(): void {

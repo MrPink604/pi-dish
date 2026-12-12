@@ -1,5 +1,5 @@
 import type { SessionFields, SessionRow, SessionMutationPatch, SessionActivityPatch, SessionTranscriptPatch } from '../core/session-api';
-import { decodeSessionMutationPatch, decodeSessionActivityPatch, decodeSessionTranscriptPatch } from '../core/session-api';
+import { decodeSessionMutationPatch, decodeSessionActivityPatch, decodeSessionTranscriptPatch, LIVE_SESSION_NAME_PLACEHOLDER } from '../core/session-api';
 
 /** Browser list/selection identity and writes. No DOM or transport. */
 export interface SessionEntry extends Readonly<Omit<SessionFields, 'capabilities'>> {
@@ -190,7 +190,7 @@ export function createSessionState(options: SessionStateOptions) {
     // the previous turn. Only fill gaps, including the catalog's placeholders.
     // An explicit empty name is a clear. Once inactive, the file owns both fields.
     if (currentSession.isActive && patch.isActive !== false) {
-      if (!patch.name || (currentSession.name != null && currentSession.name !== 'New Session')) delete patch.name;
+      if (!patch.name || (currentSession.name != null && currentSession.name !== LIVE_SESSION_NAME_PLACEHOLDER)) delete patch.name;
       if (!patch.model || patch.model === 'unknown' || (currentSession.model && currentSession.model !== 'unknown')) delete patch.model;
     }
     Object.assign(currentSession, patch);

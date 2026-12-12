@@ -1,4 +1,5 @@
 // Generated from src/core/session-api.ts; edit that source and run npm run build:core.
+export declare const LIVE_SESSION_NAME_PLACEHOLDER = "New Session";
 export type CacheExpiryBasis = 'fixed' | 'minimum' | 'estimate' | 'learned';
 export interface CacheExpiryProjection {
     readonly refreshedAt: number;

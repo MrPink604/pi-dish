@@ -11,7 +11,7 @@ import type { HarnessDescriptor, HarnessId, NativeSessionId, SessionCapabilities
 import type { SessionInfo } from './session-metadata';
 import type { DiscoveryCandidate, SessionSource } from './session-source';
 import type { CacheRetentionConfig } from './cache-retention';
-import { decodeFastModeState, type SessionFields } from './session-api';
+import { decodeFastModeState, LIVE_SESSION_NAME_PLACEHOLDER, type SessionFields } from './session-api';
 import { AGY_BRAIN_PROFILE_ID, inspectAgyTranscriptActivity } from './agy-brain';
 import { validLaunchSourceBasis, type LaunchSourceBasis } from './session-provenance';
 
@@ -266,7 +266,7 @@ function buildActiveSession(live: CatalogLiveObservation, options: SessionCatalo
     ...identityFields(live.harnessId, live.nativeSessionId, options),
     capabilities: { ...live.advice.capabilities }, closeMode: live.advice.closeMode,
     conflicted: live.advice.conflicted, liveInstanceCount: live.advice.liveInstanceCount || 1,
-    name: (registered ? fields.name || info?.name : fields.name) || 'New Session',
+    name: (registered ? fields.name || info?.name : fields.name) || LIVE_SESSION_NAME_PLACEHOLDER,
     model: model || 'unknown', contextPercent: percent == null ? 0 : Math.round(percent * 10) / 10,
     contextTokens: (registered ? fields.contextTokens ?? info?.contextTokens : fields.contextTokens) ?? 0,
     contextWindow: (registered ? fields.contextWindow || options.contextWindowForModel(model) : fields.contextWindow) || 0,
