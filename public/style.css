@@ -5624,6 +5624,11 @@ body:has(.main:is(.review-view-open, .reviews-open)) .ext-ui-toasts {
   top: calc(env(safe-area-inset-top) + 64px);
 }
 
+/* Keep stacked, dismissible notices below Usage's header and tab row. */
+body:has(.main.usage-open) .ext-ui-toasts {
+  top: calc(env(safe-area-inset-top) + 104px);
+}
+
 .ext-ui-toasts > * {
   pointer-events: auto;
 }
@@ -8415,6 +8420,17 @@ button.fleet-working { background: none; border: 0; padding: 0; font: inherit; t
 /* --- Review view (main-pane takeover, .main.review-view-open) ---------------
    One review full screen, above the inbox or the chat: every card on one page,
    Submit in a sticky bar, the queue in the header. */
+.review-status {
+  flex: none;
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-darker);
+  color: var(--text);
+  text-align: center;
+  font-size: 13px;
+}
+.review-status.warn { color: var(--warning); }
+
 .review-view { display: none; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
 .main.review-view-open .review-view { display: flex; }
 .main.review-view-open .empty-state,

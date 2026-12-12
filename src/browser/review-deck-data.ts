@@ -273,6 +273,16 @@ export function reviewDelivery(review: Pick<ClientReview, 'submission' | 'resolu
   return review.submission?.delivery ?? review.resolution?.delivery ?? null;
 }
 
+export function reviewDeliveryLabel(state: ReviewDeliveryState): string {
+  switch (state) {
+    case 'pending':
+    case 'delivering': return 'Delivery pending';
+    case 'delivered': return 'Sent';
+    case 'failed': return 'Delivery failed';
+    case 'uncertain': return 'Delivery uncertain';
+  }
+}
+
 export function decodeClientReview(raw: unknown): ClientReview | null {
   if (!record(raw) || typeof raw.id !== 'string' || typeof raw.sessionId !== 'string' || typeof raw.title !== 'string'
     || typeof raw.status !== 'string' || !STATUSES.includes(raw.status) || !Array.isArray(raw.cards)) {

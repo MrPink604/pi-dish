@@ -89,6 +89,47 @@ test('browser transcript metadata stays detached from registry lists and cannot 
   assert.deepEqual(renders, ['lists', 'header']);
 });
 
+test('empty and late transcript pages preserve live choices on their own host until history takes over', () => {
+  const { state } = fixture();
+  state.setSessionLists([
+    { hostId: 'self', active: [{ id: 'same', isActive: true, name: 'Local', model: 'p/local' }] },
+    { hostId: 'peer', active: [{ id: 'same', isActive: true, name: 'Image retries', model: 'p/first' }] },
+  ]);
+  state.setCurrentSession('same', 'peer');
+  const owner = state.captureSelection();
+  state.mergeCurrentSession(owner, { isActive: true, name: null, model: 'unknown', messageCount: 0 });
+  assert.equal(current(state).name, 'Image retries');
+  assert.equal(current(state).model, 'p/first');
+
+  state.patchSession('same', { name: 'Renamed', model: 'p/second' }, 'peer');
+  state.mergeCurrentSession(owner, { name: 'Image retries', model: 'p/first', contextTokens: 123 });
+  assert.equal(current(state).name, 'Renamed');
+  assert.equal(current(state).model, 'p/second');
+  assert.equal(current(state).contextTokens, 123);
+  assert.equal(found(state, 'same', 'self').name, 'Local');
+  state.patchSession('same', { name: '' }, 'peer');
+  state.mergeCurrentSession(owner, { name: 'Renamed' });
+  assert.equal(current(state).name, '');
+
+  state.setSessionLists({ previous: [{ id: 'same', isActive: false, name: 'Closed' }] }, 'peer');
+  state.mergeCurrentSession(owner, { name: 'Edited on disk', model: 'p/file' });
+  assert.equal(current(state).name, 'Edited on disk');
+  assert.equal(current(state).model, 'p/file');
+});
+
+test('transcript fills missing live fields independently of the catalog placeholders', () => {
+  const { state } = fixture();
+  state.setSessionLists({ active: [{ id: 'one', isActive: true, name: 'New Session', model: 'unknown' }] });
+  state.setCurrentSession('one');
+  state.mergeCurrentSession(state.captureSelection(), { name: 'From disk', model: 'p/file' });
+  assert.equal(current(state).name, 'From disk');
+  assert.equal(current(state).model, 'p/file');
+  state.setSessionLists({ active: [{ id: 'one', isActive: true, name: 'New title', model: null }] });
+  state.mergeCurrentSession(state.captureSelection(), { name: 'Old title', model: 'p/next' });
+  assert.equal(current(state).name, 'New title');
+  assert.equal(current(state).model, 'p/next');
+});
+
 test('browser state keeps selected metadata when filtered lists omit it and clears on explicit selection miss', () => {
   const { state, renders } = fixture();
   state.setSessionLists({ active: [{ id: 'one' }] });

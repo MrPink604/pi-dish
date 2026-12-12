@@ -174,6 +174,9 @@ test('enabled-model debounce retains the serving host preference after menu clos
 });
 
 test('token export downloads the captured peer bytes after navigation and owns URL cleanup', async ({ page, fleet }) => {
+  // Both live bridges start with the same name. Give the peer a distinct
+  // title so using either the local selection or the file fallback would fail.
+  await page.evaluate(({ id, host }) => window.fixtureSessionListPatch(id, { name: 'Peer project' }, host), { id: ROOT, host: fleet.peer.hostId });
   await fleet.select(fleet.peer); let held: Route | null | undefined;
   await page.route('**/api/sessions/*/export', route => { held = route; });
   await page.evaluate(() => {
@@ -188,7 +191,7 @@ test('token export downloads the captured peer bytes after navigation and owns U
   await requiredRoute(held).fulfill({ body: '<h1>Peer export</h1>', headers: { 'content-type': 'text/html', 'content-disposition': "attachment; filename*=UTF-8''peer%20transcript.html" } });
   await page.evaluate(() => window.exportPromise);
   const value = await page.evaluate(async () => ({ name: window.downloadNames[0], text: await fixtureElement(window.exports[0], 'export blob').text(), revoked: window.revokedExports.length }));
-  expect(value).toEqual({ name: 'peer-root-transcript.html', text: '<h1>Peer export</h1>', revoked: 0 });
+  expect(value).toEqual({ name: 'Peer-project.html', text: '<h1>Peer export</h1>', revoked: 0 });
   await page.evaluate(() => fixtureApp.features.sessionControls.dispose()); expect(await page.evaluate(() => window.revokedExports)).toEqual(['blob:fixture-export-1']);
 });
 

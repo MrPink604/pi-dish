@@ -136,7 +136,7 @@ test('phone PWA: inbox → review → next → Back → Back stays in the app; d
   await inline.locator('[data-review-action="open-view"]').click();
   await expect(viewDeck(deckA).locator('textarea[data-question-id="notes_q"]')).toHaveValue('typed inline');
   await viewDeck(deckA).locator('[data-review-action="submit"]').click();
-  await expect(tab.locator('.ext-ui-toast').filter({ hasText: 'Sent to' }).first()).toBeVisible();
+  await expect(tab.locator('.review-status')).toContainText('Submitted');
   await expect(viewDeck(deckB)).toBeVisible();
   await expect(position).toHaveText('1 of 2');
   await view.getByRole('button', { name: 'Close review', exact: true }).click({ trial: true, timeout: 1500 });
@@ -390,6 +390,58 @@ test('without the takeover stylesheet a review opens inline, and a cold link ope
   await expect(page.locator('.review-view')).toBeHidden();
 });
 
+test('a peer receipt stays pending until the waiter takes the answer after auto-close', async ({ page, fleet }) => {
+  const { self, peer } = fleet;
+  const id = await createReview(peer, ROOT, { title: 'Peer question', wait: true, cards: [textCard] });
+  await page.goto(`${self.base}/?review=${peer.hostId}~${id}`);
+  const receipt = page.locator('.review-status');
+  const posts: string[] = [];
+  page.on('request', request => { if (request.method() === 'POST' && request.url().includes(`/reviews/${id}/`)) posts.push(request.url()); });
+  await page.locator('.review-view [data-review-action="submit"]').click();
+  await expect(page.locator('.review-view')).toBeHidden();
+  await expect(receipt).toHaveText('Submitted · Delivery pending');
+  await expect(page.locator('.ext-ui-toast')).toHaveCount(0);
+  const url = `${peer.base}/api/sessions/${ROOT}/reviews/${id}`;
+  const waiter = await fetch(`${url}/wait?timeout=5`, { headers: { Authorization: `Bearer ${peer.token}`, 'X-Pi-Dish-Client': '1' } });
+  expect(waiter.ok).toBe(true);
+  await waiter.json();
+  await expect(receipt).toHaveText('Submitted · Sent');
+  expect(posts).toEqual([`${url}/submit?modes=full`]);
+});
+
+test('a stopped requester reports delivery failure in the view and inline without a stream', async ({ page, fleet }) => {
+  const { self } = fleet;
+  writeSession(self, EXTRA);
+  const id = await createReview(self, EXTRA, { title: 'Stopped requester', wait: false, cards: [textCard] });
+  await page.goto(`${self.base}/?review=${id}`);
+  await page.locator('.review-view [data-review-action="submit"]').click();
+  await expect(page.locator('.review-status')).toHaveText('Submitted · Delivery failed');
+  const second = await createReview(self, EXTRA, { title: 'Another question', wait: false, cards: [textCard] });
+  await page.locator('#tabAll').click();
+  await fleet.row(self, EXTRA).click();
+  const inline = page.locator(`#messages [data-review-id="${second}"]`);
+  await inline.locator('[data-review-action="open-reject"]').click();
+  await inline.locator('[data-review-action="confirm-reject"]').click();
+  await expect(inline.locator('.review-delivery-badge')).toHaveText('Delivery failed');
+});
+
+for (const width of [390, 1440]) test(`review receipt leaves Usage tabs and Close immediately clickable at ${width}px`, async ({ page, fleet }) => {
+  const { self } = fleet;
+  const id = await createReview(self, ROOT, { title: 'Cache image thumbnails on slow connections', cards: [choiceCard('speed', 'Cache images')] });
+  await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+  await page.goto(`${self.base}/?review=${id}`);
+  await page.locator('.review-view [data-value="b"]').click();
+  await page.locator('.review-view [data-review-action="submit"]').click();
+  await expect(page.locator('.review-status')).toHaveText('Submitted · Delivery pending');
+  await expect(page.locator('.review-view')).toBeHidden();
+  if (width === 390) await page.locator('.empty-menu-btn').click({ timeout: 1500 });
+  await page.locator('[data-app-click="openUsageView"]').click({ timeout: 1500 });
+  await expect(page.locator('.review-status')).toBeHidden();
+  await page.locator('#usageTabLimits').click({ timeout: 1500 });
+  await page.locator('[data-app-click="closeUsageView"]').click({ timeout: 1500 });
+  await expect(page.locator('#usageView')).toBeHidden();
+});
+
 test('a send-back the server finds already answered says so instead of claiming it was sent', async ({ page, fleet }) => {
   const { self } = fleet;
   const id = await createReview(self, ROOT, { title: 'Raced deck', cards: [choiceCard('r1', 'Raced card')] });
@@ -411,15 +463,14 @@ test('a send-back the server finds already answered says so instead of claiming 
     await route.continue();
   });
   await deck.locator('[data-review-action="confirm-reject"]').click();
-  const toast = page.locator('.ext-ui-toast').filter({ hasText: 'Already answered elsewhere' });
-  await expect(toast).toBeVisible();
-  await expect(page.locator('.ext-ui-toast').filter({ hasText: 'Sent back' })).toHaveCount(0);
+  const receipt = page.locator('.review-status');
+  await expect(receipt).toHaveText('Already closed elsewhere');
   await expect(page.locator('.review-view')).toBeHidden();
   await expect(inbox.locator('.review-inbox-empty')).toHaveText('Nothing waiting.');
   await expect(inbox).toBeVisible();
   await expect(page).toHaveURL(`${self.base}/`);
   await inbox.getByRole('button', { name: 'Close reviews' }).click({ timeout: 1500 });
-  await expect(toast).toBeVisible();
+  await expect(receipt).toBeHidden();
   await expect(page.locator('#emptyState')).toBeVisible();
 });
 
@@ -513,7 +564,7 @@ test('a full review: a stub in the chat and a Full row in the inbox; the page ha
   await expect(chips).toHaveText(['Look', 'Notes ✓', 'Cue ✓']);
   await expect(notes.locator('.review-doc-body h1')).toBeVisible();
   await deck.locator('[data-review-action="submit"]').click();
-  await expect(page.locator('.ext-ui-toast').filter({ hasText: 'Sent to' }).first()).toBeVisible();
+  await expect(page.locator('.review-status')).toContainText('Submitted');
   // The queue moves on to the peer's review: its document reads from the peer itself, the review's owning host.
   const peerReads: string[] = [];
   page.on('request', request => { if (request.url().includes(`/reviews/${peerId}/media/`)) peerReads.push(request.url()); });

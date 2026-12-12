@@ -370,7 +370,7 @@ test('inline review deck at 390x844 in Solarized Dark and Graphite: stepping, li
 
   // Deck collapses in place to a 1-line receipt; [Show] expands detailed answers.
   await expect(deck).toHaveClass(/\bis-submitted\b/);
-  await expect(deck.locator('.review-receipt-title')).toHaveText('Reviewed Hero crops & release sign-off');
+  await expect(deck.locator('.review-receipt-title')).toHaveText('Submitted · Hero crops & release sign-off');
   await expect(deck.locator('.review-receipt-meta')).toContainText('changed');
   expect(sentClientHeader).toBe('1');
   await expect(page.locator('.input-area .review-jump-bar')).toHaveCount(0);
@@ -381,7 +381,7 @@ test('inline review deck at 390x844 in Solarized Dark and Graphite: stepping, li
   await deck.locator('[data-review-action="toggle-receipt"]').click();
   await expect(deck.locator('.review-receipt-body')).toHaveCount(0);
 
-  // Live waiter received the exact answers end-to-end, and SSE clears the `sending…` badge.
+  // Live waiter received the exact answers end-to-end, and SSE confirms delivery.
   const waited = await waiterPromise;
   expect(waited.status).toBe(200);
   const result = isRecord(waited.body) && isRecord(waited.body.result) ? waited.body.result : null;
@@ -392,7 +392,7 @@ test('inline review deck at 390x844 in Solarized Dark and Graphite: stepping, li
     note: 'Prefer cooler cyan tint',
   });
   expect(isRecord(result?.answers) && isRecord(result.answers.followup) ? result.answers.followup.value : null).toBe('Ship after dark check');
-  await expect(deck.locator('.review-delivery-badge')).toHaveCount(0);
+  await expect(deck.locator('.review-delivery-badge')).toHaveText('Sent');
 
   expect(errors).toEqual([]);
 });
@@ -973,7 +973,7 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
   const rejectResult = isRecord(rejectWaited.body) && isRecord(rejectWaited.body.result) ? rejectWaited.body.result : null;
   expect(rejectResult?.status).toBe('rejected');
   expect(rejectResult?.reason).toBe('Out of scope — keep the current widget');
-  await expect(rejectEl.locator('.review-delivery-badge')).toHaveCount(0);
+  await expect(rejectEl.locator('.review-delivery-badge')).toHaveText('Sent');
 
   // Two-tap Dismiss flow at desktop width (1280x800) and then phone width: tap 1 arms, tap 2 dismisses & clears draft.
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -1010,7 +1010,7 @@ test('reject with optional reason, two-tap dismiss, receipts, draft clearing, cr
   expect(dismissWaited.status).toBe(200);
   const dismissResult = isRecord(dismissWaited.body) && isRecord(dismissWaited.body.result) ? dismissWaited.body.result : null;
   expect(dismissResult?.status).toBe('dismissed');
-  await expect(dismissEl.locator('.review-delivery-badge')).toHaveCount(0);
+  await expect(dismissEl.locator('.review-delivery-badge')).toHaveText('Sent');
 
   // Version skew & cross-host: clean tab using hub-proxied `/hosts/remote`.
   // Clear `pi-dish-session` too so the new tab stays on `#emptyState` instead of

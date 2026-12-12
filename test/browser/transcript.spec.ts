@@ -17,6 +17,34 @@ async function setup(page: Page, fleet: FleetFixture) {
 const baseline = { messages: [{ role: 'user', index: 10, content: 'baseline' }], firstIndex: 10, lastIndex: 10, totalMessages: 11, hasMore: true };
 async function reply(page: Page, index: number, data: unknown, status = 200) { await page.evaluate(({ index, data, status }) => fixtureElement(window.transcriptReplies[index], `transcript reply ${index}`).resolve(new Response(JSON.stringify(data), { status })), { index, data, status }); }
 async function initial(page: Page) { await page.evaluate(() => { window.transcriptLoad = window.ownedTranscript.load(); }); await reply(page, 0, baseline); await page.evaluate(() => window.transcriptLoad); }
+test('phone header keeps the live name and model on an empty transcript and a delayed after page', async ({ page, fleet }) => {
+  await setup(page, fleet);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => {
+    window.fixtureSessionListPatch(fixtureCurrentSession().id, { isActive: true, name: 'Image retries', model: 'test/fake-model' });
+    window.transcriptLoad = window.ownedTranscript.load();
+  });
+  const empty = { messages: [], totalMessages: 0, firstIndex: null, lastIndex: null, hasMore: false };
+  await reply(page, 0, { ...empty, session: { isActive: true, name: null, model: 'unknown' } });
+  await page.evaluate(() => window.transcriptLoad);
+  await expect(page.locator('#sessionName')).toHaveText('Image retries');
+  await expect(page.locator('#sessionModel')).toContainText('fake-model');
+
+  await page.evaluate(() => { window.transcriptLoad = window.ownedTranscript.load(); });
+  await reply(page, 1, baseline);
+  await page.evaluate(() => window.transcriptLoad);
+  await page.evaluate(() => {
+    window.oldCatchup = window.ownedTranscript.catchup();
+    fixtureApp.features.sessionState.patchSession(fixtureCurrentSession().id, { name: 'Renamed', model: 'test/other-model' });
+  });
+  expect(await page.evaluate(() => window.transcriptReplies[2]?.path)).toContain('after=10');
+  await reply(page, 2, { ...empty, totalMessages: 11, session: { isActive: true, name: 'Image retries', model: 'test/fake-model', contextPercent: 42 } });
+  await page.evaluate(() => window.oldCatchup);
+  await expect(page.locator('#sessionName')).toHaveText('Renamed');
+  await expect(page.locator('#sessionModel')).toContainText('other-model');
+  await expect(page.locator('#sessionContext')).toHaveText('42%');
+});
+
 test('overlapping tail loads on one selection keep only the newest response', async ({ page, fleet }) => {
   await setup(page, fleet);
   await page.evaluate(() => { window.oldTail = window.ownedTranscript.load(); window.newTail = window.ownedTranscript.load(); });

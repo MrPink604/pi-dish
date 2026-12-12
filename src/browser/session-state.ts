@@ -185,7 +185,15 @@ export function createSessionState(options: SessionStateOptions) {
    */
   function mergeCurrentSession(owner: SelectionOwner | null | undefined, fields: SessionTranscriptPatch | null | undefined) {
     if (!fields || !ownsSelection(owner) || !currentSession) return;
-    Object.assign(currentSession, decodeSessionTranscriptPatch(fields));
+    const patch = decodeSessionTranscriptPatch(fields);
+    // A live list or mutation knows the current choice; JSONL may still describe
+    // the previous turn. Only fill gaps, including the catalog's placeholders.
+    // An explicit empty name is a clear. Once inactive, the file owns both fields.
+    if (currentSession.isActive && patch.isActive !== false) {
+      if (!patch.name || (currentSession.name != null && currentSession.name !== 'New Session')) delete patch.name;
+      if (!patch.model || patch.model === 'unknown' || (currentSession.model && currentSession.model !== 'unknown')) delete patch.model;
+    }
+    Object.assign(currentSession, patch);
     stampSessionHost(currentSession, currentSession.host || options.getSelfHostId());
     options.onCurrentChanged();
   }

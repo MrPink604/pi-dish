@@ -8,7 +8,7 @@ import type { DraftOwner, ReviewDraftStore, SessionPrivacy } from './review-draf
 import type { SelectionOwner, SessionState } from './session-state';
 import {
   buildSubmitAnswers, decodeClientReview, decodeReviewList, firstMissingRequired, MAX_REVIEW_DOC_BYTES, readTextCapped, sectionAnswered, withReviewModes,
-  MAX_REJECT_REASON, REVIEW_CLIENT_HEADER, REVIEW_CLIENT_VALUE, reviewDelivery, reviewReceiptSummary,
+  MAX_REJECT_REASON, REVIEW_CLIENT_HEADER, REVIEW_CLIENT_VALUE, reviewDelivery, reviewDeliveryLabel, reviewReceiptSummary,
   type ClientReview, type DraftAnswer, type ReviewCard, type ReviewMedia, type ReviewQuestion, type ReviewDraft, type ReviewStatus, reviewFeaturesKnown,
 } from './review-deck-data';
 
@@ -702,11 +702,11 @@ export function createReviewDecks(options: {
 
   function deliveryBadgeHtml(review: ClientReview): string {
     const delivery = reviewDelivery(review);
-    const state = delivery?.state;
-    if (!state || state === 'delivered') return '';
-    if (state === 'pending' || state === 'delivering') return '<span class="badge review-delivery-badge pending">sending…</span>';
-    const title = delivery?.error ? ` title="${escapeHtml(delivery.error)}"` : '';
-    return `<span class="badge review-delivery-badge warn"${title}>${escapeHtml(state)}</span>`;
+    if (!delivery) return '';
+    const { state } = delivery;
+    const tone = state === 'delivered' ? '' : state === 'pending' || state === 'delivering' ? ' pending' : ' warn';
+    const title = delivery.error ? ` title="${escapeHtml(delivery.error)}"` : '';
+    return `<span class="badge review-delivery-badge${tone}"${title}>${reviewDeliveryLabel(state)}</span>`;
   }
 
   function renderReceiptBodyHtml(review: ClientReview): string {
@@ -776,7 +776,7 @@ export function createReviewDecks(options: {
       return `<div class="review-receipt-line">
         <span class="review-icon done" aria-hidden="true">✓</span>
         <span class="review-receipt-copy">
-          <span class="review-receipt-title">Reviewed ${escapeHtml(review.title)}</span>
+          <span class="review-receipt-title">Submitted · ${escapeHtml(review.title)}</span>
           <span class="review-receipt-meta">${escapeHtml(reviewReceiptSummary(review))}</span>
         </span>
         ${deliveryBadgeHtml(review)}
@@ -1106,13 +1106,65 @@ export function createReviewDecks(options: {
     sync();
   }
 
+  // Auto-advance can leave the requester off screen; inactive sessions also
+  // have no event stream. Read the receipt only, never POST again or claim /wait.
+  function followDelivery(host: string | null, review: ClientReview, signal: AbortSignal, settled?: (review: ClientReview) => void): void {
+    const state = reviewDelivery(review)?.state;
+    if (state !== 'pending' && state !== 'delivering') return;
+    const endpoint = options.host(host);
+    if (!endpoint) return;
+    const captured = { ...endpoint };
+    const path = withReviewModes(`/api/sessions/${encodeURIComponent(review.sessionId)}/reviews/${encodeURIComponent(review.id)}`);
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && sameEndpoint(options.host(host), captured);
+    let timer: number;
+    const expiry = setTimeout(stop, 30_000);
+    function stop(): void {
+      signal.removeEventListener('abort', stop);
+      controller.abort();
+      clearTimeout(expiry);
+      clearTimeout(timer);
+    }
+    async function refresh(): Promise<void> {
+      if (!current()) return stop();
+      let data: unknown;
+      try {
+        const response = await options.request(captured, path, { signal: controller.signal });
+        if (!response.ok) return stop();
+        data = await readJson(response);
+      } catch {
+        // A failed read says nothing about delivery. Keep the last confirmed state.
+        return stop();
+      }
+      if (!current()) return stop();
+      const next = decodeClientReview(record(data) ? data.review : null);
+      if (!next || next.id !== review.id || next.sessionId !== review.sessionId || next.status !== review.status
+        || next.submission?.id !== review.submission?.id || next.resolution?.id !== review.resolution?.id) return stop();
+      const delivery = reviewDelivery(next);
+      if (delivery && delivery.state !== 'pending' && delivery.state !== 'delivering') {
+        stop();
+        settled?.(next);
+        applyReview(next, { host, id: review.sessionId });
+        return;
+      }
+      timer = window.setTimeout(refresh, 3000);
+    }
+    signal.addEventListener('abort', stop, { once: true });
+    timer = window.setTimeout(refresh, 500);
+  }
+
   /** A submit, reject or dismiss closed the review (accepted, or already closed elsewhere). */
   function closedHere(captured: ActiveOwner, review: ClientReview, updated: ClientReview, elsewhere = false): void {
     clearDraft(captured.selection.host, review.id, review.sessionId);
     clearTransientDeckState(review.id);
     errors.delete(review.id);
     if (isForwardReviewUpdate(reviewsById.get(updated.id), updated)) reviewsById.set(updated.id, updated);
-    options.answered?.(updated, elsewhere);
+    // The stream may already have confirmed (or failed) delivery before the 202 arrived.
+    const latest = reviewsById.get(updated.id)!;
+    options.answered?.(latest, elsewhere);
+    if (!explicit && !sessionState.currentSession?.isActive && sessionAbort) {
+      followDelivery(captured.selection.host, latest, sessionAbort.signal);
+    }
   }
 
   async function submitReview(reviewId: string): Promise<void> {
@@ -1618,6 +1670,9 @@ export function createReviewDecks(options: {
           clearDraft(selection.host, review.id, review.sessionId);
           clearTransientDeckState(review.id);
           revokeReviewMedia(review.id);
+          if (!explicit && !sessionState.currentSession?.isActive && (!existing || existing.status === 'open')) {
+            followDelivery(selection.host, review, signal);
+          }
         }
       }
       // A deck revealed by a tap keeps the viewport; only otherwise does a new open deck pull it down.
@@ -1646,9 +1701,12 @@ export function createReviewDecks(options: {
   }
 
   function applyUpdate(payload: unknown, session: ReviewSessionRef): void {
-    if (disposed) return;
     const review = decodeClientReview(record(payload) ? payload.review : null);
-    if (!review) return;
+    if (review) applyReview(review, session);
+  }
+
+  function applyReview(review: ClientReview, session: ReviewSessionRef): void {
+    if (disposed) return;
     if (explicit) {
       // Only the shown review, from its own host and session.
       if (!activeOwner || !owns(activeOwner) || review.id !== focusId || activeOwner.selection.host !== session.host || review.sessionId !== session.id) return;
@@ -1712,7 +1770,7 @@ export function createReviewDecks(options: {
   }
 
   return {
-    mount, clear, load, sync, applyUpdate, flushDrafts, reveal, closeLightbox: () => closeLightbox(), dispose,
+    mount, clear, load, sync, applyUpdate, followDelivery, flushDrafts, reveal, closeLightbox: () => closeLightbox(), dispose,
     get: (reviewId: string): ClientReview | undefined => reviewsById.get(reviewId),
     /** Renders every deck again from the shared drafts (another instance edited them). */
     rerender(): void { renderedKeys.clear(); sync(); },

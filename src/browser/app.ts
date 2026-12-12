@@ -1352,6 +1352,7 @@ const reviewInbox: ReturnType<typeof createReviewInbox> = createReviewInbox({
   closeOtherViews: () => mainPane.beforeTakeover('reviews'),
   open: entry => openReviewView(entry.hostId, entry.sessionId, entry.reviewId),
   changed: () => { renderSessions(); reviewView.queueChanged(); },
+  closed: () => reviewView.clearReceipt(),
   answered: (hostId, sessionIds, startedAt) => sessionState.noteAnswer(hostId, sessionIds, false, startedAt),
 });
 
@@ -1422,7 +1423,7 @@ const reviewView: ReturnType<typeof createReviewView> = createReviewView({
   },
   closeOtherViews: () => mainPane.beforeTakeover('reviews'),
   closed: () => reviewDecks.rerender(),
-  toast: message => extensionUI.toast(message, 'info'),
+  followDelivery: reviewDecks.followDelivery,
 });
 
 const browserAssets: ReturnType<typeof createBrowserAssets> = createBrowserAssets(document);

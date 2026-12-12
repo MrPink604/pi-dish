@@ -1,6 +1,6 @@
 import { viewHistory } from './view-history';
 import type { createReviewDecks, ReviewOwner, ReviewSessionRef } from './review-deck';
-import type { ClientReview } from './review-deck-data';
+import { reviewDelivery, reviewDeliveryLabel, type ClientReview } from './review-deck-data';
 import type { InboxEntry } from './review-inbox';
 
 type ReviewDecks = ReturnType<typeof createReviewDecks>;
@@ -57,7 +57,7 @@ export function createReviewView(options: {
   closeOtherViews: () => void;
   /** The view closed: other deck instances render again from the shared drafts. */
   closed: () => void;
-  toast: (message: string) => void;
+  followDelivery: ReviewDecks['followDelivery'];
 }) {
   const { document, window: win } = options;
   const layer = viewHistory(win).layer('piDishReviewView');
@@ -76,7 +76,12 @@ export function createReviewView(options: {
     </div>
     <div class="review-view-note" hidden><p></p><button type="button" class="btn btn-sm" data-review-view="unlock" hidden>Unlock private sessions</button></div>
     <div class="search-view-body review-view-body"></div>`;
-  options.main.append(view);
+  // A row in the pane, not a floating toast over the next screen's controls.
+  const receipt = document.createElement('div');
+  receipt.className = 'review-status';
+  receipt.setAttribute('role', 'status');
+  receipt.hidden = true;
+  options.main.append(view, receipt);
   const part = <T extends HTMLElement>(selector: string) => view.querySelector<T>(selector)!;
   const body = part<HTMLElement>('.review-view-body'), note = part<HTMLElement>('.review-view-note');
   const position = part<HTMLElement>('.review-view-position'), requester = part<HTMLButtonElement>('[data-review-view="requester"]');
@@ -157,6 +162,7 @@ export function createReviewView(options: {
   }
 
   function open(shown: ReviewOwner): void {
+    clearReceipt();
     if (!isOpen()) {
       options.main.classList.add('review-view-open');
       view.hidden = false;
@@ -177,7 +183,8 @@ export function createReviewView(options: {
   }
 
   /** Programmatic closes pop the view's own entry (after its lightbox's), so one Back never lands twice. */
-  function close(fromPopState = false): void {
+  function close(fromPopState = false, keepReceipt = false): void {
+    if (!keepReceipt) clearReceipt();
     if (!isOpen()) return;
     decks.flushDrafts();
     options.main.classList.remove('review-view-open');
@@ -193,7 +200,39 @@ export function createReviewView(options: {
 
   function step(delta: 1 | -1): void {
     const entry = neighbour(delta);
-    if (entry) show(fromEntry(entry));
+    if (entry) { clearReceipt(); show(fromEntry(entry)); }
+  }
+
+  let receiptOwner: AbortController | null = null;
+  function clearReceipt(): void {
+    receiptOwner?.abort();
+    receiptOwner = null;
+    receipt.hidden = true;
+    receipt.textContent = '';
+  }
+
+  function showReceipt(host: string | null, review: ClientReview, elsewhere: boolean): void {
+    clearReceipt();
+    receiptOwner = new AbortController();
+    const { signal } = receiptOwner;
+    const action = elsewhere ? 'Already closed elsewhere' : review.status === 'submitted' ? 'Submitted'
+      : review.status === 'rejected' ? 'Rejected' : 'Dismissed';
+    function render(current: ClientReview): boolean {
+      const state = !elsewhere && reviewDelivery(current)?.state;
+      receipt.hidden = false;
+      receipt.textContent = state ? `${action} · ${reviewDeliveryLabel(state)}` : action;
+      receipt.classList.toggle('warn', state === 'failed' || state === 'uncertain');
+      return state === 'pending' || state === 'delivering';
+    }
+
+    const pending = render(review);
+    let expiry = win.setTimeout(clearReceipt, pending ? 30_000 : 6000);
+    signal.addEventListener('abort', () => win.clearTimeout(expiry), { once: true });
+    if (pending) options.followDelivery(host, review, signal, next => {
+      render(next);
+      win.clearTimeout(expiry);
+      expiry = win.setTimeout(clearReceipt, 6000);
+    });
   }
 
   /** Submitted, rejected or dismissed here: say so, then move on or close if nothing is waiting. */
@@ -202,10 +241,7 @@ export function createReviewView(options: {
     if (!done || review.id !== done.reviewId) return;
     const before = queue();
     const at = before.findIndex(entry => sameReview(entry, done));
-    const sessionId = authorized ? sessionOf(done) : null;
-    const who = before[at]?.sessionName || (sessionId && options.requester(done.host, sessionId)) || 'the session';
-    options.toast(elsewhere ? 'Already answered elsewhere'
-      : review.status === 'submitted' ? `Sent to ${who}` : review.status === 'rejected' ? `Sent back to ${who}` : 'Dismissed');
+    showReceipt(done.host, review, elsewhere);
     const generation = loads;
     void options.refreshQueue().then(() => {
       // The user moved on or closed while the refresh was in flight: theirs wins.
@@ -215,7 +251,7 @@ export function createReviewView(options: {
       const following = before.slice(at + 1).map(fromEntry).map(entry => list.find(item => sameReview(item, entry))).find(Boolean)
         ?? list.find(item => !sameReview(item, done));
       if (following) show(fromEntry(following));
-      else close();
+      else close(false, true);
     });
   }
 
@@ -237,7 +273,7 @@ export function createReviewView(options: {
   decks.mount();
 
   return {
-    open, close, isOpen,
+    open, close, isOpen, clearReceipt,
     closeLightbox: () => decks.closeLightbox(),
     applyUpdate: (payload: unknown, session: ReviewSessionRef) => decks.applyUpdate(payload, session),
     /** Saves fields edited without an input event (pagehide, leaving for a companion page). */

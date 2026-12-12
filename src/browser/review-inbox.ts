@@ -60,7 +60,7 @@ export function createReviewInbox(options: {
   hosts: () => readonly InboxHost[]; supports: (host: InboxHost) => boolean; fleetReady: () => Promise<void>;
   sessionName: (hostId: string | null, sessionId: string) => string | null;
   hostLabel: (hostId: string | null) => string; multiHost: () => boolean;
-  closeOtherViews: () => void; changed: () => void;
+  closeOtherViews: () => void; changed: () => void; closed: () => void;
   /** A fresh answer from a host, stamped at its request's start: the sessions whose privacy it stated. */
   answered?: (hostId: string | null, sessionIds: readonly string[], startedAt: number) => void;
   /** Opens a tapped row's review in the review view, above the list. */
@@ -240,6 +240,7 @@ export function createReviewInbox(options: {
   function close(fromPopState = false): void {
     if (!isOpen()) return;
     options.root.classList.remove('reviews-open');
+    options.closed();
     if (fromPopState) entry.release(); else entry.pop();
   }
 

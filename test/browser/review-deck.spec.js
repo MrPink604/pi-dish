@@ -335,7 +335,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await deck.locator('[data-review-action="submit"]').click();
     // Deck collapses in place to a 1-line receipt; [Show] expands detailed answers.
     await (0, fixtures_js_1.expect)(deck).toHaveClass(/\bis-submitted\b/);
-    await (0, fixtures_js_1.expect)(deck.locator('.review-receipt-title')).toHaveText('Reviewed Hero crops & release sign-off');
+    await (0, fixtures_js_1.expect)(deck.locator('.review-receipt-title')).toHaveText('Submitted · Hero crops & release sign-off');
     await (0, fixtures_js_1.expect)(deck.locator('.review-receipt-meta')).toContainText('changed');
     (0, fixtures_js_1.expect)(sentClientHeader).toBe('1');
     await (0, fixtures_js_1.expect)(page.locator('.input-area .review-jump-bar')).toHaveCount(0);
@@ -344,7 +344,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     await (0, fixtures_js_1.expect)(deck.locator('.review-receipt-body')).toContainText('Ship after dark check');
     await deck.locator('[data-review-action="toggle-receipt"]').click();
     await (0, fixtures_js_1.expect)(deck.locator('.review-receipt-body')).toHaveCount(0);
-    // Live waiter received the exact answers end-to-end, and SSE clears the `sending…` badge.
+    // Live waiter received the exact answers end-to-end, and SSE confirms delivery.
     const waited = await waiterPromise;
     (0, fixtures_js_1.expect)(waited.status).toBe(200);
     const result = (0, helper_values_js_1.record)(waited.body) && (0, helper_values_js_1.record)(waited.body.result) ? waited.body.result : null;
@@ -355,7 +355,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
         note: 'Prefer cooler cyan tint',
     });
     (0, fixtures_js_1.expect)((0, helper_values_js_1.record)(result?.answers) && (0, helper_values_js_1.record)(result.answers.followup) ? result.answers.followup.value : null).toBe('Ship after dark check');
-    await (0, fixtures_js_1.expect)(deck.locator('.review-delivery-badge')).toHaveCount(0);
+    await (0, fixtures_js_1.expect)(deck.locator('.review-delivery-badge')).toHaveText('Sent');
     (0, fixtures_js_1.expect)(errors).toEqual([]);
 });
 (0, fixtures_js_1.test)('peer /hosts/<name> proxying, submit error recovery, and HTML/JS version skew degrade safely', async ({ page, fleet }) => {
@@ -877,7 +877,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     const rejectResult = (0, helper_values_js_1.record)(rejectWaited.body) && (0, helper_values_js_1.record)(rejectWaited.body.result) ? rejectWaited.body.result : null;
     (0, fixtures_js_1.expect)(rejectResult?.status).toBe('rejected');
     (0, fixtures_js_1.expect)(rejectResult?.reason).toBe('Out of scope — keep the current widget');
-    await (0, fixtures_js_1.expect)(rejectEl.locator('.review-delivery-badge')).toHaveCount(0);
+    await (0, fixtures_js_1.expect)(rejectEl.locator('.review-delivery-badge')).toHaveText('Sent');
     // Two-tap Dismiss flow at desktop width (1280x800) and then phone width: tap 1 arms, tap 2 dismisses & clears draft.
     await page.setViewportSize({ width: 1280, height: 800 });
     await dismissEl.locator('.review-option[data-question-id="nit"][data-value="revise"]').click();
@@ -905,7 +905,7 @@ async function createDeck(base, sessionId, spec, headers = {}) {
     (0, fixtures_js_1.expect)(dismissWaited.status).toBe(200);
     const dismissResult = (0, helper_values_js_1.record)(dismissWaited.body) && (0, helper_values_js_1.record)(dismissWaited.body.result) ? dismissWaited.body.result : null;
     (0, fixtures_js_1.expect)(dismissResult?.status).toBe('dismissed');
-    await (0, fixtures_js_1.expect)(dismissEl.locator('.review-delivery-badge')).toHaveCount(0);
+    await (0, fixtures_js_1.expect)(dismissEl.locator('.review-delivery-badge')).toHaveText('Sent');
     // Version skew & cross-host: clean tab using hub-proxied `/hosts/remote`.
     // Clear `pi-dish-session` too so the new tab stays on `#emptyState` instead of
     // racing `restoreSavedSession()` against clicking `.empty-menu-btn`.
