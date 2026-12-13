@@ -425,6 +425,36 @@ test('OMP changes.jsonl change log is not a descendant transcript, but cannot hi
         assert.match(unreadable.blockers.join(' '), /Cannot inspect changes\.jsonl/);
     }
 });
+test('a header-bearing changes.jsonl never passes on failed, cached-failed or oversized header reads', t => {
+    const { parent, write, dir } = treeFixture(t);
+    const changeLog = write('parent/changes.jsonl', 'changes-transcript');
+    const blocked = () => {
+        const proof = (0, session_discovery_1.inspectSubsessionExits)(parent);
+        assert.ok(proof.blockers.length > 0, `close must stay refused: ${JSON.stringify(proof)}`);
+        return proof;
+    };
+    const realReadSync = fs.readSync;
+    const failChangeLogReads = () => {
+        const { ino } = fs.statSync(changeLog);
+        return t.mock.method(fs, 'readSync', (fd, ...args) => {
+            if (fs.fstatSync(fd).ino === ino)
+                throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+            return Reflect.apply(realReadSync, fs, [fd, ...args]);
+        });
+    };
+    // Read failure during the lifecycle proof is unknown.
+    let failing = failChangeLogReads();
+    assert.match(blocked().blockers.join(' '), /Cannot inspect changes\.jsonl: EIO/);
+    failing.mock.restore();
+    // A failed header read cached as "no header" is not evidence once reads recover.
+    failing = failChangeLogReads();
+    assert.equal((0, session_discovery_1.readSessionHeader)(changeLog, 'omp-v1'), null);
+    failing.mock.restore();
+    assert.equal(blocked().complete, false);
+    // A valid header line beyond the 16 KiB header window is not a change log.
+    fs.writeFileSync(path.join(dir, 'parent', 'changes.jsonl'), JSON.stringify({ type: 'session', id: 'changes-oversized', pad: 'x'.repeat(20000) }) + '\n');
+    blocked();
+});
 test('createIdleCloseGuard blocks busy, queued, compacting, background-working, held-message, transient-activity and unknown states, and allows idle close', async (t) => {
     const sessionId = 'parent';
     assert.ok((0, session_key_1.validSessionId)(sessionId));

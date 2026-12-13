@@ -522,17 +522,35 @@ function discoverBrainSubsessions(parentFile: string, descriptor: HarnessDescrip
 
 /** OMP's per-session edit log; its stem is reserved and never names a subagent. */
 const OMP_CHANGE_LOG_FILE = 'changes.jsonl';
+/** Record types OMP writes to `changes.jsonl`; transcripts open with a session header or title framing. */
+const OMP_CHANGE_LOG_TYPES = new Set(['change', 'call', 'commit']);
 
 /**
- * True only for a readable regular `changes.jsonl` without a session header:
- * OMP's change log, not a transcript. A header-bearing file still needs the
- * transcript exit proof. Throws when the file cannot be read.
+ * Positive, uncached proof that a `changes.jsonl` is OMP's edit log: an empty
+ * regular file, or one whose complete first line (any length) is a change-log
+ * record. Anything else returns false and takes the transcript proof; read
+ * errors throw.
  */
-function isOmpChangeLog(file: string, profileId: string): boolean {
-  const stat = fs.lstatSync(file);
-  if (!stat.isFile() || stat.isSymbolicLink()) return false;
-  fs.closeSync(fs.openSync(file, 'r'));
-  return !readSessionHeader(file, profileId);
+function isOmpChangeLog(file: string): boolean {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return false;
+    if (stat.size === 0) return true;
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    const line: Buffer[] = [];
+    for (let n; (n = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0;) {
+      const newline = chunk.subarray(0, n).indexOf(10);
+      line.push(Buffer.from(chunk.subarray(0, newline < 0 ? n : newline)));
+      if (newline < 0) continue;
+      let record: unknown;
+      try { record = JSON.parse(Buffer.concat(line).toString('utf8')); } catch { return false; }
+      return isRecord(record) && typeof record.type === 'string' && OMP_CHANGE_LOG_TYPES.has(record.type);
+    }
+    return false;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -593,7 +611,7 @@ function inspectSubsessionExits(parentFile: unknown, options: DiscoveryOptions =
           if (++files > maxFiles) { capped = true; throw new Error('descendant file limit reached'); }
           if (entry.name === OMP_CHANGE_LOG_FILE) {
             let changeLog: boolean;
-            try { changeLog = isOmpChangeLog(file, descriptor.profileId); } catch (error) {
+            try { changeLog = isOmpChangeLog(file); } catch (error) {
               unknown(`Cannot inspect ${entry.name}: ${errorMessage(error)}`);
               continue;
             }
