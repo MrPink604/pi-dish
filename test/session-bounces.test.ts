@@ -1,6 +1,7 @@
 import test = require('node:test');
 import type { TestContext } from 'node:test';
 import assert = require('node:assert/strict');
+import childProcess = require('node:child_process');
 import fs = require('node:fs');
 import os = require('node:os');
 import path = require('node:path');
@@ -484,6 +485,20 @@ test('a header-bearing changes.jsonl never passes on failed, cached-failed or ov
   fs.writeFileSync(path.join(dir, 'parent', 'changes.jsonl'),
     JSON.stringify({ type: 'session', id: 'changes-oversized', pad: 'x'.repeat(20000) }) + '\n');
   blocked();
+});
+
+test('a FIFO named changes.jsonl is refused without blocking', { timeout: 10_000 }, t => {
+  const { parent, dir } = treeFixture(t);
+  fs.mkdirSync(path.join(dir, 'parent'));
+  try {
+    childProcess.execFileSync('mkfifo', [path.join(dir, 'parent', 'changes.jsonl')], { stdio: 'ignore' });
+  } catch {
+    t.skip('mkfifo is unavailable');
+    return;
+  }
+  const proof = inspectSubsessionExits(parent);
+  assert.equal(proof.complete, false);
+  assert.match(proof.blockers.join(' '), /Cannot inspect changes\.jsonl: not a regular file/);
 });
 
 test('createIdleCloseGuard blocks busy, queued, compacting, background-working, held-message, transient-activity and unknown states, and allows idle close', async t => {

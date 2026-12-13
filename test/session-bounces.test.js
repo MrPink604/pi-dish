@@ -3,6 +3,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const childProcess = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -454,6 +455,20 @@ test('a header-bearing changes.jsonl never passes on failed, cached-failed or ov
     // A valid header line beyond the 16 KiB header window is not a change log.
     fs.writeFileSync(path.join(dir, 'parent', 'changes.jsonl'), JSON.stringify({ type: 'session', id: 'changes-oversized', pad: 'x'.repeat(20000) }) + '\n');
     blocked();
+});
+test('a FIFO named changes.jsonl is refused without blocking', { timeout: 10_000 }, t => {
+    const { parent, dir } = treeFixture(t);
+    fs.mkdirSync(path.join(dir, 'parent'));
+    try {
+        childProcess.execFileSync('mkfifo', [path.join(dir, 'parent', 'changes.jsonl')], { stdio: 'ignore' });
+    }
+    catch {
+        t.skip('mkfifo is unavailable');
+        return;
+    }
+    const proof = (0, session_discovery_1.inspectSubsessionExits)(parent);
+    assert.equal(proof.complete, false);
+    assert.match(proof.blockers.join(' '), /Cannot inspect changes\.jsonl: not a regular file/);
 });
 test('createIdleCloseGuard blocks busy, queued, compacting, background-working, held-message, transient-activity and unknown states, and allows idle close', async (t) => {
     const sessionId = 'parent';
