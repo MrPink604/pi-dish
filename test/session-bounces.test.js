@@ -394,6 +394,37 @@ test('ordinary artifact directories do not invent child sessions but cannot conc
     assert.equal(proof.complete, false);
     assert.match(proof.blockers.join(' '), /Worker/);
 });
+test('OMP changes.jsonl change log is not a descendant transcript, but cannot hide live or unreadable children', t => {
+    const { parent, write, dir } = treeFixture(t);
+    const changeLog = path.join(dir, 'parent', 'changes.jsonl');
+    write('parent/Worker.jsonl', 'worker', true);
+    // OMP's edit log: change records, never a session header; a record can exceed the 16 KiB header window.
+    fs.writeFileSync(changeLog, [
+        { type: 'change', at: 1, agent: 'Main', tool: 'edit', path: '/gone/worktree/a.py', edit: 'x'.repeat(20000) },
+        { type: 'call', at: 2 },
+        { type: 'commit', at: 3 },
+    ].map(record => JSON.stringify(record)).join('\n') + '\n');
+    assert.deepEqual((0, session_discovery_1.inspectSubsessionExits)(parent), { complete: true, blockers: [] });
+    fs.writeFileSync(changeLog, '');
+    assert.deepEqual((0, session_discovery_1.inspectSubsessionExits)(parent), { complete: true, blockers: [] });
+    // A header-bearing changes.jsonl still needs the transcript exit proof.
+    write('parent/changes.jsonl', 'changes-transcript');
+    assert.match((0, session_discovery_1.inspectSubsessionExits)(parent).blockers.join(' '), /Waiting for changes\.jsonl to exit/);
+    // A live child beside the change log still blocks close.
+    fs.writeFileSync(changeLog, JSON.stringify({ type: 'change', at: 1 }) + '\n');
+    write('parent/Worker.jsonl', 'worker');
+    const proof = (0, session_discovery_1.inspectSubsessionExits)(parent);
+    assert.equal(proof.complete, true);
+    assert.match(proof.blockers.join(' '), /Waiting for Worker\.jsonl to exit/);
+    // An unreadable change log is unknown, not evidence that nothing is live.
+    write('parent/Worker.jsonl', 'worker', true);
+    if (process.getuid?.() !== 0) {
+        fs.chmodSync(changeLog, 0o000);
+        const unreadable = (0, session_discovery_1.inspectSubsessionExits)(parent);
+        assert.equal(unreadable.complete, false);
+        assert.match(unreadable.blockers.join(' '), /Cannot inspect changes\.jsonl/);
+    }
+});
 test('createIdleCloseGuard blocks busy, queued, compacting, background-working, held-message, transient-activity and unknown states, and allows idle close', async (t) => {
     const sessionId = 'parent';
     assert.ok((0, session_key_1.validSessionId)(sessionId));
@@ -452,4 +483,30 @@ test('createIdleCloseGuard blocks busy, queued, compacting, background-working, 
     // Disconnected / missing live session fails closed as unverifiable.
     live = null;
     await assert.rejects(runGuard, (error) => error instanceof session_ownership_1.LifecycleInterruption && /Live safety state is unverifiable/.test(error.message));
+});
+test('createIdleCloseGuard closes an idle OMP session whose artifact folder holds its change log, and refuses live descendants', async (t) => {
+    const { parent, write } = treeFixture(t);
+    write('parent/Worker.jsonl', 'worker', true);
+    fs.writeFileSync(path.join(path.dirname(parent), 'parent', 'changes.jsonl'), JSON.stringify({ type: 'change', at: 1, agent: 'Main', tool: 'edit', path: '/deleted/worktree/file.rs' }) + '\n');
+    const sessionId = 'parent';
+    assert.ok((0, session_key_1.validSessionId)(sessionId));
+    const claim = {
+        sessionId, socketPath: '/unused-idle-close', sessionFile: parent,
+        harnessId: 'omp', pid: 42, startTime: '100', bridgeInstanceId: 'orig',
+    };
+    const live = new bridge_session_1.BridgeSession(claim);
+    live.alive = true;
+    t.mock.method(live, 'send', async () => ({
+        turnInProgress: false,
+        compacting: false,
+        lifecycle: { idle: true, pendingMessages: false, pendingDialogs: 0, backgroundWork: false },
+    }));
+    const guard = (0, session_bounces_1.createIdleCloseGuard)({
+        ownership: { getLiveSession: async () => live, getRegisteredSession: () => claim, getRPCSession: () => null },
+    });
+    const runGuard = async () => (await guard(sessionId)())();
+    await runGuard();
+    write('parent/Worker.jsonl', 'worker');
+    await assert.rejects(runGuard, (error) => error instanceof session_ownership_1.LifecycleInterruption
+        && /^Session is busy:.*Waiting for Worker\.jsonl to exit/.test(error.message));
 });

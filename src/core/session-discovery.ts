@@ -520,6 +520,21 @@ function discoverBrainSubsessions(parentFile: string, descriptor: HarnessDescrip
   return candidates.values();
 }
 
+/** OMP's per-session edit log; its stem is reserved and never names a subagent. */
+const OMP_CHANGE_LOG_FILE = 'changes.jsonl';
+
+/**
+ * True only for a readable regular `changes.jsonl` without a session header:
+ * OMP's change log, not a transcript. A header-bearing file still needs the
+ * transcript exit proof. Throws when the file cannot be read.
+ */
+function isOmpChangeLog(file: string, profileId: string): boolean {
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) return false;
+  fs.closeSync(fs.openSync(file, 'r'));
+  return !readSessionHeader(file, profileId);
+}
+
 /**
  * Lifecycle proof, stricter than sidebar discovery: every JSONL and dir in the
  * subtree must be inspectable; symlinks, ambiguous headers or depth caps never
@@ -576,6 +591,14 @@ function inspectSubsessionExits(parentFile: unknown, options: DiscoveryOptions =
           walk(file, depth + 1);
         } else if (entry.name.endsWith('.jsonl')) {
           if (++files > maxFiles) { capped = true; throw new Error('descendant file limit reached'); }
+          if (entry.name === OMP_CHANGE_LOG_FILE) {
+            let changeLog: boolean;
+            try { changeLog = isOmpChangeLog(file, descriptor.profileId); } catch (error) {
+              unknown(`Cannot inspect ${entry.name}: ${errorMessage(error)}`);
+              continue;
+            }
+            if (changeLog) continue;
+          }
           // Ordinary artifact directories are not sessions. Only a discovered
           // transcript requires the paired parent-file lineage proof.
           if (!readSessionHeader(`${dirPath}.jsonl`, descriptor.profileId)) {
@@ -657,7 +680,7 @@ function isValidTaskAgentId(value: unknown): value is string {
     && value.length <= 128
     && VALID_TASK_AGENT_ID_RE.test(value)
     && !value.includes('..')
-    && value !== 'changes';
+    && `${value}.jsonl` !== OMP_CHANGE_LOG_FILE;
 }
 
 function readLocalNestedCandidate(
