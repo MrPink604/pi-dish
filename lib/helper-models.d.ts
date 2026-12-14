@@ -16,8 +16,8 @@ export declare const ALL_THINKING_LEVEL_NAMES: string[];
 /** Fixed per-harness vocabulary; OMP's per-model trimming lives in thinkingLevelsFor. */
 export declare function thinkingLevelNamesFor(harnessId?: string): string[];
 /**
- * OMP sessions get off/auto plus the model's supported subset, or the full OMP
- * vocabulary when the catalog doesn't say (an unsupported pick then clamps).
+ * OMP sessions get off/auto plus the model's supported subset, or OMP's
+ * ordinary ladder when the catalog doesn't say (an unsupported pick then clamps).
  */
 export declare function thinkingLevelsFor(harnessId?: string, model?: ModelRef | null): string[];
 export declare const OMP_ROLE_THINKING_LEVELS: string[];

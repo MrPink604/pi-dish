@@ -284,7 +284,8 @@ function pricing(value: unknown): ModelPricing | null {
     ...(finite(value.cacheRead) ? { cacheRead: value.cacheRead } : {}),
     ...(finite(value.cacheWrite) ? { cacheWrite: value.cacheWrite } : {}) };
 }
-const THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+// 'persistent' is OMP's model-gated 24-hour task mode (Codex gpt-6.3-astra).
+const THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
 
 /** Harness model discovery accepts native refs/records, then projects API rows. */
 export function normalizeModels(value: unknown): CatalogModel[] {

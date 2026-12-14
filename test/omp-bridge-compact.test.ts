@@ -341,7 +341,7 @@ test('OMP bridge delivers a native ask raised after connect to the live client',
   }
 });
 
-test('OMP bridge accepts the harness thinking vocabulary (max/auto), rejects others', async () => {
+test('OMP bridge accepts the harness thinking vocabulary (max/persistent/auto), rejects others', async () => {
   const host = await startFakeHost(false);
   const session = new BridgeSession(host.claim);
   try {
@@ -350,7 +350,9 @@ test('OMP bridge accepts the harness thinking vocabulary (max/auto), rejects oth
     // assertions are about which values the bridge accepts, not the read-back.
     assert.ok(await session.setThinkingLevel('auto'), 'auto accepted');
     assert.ok(await session.setThinkingLevel('max'), 'max accepted');
-    await assert.rejects(session.setThinkingLevel('bogus'), /level must be one of: off, minimal, low, medium, high, xhigh, max, auto/);
+    // OMP 19.6's 24-hour task mode; OMP itself refuses it on a model that lacks it.
+    assert.ok(await session.setThinkingLevel('persistent'), 'persistent accepted');
+    await assert.rejects(session.setThinkingLevel('bogus'), /level must be one of: off, minimal, low, medium, high, xhigh, max, persistent, auto/);
   } finally {
     session.close();
     await host.close();

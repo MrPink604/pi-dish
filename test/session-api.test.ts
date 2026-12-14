@@ -121,6 +121,9 @@ test('live native thinking efforts retain exact ladders without inventing unknow
     assert.deepEqual(normalize({ mode, efforts: ['low', 'high', 'max', 'off', 42] }), ['low', 'high', 'max']);
   }
   assert.deepEqual(normalize({ mode: 'effort', efforts: [] }), []);
+  // OMP 19.6 appends its 24-hour task mode to a Codex model that supports it.
+  assert.deepEqual(normalize({ mode: 'effort', efforts: ['low', 'xhigh', 'persistent'] }), ['low', 'xhigh', 'persistent']);
+  assert.deepEqual(normalize(['high', 'persistent']), ['high', 'persistent']);
   assert.equal(normalize({ mode: 'effort', efforts: 'high' }), null);
   assert.equal(normalize({ mode: 'future', budget: 1024 }), null);
 });

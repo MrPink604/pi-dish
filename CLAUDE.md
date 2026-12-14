@@ -1426,7 +1426,9 @@ inherits the default level (OMP's `Inherit`, also accepted as an explicit
 `:inherit` spelling). The editor splits and re-composes that suffix client-side
 (`parseModelRoleRef`/`composeModelRoleRef`/`modelRoleLevels` in helpers.js —
 exact catalog matches win over suffix parsing, since a model id can itself end
-in `:max`), offering off/auto plus the model's catalog ladder; the server
+in `:max`), offering off/auto plus the model's catalog ladder (OMP's 24-hour
+`persistent` mode appears only when the model's catalog lists it; the
+unknown-ladder fallback here and in `thinkingLevelsFor` never offers it); the server
 stores refs verbatim and needed no change. The "Oh My Pi defaults" readout in
 the takeover summarizes them (`formatModelRoleSummary`); rows come from the
 pure `buildModelRoleRows(global, effective)`. Role and agent model choices are

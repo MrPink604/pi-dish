@@ -425,6 +425,7 @@ Current alternative-harness support is capability-detected:
 | Tree read and navigation | Supported live, with a reachable tmux pane for command-context handoff | Supported through the daemon |
 | Harness queue list/cancellation | Unavailable | Read-only queue state in the session row; queued follow-ups can be cancelled |
 | Fast mode (priority service tier) | Supported through the bridge on eligible models; session pricing prefers OMP's tier-adjusted reported cost | Unavailable |
+| `persistent` thinking level (OMP's 24-hour task mode) | Offered with a one-line hint only on models whose OMP catalog reports it (currently Codex `gpt-6.3-astra`); new sessions, resumes and `spawn_worker` may use it, routines and bots may not | Unavailable |
 | Side chats (`/btw`) | Supported on live capable bridges: `/btw <question>` opens an ephemeral side chat forked from the live context; answers stream into a composer panel, follow-ups go to the side chat until it is closed (✕ or Esc), and nothing enters the transcript. The main turn keeps running. Follow-ups carry earlier side turns on OMP ≥ 18.6 | Unavailable |
 | Provider sign-in (`/login`) | Supported on live capable bridges | Unavailable |
 | Read-only HTML export and sharing | Supported | Unavailable |

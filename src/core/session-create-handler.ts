@@ -1,5 +1,6 @@
 import { errorMessage, errorStatus, requestBody, type RouteHandler } from './http-boundary';
 import { getHarness } from './harnesses';
+import { thinkingLevelNamesFor } from './helper-models';
 import { CuBrokerUnavailableError, CuSeatBusyError, cuBrokerUnavailableResponseFields } from './cu-agent-leases';
 import { parseFastModeValue, type FastModeValue } from './session-api';
 import sessionProvenance = require('./session-provenance');
@@ -14,7 +15,7 @@ export interface SessionCreatePorts {
   sessionKnown(id: string): boolean;
 }
 
-const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'];
 
 export function createSessionCreateHandlers(ports: SessionCreatePorts) {
   const create: RouteHandler = async (req, res) => {
@@ -52,6 +53,10 @@ export function createSessionCreateHandlers(ports: SessionCreatePorts) {
     }
     if (thinking !== undefined && !THINKING_LEVELS.includes(thinking as string)) {
       return res.status(400).json({ error: 'Invalid reasoning level' });
+    }
+    // OMP's 24-hour task mode; its model catalog decides which models offer it.
+    if (thinking === 'persistent' && !thinkingLevelNamesFor(descriptor.id).includes(thinking)) {
+      return res.status(400).json({ error: `${descriptor.label} does not support the persistent reasoning level.` });
     }
     let worktree: WorktreeRequest | undefined;
     if (body.worktree !== undefined) {

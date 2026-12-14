@@ -198,7 +198,7 @@ const COMMANDS: CommandSpec[] = [
       ['--name NAME', 'rename the session once it is live; a harness that cannot rename keeps its own title, and the spawn still succeeds'],
       ['--harness ID', 'coding agent to run (default: the harness this session itself runs on)'],
       ['--model REF', 'canonical provider/id model ref (default: the host default)'],
-      ['--thinking-level LEVEL', 'reasoning level for the model, such as low, high or max (default: the harness default)'],
+      ['--thinking-level LEVEL', 'reasoning level for the model, such as low, high or max (default: the harness default); omp also accepts persistent, a 24-hour task, on models that support it (currently gpt-6.3-astra)'],
       ['--fast-mode MODE', 'OMP service tier: off, fast (priority), or ultrafast (OpenAI); requires an OMP session'],
       ['--prompt TEXT', 'first prompt, sent once the session is ready'],
       ['--worktree-branch BRANCH', 'create a new git worktree on this branch from --cwd and start the session inside it'],

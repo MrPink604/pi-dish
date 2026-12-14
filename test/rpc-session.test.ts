@@ -161,6 +161,10 @@ test('POST /api/sessions/new rejects an invalid reasoning level', async () => {
   const { status, body } = await post('/api/sessions/new', { thinking: 'extreme' });
   assert.equal(status, 400);
   assert.match(text(body.error), /reasoning level/i);
+  // OMP's 24-hour task mode is not a pi level, so a pi launch never receives it.
+  const persistent = await post('/api/sessions/new', { thinking: 'persistent' });
+  assert.equal(persistent.status, 400);
+  assert.match(text(persistent.body.error), /Pi does not support the persistent reasoning level/);
 });
 
 test('RPC startup waits for a valid state object and session file before registering', async () => {
@@ -586,6 +590,10 @@ test('POST /thinking validates the level against the session harness vocabulary'
   const max = await post(`/api/sessions/${sessionId}/thinking`, { level: 'max' });
   assert.equal(max.status, 400);
   assert.match(text(max.body.error), /level must be one of: off, minimal, low, medium, high, xhigh$/);
+  // OMP's 24-hour task mode passes the cross-harness gate but not pi's vocabulary.
+  const persistent = await post(`/api/sessions/${sessionId}/thinking`, { level: 'persistent' });
+  assert.equal(persistent.status, 400);
+  assert.match(text(persistent.body.error), /level must be one of: off, minimal, low, medium, high, xhigh$/);
   // A nonsense level is rejected before any session lookup, same as ever.
   const bogus = await post(`/api/sessions/${sessionId}/thinking`, { level: 'ultra' });
   assert.equal(bogus.status, 400);

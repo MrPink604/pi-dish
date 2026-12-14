@@ -1022,6 +1022,11 @@ test('modelMatchesPattern handles exact ids, aliases, globs, and thinking suffix
     // ":level" suffix stripped only when it is a real thinking level
     assert.equal(H.modelMatchesPattern('anthropic/claude-sonnet-4-5:high', sonnet), true);
     assert.equal(H.modelMatchesPattern('zai/glm-5.2:banana', glm), false);
+    // pi 1.10 accepts ":max" in scoped-model patterns, for exact refs and globs alike.
+    assert.equal(H.modelMatchesPattern('anthropic/claude-sonnet-4-5:max', sonnet), true);
+    assert.equal(H.modelMatchesPattern('zai/*:MAX', glm), true);
+    // 'auto' is not a pi level, so it stays part of the pattern.
+    assert.equal(H.modelMatchesPattern('zai/*:auto', glm), false);
     // Dots in glob patterns are literal, not regex wildcards
     assert.equal(H.modelMatchesPattern('glm-5.2*', glm), true);
     assert.equal(H.modelMatchesPattern('glm-5.2*', { provider: 'zai', id: 'glm-5x2' }), false);
@@ -1474,6 +1479,10 @@ test('modelRoleLevels follows OMP\'s roles order off/auto then the model ladder'
     assert.deepEqual(H.modelRoleLevels(null), ['off', 'auto', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
     // A catalog entry listing off can't produce duplicates.
     assert.deepEqual(H.modelRoleLevels({ thinking: ['off', 'low'] }), ['off', 'auto', 'low']);
+    // Only a model whose catalog reports OMP's 24-hour task mode may pin it.
+    assert.deepEqual(H.modelRoleLevels({ thinking: ['high', 'xhigh', 'persistent'] }), ['off', 'auto', 'high', 'xhigh', 'persistent']);
+    assert.ok(!H.modelRoleLevels({ thinking: [] }).includes('persistent'));
+    assert.deepEqual(H.parseModelRoleRef('openai-codex/gpt-6.3-astra:persistent', []), { model: 'openai-codex/gpt-6.3-astra', level: 'persistent' });
 });
 // =========================================================================
 // Multi-host (TASKS/multi-host.md phase 2) — the client is the aggregator,
@@ -2316,6 +2325,18 @@ test('thinkingLevelsFor trims OMP options to the model catalog entry', () => {
     assert.deepEqual(H.thinkingLevelsFor('omp', null), ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto']);
     // A catalog entry listing off can't produce duplicates.
     assert.deepEqual(H.thinkingLevelsFor('omp', { thinking: ['off', 'low'] }), ['off', 'low', 'auto']);
+    // OMP's 24-hour task mode comes only from a catalog entry reporting it, never
+    // from the unknown-model fallback.
+    assert.deepEqual(H.thinkingLevelsFor('omp', { thinking: ['low', 'medium', 'high', 'xhigh', 'persistent'] }), ['off', 'low', 'medium', 'high', 'xhigh', 'persistent', 'auto']);
+    assert.ok(!H.thinkingLevelsFor('omp', { thinking: [] }).includes('persistent'));
+    assert.ok(H.thinkingLevelNamesFor('omp').includes('persistent'));
+    assert.ok(H.ALL_THINKING_LEVEL_NAMES.includes('persistent'));
+    // Pi, Prime and Antigravity never offer it, whatever a catalog row says.
+    for (const harness of ['pi', 'prime', 'agy']) {
+        assert.ok(!H.thinkingLevelsFor(harness, { thinking: ['high', 'persistent'] }).includes('persistent'), harness);
+    }
+    assert.ok(!H.THINKING_LEVEL_NAMES.includes('persistent'));
+    assert.ok(!H.PRIME_THINKING_LEVEL_NAMES.includes('persistent'));
     // Pi keeps pi's fixed vocabulary; Prime's adds 'max' (and has no 'auto').
     assert.deepEqual(H.thinkingLevelsFor('pi', { thinking: ['low'] }), ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']);
     assert.deepEqual(H.thinkingLevelsFor('prime', null), ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);

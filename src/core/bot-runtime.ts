@@ -1861,7 +1861,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
       cwd: opt(str({ description: 'Working directory (default ~)' })),
       harness: opt(str({ description: 'pi (default), omp or agy' })),
       model: opt(str({ description: 'provider/model-id (default harness)' })),
-      thinking: opt(str({ description: 'Thinking level' })),
+      thinking: opt(str({ description: 'Thinking level; omp also takes persistent (a 24-hour task) on models that support it, currently gpt-6.3-astra' })),
       fastMode: opt(oneOf(['off', 'fast', 'ultrafast'] as const, { description: 'OMP tier' })),
       report: opt(oneOf(['all', 'none'] as const, { description: 'Reports: "all" (default) or "none"' })),
       worktree: opt(obj({

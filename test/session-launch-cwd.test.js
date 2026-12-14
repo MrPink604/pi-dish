@@ -3,7 +3,8 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 /**
  * A launch cwd missing on this host fails as such before any harness process
- * runs; child_process would otherwise report it as `spawn <cmd> ENOENT`.
+ * runs; child_process would otherwise report it as `spawn <cmd> ENOENT`. Pilot
+ * validation also gates a recorded thinking level on the model catalog.
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -18,6 +19,7 @@ fs.writeFileSync(path.join(home, '.pi', 'dish', 'settings.json'), JSON.stringify
 test.after(() => fs.rmSync(home, { recursive: true, force: true }));
 const { createSessionLaunch } = require('../lib/session-launch');
 const { getHarness } = require('../lib/harnesses');
+const { normalizeModels } = require('../lib/session-api');
 const missing = path.join(home, 'gone');
 const file = path.join(home, 'file.txt');
 fs.writeFileSync(file, '');
@@ -56,4 +58,15 @@ test('pilot validation refuses a missing cwd before running the model catalog', 
     await assert.rejects(launch.validateHarnessPilotSelection(harness('agy'), { model: 'google-antigravity/gemini-3-pro', cwd: missing }), { message: `cwd ${missing} does not exist on cwd-test-host`, status: 400 });
     await assert.rejects(launch.validateHarnessPilotSelection(harness('omp'), { model: 'anthropic/claude', cwd: '~/gone' }), { message: `cwd ${missing} does not exist on cwd-test-host`, status: 400 });
     assert.equal(calls.catalog, 0);
+});
+test('OMP pilot validation accepts a recorded persistent level only on a model whose catalog lists it', async () => {
+    // Resume validates a recovery record's model and level against this catalog.
+    const catalog = normalizeModels([
+        { provider: 'openai-codex', id: 'gpt-6.3-astra', reasoning: true,
+            thinking: { mode: 'effort', efforts: ['low', 'medium', 'high', 'xhigh', 'persistent'] } },
+        { provider: 'zai', id: 'glm-5.2', reasoning: true, thinking: ['high', 'max'] },
+    ]);
+    const launch = createSessionLaunch({ runHarnessModelCommand: async () => catalog });
+    await launch.validateHarnessPilotSelection(harness('omp'), { model: 'openai-codex/gpt-6.3-astra', thinking: 'persistent', cwd: home });
+    await assert.rejects(launch.validateHarnessPilotSelection(harness('omp'), { model: 'zai/glm-5.2', thinking: 'persistent', cwd: home }), { message: 'Thinking level persistent is not valid for zai/glm-5.2; valid levels: high, max.', status: 400 });
 });

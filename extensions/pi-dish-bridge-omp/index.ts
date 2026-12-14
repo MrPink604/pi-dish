@@ -95,7 +95,7 @@ export const bridgeDescriptor = {
   },
   // OMP's --thinking vocabulary (omp --help). Models support a subset — OMP
   // clamps — but the bridge must accept every value the harness does.
-  thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
+  thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent", "auto"],
   sessionSwitchEvents: true,
   nestedSubsessions: true,
   publicCompactionEvents: true,

@@ -31,6 +31,40 @@ test('new-session preference controls use the model ladder and separate harness 
   expect(await page.evaluate(() => localStorage.getItem('pi-dish-new-model:omp'))).toBe('fixture/model');
 });
 
+test('OMP offers persistent only for a model whose catalog reports it, with a one-line hint', async ({ page, fleet }) => {
+  await page.route('**/api/harnesses', (route: Route) => route.fulfill({ json: { harnesses: [
+    { id: 'pi', label: 'Pi', available: true }, { id: 'omp', label: 'Oh My Pi', available: true },
+  ] } }));
+  await page.route('**/api/models?*', (route: Route) => route.fulfill({ json: [
+    { id: 'gpt-6.3-astra', provider: 'openai-codex', name: 'Astra', reasoning: true, thinking: ['high', 'xhigh', 'persistent'] },
+    { id: 'plain', provider: 'fixture', name: 'Plain', reasoning: true, thinking: ['high'] },
+  ] }));
+  await page.route('**/api/harnesses/omp/config?*', (route: Route) => route.fulfill({ json: { defaultModel: 'ready', modelRoles: {} } }));
+  await page.evaluate(() => { localStorage.setItem('pi-dish-new-harness', 'omp'); fixtureApp.features.newSessionController.open({ cwd: '/old' }); });
+  const values = () => page.locator('#nsThinkingSelect option').evaluateAll(options =>
+    options.map(option => (option as HTMLOptionElement).value));
+  const note = page.locator('#nsThinkingNote');
+  await page.click('#nsModelInput');
+  await page.locator('#nsModelDropdown .cwd-option', { hasText: 'Astra' }).click();
+  expect(await values()).toEqual(['', 'high', 'xhigh', 'persistent']);
+  await expect(page.locator('#nsThinkingSelect option[value="persistent"]')).toHaveText('Persistent (24h task)');
+  await expect(note).toHaveText('');
+  await page.selectOption('#nsThinkingSelect', 'persistent');
+  await expect(note).toHaveText('Runs a long task for up to 24 hours on your Codex plan.');
+  await page.selectOption('#nsThinkingSelect', 'high');
+  await expect(note).toHaveText('');
+  // A model whose catalog lacks the mode drops the pick and its hint.
+  await page.selectOption('#nsThinkingSelect', 'persistent');
+  await page.click('#nsModelInput');
+  await page.locator('#nsModelDropdown .cwd-option', { hasText: 'Plain' }).click();
+  expect(await values()).toEqual(['', 'high']);
+  await expect(note).toHaveText('');
+  // Pi's fixed ladder never includes OMP's 24-hour task mode.
+  await page.selectOption('#nsHarnessSelect', 'pi');
+  await expect(page.locator('#nsThinkingSelect option[value="max"]')).toHaveCount(1);
+  expect(await values()).not.toContain('persistent');
+});
+
 test('a previous cwd config body cannot restore defaults or edit actions during debounce', async ({ page, fleet }) => {
   await setup(page);
   await page.evaluate(() => {

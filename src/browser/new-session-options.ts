@@ -6,11 +6,14 @@ import { errorMessage, responseError, type ApiRequest } from './api-client';
 import { sameDirectoryHost } from './directory-catalog';
 import type { DirectoryHost } from './directory-catalog';
 import { catalogModelSelector, modelHiddenNote } from './model-catalog';
+import { PERSISTENT_THINKING_HINT, PERSISTENT_THINKING_LABEL } from './thinking-selector';
 
 export const NS_THINKING_LABELS: Readonly<Record<string, string>> = Object.freeze({
   off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium',
-  high: 'High', xhigh: 'Extra high', max: 'Maximum',
+  high: 'High', xhigh: 'Extra high', max: 'Maximum', persistent: PERSISTENT_THINKING_LABEL,
 });
+// Harnesses without a model catalog get the fixed ladder; persistent needs one.
+const FIXED_THINKING_LEVELS = Object.keys(NS_THINKING_LABELS).filter(level => level !== 'persistent');
 const thinkingLabel = (level: string) => Object.hasOwn(NS_THINKING_LABELS, level) ? NS_THINKING_LABELS[level] : level;
 
 /** Per-harness launch preferences and their rendered thinking choices. */
@@ -23,7 +26,7 @@ export function createNewSessionPreferences(options: {
   write: (key: string, value: string) => void;
   rendered: () => void;
 }) {
-  let harness = 'pi', model = '', thinking = '';
+  let harness = 'pi', model = '', thinking = '', thinkingNote = '';
   function preference(kind: string): string {
     return options.read(`pi-dish-new-${kind}:${harness}`)
       || (harness === 'pi' ? options.read(`pi-dish-new-${kind}`) : '') || '';
@@ -39,7 +42,7 @@ export function createNewSessionPreferences(options: {
   }
   function syncThinking(): void {
     const selected = options.rows().find(row => catalogModelSelector(row) === model);
-    let levels: readonly string[] = Object.keys(NS_THINKING_LABELS);
+    let levels: readonly string[] = FIXED_THINKING_LEVELS;
     let disabled = selected?.reasoning === false;
     const unavailable = 'This model has no adjustable thinking level.';
     let note = disabled ? unavailable : '';
@@ -63,7 +66,13 @@ export function createNewSessionPreferences(options: {
     if (!levels.includes(thinking)) { thinking = ''; persist('thinking', ''); }
     options.thinking.disabled = disabled;
     options.thinking.value = disabled ? '' : thinking;
-    if (options.thinkingNote) options.thinkingNote.textContent = note;
+    thinkingNote = note;
+    showThinkingNote();
+  }
+  function showThinkingNote(): void {
+    if (!options.thinkingNote) return;
+    options.thinkingNote.textContent = thinkingNote
+      || (options.thinking.value === 'persistent' ? PERSISTENT_THINKING_HINT : '');
   }
   function render(): void {
     const rows = options.rows(), enabled = rows.filter(row => row.enabled !== false);
@@ -76,7 +85,7 @@ export function createNewSessionPreferences(options: {
     // submitted — submission reads selectedModel, not the raw preference.
     selectedModel() { return model && options.rows().some(row => row.enabled !== false && catalogModelSelector(row) === model) ? model : ''; },
     selectModel(value: string) { model = value || ''; persist('model', model); syncThinking(); },
-    selectThinking(value: string) { thinking = value || ''; persist('thinking', thinking); },
+    selectThinking(value: string) { thinking = value || ''; persist('thinking', thinking); showThinkingNote(); },
   };
 }
 

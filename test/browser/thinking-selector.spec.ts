@@ -52,6 +52,29 @@ test('thinking selector copies levels, carries owners and disposes without leavi
   ]);
 });
 
+test('the persistent option carries its 24-hour task label and hint but selects its level name', async ({ page, fleet }) => {
+  await fleet.select(fleet.self);
+  const result = await page.evaluate(() => {
+    const root = document.createElement('div');
+    document.body.append(root);
+    const owner = fixtureApp.features.sessionState.captureSelection();
+    if (owner === null) throw new Error('Missing owner');
+    const selected: string[] = [];
+    const selector = PiDishBrowser.mountThinkingSelector(root, {
+      selectLevel: (_owner, level) => { selected.push(level); }, requestClose: () => {},
+    });
+    selector.update({ owner, levels: ['off', 'high', 'persistent', 'auto'], currentLevel: 'high' });
+    const buttons = [...root.querySelectorAll<HTMLElement>('button')];
+    buttons[2]!.click();
+    const view = { labels: buttons.map(node => node.textContent), titles: buttons.map(node => node.title), selected };
+    selector.dispose(); root.remove();
+    return view;
+  });
+  expect(result.labels).toEqual(['off', 'high', 'Persistent (24h task)', 'auto']);
+  expect(result.titles).toEqual(['', '', 'Runs a long task for up to 24 hours on your Codex plan.', '']);
+  expect(result.selected).toEqual(['persistent']);
+});
+
 test('thinking options support native Enter and Space activation and owned Escape', async ({ page, fleet }) => {
   await fleet.select(fleet.self);
   await page.evaluate(() => {

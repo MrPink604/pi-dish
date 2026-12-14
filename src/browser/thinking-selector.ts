@@ -1,5 +1,9 @@
 import type { SelectionOwner } from './session-state';
 
+// OMP's 24-hour task mode; offered only where the model catalog reports it.
+export const PERSISTENT_THINKING_LABEL = 'Persistent (24h task)';
+export const PERSISTENT_THINKING_HINT = 'Runs a long task for up to 24 hours on your Codex plan.';
+
 export interface ThinkingSelectorView {
   readonly owner: SelectionOwner;
   readonly levels: readonly string[];
@@ -30,7 +34,8 @@ export function mountThinkingSelector(root: HTMLElement, actions: ThinkingSelect
       button.className = 'thinking-option' + (active ? ' active' : '');
       button.setAttribute('aria-pressed', String(active));
       button.dataset.level = level;
-      button.textContent = level;
+      button.textContent = level === 'persistent' ? PERSISTENT_THINKING_LABEL : level;
+      if (level === 'persistent') button.title = PERSISTENT_THINKING_HINT;
       fragment.append(button);
     }
     root.replaceChildren(fragment);

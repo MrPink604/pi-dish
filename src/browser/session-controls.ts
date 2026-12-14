@@ -3,7 +3,7 @@ import { requiredElement } from './dom';
 import type { SessionState, SelectionOwner } from './session-state';
 import type { createModelCatalog } from './model-catalog';
 import { mountModelSelector } from './model-selector';
-import { mountThinkingSelector } from './thinking-selector';
+import { PERSISTENT_THINKING_HINT, mountThinkingSelector } from './thinking-selector';
 import { thinkingLevelsFor } from '../core/helper-models';
 import { formatTokens, filenameFromContentDisposition } from './helper-format';
 import { sessionKey } from './helper-identity';
@@ -145,7 +145,10 @@ export function createSessionControls(options: {
     try {
       const result = await setSessionThinking(options.request, mutationEndpoint(owner), owner.selection.id, level); if (!current()) return;
       const reported = result.level || level; sessionState.patchSession(owner.selection.id, { thinkingLevel: reported }, owner.selection.host);
-      if (owns(owner)) options.status(reported !== level ? `Thinking: ${reported}. ${level} unavailable.` : `Thinking level: ${reported}`);
+      if (owns(owner)) {
+        options.status(reported !== level ? `Thinking: ${reported}. ${level} unavailable.`
+          : reported === 'persistent' ? `Thinking level: persistent. ${PERSISTENT_THINKING_HINT}` : `Thinking level: ${reported}`);
+      }
     } catch (error) { if (current() && owns(owner)) options.status('Thinking level failed: ' + errorMessage(error), 'error'); }
   }
 

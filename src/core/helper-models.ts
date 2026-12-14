@@ -20,16 +20,25 @@ export function formatModelRef(model?: ModelRef | string | null) {
 
 export const THINKING_LEVEL_NAMES = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 
+// pi's scoped-model patterns accept its CLI levels as a ":level" suffix, which
+// include 'max' (pi 1.10 isValidThinkingLevel); 'auto' is not a pi level.
+const PI_PATTERN_LEVEL_SUFFIXES = [...THINKING_LEVEL_NAMES, 'max'];
+
 export function stripThinkingSuffix(pattern: string) {
   const idx = pattern.lastIndexOf(':');
   if (idx === -1) return pattern;
   const suffix = pattern.slice(idx + 1).toLowerCase();
-  return THINKING_LEVEL_NAMES.includes(suffix) ? pattern.slice(0, idx) : pattern;
+  return PI_PATTERN_LEVEL_SUFFIXES.includes(suffix) ? pattern.slice(0, idx) : pattern;
 }
 
 // OMP's harness-wide vocabulary; each model supports a subset (catalog
-// `thinking`), plus off/auto which are always accepted.
-export const OMP_THINKING_LEVEL_NAMES = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto'];
+// `thinking`), plus off/auto which are always accepted. 'persistent' is OMP's
+// 24-hour task mode, offered only by models whose catalog reports it.
+export const OMP_THINKING_LEVEL_NAMES = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent', 'auto'];
+
+// The ladder offered when the catalog doesn't list a model's levels. It never
+// includes 'persistent': only a model's own catalog entry may enable that mode.
+const OMP_UNKNOWN_MODEL_LEVELS = OMP_THINKING_LEVEL_NAMES.filter(level => level !== 'auto' && level !== 'persistent');
 
 // Pi's ladder plus a top 'max' rung (no 'auto').
 export const PRIME_THINKING_LEVEL_NAMES = [...THINKING_LEVEL_NAMES, 'max'];
@@ -40,7 +49,7 @@ export const PRIME_THINKING_LEVEL_NAMES = [...THINKING_LEVEL_NAMES, 'max'];
 export const AGY_THINKING_LEVEL_NAMES = ['low', 'medium', 'high', 'xhigh'];
 
 // Cheap gate before a session's harness is known; thinkingLevelNamesFor decides.
-export const ALL_THINKING_LEVEL_NAMES = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto'];
+export const ALL_THINKING_LEVEL_NAMES = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent', 'auto'];
 
 /** Fixed per-harness vocabulary; OMP's per-model trimming lives in thinkingLevelsFor. */
 export function thinkingLevelNamesFor(harnessId?: string) {
@@ -51,19 +60,19 @@ export function thinkingLevelNamesFor(harnessId?: string) {
 }
 
 /**
- * OMP sessions get off/auto plus the model's supported subset, or the full OMP
- * vocabulary when the catalog doesn't say (an unsupported pick then clamps).
+ * OMP sessions get off/auto plus the model's supported subset, or OMP's
+ * ordinary ladder when the catalog doesn't say (an unsupported pick then clamps).
  */
 export function thinkingLevelsFor(harnessId?: string, model?: ModelRef | null) {
   if (harnessId !== 'omp') return thinkingLevelNamesFor(harnessId);
   const supported: readonly string[] = Array.isArray(model?.thinking) && model.thinking.length
-    ? model.thinking : OMP_THINKING_LEVEL_NAMES.slice(0, -1);
+    ? model.thinking : OMP_UNKNOWN_MODEL_LEVELS;
   return [...new Set(['off', ...supported, 'auto'])];
 }
 
 // Levels a model-role value may pin as its ":level" suffix. A bare ref (or
 // OMP's explicit ":inherit") inherits the default thinking level.
-export const OMP_ROLE_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto'];
+export const OMP_ROLE_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent', 'auto'];
 
 /**
  * Split a model-role value into model ref and pinned level ('' = inherit). Like
@@ -96,7 +105,7 @@ export function composeModelRoleRef(model: unknown, level?: string | null) {
  */
 export function modelRoleLevels(model?: ModelRef | null) {
   const supported: readonly string[] = Array.isArray(model?.thinking) && model.thinking.length
-    ? model.thinking : OMP_THINKING_LEVEL_NAMES.slice(0, -1);
+    ? model.thinking : OMP_UNKNOWN_MODEL_LEVELS;
   return [...new Set(['off', 'auto', ...supported])];
 }
 
