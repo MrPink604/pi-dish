@@ -174,7 +174,7 @@ async fn unlock_interactive(vault: &Vault) {
 
 async fn report(vault: &Vault, bridge: &Bridge, state_dir: &Path) {
     let state = if vault.is_unlocked() { "ready" } else { "locked" };
-    let (_, account) = vault.status().await;
+    let account = vault.account();
     let devices: Vec<Device> = FileConnections::load(state_dir)
         .map(|connections| connections.devices())
         .unwrap_or_default()
@@ -427,6 +427,10 @@ async fn run(options: Options, session: Option<SecretString>) -> Result<(), Stri
     {
         let (vault, bridge, dir) = (vault.clone(), bridge.clone(), options.state_dir.clone());
         tokio::spawn(async move {
+            // Heartbeats report the account learned here and refreshed by
+            // `unlock` and `status`; running `bw status` every beat rewrote
+            // Bitwarden's whole data.json several times every 15 seconds.
+            vault.status().await;
             loop {
                 report(&vault, &bridge, &dir).await;
                 tokio::time::sleep(HEARTBEAT).await;
@@ -605,6 +609,26 @@ mod tests {
             body
         });
         (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_reports_the_known_account_without_running_bw() {
+        let dir = std::env::temp_dir().join(format!("pi-dish-vault-heartbeat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("bridge.token"), "test-token\n").expect("write token");
+        let bw = dir.join("bw");
+        std::fs::write(&bw, "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls\"\necho '{\"status\":\"unlocked\",\"userEmail\":\"op@example.com\"}'\n").expect("write stub");
+        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        let vault = Vault::new(bw.to_string_lossy().into_owned(), DEFAULT_DENY_FOLDER.to_string(), DEFAULT_CREATE_FOLDER.to_string(), Some(SecretString::from("session-key")));
+        vault.status().await;
+
+        let (base, server) = capture_one_bridge_post().await;
+        report(&vault, &Bridge::new(base, dir.join("bridge.token")), &dir).await;
+        let posted = server.await.expect("captured heartbeat");
+        assert_eq!(posted["state"], "ready");
+        assert_eq!(posted["account"], "op@example.com");
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).expect("calls"), "status\n", "the heartbeat itself runs no bw");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

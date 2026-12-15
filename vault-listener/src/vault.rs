@@ -102,11 +102,18 @@ pub struct Vault {
     /// Items agents create land in the Bitwarden folder with this name.
     create_folder: String,
     session: RwLock<Option<SecretString>>,
+    /// Account email from the last successful `bw status`.
+    account: RwLock<Option<String>>,
 }
 
 impl Vault {
     pub fn new(bw: String, deny_folder: String, create_folder: String, session: Option<SecretString>) -> Self {
-        Self { bw, deny_folder, create_folder, session: RwLock::new(session) }
+        Self { bw, deny_folder, create_folder, session: RwLock::new(session), account: RwLock::new(None) }
+    }
+
+    /// The account the last successful `status` reported; runs nothing.
+    pub fn account(&self) -> Option<String> {
+        self.account.read().ok().and_then(|guard| guard.clone())
     }
 
     pub fn create_folder(&self) -> &str {
@@ -166,10 +173,16 @@ impl Vault {
     }
 
     /// `bw status` → (status, account email). Status is `unauthenticated`, `locked` or `unlocked`.
+    /// Remembers the account for `account`. Each run rewrites the CLI's whole
+    /// data.json, so call this on operator actions, never on a timer.
     pub async fn status(&self) -> (Option<String>, Option<String>) {
         let Ok(stdout) = self.run(&["status"]).await else { return (None, None) };
         let value: serde_json::Value = serde_json::from_slice(&stdout).unwrap_or_default();
-        (value["status"].as_str().map(String::from), value["userEmail"].as_str().map(String::from))
+        let account = value["userEmail"].as_str().map(String::from);
+        if let Ok(mut guard) = self.account.write() {
+            guard.clone_from(&account);
+        }
+        (value["status"].as_str().map(String::from), account)
     }
 
     pub async fn unlock(&self, password: SecretString) -> Result<(), String> {
