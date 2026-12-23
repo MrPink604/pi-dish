@@ -302,6 +302,11 @@ its tokens. The client identifies itself to `agy` as `pi-dish`.
   idle `agy` relays like idle OMP panes, never mid-turn or with an open
   question; the next message resumes the relay. Session recovery continues an
   interrupted `agy` run with the usual recovery prompt.
+- A start that does not register within the spawn timeout (30 s) keeps its
+  record under `~/.pi/dish/agy/start-logs/` (the newest 20): the relay's
+  handshake steps, `agy`'s stderr and exit status, and the tail of `agy`'s own
+  log from `~/.pi/dish/agy/logs/`. The error names the last step and the file.
+  Successful starts leave no record.
 - Conversations started in the `agy` TUI appear in pi-dish automatically: an
   import runs shortly after startup, every 15 minutes, and on
   `POST /api/harnesses/agy/import`. It replays each new or newer conversation

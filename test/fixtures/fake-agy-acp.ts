@@ -22,10 +22,13 @@
  *   permission - an unexpected session/request_permission
  *   crash     - partial turn + completed tool, then the agent dies; a resumed process replies
  *   version   - agentInfo.version outside the verified set
+ *   hang-new  - session/new is never answered (agy 1.6.3 stalled on a backend fetch);
+ *               a stderr line and a line in its `--log-file` say where it waits
  * FAKE_AGY_VERSION overrides agentInfo.version for any script.
  */
 import { StringDecoder } from 'node:string_decoder';
 import crypto = require('node:crypto');
+import fs = require('node:fs');
 
 const VERSION = '1.5.10';
 const UNVERIFIED_VERSION = '1.5.11';
@@ -853,6 +856,14 @@ function handleRequest(id: unknown, method: string, params: Frame): void {
     case 'session/new': {
       if (SCRIPT === 'auth') {
         respondError(id, -32000, 'Authentication required');
+        return;
+      }
+      if (SCRIPT === 'hang-new') {
+        const logFlag = cliArgs.indexOf('--log-file');
+        if (logFlag >= 0 && cliArgs[logFlag + 1]) {
+          fs.appendFileSync(cliArgs[logFlag + 1], 'I1223 04:10:48.097508     261 code_assist_client.go:2054] serving FetchConfig flags (fake stall)\n');
+        }
+        process.stderr.write('fake agy: waiting for backend config\n');
         return;
       }
       if (typeof params.cwd === 'string') cwd = params.cwd;

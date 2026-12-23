@@ -341,6 +341,15 @@ function recoveryObservation(home, routeId) {
     const key = crypto.createHash('sha256').update(JSON.stringify([harnessId, native])).digest('hex');
     return readJsonFile(path.join(home, '.pi', 'dish', 'recovery', 'observations', `${key}.json`));
 }
+function startLogs(home) {
+    const dir = path.join(home, '.pi', 'dish', 'agy', 'start-logs');
+    try {
+        return fs.readdirSync(dir).map(name => path.join(dir, name));
+    }
+    catch {
+        return [];
+    }
+}
 function agyChildOf(relayPid) {
     try {
         const children = fs.readFileSync(`/proc/${relayPid}/task/${relayPid}/children`, 'utf8').trim().split(/\s+/).filter(Boolean);
@@ -369,6 +378,7 @@ test('an idle agy relay hibernates under pressure and a message wakes it with a 
     const created = await post(server.base, '/api/sessions/new', { harness: 'agy', cwd: projDir });
     assert.equal(created.status, 200, JSON.stringify(created.body));
     const sessionId = String((0, test_types_js_1.present)(created.body.id, 'the created agy route'));
+    assert.deepEqual(startLogs(home), [], 'a relay that registered removed its start log');
     const prompted = await post(server.base, sessionPath(sessionId, '/prompt'), { message: 'hello antigravity' });
     assert.equal(prompted.status, 200, JSON.stringify(prompted.body));
     await until(() => mirrorText(home).includes('Fake Antigravity reply.'), 'the first turn reached the mirror');
@@ -405,6 +415,33 @@ test('an idle agy relay hibernates under pressure and a message wakes it with a 
     assert.equal(paneExists(String(resumedSpawn.socket), String(resumedSpawn.paneId)), true, 'the relay runs again');
     const closed = await post(server.base, sessionPath(sessionId, '/close'), {});
     assert.equal(closed.status, 200, JSON.stringify(closed.body));
+});
+test('an agy start that never registers keeps a bounded start log and names its last step', { timeout: 60000 }, async (t) => {
+    const home = makeHome(t, {});
+    const server = await boot(home, {
+        PI_DISH_AGY_COMMAND: agyCommand('hang-new'),
+        PI_DISH_SPAWN_TIMEOUT_MS: '3000',
+    });
+    t.after(() => server.stop());
+    const created = await post(server.base, '/api/sessions/new', { harness: 'agy', cwd: path.join(home, 'proj') });
+    assert.equal(created.status, 500, JSON.stringify(created.body));
+    const error = String(created.body.error);
+    assert.match(error, /Antigravity did not register within 3s/);
+    assert.match(error, /Last startup step: session\/new sent, no answer yet \(\d+\.\ds before pi-dish gave up\)/);
+    assert.match(error, /agy stderr: fake agy: waiting for backend config/);
+    assert.doesNotMatch(error, /pi-dish-bridge extension/, 'no Pi extension hint for the agy relay');
+    const [file, ...others] = startLogs(home);
+    assert.deepEqual(others, [], 'one start log for one launch');
+    assert.ok(error.includes(`Start log: ${file}`), 'the error names the kept log');
+    assert.equal(fs.statSync(file).mode & 0o077, 0, 'the start log is owner-only');
+    const log = fs.readFileSync(file, 'utf8');
+    assert.match(log, / step: initialize answered in \d+ms\n/);
+    assert.match(log, / info: agy 1\.5\.10\n/);
+    assert.match(log, / step: session\/new sent, no answer yet\n/);
+    assert.match(log, / stderr: fake agy: waiting for backend config\n/);
+    assert.match(log, / pi-dish: Antigravity did not register within 3s; closing the pane\n/);
+    assert.match(log, / agy-log-tail: I1223 04:10:48\.097508 .*FetchConfig flags \(fake stall\)\n/, 'agy\'s own log tail survives its pruning');
+    assert.doesNotMatch(log, /PI_DISH_SPAWN_TOKEN|FAKE_AGY_SCRIPT|spawnToken/, 'no token or configured command');
 });
 test('a busy agy relay is never hibernated', { timeout: 120000 }, async (t) => {
     const home = makeHome(t, { hibernation: 'pressure' });

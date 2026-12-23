@@ -19,6 +19,7 @@ import { PendingRequests } from './pending-requests';
 import { asRecord, type ProtocolRecord } from './wire-protocol';
 import { record as isRecord, finite, text } from './helper-values';
 import { errorMessage } from './http-boundary';
+import type { AgyStartTrace } from './agy-start-log';
 import { trackRunningToolCalls } from './running-tool-calls';
 import { reduceExtensionUIState } from './extension-ui-state';
 import { TransportSession } from './transport-session';
@@ -244,6 +245,8 @@ export interface AcpLaunchOptions {
   command?: string;
   args?: string[];
   env?: NodeJS.ProcessEnv;
+  /** Startup steps, stderr and exit for the relay's start log; dropped once the session is up. */
+  trace?: AgyStartTrace;
 }
 
 let cachedPackageVersion: string | null = null;
@@ -296,8 +299,9 @@ function authInstruction(error: unknown): unknown {
  * `PI_DISH_AGY_COMMAND`/descriptor argv name the binary; the ACP argv is ours
  * unless the configured command already carries it (as tests do).
  */
-function launchAgy(opts: { command?: string; args?: string[]; env?: NodeJS.ProcessEnv; sessionId?: string }): { argv: string[]; env: NodeJS.ProcessEnv } {
+function launchAgy(opts: { command?: string; args?: string[]; env?: NodeJS.ProcessEnv; sessionId?: string }): { argv: string[]; env: NodeJS.ProcessEnv; logFile: string | null } {
   let argv: string[];
+  let logFile: string | null = null;
   let launchEnv: Record<string, string | undefined> = {};
   if (opts.command) {
     argv = [opts.command, ...(opts.args ?? [])];
@@ -315,10 +319,13 @@ function launchAgy(opts: { command?: string; args?: string[]; env?: NodeJS.Proce
   }
   // The relay passes the configured agy binary explicitly; the ACP argv is
   // still ours unless that command already carries it.
-  if (!argv.includes('acp')) argv.push(...ACP_ARGS, '--log-file', logFileFor(opts.sessionId));
+  if (!argv.includes('acp')) {
+    logFile = logFileFor(opts.sessionId);
+    argv.push(...ACP_ARGS, '--log-file', logFile);
+  }
   const env: NodeJS.ProcessEnv = { ...process.env, ...launchEnv, ...opts.env };
   for (const key of STRIPPED_ENV) delete env[key];
-  return { argv, env };
+  return { argv, env, logFile };
 }
 
 interface PromptWaiter {
@@ -417,9 +424,11 @@ export class AcpSession extends TransportSession {
   /** Image roots (`cwd` + brain dir) for the conversation currently being replayed. */
   declare private replayingAllowedRoots: string[];
   declare private sideListeners: Map<string, (update: ProtocolRecord) => void>;
+  declare private startupTrace: AgyStartTrace | null;
 
-  constructor(proc: ChildProcessWithoutNullStreams, cwd: string) {
+  constructor(proc: ChildProcessWithoutNullStreams, cwd: string, trace: AgyStartTrace | null = null) {
     super();
+    this.startupTrace = trace;
     this.harnessId = 'agy';
     this.proc = proc;
     this.cwd = cwd;
@@ -497,11 +506,13 @@ export class AcpSession extends TransportSession {
       for (const line of output.split('\n')) {
         this.stderrTail.push(line);
         if (this.stderrTail.length > 5) this.stderrTail.shift();
+        this.startupTrace?.('stderr', line);
       }
       console.error(`[agy:${this.id.slice(0, 8)}] ${output}`);
     });
 
-    proc.on('exit', (code) => {
+    proc.on('exit', (code, signal) => {
+      this.startupTrace?.('exit', `agy exited with ${signal ? `signal ${signal}` : `code ${code}`}`);
       this._clearAutonomousTimer();
       this._clearTaskLogTimer();
       // Keep whatever the agent already said, and usage carried past end_turn:
@@ -555,9 +566,21 @@ export class AcpSession extends TransportSession {
     if (this.earlyFrames.length > 128) this.earlyFrames.shift();
   }
 
+  /** The session is up: later requests and agy output are not startup evidence. */
+  endStartupTrace(): void {
+    this.startupTrace = null;
+  }
+
   private _request(method: string, params: ProtocolRecord, { timeout = 30000 } = {}): Promise<unknown> {
     const id = this.nextRequestId++;
     const result = this.pending.track(id, { timeout, label: `Antigravity ${method}` });
+    const trace = this.startupTrace;
+    if (trace) {
+      const sentAt = Date.now();
+      trace('step', `${method} sent, no answer yet`);
+      result.then(() => trace('step', `${method} answered in ${Date.now() - sentAt}ms`),
+        (error: unknown) => trace('step', `${method} failed after ${Date.now() - sentAt}ms: ${errorMessage(error)}`));
+    }
     try {
       this._writeFrame({ jsonrpc: '2.0', id, method, params });
     } catch (error) {
@@ -1462,6 +1485,7 @@ export class AcpSession extends TransportSession {
       throw new Error('Antigravity ACP does not support session resume');
     }
     this.agentVersion = typeof info.version === 'string' && info.version ? info.version : null;
+    this.startupTrace?.('info', `agy ${this.agentVersion ?? '(no version)'}`);
     this.initialized = true;
     this._warnUnverifiedVersion();
   }
@@ -1916,15 +1940,19 @@ function registerAcpSession(session: AcpSession): void {
   });
 }
 
-function spawnAcp(cwd: string, opts: { command?: string; args?: string[]; env?: NodeJS.ProcessEnv; sessionId?: string }): ChildProcessWithoutNullStreams {
-  const { argv, env } = launchAgy(opts);
-  return spawn(argv[0], argv.slice(1), { cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
+function spawnAcp(cwd: string, opts: { command?: string; args?: string[]; env?: NodeJS.ProcessEnv; sessionId?: string; trace?: AgyStartTrace }): ChildProcessWithoutNullStreams {
+  const { argv, env, logFile } = launchAgy(opts);
+  const proc = spawn(argv[0], argv.slice(1), { cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
+  opts.trace?.('step', `agy spawned${proc.pid ? ` as pid ${proc.pid}` : ''}`);
+  if (logFile) opts.trace?.('agy-log', logFile);
+  return proc;
 }
 
 export async function createAcpSession(opts: AcpLaunchOptions): Promise<AcpSession> {
-  const session = new AcpSession(spawnAcp(opts.cwd, opts), opts.cwd);
+  const session = new AcpSession(spawnAcp(opts.cwd, opts), opts.cwd, opts.trace);
   try {
     await session._start(opts);
+    session.endStartupTrace();
     return session;
   } catch (error) {
     session.kill();
@@ -1954,9 +1982,10 @@ async function _resumeAcpSession(sessionFile: string, opts: Partial<AcpLaunchOpt
   const live = acpSessions.get(header.id as NativeSessionId);
   if (live?.alive) return live;
   const cwd = opts.cwd || header.cwd || process.cwd();
-  const session = new AcpSession(spawnAcp(cwd, { ...opts, sessionId: header.id }), cwd);
+  const session = new AcpSession(spawnAcp(cwd, { ...opts, sessionId: header.id }), cwd, opts.trace);
   try {
     await session._startResume(header.id, sessionFile, opts);
+    session.endStartupTrace();
     return session;
   } catch (error) {
     session.kill();

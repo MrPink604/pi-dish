@@ -36,10 +36,14 @@ import { createSessionObserver } from './session-recovery';
 import type { RecoverySnapshot } from './session-recovery';
 import { errorMessage } from './http-boundary';
 import { relaySocketPath, relayWrapperVersion, takeSpawnToken } from './relay-socket';
+import { AGY_START_LOG_ENV, openAgyStartLog } from './agy-start-log';
 
 const REGISTRY_DIR = path.join(dishDir(), 'sessions');
 /** This launch's token, for the claim only: taken before agy is spawned, so it never inherits it. */
 const SPAWN_TOKEN = takeSpawnToken();
+/** This launch's start log, named by pi-dish, which deletes it once it accepts the claim. */
+const START_LOG = openAgyStartLog(process.env[AGY_START_LOG_ENV]);
+delete process.env[AGY_START_LOG_ENV];
 /** AcpSession events fanned out to every connected pi-dish socket. */
 const BRIDGE_EVENTS = [
   'agent_start', 'turn_start', 'message_start', 'message_update', 'message_end',
@@ -121,6 +125,7 @@ async function main(): Promise<void> {
   const relayInstanceId = crypto.randomUUID();
   const relayProcess = processIdentity(process.pid);
   if (!relayProcess) throw new Error('Cannot read this process birth identity; refusing to publish a stale claim');
+  START_LOG?.trace('step', `relay pid ${process.pid} starting (${options.mode})`);
 
   let session: AcpSession;
   if (options.mode === 'new') {
@@ -129,14 +134,17 @@ async function main(): Promise<void> {
       model: options.model ?? null,
       thinking: options.thinking ?? null,
       ...child,
+      trace: START_LOG?.trace,
     });
   } else {
     session = await resumeAcpSession(options.file!, {
       model: options.model ?? null,
       thinking: options.thinking ?? null,
       ...child,
+      trace: START_LOG?.trace,
     });
   }
+  START_LOG?.trace('step', `Antigravity session ${session.id} is up; binding the bridge socket`);
 
   const clients = new Set<net.Socket>();
   let server: net.Server | null = null;
@@ -706,6 +714,7 @@ async function main(): Promise<void> {
   socketIno = fs.statSync(socketPath).ino;
   socketReady = true;
   writeClaim();
+  START_LOG?.finish(`claim published; relay listening on ${socketPath}`);
   log(`Antigravity session ${session.id} relay listening on ${socketPath}`);
 }
 
@@ -713,6 +722,7 @@ async function main(): Promise<void> {
 if (require.main === module) {
   void main().catch((error: unknown) => {
     log(`failed to start: ${errorMessage(error)}`);
+    START_LOG?.trace('exit', `relay failed to start (exit status 1): ${errorMessage(error)}`);
     process.exit(1);
   });
 }

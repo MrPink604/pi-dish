@@ -19,6 +19,7 @@ import type { ModelRef } from './helper-types';
 import { dishDir } from './dish-store';
 import { record } from './helper-values';
 import { errorMessage, errorStatus, logSafeErrorMessage } from './http-boundary';
+import { AGY_START_LOG_ENV, newAgyStartLogPath, recordAgyStartFailure } from './agy-start-log';
 import hostIdentity = require('./host-identity');
 import { CuBrokerUnavailableError, CuSeatBusyError, CuTransferUnavailableError, type CuAgentLeases, type CuAgentSpawnHandle } from './cu-agent-leases';
 import * as tmux from './tmux';
@@ -187,7 +188,7 @@ type PaneStartupExit = Exclude<tmux.PaneCommandState, { state: 'running' }>;
 class HarnessStartupExitError extends LaunchError {
   /** What server logs get (see `logSafeErrorMessage`): never the captured output. */
   readonly logSummary: string;
-  constructor(label: string, exit: PaneStartupExit) {
+  constructor(label: string, exit: PaneStartupExit, detail: string | null = null) {
     const output = exit.state === 'dead' ? exit.output : '';
     const status = exit.state !== 'dead' ? ''
       : exit.status !== null ? ` with status ${exit.status}` : exit.signal ? ` on signal ${exit.signal}` : '';
@@ -198,6 +199,7 @@ class HarnessStartupExitError extends LaunchError {
       message += `\n${label} could not lock one of its SQLite databases: another process holds a write lock on it, `
         + 'so relaunching fails the same way until that process commits or exits.';
     }
+    if (detail) message += `\n${detail}`;
     super(message, 500);
     this.name = 'HarnessStartupExitError';
     this.logSummary = `${summary}${sqliteBusy ? ' (SQLite database locked)' : output ? ' (output returned to client)' : ''}`;
@@ -592,6 +594,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
     const launchCwd = cwd ? String(cwd) : env.HOME!;
     let spawnToken = '';
     let wrapperPath: string | null = null;
+    let agyStartLog: string | null = null;
     let command: readonly unknown[];
     if (prime) {
       // Prime's TUI is a daemon client (no wrapper or spawn token); the explicit
@@ -626,6 +629,8 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
         for (const key of ['PI_DISH_AGY_AUTONOMOUS_IDLE_MS', 'PI_DISH_AGY_UNFINISHED_IDLE_MS', 'PI_DISH_AGY_BRAIN_DIR']) {
           if (!Object.hasOwn(env, key) && process.env[key]) env[key] = process.env[key];
         }
+        agyStartLog = newAgyStartLogPath();
+        env[AGY_START_LOG_ENV] = agyStartLog;
       }
       // The tmux server keeps the environment it started with, so credentials and config scope added to pi-dish's own
       // environment later (an auth broker, its token, PI_CONFIG_FILES) reach a new OMP pane only through its env file.
@@ -851,6 +856,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           });
           cuLeaseAttached = true;
         }
+        if (agyStartLog) fs.rmSync(agyStartLog, { force: true });
         if (descriptor.id === 'pi') tmux.sendKeys(socket, paneId, '/dish-prime').catch(() => {});
         if (heldOnExit) await tmux.releasePaneHold(socket, paneId);
         return { kind: 'ready', id: routeId };
@@ -915,6 +921,11 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           }
         }
       }
+      // Recorded before the pane closes, while the relay can still append to it.
+      const agyStartFailure = agyStartLog
+        ? recordAgyStartFailure(agyStartLog, serverLostError?.message ?? registrationError?.message
+          ?? (startupExit ? 'the relay pane exited before registering' : `${timeoutReason}; closing the pane`))
+        : null;
       if (serverLostError) return forbidden(serverLostError);
       if (expectedTmuxServer && !sameProcessIdentity(await tmux.serverIdentity(socket), expectedTmuxServer)) {
         return forbidden(new tmux.TmuxServerLostError(`expected tmux server pid ${expectedTmuxServer.pid} was lost during launch`, false));
@@ -925,7 +936,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
         if (startupExit.state === 'dead' && sameProcessIdentity(await tmux.serverIdentity(socket), spawnedServerProcess)) {
           await tmux.killPaneIfDead(socket, paneId);
         }
-        return forbidden(registrationError ?? new HarnessStartupExitError(descriptor.label, startupExit));
+        return forbidden(registrationError ?? new HarnessStartupExitError(descriptor.label, startupExit, agyStartFailure));
       }
       if (restartPane && descriptor.closeMode === 'owned-agent') {
         // A resident replacement can outlive its client; pane exit doesn't prove a second writer is safe.
@@ -969,9 +980,9 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
       if (registrationError) return forbidden(registrationError);
       const wrapperHint = prime
         ? `Ensure the Prime daemon socket ${prime.daemon.socketPath} is reachable.`
-        : descriptor.wrapperEntrypoint
+        : agyStartFailure ?? (descriptor.wrapperEntrypoint
           ? `Ensure ${descriptor.label} can load ${descriptor.wrapperEntrypoint}.`
-          : 'Ensure the pi-dish-bridge extension is installed in Pi’s global extensions.';
+          : 'Ensure the pi-dish-bridge extension is installed in Pi’s global extensions.');
       const error = new LaunchError(`${timeoutReason} — ${shouldCleanup ? 'the tmux window was closed' : 'the tmux window was left open for inspection'}. ${wrapperHint}`, 500);
       if (!shouldCleanup) {
         if (heldOnExit) await tmux.releasePaneHold(socket, paneId);

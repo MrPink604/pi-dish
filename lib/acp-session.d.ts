@@ -12,6 +12,7 @@
  */
 import { type ChildProcessWithoutNullStreams } from 'child_process';
 import { type ProtocolRecord } from './wire-protocol';
+import type { AgyStartTrace } from './agy-start-log';
 import { TransportSession } from './transport-session';
 import type { NativeSessionId, PromptOptions } from './contracts';
 import { type NormalizedPlanEntry } from './acp-transcript';
@@ -53,6 +54,8 @@ export interface AcpLaunchOptions {
     command?: string;
     args?: string[];
     env?: NodeJS.ProcessEnv;
+    /** Startup steps, stderr and exit for the relay's start log; dropped once the session is up. */
+    trace?: AgyStartTrace;
 }
 export declare class AcpSession extends TransportSession {
     readonly harnessId: 'agy';
@@ -127,13 +130,16 @@ export declare class AcpSession extends TransportSession {
     /** Image roots (`cwd` + brain dir) for the conversation currently being replayed. */
     private replayingAllowedRoots;
     private sideListeners;
-    constructor(proc: ChildProcessWithoutNullStreams, cwd: string);
+    private startupTrace;
+    constructor(proc: ChildProcessWithoutNullStreams, cwd: string, trace?: AgyStartTrace | null);
     get pid(): number | null;
     /** True while a blocking (non-daemon, non-schedule) tool call has started and not yet terminated. */
     get hasActiveToolWork(): boolean;
     private _writeFrame;
     /** The sidecar is named by the agy session id, which startup frames precede; flush on adopt. */
     private _bufferFrame;
+    /** The session is up: later requests and agy output are not startup evidence. */
+    endStartupTrace(): void;
     private _request;
     private _notify;
     private _respond;
