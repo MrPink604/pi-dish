@@ -18,3 +18,4 @@ Left open by the security review of live page cards (Neon, 2026-12-23), all acce
 - A session moved into a private root by hand and unlinked by hand, with no request that looks at the card in between, leaves its card public: nothing saw it private, so card.private was never stored (src/core/page-cards.ts isPrivate).
 - Publishing a private card's file again without --card prints a page link that answers 404 (the card stays).
 
+- The "More below" cue under a long value (src/browser/page-cards.ts syncBar) can stay hidden when the value is proposed while the message list is hidden, until a resize, a scroll or a new value.
