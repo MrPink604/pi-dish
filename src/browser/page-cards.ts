@@ -23,6 +23,9 @@ interface Card {
   frame: HTMLIFrameElement | null;
   /** Bumped by every (re)load; an older fetch or frame is stale. */
   load: number;
+  /** The height the page last asked for, before the caps. */
+  height: number;
+  /** False until it sits after its `anchor` message. */
   placed: boolean;
   /** Whether the frame's document answered the last ping. */
   here: boolean;
@@ -62,6 +65,7 @@ export function createPageCards(options: {
   const cards = new Map<string, Card>();
   let owner: SelectionOwner | null = null;
   let full: { card: Card; scrollTop: number } | null = null;
+  let listRequest = 0, listShown = 0;
   installFramePolicy(document, win.location.origin);
   const layer = viewHistory(win).layer('piDishPageCard');
   viewHistory(win).onUserPopState(() => { if (full && !layer.current()) closeFull(); });
@@ -140,12 +144,15 @@ export function createPageCards(options: {
   }
 
   function setHeight(card: Card, height: number): void {
+    card.height = height;
     const next = `${Math.round(Math.min(Math.max(height, 60), 560, win.innerHeight * 0.7))}px`;
     if (!card.frame || card.frame.style.height === next) return;
     const pinned = options.pinned(container);
     card.frame.style.height = next;
     if (pinned) options.scroll(container);
   }
+
+  win.addEventListener('resize', () => { for (const card of cards.values()) if (card.height) setHeight(card, card.height); });
 
   // Only the frame's own window names its card; its message carries no identity.
   win.addEventListener('message', event => {
@@ -154,9 +161,11 @@ export function createPageCards(options: {
     if (!card || event.origin !== 'null' || !record(data) || data.piDishCard !== 1) return;
     if (data.type === 'here') card.here = true;
     else if (data.type === 'height' && typeof data.height === 'number' && Number.isFinite(data.height)) setHeight(card, data.height);
-    else if (data.type === 'send' && typeof data.json === 'string' && data.json.length <= MAX_CARD_VALUE) {
-      const text = cardValueText(data.json);
-      if (text === null) return note(card, 'The page\'s value is too large');
+    else if (data.type === 'escape') { if (full?.card === card) closeFull(); }
+    else if (data.type === 'send') {
+      // `pi.send` leaves out a JSON that is too large.
+      const text = typeof data.json === 'string' && data.json.length <= MAX_CARD_VALUE ? cardValueText(data.json) : null;
+      if (text === null) { setValue(card, null); return note(card, 'The page\'s value is too large'); }
       setValue(card, { id: randomId(), text, at: Date.now() });
       // A page that sends by itself on load would repeat at every reload: automatic sending starts with the user's first touch.
       if (data.touched === true && isOn(card, 'auto') && Date.now() > card.autoPausedUntil) void send(card, true);
@@ -182,24 +191,28 @@ export function createPageCards(options: {
     card.sending = true;
     syncBar(card);
     note(card, 'Sending…');
-    let text: string, done = false, retryId = value.id;
+    let text = '', done = false, retryId = value.id, unclear = '';
     try {
       const reply = await call(`/${encodeURIComponent(card.token)}/send`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pi-Dish-Client': '1' },
         body: JSON.stringify({ id: value.id, value: value.text, auto }),
       });
       if (!reply) return;
-      const reason = typeof reply.data.error === 'string' ? reply.data.error : `HTTP ${reply.status}`;
-      done = reply.ok && reply.data.state !== 'failed';
-      text = !done ? `Not sent: ${reason}` : reply.data.state === 'uncertain' ? `Sent, but not confirmed: ${reason}` : 'Sent to the agent ✓';
-      // A refusal sent nothing, so the next try is a new send; after a lost or proxy answer the same id asks for its outcome.
-      if (!done && reply.status < 500) retryId = randomId();
+      const { state, error } = reply.data, reason = typeof error === 'string' ? error : `HTTP ${reply.status}`;
+      done = reply.ok && (state === 'delivered' || state === 'uncertain');
+      if (done) text = state === 'delivered' ? 'Sent to the agent ✓' : `Sent, but not confirmed: ${reason}`;
+      // A refusal sent nothing, so the next try is a new send.
+      else if (reply.ok ? state === 'failed' : reply.status < 500 && typeof error === 'string') { text = `Not sent: ${reason}`; retryId = randomId(); }
+      // Lost, cut off or a proxy's own: the same id asks for the outcome.
+      else unclear = reason;
       if (reply.status === 429) card.autoPausedUntil = Date.now() + AUTO_PAUSE_MS;
-    } catch (error) { text = `No answer (${errorMessage(error)}). Send again to check; it is never sent twice.`; }
+    } catch (error) { unclear = errorMessage(error); }
     finally { card.sending = false; }
-    if (card.value === value) setValue(card, done ? null : { ...value, id: retryId });
+    const current = card.value === value;
+    if (unclear) text = `No clear answer (${unclear}).${current ? ' Send again to check; it is never sent twice.' : ''}`;
+    if (current) setValue(card, done ? null : { ...value, id: retryId });
     else syncBar(card);
-    note(card, text);
+    note(card, current ? text : `Earlier value: ${text}`);
   }
 
   // ---- full screen ----
@@ -225,6 +238,7 @@ export function createPageCards(options: {
     container.scrollTop = scrollTop;
     syncFullButton(card);
     if (layer.current()) layer.pop(); else layer.release();
+    if (!card.placed) { sync(); card.el.scrollIntoView({ block: 'nearest' }); }
     return true;
   }
   function syncFullButton(card: Card): void {
@@ -241,7 +255,7 @@ export function createPageCards(options: {
     el.dataset.token = token;
     el.innerHTML = SHELL;
     const card: Card = {
-      token, title: '', anchor: null, updatedAt: -1, el, frame: null, load: 0, placed: false, here: false, value: null, sending: false, autoPausedUntil: 0,
+      token, title: '', anchor: null, updatedAt: -1, el, frame: null, load: 0, height: 0, placed: false, here: false, value: null, sending: false, autoPausedUntil: 0,
     };
     for (const name of ['auto', 'net'] as const) part<HTMLInputElement>(card, `[data-page-card="${name}"]`).checked = isOn(card, name);
     el.addEventListener('click', event => {
@@ -258,11 +272,11 @@ export function createPageCards(options: {
     return card;
   }
 
-  /** Puts new and detached cards after their message. One already in place stays: moving a frame reloads its page. */
+  /** Puts new, republished and detached cards after their message. One already in place, or open full screen, stays: moving a frame can reload its page. */
   function sync(root: HTMLElement | null = container): void {
     if (root !== container || !owner || !sessionState.ownsSelection(owner)) return;
     for (const card of cards.values()) {
-      if (card.placed && card.el.parentElement === container) continue;
+      if (card.el.parentElement === container && (card.placed || full?.card === card)) continue;
       const first = container.querySelector<HTMLElement>('[data-msg-index]');
       const exact = card.anchor === null ? null : container.querySelector(`[data-msg-index="${card.anchor}"]`);
       // Anchored in history that is not loaded: it appears when that page is.
@@ -271,9 +285,14 @@ export function createPageCards(options: {
       while (after?.parentElement && after.parentElement !== container) after = after.parentElement;
       while (after?.nextElementSibling?.matches('.review-deck, .page-card') && after.nextElementSibling !== card.el) after = after.nextElementSibling;
       const pinned = options.pinned(container);
-      if (after) after.after(card.el); else container.append(card.el);
+      const before = after ? after.nextSibling : null;
+      // moveBefore (Chrome 133) keeps the page running.
+      if (before !== card.el) {
+        if (container.moveBefore && card.el.parentElement === container) container.moveBefore(card.el, before);
+        else container.insertBefore(card.el, before);
+      }
       card.placed = true;
-      if (!card.frame) near.observe(card.el);
+      if (!card.load) near.observe(card.el);
       if (pinned) options.scroll(container);
     }
   }
@@ -293,8 +312,10 @@ export function createPageCards(options: {
     const endpoint = options.host(selection.host);
     if (!endpoint || !options.supports(endpoint)) return;
     // A host from before cards answers 404; an unreachable one is read again at the next connect.
-    const reply = await call('').catch(() => null);
-    if (!reply?.ok || !Array.isArray(reply.data.cards)) return;
+    const request = ++listRequest, reply = await call('').catch(() => null);
+    // An answer older than the one shown would take newer cards away.
+    if (!reply?.ok || !Array.isArray(reply.data.cards) || request < listShown) return;
+    listShown = request;
     const listed = new Set<string>();
     for (const row of reply.data.cards) {
       if (!record(row) || typeof row.token !== 'string' || typeof row.updatedAt !== 'number') continue;
@@ -302,14 +323,13 @@ export function createPageCards(options: {
       const card = cards.get(row.token) ?? create(row.token);
       cards.set(row.token, card);
       if (row.updatedAt <= card.updatedAt) continue;
-      const reload = card.placed, anchor = typeof row.anchorMessageIndex === 'number' ? row.anchorMessageIndex : null;
-      // Published again: the card moves to where the agent is now, unless the user has it open full screen.
-      if (full?.card !== card) card.placed = false;
-      card.anchor = anchor;
+      // Published again: the card moves to where the agent is now, once the user closes full screen.
+      card.placed = false;
+      card.anchor = typeof row.anchorMessageIndex === 'number' ? row.anchorMessageIndex : null;
       card.updatedAt = row.updatedAt;
       card.title = (typeof row.title === 'string' && row.title) || 'Untitled page';
       part(card, '.page-card-title').textContent = card.title;
-      if (reload) void loadFrame(card);
+      if (card.load) void loadFrame(card);
     }
     for (const card of cards.values()) if (!listed.has(card.token)) { setValue(card, null); fail(card, 'This page is no longer published'); }
     sync();

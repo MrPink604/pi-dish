@@ -5,7 +5,7 @@ import net = require('node:net');
 import path = require('node:path');
 import type { FrameLocator, Locator, Page } from '@playwright/test';
 import { record as isRecord } from '../../lib/helper-values.js';
-import { test, expect, ROOT } from './fixtures.js';
+import { test, expect, heldRoute, ROOT } from './fixtures.js';
 import type { BrowserHost } from './fixtures.js';
 
 test.use({ instrumentApp: false, liveSessions: true });
@@ -84,6 +84,11 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     await expect(card).not.toHaveClass(/is-full/);
     await expect(frame.locator('#now')).toHaveText('7');
     await expect(page.locator('#messages')).toBeVisible();
+    const frameHeight = () => card.locator('iframe').evaluate(el => el.clientHeight);
+    await page.setViewportSize({ ...viewport, height: 320 });
+    await expect.poll(frameHeight).toBe(224);
+    await page.setViewportSize(viewport);
+    await expect.poll(frameHeight).toBe(height);
     // A reconnect reads everything again; the page keeps running.
     await self.killStreams();
     await expect(card).toHaveCount(1);
@@ -126,9 +131,95 @@ test('a page cannot press Send, flip a switch, speak for another card or hide wh
   await evil.frame.locator('#big').click();
   await expect(evil.frame.locator('#out')).toHaveText('RangeError');
   await expect(evil.note).toHaveText('The page\'s value is too large');
-  await evil.card.getByRole('button', { name: 'Discard' }).click();
   await expect(evil.value).toBeHidden();
   expect(prompts(self)).toEqual([]);
+});
+
+test('publishing again reloads and moves the card, after full screen closes; an older list answer changes nothing', async ({ page, fleet }) => {
+  const { self } = fleet;
+  await fleet.row(self).click();
+  const { token } = await publish(self, TUNER);
+  const { card, frame } = parts(page, token);
+  await expect(frame.locator('#now')).toHaveText('3');
+  const say = async (content: string) => {
+    self.emit('', null, { type: 'message', message: { role: 'user', content } });
+    await self.killStreams();
+    await expect(page.locator('#messages')).toContainText(content);
+  };
+  /** The message the card comes right after. */
+  const above = () => card.evaluate(el => {
+    let before = el.previousElementSibling;
+    while (before?.matches('.page-card')) before = before.previousElementSibling;
+    return before?.textContent ?? '';
+  });
+  expect(await above()).toContain('self root transcript');
+
+  await card.getByRole('button', { name: 'Open full screen' }).click();
+  await say('second message');
+  for (const title of ['Version 1', 'Version 2']) {
+    await publish(self, TUNER.replace('>Recoil<', `>${title}<`));
+    await expect(frame.getByRole('heading')).toHaveText(title);
+  }
+  await expect(card).toHaveClass(/is-full/);
+  expect(await above()).toContain('self root transcript');
+  await frame.locator('#kick').fill('7');
+  // The key goes to the page; its frame has focus.
+  await frame.locator('#kick').press('Escape');
+  await expect(card).not.toHaveClass(/is-full/);
+  expect(await above()).toContain('second message');
+  await expect(card).toBeInViewport();
+  await expect(frame.locator('#now')).toHaveText('7');
+
+  await say('third message');
+  await publish(self, TUNER.replace('>Recoil<', '>Version 3<'));
+  await expect(frame.getByRole('heading')).toHaveText('Version 3');
+  await expect(card).toHaveCount(1);
+  expect(await above()).toContain('third message');
+
+  const held = heldRoute();
+  await page.route(/\/cards$/, held.hold, { times: 1 });
+  await publish(self, TUNER, 'Older');
+  const route = await held.received, older = await route.fetch();
+  const newer = parts(page, (await publish(self, TUNER, 'Newer')).token);
+  await expect(newer.frame.locator('#now')).toHaveText('3');
+  const answered = route.request().response();
+  await route.fulfill({ response: older });
+  await (await answered)?.finished();
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)));
+  await expect(newer.frame.locator('#now')).toHaveText('3');
+  await expect(page.locator('.page-card')).toHaveCount(3);
+  await expect(page.locator('#messages')).not.toContainText('no longer published');
+});
+
+test('an unclear answer keeps the value for a retry under the same id, and feedback stays with its own value', async ({ page, fleet }) => {
+  const { self } = fleet;
+  const posted: unknown[] = [];
+  page.on('request', request => { if (request.url().endsWith('/send')) posted.push(request.postDataJSON()); });
+  await fleet.row(self).click();
+  const { token } = await publish(self, '<button id="one">one</button><button id="two">two</button><script>one.onclick=()=>pi.send(1);two.onclick=()=>pi.send(2)</script>');
+  const { card, frame, value, send, note } = parts(page, token);
+  await page.route('**/send', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{"state":"deliv' }), { times: 1 });
+  await frame.locator('#one').click();
+  await send.click();
+  await expect(note).toContainText('No clear answer (HTTP 200). Send again to check');
+  await expect(value).toHaveText('1');
+  expect(prompts(self)).toEqual([]);
+  const held = heldRoute();
+  await page.route('**/send', held.hold, { times: 1 });
+  await send.click();
+  const route = await held.received;
+  await frame.locator('#two').click();
+  await expect(value).toHaveText('2');
+  await route.continue();
+  await expect(note).toContainText('Earlier value: Sent');
+  await expect(value).toHaveText('2');
+  await expect(send).toBeEnabled();
+  expect(posted).toHaveLength(2);
+  expect(posted[1]).toEqual(posted[0]);
+  expect(prompts(self)).toHaveLength(1);
+  await card.getByRole('button', { name: 'Discard' }).click();
+  await expect(value).toBeHidden();
+  expect(prompts(self)).toHaveLength(1);
 });
 
 test('"Send without asking" works from the first touch, per card, and falls back to the bar when the page sends too often', async ({ page, fleet }) => {

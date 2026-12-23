@@ -1799,11 +1799,14 @@ and the whole message, footer and omission marker included, at 32 KiB of UTF-8.
   before it blocks it (no request, but a hostname can carry a few bytes), and
   `LOCK` relies on Trusted Types for markup built at run time.
 - Messages count only from a card's own `contentWindow`. The value sent is the
-  text shown, hidden characters escaped; Send waits 500 ms after a change.
+  text shown, hidden characters escaped; Send waits 500 ms after a change. For
+  omp, `valueText` writes what `literalPrompt` would mark as `\u` escapes, so
+  the JSON stays valid.
 - The switches live in `localStorage`, never on the server: an agent can call
   the API. Automatic sends are rate limited by the server.
-- Moving an iframe in the DOM reloads it, so `sync()` leaves a placed card alone
-  and full screen is a class on the card.
+- Moving an iframe in the DOM reloads it (except by `moveBefore`), so `sync()`
+  leaves a placed card alone and full screen is a class on the card. A card
+  published again during full screen moves when that closes.
 - A private session's card is served only behind its PIN; its `/page/` link is 404.
 
 ## Review decks (src/core/reviews.ts, src/core/review-handlers.ts, skills/pi-dish-review)

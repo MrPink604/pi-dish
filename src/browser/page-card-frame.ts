@@ -13,15 +13,16 @@ const LOCKED_POLICY = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-ev
 const INTERNET_POLICY = "default-src https: data: blob:; script-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; "
   + "style-src https: data: 'unsafe-inline'; connect-src https: wss: data: blob:; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
 
-/** `pi.send(value)`, the content height, and an answer to the app's ping (a page that navigated away has none). */
+/** `pi.send(value)`, the content height, Escape, and an answer to the app's ping (a page that navigated away has none). */
 const BRIDGE = `(()=>{
 const app=parent,post=m=>app.postMessage({piDishCard:1,...m},'*');
 Object.defineProperty(window,'pi',{configurable:true,writable:true,value:Object.freeze({send(value){
 const json=JSON.stringify(value),use=navigator.userActivation;
 if(json===undefined)throw new TypeError('pi.send needs a JSON value');
-if(json.length>${MAX_CARD_VALUE})throw new RangeError('pi.send takes at most ${MAX_CARD_VALUE / 1024} KB of JSON');
+if(json.length>${MAX_CARD_VALUE}){post({type:'send'});throw new RangeError('pi.send takes at most ${MAX_CARD_VALUE / 1024} KB of JSON')}
 post({type:'send',json,touched:!use||use.hasBeenActive})}})});
 addEventListener('message',e=>{if(e.source===app&&e.data==='${CARD_PING}')post({type:'here'})});
+addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.isComposing&&!e.defaultPrevented)post({type:'escape'})});
 addEventListener('DOMContentLoaded',()=>new ResizeObserver(()=>
 post({type:'height',height:document.documentElement.getBoundingClientRect().height})).observe(document.documentElement));
 })()`;
