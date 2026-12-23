@@ -32,6 +32,7 @@ import { createFileHandlers } from './file-handlers';
 import { createSessionReadHandlers } from './session-read-handlers';
 import { createSessionCommandHandlers } from './session-command-handlers';
 import { createReviewHandlers } from './review-handlers';
+import { createPageCardHandlers } from './page-cards';
 import { reviewPushTitle } from './reviews';
 import { createFeatureHandlers } from './feature-handlers';
 import { harnessCommandAvailable, runHarnessModelCommand } from './harness-feature-commands';
@@ -166,6 +167,12 @@ export function startServer(rootDirectory: string): Server {
     alertIntake.middleware(req, res, next);
   });
   app.use(accessHandlers.cors);
+  // A sandboxed page (published page, page card with internet access) has an opaque origin: it may
+  // not write to any API but its page's comments, even blind (`no-cors`) on an open network.
+  app.use(['/api', '/hosts'], (req, res, next) => {
+    if (req.headers.origin !== 'null' || /^(?:GET|HEAD|OPTIONS)$/.test(req.method) || /^\/api\/page-comments\//i.test(req.baseUrl + req.path)) return next();
+    res.status(403).set('Cache-Control', 'no-store').json({ error: 'a sandboxed page cannot call this API' });
+  });
   const publicRoot = path.join(rootDirectory, 'public');
   const staticAssets = createStaticAssetMiddleware(publicRoot);
   app.use(staticAssets.serve);
@@ -583,7 +590,14 @@ export function startServer(rootDirectory: string): Server {
     deliverMessage: (sessionId, text) => sessionCommandHandlers.deliverText(sessionId, text),
     sessionIsPrivate,
     privateRefused: privateSessions.refused,
+    lastMessageIndex,
+    cardsChanged: id => pageCardHandlers.changed(id),
   });
+  function lastMessageIndex(id: string): number | null {
+    const source = findSessionSource(id);
+    if (!source) return null;
+    try { const count = readSessionMessages(source).length; return count ? count - 1 : null; } catch { return null; }
+  }
   const sessionLaunch = createSessionLaunch({ runHarnessModelCommand, cuLeases: cuAgentLeases });
   const sessionOperations = createSessionOperations({
     ownership,
@@ -715,11 +729,7 @@ export function startServer(rootDirectory: string): Server {
     sessionCwd: id => { const cwd = resolveSessionCwd(id); return typeof cwd === 'string' && cwd ? cwd : null; },
     resolveSessionFile: fileHandlers.resolveSessionFile,
     pageExists: token => !!pages.getPage(token) || fleetArtifacts.get(token)?.kind === 'page',
-    lastMessageIndex: id => {
-      const source = findSessionSource(id);
-      if (!source) return null;
-      try { const count = readSessionMessages(source).length; return count ? count - 1 : null; } catch { return null; }
-    },
+    lastMessageIndex,
     deliverMessage: (sessionId, text) => sessionCommandHandlers.deliverText(sessionId, text, 'the session that asked for this review is not running'),
     log: line => console.error(line),
     // A test seam, like PI_DISH_MEMINFO_FILE: suites wait out a short grace period instead of the default.
@@ -750,6 +760,15 @@ export function startServer(rootDirectory: string): Server {
   app.post('/api/sessions/:id/reviews/:reviewId/dismiss', reviewHandlers.dismiss);
   app.post('/api/sessions/:id/reviews/:reviewId/cancel', reviewHandlers.cancel);
   app.get('/api/sessions/:id/reviews/:reviewId/media/:slot', reviewHandlers.media);
+
+  // Page cards: published single-file pages shown live in the transcript; behind the session gates above.
+  const pageCardHandlers = createPageCardHandlers({
+    sessionKnown,
+    deliverMessage: (sessionId, text) => sessionCommandHandlers.deliverText(sessionId, text, 'this session is not running'),
+  });
+  app.get('/api/sessions/:id/cards', pageCardHandlers.list);
+  app.get('/api/sessions/:id/cards/:token', pageCardHandlers.html);
+  app.post('/api/sessions/:id/cards/:token/send', pageCardHandlers.send);
 
   const mutationHandlers = createSessionMutationHandlers({ ownership, findSessionSource });
   app.post('/api/sessions/:id/queue/cancel', mutationHandlers.cancelQueued);
@@ -1277,6 +1296,7 @@ export function startServer(rootDirectory: string): Server {
     liveSourceObservations,
     viewers: streamViewers,
     reviewUpdates: reviewHandlers.subscribe,
+    cardUpdates: pageCardHandlers.subscribe,
     isRestarting: id => {
       try { return staleBots.has(canonicalSessionId(id)); } catch { return false; }
     },

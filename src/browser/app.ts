@@ -71,6 +71,7 @@ import { createStreamingRenderer } from './streaming-render';
 import { createMood } from './mood';
 import { createExtensionUI } from './extension-ui';
 import { createReviewDecks, type ReviewPending } from './review-deck';
+import { createPageCards } from './page-cards';
 import { createReviewDraftStore, reviewSessionPrivacy } from './review-drafts';
 import { createReviewInbox } from './review-inbox';
 import { createReviewView, parseReviewRoute } from './review-view';
@@ -853,7 +854,8 @@ function refreshSessionControls() {
 }
 
 const sessionView: ReturnType<typeof createSessionView> = createSessionView({ document, sessionState, storage: localStorage, endpoint: resolveHost,
-  get drafts() { return composerDrafts; }, get activity() { return sessionActivity; }, get transcript() { return transcriptController; }, get stream() { return messageStreamController; }, get resume() { return sessionResume; }, get reviews() { return reviewDecks; },
+  get drafts() { return composerDrafts; }, get activity() { return sessionActivity; }, get transcript() { return transcriptController; }, get stream() { return messageStreamController; }, get resume() { return sessionResume; },
+  reviews: { clear: () => { reviewDecks.clear(); pageCards.clear(); }, load: owner => { void pageCards.load(owner); return reviewDecks.load(owner); } },
   spawn: id => pendingSessionSpawns.get(id), resetSearch: () => sessionSearch.reset(), cancelStreaming: () => streamingRenderer.cancel(), stopFollowing: () => appChrome.stopFollowing(),
   closeViews: keepBounce => mainPane.beforeSelection(keepBounce),
   closeTerminal: () => terminalController.close(), clearExtension: () => extensionUI.clear(), clearRelations: () => sessionRelationsController.clear(), closeControls: () => appChrome.closePanel(), hideAutocomplete: () => composerAutocomplete.hide(),
@@ -1137,7 +1139,7 @@ const messageStreamController: ReturnType<typeof createMessageStream> = createMe
   probeOrigin: () => probeOriginFailure(requestOrigin),
   get activity() { return sessionActivity; }, renderer: messageRenderer, get streaming() { return streamingRenderer; }, tools: liveToolsController, get delivery() { return promptDelivery; }, get extensionUI() { return extensionUI; }, get sideChat() { return sideChat; },
   reviewUpdate: (payload, session) => { reviewDecks.applyUpdate(payload, session); reviewView.applyUpdate(payload, session); void reviewInbox.refresh(); },
-  reviews: owner => reviewDecks.load(owner),
+  reviews: owner => reviewDecks.load(owner), cards: owner => pageCards.load(owner),
   status: setStatus, catchup: (owner, preserveLive) => transcriptController.catchup(owner, preserveLive), refresh: refreshSessions, artifacts: owner => sessionInfo.refreshArtifacts(owner),
   ...chromeScroll, follow: () => appChrome.following, highlight: root => richText.highlight(root),
   select: selectSession, deleteCached: key => transcriptController.deleteCached(key), loadSessions: (query, options) => sidebarLists.load(query, options),
@@ -1316,6 +1318,7 @@ function finalizeRender(container: HTMLElement, { stripLive = true, inserted }: 
     for (const root of inserted) richText.highlight(root);
   } else richText.highlight(container);
   reviewDecks.sync(container);
+  pageCards.sync(container);
 }
 
 
@@ -1395,6 +1398,14 @@ const reviewDecks: ReturnType<typeof createReviewDecks> = createReviewDecks({
   openView: target => reviewView.open(target),
 });
 
+const pageCards = createPageCards({
+  document, window, sessionState, storage: localStorage, request: readHostApi, host: hostEntryFor, ...chromeScroll,
+  supports: endpoint => {
+    const entry = effectiveHosts().find(candidate => candidate.base === endpoint.base);
+    return !entry?.capabilities || hostSupportsCapability(entry, 'pageCardsV1', appConfig);
+  },
+});
+
 const reviewView: ReturnType<typeof createReviewView> = createReviewView({
   document, window, main: document.querySelector<HTMLElement>('.main')!,
   decks: (root, answered) => createReviewDecks({ ...reviewDeckOptions, root: () => root, layout: 'page', explicit: true, answered }),
@@ -1456,7 +1467,7 @@ document.addEventListener('keydown', function(e) {
   if (composerSpeech.isRecording()) { e.preventDefault(); composerSpeech.cancel(); composerSpeech.updateButton(); return; }
   // A lightbox (image or diagram zoom) floats above every modal — it goes
   // first, and it alone, so Escape never dismisses it *and* what's underneath.
-  if (reviewDecks.closeLightbox() || reviewView.closeLightbox()) {
+  if (reviewDecks.closeLightbox() || reviewView.closeLightbox() || pageCards.closeFull()) {
     e.preventDefault();
     return;
   }

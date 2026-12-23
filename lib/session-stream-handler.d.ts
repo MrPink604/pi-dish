@@ -17,6 +17,8 @@ export interface SessionStreamPorts {
     reviewUpdates?(sessionId: string, listener: (data: unknown) => void, options: {
         full: boolean;
     }): () => void;
+    /** A session's page cards changed (`page_cards`: read the list again); returns the unsubscribe. */
+    cardUpdates?(sessionId: string, listener: () => void): () => void;
     /** True while a session is restarting transparently (e.g. stale bot relay) and SSE should reconnect instead of ending. */
     isRestarting?(sessionId: string): boolean;
     /** Wait for an in-flight transparent restart to finish before resolving the live session. */

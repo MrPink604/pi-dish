@@ -16,7 +16,12 @@ export interface CreatePageOptions {
   renderer?: unknown;
   /** The session a form on this page answers to; once set it stays until the token rotates. */
   formRecipient?: unknown;
+  /** Shows the page as a live card in that session's transcript; publishing without it keeps an existing card. */
+  card?: PageCard | null;
 }
+
+/** Where a page shows as a live card (page-cards.ts): after which message, and when it was last published there. */
+export interface PageCard { sessionId: string; anchor: number | null; at: number }
 
 /** A newly constructed persistence record, before a later untrusted disk read. */
 export interface PageRecord {
@@ -25,6 +30,7 @@ export interface PageRecord {
   sessionId: unknown;
   renderer?: unknown;
   formRecipient?: unknown;
+  card?: PageCard;
   createdAt: number;
 }
 
@@ -35,6 +41,7 @@ export interface PageDto extends Record<string, unknown> {
   sessionId: unknown;
   renderer?: unknown;
   formRecipient?: unknown;
+  card?: unknown;
   createdAt?: unknown;
 }
 
@@ -57,7 +64,7 @@ function writePages(pages: Record<string, unknown>): void {
 }
 
 /** Re-publishing a resolved root reuses its token and refreshes its metadata. */
-export function createPage({ root, title = null, sessionId = null, renderer = null, formRecipient = null }: CreatePageOptions): string {
+export function createPage({ root, title = null, sessionId = null, renderer = null, formRecipient = null, card = null }: CreatePageOptions): string {
   const abs = path.resolve(root);
   sessionId = canonical(sessionId);
   formRecipient = canonical(formRecipient);
@@ -70,6 +77,7 @@ export function createPage({ root, title = null, sessionId = null, renderer = nu
       else delete updated.renderer;
       const recipient = formRecipient ?? canonical(existing.formRecipient);
       if (recipient) updated.formRecipient = recipient;
+      if (card) updated.card = card;
       pages[token] = updated;
       writePages(pages);
       return token;
@@ -79,7 +87,8 @@ export function createPage({ root, title = null, sessionId = null, renderer = nu
   let token: string;
   do token = crypto.randomBytes(16).toString('base64url'); while (token.startsWith('-'));
   const entry: PageRecord = {
-    root: abs, title, sessionId, ...(renderer ? { renderer } : {}), ...(formRecipient ? { formRecipient } : {}), createdAt: Date.now(),
+    root: abs, title, sessionId, ...(renderer ? { renderer } : {}), ...(formRecipient ? { formRecipient } : {}),
+    ...(card ? { card } : {}), createdAt: Date.now(),
   };
   pages[token] = entry;
   writePages(pages);
@@ -107,6 +116,13 @@ export function bindFormRecipient(token: string, sessionId: string): void {
 export function getPage(token: string): PageDto | null {
   const entry = readPages()[token];
   return entry && asRecord(entry).root ? { ...asRecord(entry), sessionId: canonical(asRecord(entry).sessionId) } : null;
+}
+
+/** A page's card, or null when it has none or the stored one is malformed. */
+export function pageCard(page: PageDto): PageCard | null {
+  const card = asRecord(page.card ?? {}), sessionId = canonical(card.sessionId);
+  if (typeof sessionId !== 'string') return null;
+  return { sessionId, anchor: typeof card.anchor === 'number' ? card.anchor : null, at: typeof card.at === 'number' ? card.at : 0 };
 }
 
 /** Newest first; do not drop malformed rows that the legacy list exposed. */

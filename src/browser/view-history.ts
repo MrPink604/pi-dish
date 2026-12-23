@@ -2,7 +2,7 @@ import { record } from '../core/helper-values';
 
 /**
  * The one owner of the app's own history entries: the review inbox takeover,
- * the full-screen review view and the review lightbox. A surface holds a layer;
+ * the full-screen review view, the review lightbox and a full-screen page card. A surface holds a layer;
  * its entry carries `state[key] = token`. Keys and token shapes are shared with
  * older app.js builds across reloads, so they never change.
  *
@@ -11,7 +11,7 @@ import { record } from '../core/helper-values';
  * every pending programmatic Back, and the popstate those Backs cause never
  * reaches `onUserPopState` listeners.
  */
-export type ViewLayerKey = 'piDishReviewInbox' | 'piDishReviewView' | 'piDishReviewLightbox';
+export type ViewLayerKey = 'piDishReviewInbox' | 'piDishReviewView' | 'piDishReviewLightbox' | 'piDishPageCard';
 type Token = string | number;
 
 export interface ViewLayer {
@@ -37,7 +37,7 @@ export interface ViewHistory {
   onUserPopState(listener: (event: PopStateEvent) => void, options?: AddEventListenerOptions): void;
 }
 
-const KEYS: readonly ViewLayerKey[] = ['piDishReviewInbox', 'piDishReviewView', 'piDishReviewLightbox'];
+const KEYS: readonly ViewLayerKey[] = ['piDishReviewInbox', 'piDishReviewView', 'piDishReviewLightbox', 'piDishPageCard'];
 /** A Back that never produces a popstate (nothing to go back to) must not hold pushes forever. */
 const SETTLE_MS = 1000;
 const histories = new WeakMap<Window, ViewHistory>();

@@ -1781,6 +1781,31 @@ cleared). The message escapes C0/C1, DEL, ALM, bidi and
 line-separator controls as `\xNN`/`\uNNNN`, caps each value at 2000 characters
 and the whole message, footer and omission marker included, at 32 KiB of UTF-8.
 
+## Page cards (src/core/page-cards.ts, src/browser/page-cards.ts, src/browser/page-card-frame.ts)
+
+- A card is the `card` field of a page's `pages.json` row (`publish --card`):
+  session, anchor message, publish time. Publishing the root again moves and
+  reloads it. Capability `pageCardsV1`; SSE `page_cards` means "read the list again".
+- The page never loads by URL. The browser fetches its HTML as JSON and builds
+  `srcdoc` itself, in a sandbox without `allow-same-origin`. So the policy, the
+  `pi.send` protocol and the parent always come from one build, and token hosts,
+  peers and the private PIN gate need nothing special.
+- `installFramePolicy` limits every frame of the app to the computer-use viewer
+  paths. A new framed viewer needs its path added there; never add plain
+  `'self'`, because `/page/<token>` may use the network.
+- The CSP alone is not enough: Chrome lets WebRTC and `<link rel=prerender>`
+  past it. The `LOCK` prelude removes both, and nested frames, which would bring
+  a fresh global. Still open: Chrome connects to the target of a navigation
+  before it blocks it (no request, but a hostname can carry a few bytes), and
+  `LOCK` relies on Trusted Types for markup built at run time.
+- Messages count only from a card's own `contentWindow`. The value sent is the
+  text shown, hidden characters escaped; Send waits 500 ms after a change.
+- The switches live in `localStorage`, never on the server: an agent can call
+  the API. Automatic sends are rate limited by the server.
+- Moving an iframe in the DOM reloads it, so `sync()` leaves a placed card alone
+  and full screen is a class on the card.
+- A private session's card is served only behind its PIN; its `/page/` link is 404.
+
 ## Review decks (src/core/reviews.ts, src/core/review-handlers.ts, skills/pi-dish-review)
 
 A deck is a server-owned record, not an in-process dialog, so it works mid-turn,

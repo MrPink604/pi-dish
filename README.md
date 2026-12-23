@@ -1167,6 +1167,14 @@ only serves existing tokens (`/page/<token>` is available there alongside
 file mention in a transcript) has a 🌐 button, and the stats modal lists a
 session's pages with revoke.
 
+Published with `pi-dish-pages publish <file.html> --card`, a single-file page
+(up to 2 MB) also appears live in the session's transcript, with a full-screen
+button. It runs sandboxed and without internet access. Its script can propose a
+JSON value with `pi.send(value)`; pi-dish shows the exact value under the page,
+and **Send to agent** delivers it as a message. Two switches on each card, off
+by default and kept in your browser, let a page send without asking (at most
+once every 5 seconds and 30 times an hour) or use the internet.
+
 A page can ask for answers. An agent declares one form in its HTML with
 `<script type="application/pi-dish-form">{ "fields": [...] }</script>` (choice,
 image-pick grids, multiple choice, yes/no or approve, short and long text, each

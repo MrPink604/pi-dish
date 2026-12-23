@@ -26,6 +26,10 @@ export interface PublicationPorts {
     sessionIsPrivate(sessionId: string): boolean;
     /** The private-session PIN gate: true when the request may not see that session. */
     privateRefused(req: PublicationRequest, sessionId: string): boolean;
+    /** The transcript's last message index, where a new page card goes; null when unknown. */
+    lastMessageIndex(sessionId: string): number | null;
+    /** A session's page cards changed (published again or revoked). */
+    cardsChanged(sessionId: string): void;
 }
 export interface PublicationHandlers {
     importShare: PublicationHandler;

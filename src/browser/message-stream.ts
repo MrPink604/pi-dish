@@ -59,6 +59,8 @@ export function createMessageStream(options: {
   tools: MessageStreamTools; delivery: MessageStreamDelivery; extensionUI: MessageStreamExtensionUI; sideChat: MessageStreamSideChat;
   reviewUpdate?: (payload: unknown, session: ExtensionSession) => void;
   reviews?: (owner: SelectionOwner) => unknown;
+  /** Reads the session's page cards: on every connect and on `page_cards`. */
+  cards?: (owner: SelectionOwner) => unknown;
   status: (message: string, type?: string) => void; catchup: (owner: SelectionOwner, preserveLive?: boolean) => unknown; refresh: () => unknown; artifacts: (owner: SelectionOwner) => unknown;
   pinned: (container: HTMLElement) => boolean; follow: () => boolean; scroll: (container: HTMLElement) => void; jump: (container: HTMLElement) => void; highlight: (root: Element) => void;
   select: (id: string, options: { forceTranscriptReload: boolean; host: string | null }) => unknown;
@@ -232,6 +234,7 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
         }
         // Reconcile review decks on every connect/reconnect without polling.
         options.reviews?.(owner);
+        options.cards?.(owner);
       } catch {}
     });
 
@@ -410,6 +413,8 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
     addOwnedListener('review_updated', (e) => {
       try { options.reviewUpdate?.(parseRecord(e.data), { id: sessionId, host: hostId }); } catch {}
     });
+
+    addOwnedListener('page_cards', () => { options.cards?.(owner); });
 
     // Dialog answered elsewhere (TUI or another browser) — dismiss ours.
     addOwnedListener('extension_ui_resolved', (e) => {

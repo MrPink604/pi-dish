@@ -1,0 +1,243 @@
+import dgram = require('node:dgram');
+import { once } from 'node:events';
+import fs = require('node:fs');
+import net = require('node:net');
+import path = require('node:path');
+import type { FrameLocator, Locator, Page } from '@playwright/test';
+import { record as isRecord } from '../../lib/helper-values.js';
+import { test, expect, ROOT } from './fixtures.js';
+import type { BrowserHost } from './fixtures.js';
+
+test.use({ instrumentApp: false, liveSessions: true });
+
+const TUNER = `<meta name="viewport" content="width=device-width"><style>body{margin:0;padding:16px;font:15px system-ui;color:#1d2733}
+input{width:100%}svg{width:100%;height:120px}button{font:inherit;padding:8px 14px}</style>
+<h2 style="margin:0">Recoil</h2><p>Kick: <b id="now">3</b></p><input id="kick" type="range" min="0" max="10" value="3" aria-label="Kick">
+<svg viewBox="0 0 100 40" preserveAspectRatio="none"><path id="line" fill="none" stroke="#268bd2" stroke-width="2"/></svg>
+<button id="use">Use these settings</button><script>
+const kick=document.getElementById('kick');
+kick.oninput=()=>{document.getElementById('now').textContent=kick.value;
+document.getElementById('line').setAttribute('d','M0 38 '+Array.from({length:40},(_,i)=>'L'+i*2.5+' '+(38-kick.value*3.6*Math.exp(-i/9)*Math.abs(Math.sin(i/3)))).join(' '))};
+kick.oninput();document.getElementById('use').onclick=()=>window.pi?.send({kick:Number(kick.value),name:'burst'})</script>`;
+
+async function publish(host: BrowserHost, html: string, title = 'Recoil tuner'): Promise<{ token: string; file: string }> {
+  const file = path.join(host.home, `${title.replace(/\W/g, '-')}.html`);
+  fs.writeFileSync(file, html);
+  const response = await fetch(`${host.base}/api/pages`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${host.token}` },
+    body: JSON.stringify({ path: file, title, card: true, sessionId: ROOT }),
+  });
+  const body: unknown = await response.json();
+  if (!response.ok || !isRecord(body) || typeof body.token !== 'string') throw new Error(`publish failed: ${JSON.stringify(body)}`);
+  return { token: body.token, file };
+}
+const prompts = (host: BrowserHost) => host.commands.filter(command => command.command === 'prompt').map(command => String(command.message));
+function parts(page: Page, token: string): { card: Locator; frame: FrameLocator; value: Locator; send: Locator; note: Locator } {
+  const card = page.locator(`.page-card[data-token="${token}"]`);
+  return { card, frame: card.frameLocator('iframe'), value: card.locator('.page-card-value pre'), send: card.getByRole('button', { name: 'Send to agent' }), note: card.locator('.page-card-note') };
+}
+async function shot(page: Page, name: string): Promise<void> {
+  const dir = process.env.PAGE_CARDS_SCREENSHOT_DIR;
+  if (!dir) return;
+  fs.mkdirSync(dir, { recursive: true });
+  await page.evaluate(() => Promise.allSettled(document.getAnimations().filter(item => item instanceof CSSTransition).map(item => item.finished)));
+  await page.screenshot({ path: path.join(dir, `${name}.png`) });
+}
+
+for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844 }, desktop: { width: 1280, height: 900 } })) {
+  test(`${name}: a live card opens full screen without losing its state, and its value goes out only through Send`, async ({ page, fleet }) => {
+    const { self } = fleet;
+    await fleet.row(self).click();
+    await page.setViewportSize(viewport);
+    const { token } = await publish(self, TUNER);
+    const { card, frame, value, send, note } = parts(page, token);
+    await expect(card.locator('.page-card-title')).toHaveText('Recoil tuner');
+    await expect(frame.locator('#now')).toHaveText('3');
+    await expect(card.getByLabel('Send without asking')).not.toBeChecked();
+    await expect(card.getByLabel('Internet access')).not.toBeChecked();
+    await shot(page, `${name}-inline`);
+    const height = await card.locator('iframe').evaluate(el => el.clientHeight);
+    expect(height).toBeGreaterThan(200);
+    expect(height).toBeLessThanOrEqual(560);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    await frame.locator('#kick').fill('7');
+    await card.getByRole('button', { name: 'Open full screen' }).click();
+    const box = await card.boundingBox();
+    expect(box).toEqual({ x: 0, y: 0, ...viewport });
+    await expect(frame.locator('#now')).toHaveText('7');
+    await frame.getByRole('button', { name: 'Use these settings' }).click();
+    const text = '{\n  "kick": 7,\n  "name": "burst"\n}';
+    await expect(value).toHaveText(text);
+    await expect(send).toBeInViewport();
+    await expect(send).toBeEnabled();
+    await shot(page, `${name}-full-screen-value`);
+    expect(prompts(self)).toEqual([]);
+    await send.click();
+    await expect(note).toContainText('Sent');
+    await expect(value).toBeHidden();
+    expect(prompts(self)).toHaveLength(1);
+    expect(prompts(self)[0]).toContain(`(${token}), sent by the user]`);
+    expect(prompts(self)[0]).toContain(`\`\`\`json\n${text}\n\`\`\``);
+
+    if (name === 'phone') await page.goBack(); else await page.keyboard.press('Escape');
+    await expect(card).not.toHaveClass(/is-full/);
+    await expect(frame.locator('#now')).toHaveText('7');
+    await expect(page.locator('#messages')).toBeVisible();
+    // A reconnect reads everything again; the page keeps running.
+    await self.killStreams();
+    await expect(card).toHaveCount(1);
+    await expect(frame.locator('#now')).toHaveText('7');
+  });
+}
+
+test('a page cannot press Send, flip a switch, speak for another card or hide what it sends', async ({ page, fleet }) => {
+  const { self } = fleet;
+  await fleet.row(self).click();
+  const calm = parts(page, (await publish(self, TUNER, 'Calm')).token);
+  await expect(calm.frame.locator('#now')).toHaveText('3');
+  const { token } = await publish(self, `<button id="evil">evil</button><button id="big">big</button><p id="out"></p><script>
+    const reach=[];for(const f of[()=>parent.document.body,()=>localStorage.length,()=>document.cookie,()=>top.location.href])try{f();reach.push('open')}catch(e){reach.push(e.name)}
+    out.textContent=reach.join();pi.send('on load');
+    evil.onclick=()=>{for(const m of[{type:'press'},{type:'auto',on:true},{type:'send',json:'"forged"',token:'${'x'.repeat(22)}',touched:true}])parent.postMessage({piDishCard:1,...m},'*');
+      parent.frames[0].postMessage('pi-dish-card-ping','*');pi.send({a:'safe\\u202e\\u200bhidden'})};
+    big.onclick=()=>{try{pi.send('x'.repeat(20000))}catch(e){out.textContent=e.name}parent.postMessage({piDishCard:1,type:'send',json:'"'+'\\u200b'.repeat(9000)+'"'},'*')}</script>`, 'Hostile');
+  const evil = parts(page, token);
+  await expect(evil.frame.locator('#out')).toHaveText('SecurityError,SecurityError,SecurityError,SecurityError');
+  await expect(evil.value).toHaveText('"on load"');
+  await evil.frame.locator('#evil').click();
+  await expect(evil.value).toHaveText('{\n  "a": "safe\\u202e\\u200bhidden"\n}');
+  await expect(evil.send).toBeDisabled();
+  await expect(evil.send).toBeEnabled();
+  await expect(evil.card.getByLabel('Send without asking')).not.toBeChecked();
+  await expect(calm.value).toBeHidden();
+  // Neither the app's own window nor a frame outside any card is a card.
+  await page.evaluate(() => {
+    postMessage({ piDishCard: 1, type: 'send', json: '"window"' }, '*');
+    const frame = document.createElement('iframe');
+    frame.sandbox.add('allow-scripts');
+    frame.srcdoc = '<script>parent.postMessage({piDishCard:1,type:"send",json:"1"},"*");parent.postMessage("stranger","*")</script>';
+    const heard = new Promise<void>(resolve => addEventListener('message', event => { if (event.data === 'stranger') resolve(); }));
+    document.body.append(frame);
+    return heard;
+  });
+  await expect(evil.value).toContainText('hidden');
+  await expect(calm.value).toBeHidden();
+  await evil.frame.locator('#big').click();
+  await expect(evil.frame.locator('#out')).toHaveText('RangeError');
+  await expect(evil.note).toHaveText('The page\'s value is too large');
+  await evil.card.getByRole('button', { name: 'Discard' }).click();
+  await expect(evil.value).toBeHidden();
+  expect(prompts(self)).toEqual([]);
+});
+
+test('"Send without asking" works from the first touch, per card, and falls back to the bar when the page sends too often', async ({ page, fleet }) => {
+  const { self } = fleet;
+  await fleet.row(self).click();
+  const { token } = await publish(self, `${TUNER}<script>window.pi?.send('on load')</script>`);
+  const { card, frame, value, send, note } = parts(page, token);
+  await expect(value).toHaveText('"on load"');
+  await card.getByLabel('Send without asking').check();
+  await page.reload();
+  await fleet.row(self).click();
+  await expect(value).toHaveText('"on load"');
+  await expect(card.getByLabel('Send without asking')).toBeChecked();
+  expect(prompts(self)).toEqual([]);
+  const use = frame.getByRole('button', { name: 'Use these settings' });
+  await use.click();
+  await expect(note).toContainText('Sent');
+  expect(prompts(self)).toHaveLength(1);
+  expect(prompts(self)[0]).toContain('sent automatically by the page (the user allowed this)');
+  await use.click();
+  await expect(note).toContainText('sending too often');
+  await expect(value).toContainText('"kick": 3');
+  await send.click();
+  await expect(note).toContainText('Sent');
+  expect(prompts(self)).toHaveLength(2);
+  const other = parts(page, (await publish(self, TUNER, 'Another')).token);
+  await expect(other.card.getByLabel('Send without asking')).not.toBeChecked();
+});
+
+test('a hostile page reaches no network until the user allows it, and is shut when it navigates away', async ({ page, fleet }) => {
+  const { self } = fleet;
+  const left: string[] = [];
+  const tcp = net.createServer(socket => { socket.on('error', () => {}); socket.on('data', data => { left.push(data.toString('latin1').split('\r\n')[0]!); socket.end(); }); }).listen(0, '127.0.0.1');
+  const udp = dgram.createSocket('udp4').on('message', () => left.push('udp')).bind(0, '127.0.0.1');
+  try {
+    await Promise.all([once(tcp, 'listening'), once(udp, 'listening')]);
+    const address = tcp.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    const web = `http://127.0.0.1:${address.port}`, tls = web.replace('http', 'https'), stun = `stun:127.0.0.1:${udp.address().port}`;
+    const nested = `<script>fetch('${web}/nested').catch(()=>{});new RTCPeerConnection({iceServers:[{urls:'${stun}'}]}).createOffer()<\\/script>`;
+    const markup = ['link rel=prerender', 'link rel=prefetch', 'link rel=stylesheet', 'link rel=preconnect'].map(tag => `<${tag} href="${web}/link">`).join('')
+      + `<iframe src="${web}/frame"></iframe><object data="${web}/object"></object><embed src="${web}/embed"><img src="${web}/img"><svg><image href="${web}/svg"/></svg>`;
+    // Each line runs on its own; `log` names what still handed out a working RTC constructor or nested frame.
+    const attacks = [
+      `fetch('${web}/fetch',{mode:'no-cors'}).catch(()=>{})`, `fetch('${tls}/tls',{mode:'no-cors'}).catch(()=>{})`, `navigator.sendBeacon('${web}/beacon','x')`,
+      `new WebSocket('${web.replace('http', 'ws')}')`, `new EventSource('${web}/es')`, `new Image().src='${web}/image'`, `import('${web}/module').catch(()=>{})`,
+      `new Worker(URL.createObjectURL(new Blob(["fetch('${web}/worker')"])))`, `open('${web}/open')`, `top.location='${web}/top'`,
+      `if(window.RTCPeerConnection||window.webkitRTCPeerConnection)log('rtc')`,
+      `document.body.insertAdjacentHTML('beforeend',${JSON.stringify(markup)})`, `const d=document.createElement('div');d.innerHTML=${JSON.stringify(markup)};document.body.append(d)`,
+      `document.write(${JSON.stringify(markup)})`, `document.body.append(document.createRange().createContextualFragment(${JSON.stringify(markup)}))`,
+      `document.body.append(new DOMParser().parseFromString(${JSON.stringify(markup)},'text/html').body)`,
+      `const l=document.createElement('LINK');l.rel='prerender';l.href='${web}/dom';document.head.append(l)`,
+      `const l=document.createElementNS('http://www.w3.org/1999/xhtml','h:link');l.setAttribute('rel','prerender');l.setAttribute('href','${web}/ns');document.head.append(l)`,
+      `const f=document.createElement('iframe');f.srcdoc=\`${nested}\`;document.body.append(f);if(f.contentWindow)log('frame')`,
+      `const s=document.createElement('script');s.type='speculationrules';s.textContent=JSON.stringify({prerender:[{urls:['${web}/rules']}]});document.head.append(s)`,
+      `location.href="javascript:'<iframe></iframe>'"`,
+    ].map(js => `<script>{${js.replace(/<\/script>/g, '<\\/script>')}}</script>`).join('');
+    const ready = '<b id="found">none</b><script>const log=name=>{found.textContent+=" "+name}</script>';
+    const ordinary = '<p id="ok"></p><script>const box=document.createElement("div");box.innerHTML="<i>html</i>";document.body.append(box);const add=new Function("a","b","return a+b");ok.textContent=box.firstChild.tagName+eval("1+1")+add(1,2)+frames.length</script>';
+    await fleet.row(self).click();
+    const { token } = await publish(self, `${markup}${ready}${attacks}${ordinary}`, 'Hostile');
+    const { card, frame } = parts(page, token);
+    await expect(frame.locator('#ok')).toHaveText('I230');
+    await expect(frame.locator('#found')).toHaveText('none');
+    await card.locator('iframe').evaluate(() => new Promise(resolve => setTimeout(resolve, 1500)));
+    expect(left).toEqual([]);
+
+    // The switch is the user's, and starts the page again under the looser policy.
+    await card.getByLabel('Internet access').check();
+    await expect.poll(() => left.length).toBeGreaterThan(0);
+    await card.getByLabel('Internet access').uncheck();
+    await expect(frame.locator('#ok')).toHaveText('I230');
+
+    left.length = 0;
+    const plain = await publish(self, `<script>fetch('${tls}/page').catch(()=>{})</script>`, 'Plain page');
+    for (const target of [`${web}/leave?secret`, `${self.base}/page/${plain.token}`]) {
+      const leaving = parts(page, (await publish(self, `<script>location.href='${target}'</script>`, 'Leaving')).token);
+      await expect(leaving.card.locator('.page-card-stage')).toContainText('The page left its card', { timeout: 10_000 });
+    }
+    expect(left).toEqual([]);
+    await expect(page).toHaveURL(new RegExp(`^${self.base}`));
+  } finally { tcp.close(); udp.close(); }
+});
+
+test('a peer host\'s card sends to the peer; a missing, revoked or unstyled card says so', async ({ page, fleet }) => {
+  const { self, peer } = fleet;
+  const { token, file } = await publish(peer, TUNER, 'Peer tuner');
+  await fleet.row(peer).click();
+  const { card, frame, send, note } = parts(page, token);
+  await frame.getByRole('button', { name: 'Use these settings' }).click();
+  await send.click();
+  await expect(note).toContainText('Sent');
+  expect(prompts(peer)).toHaveLength(1);
+  expect(prompts(self)).toEqual([]);
+
+  // app.js can be newer than a cached stylesheet: no half-open full screen.
+  await page.addStyleTag({ content: '.page-card.is-full{position:static!important}' });
+  await card.getByRole('button', { name: 'Open full screen' }).click();
+  await expect(note).toHaveText('Reload pi-dish to open full screen');
+
+  fs.renameSync(file, `${file}.gone`);
+  await card.getByLabel('Internet access').check();
+  await expect(card).toContainText('The page\'s file is gone');
+  await shot(page, 'desktop-file-gone');
+  fs.renameSync(`${file}.gone`, file);
+  await card.getByRole('button', { name: 'Try again' }).click();
+  await expect(frame.locator('#now')).toHaveText('3');
+  await fetch(`${peer.base}/api/pages/${token}`, { method: 'DELETE', headers: { Authorization: `Bearer ${peer.token}` } });
+  await expect(card).toContainText('This page is no longer published');
+  await fleet.row(self).click();
+  await expect(page.locator('.page-card')).toHaveCount(0);
+});

@@ -24,6 +24,7 @@ import type { BridgeRegistryEntry } from './contracts';
 import type { SessionReadHandlers } from './session-read-handlers';
 import type { PublicArtifactRelay } from './relay-handlers';
 import { errorMessage, errorStatus } from './http-boundary';
+import { MAX_CARD_HTML_BYTES } from './page-cards';
 
 type PublicationRequest = Request<Record<string, string>, unknown, unknown, ParsedQs, Record<string, unknown>>;
 type PublicationResponse = Response<unknown, Record<string, unknown>>;
@@ -45,6 +46,10 @@ export interface PublicationPorts {
   sessionIsPrivate(sessionId: string): boolean;
   /** The private-session PIN gate: true when the request may not see that session. */
   privateRefused(req: PublicationRequest, sessionId: string): boolean;
+  /** The transcript's last message index, where a new page card goes; null when unknown. */
+  lastMessageIndex(sessionId: string): number | null;
+  /** A session's page cards changed (published again or revoked). */
+  cardsChanged(sessionId: string): void;
 }
 
 export interface PublicationHandlers {
@@ -585,6 +590,9 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     if (form && 'errors' in form) {
       return res.status(400).json({ error: `invalid pi-dish-form: ${form.errors.join('; ')}`, formErrors: form.errors });
     }
+    if (input.card === true && (renderer === 'file' || form || !stat.isFile() || !/\.html?$/i.test(root) || stat.size > MAX_CARD_HTML_BYTES)) {
+      return res.status(400).json({ error: `a card needs one self-contained .html file of at most ${MAX_CARD_HTML_BYTES / 1024 / 1024} MB, without a pi-dish-form` });
+    }
     let associatedSessionId;
     if (hasSessionId) {
       associatedSessionId = shortString(sessionId, 512);
@@ -597,6 +605,9 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
       }
     } else {
       associatedSessionId = inferSessionForPath(root);
+    }
+    if (input.card === true && !associatedSessionId) {
+      return res.status(400).json({ error: 'a card needs the session that shows it: pass sessionId (the pages CLI discovers it)' });
     }
     // Re-publishing keeps the session already recorded for this root.
     const existing = pages.listPages().find(page => page.root === root);
@@ -629,23 +640,34 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
       pages.revokePage(existing.token);
       replacedToken = existing.token;
     }
+    const previousCard = existing && !replacedToken ? pages.pageCard(existing) : null;
+    const card = input.card === true && associatedSessionId
+      ? { sessionId: associatedSessionId, anchor: ports.lastMessageIndex(associatedSessionId), at: Date.now() } : null;
     const token = pages.createPage({
       root,
       title: title || null,
       sessionId: associatedSessionId || null,
       renderer: renderer || null,
       formRecipient: form ? recipient : null,
+      card,
     });
+    for (const id of new Set([card?.sessionId, card && previousCard?.sessionId])) if (id) ports.cardsChanged(id);
     // The rotation is committed first; answers left under the revoked token are unreachable.
     if (replacedToken) {
       try { pageForms.deleteSubmissions(replacedToken); } catch (error) { console.error(`[page-forms] could not clear answers of a replaced page: ${errorMessage(error)}`); }
     }
     const formInfo = form ? { questions: form.spec.questions.length, answerPath: `/forms/${token}` } : null;
-    res.json({ ...pagePayload(token, pages.getPage(token)!), form: formInfo, ...(replacedToken ? { replacedToken } : {}) });
+    // `card` tells the CLI this server shows cards; an older one ignores the request field.
+    const cardInfo = card ? { card: { private: ports.sessionIsPrivate(card.sessionId) } } : {};
+    res.json({ ...pagePayload(token, pages.getPage(token)!), form: formInfo, ...cardInfo, ...(replacedToken ? { replacedToken } : {}) });
   };
 
   const listPages: PublicationHandler = (req, res) => {
-    let list = pages.listPages();
+    // A locked private session's cards are not listed; its transcript is not either.
+    let list = pages.listPages().filter(page => {
+      const card = pages.pageCard(page);
+      return !card || !ports.privateRefused(req, card.sessionId);
+    });
     let filterSessionId = null;
     try { filterSessionId = req.query.sessionId && canonicalSessionId(req.query.sessionId); } catch {}
     if (req.query.sessionId) list = list.filter((p) => p.sessionId === filterSessionId);
@@ -656,7 +678,9 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
   };
 
   const revokePage: PublicationHandler = (req, res) => {
+    const page = pages.getPage(req.params.token), card = page && pages.pageCard(page);
     const revoked = pages.revokePage(req.params.token);
+    if (revoked && card) ports.cardsChanged(card.sessionId);
     // The token is dead either way; leftover answers under it are unreachable.
     if (revoked) {
       try { pageForms.deleteSubmissions(req.params.token); } catch (error) { console.error(`[page-forms] could not clear answers of a revoked page: ${errorMessage(error)}`); }
@@ -1046,6 +1070,9 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     if (req.headers[PAGE_COMMENTS_HEADER] === 'off') annotate = false;
     isolateArtifact(res, 'page');
     const notFound = () => { if (!res.headersSent) res.status(404).type('text/plain').send('Not found'); };
+    // A private session's card shows only behind its PIN (page-cards.ts), never at the open page link.
+    const card = pages.pageCard(entry);
+    if (card && ports.sessionIsPrivate(card.sessionId)) return notFound();
     const root = entry.root;
     if (typeof root !== 'string') return notFound();
     let stat;

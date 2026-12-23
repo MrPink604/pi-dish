@@ -26,10 +26,13 @@ const fail = makeFail('pi-dish-pages');
 
 const USAGE = `pi-dish-pages — publish an HTML file or directory as a pi-dish page.
 
-Usage: pi-dish-pages publish <path> [--title TEXT] [--via HUB] [--json]
+Usage: pi-dish-pages publish <path> [--card] [--title TEXT] [--via HUB] [--json]
        pi-dish-pages answers [--] <token> [--submission ID]
 
 Flags:
+  --card           also show the page live in this session's transcript: one
+                   self-contained .html file (up to 2 MB, no internet access).
+                   Its script can propose a value: pi.send({ size: 3 })
   --title TEXT     page title shown in pi-dish
   --via HUB        also map the page on fleet hub HUB and print its link
                    (default $PI_DISH_PUBLIC_VIA)
@@ -90,7 +93,8 @@ async function main() {
     }
   }
   let args;
-  try { args = parseCommandLine(argv, 'publish', ['title', 'via']); } catch (error) { return fail(core.errorMessage(error)); }
+  const card = argv.includes('--card');
+  try { args = parseCommandLine(argv.filter(arg => arg !== '--card'), 'publish', ['title', 'via']); } catch (error) { return fail(core.errorMessage(error)); }
   if (args.command !== 'publish') {
     return fail(`unknown command: ${args.command} (use publish or answers; run --help for usage)`);
   }
@@ -110,7 +114,7 @@ async function main() {
   let page: unknown;
   try {
     const { data } = await request(base, '/api/pages',
-      jsonInit({ path: abs, title: args.values.title || null, ...(sessionId ? { sessionId } : {}) }));
+      jsonInit({ path: abs, title: args.values.title || null, ...(card ? { card } : {}), ...(sessionId ? { sessionId } : {}) }));
     page = data;
   } catch (error) {
     return fail(`could not publish ${abs}: ${core.errorMessage(error)}`);
@@ -147,6 +151,12 @@ async function main() {
         + `The page (${pageFields.url || pageFields.path}) shows the form read-only.\n`);
     } else {
       process.stdout.write(`${pageFields.url || pageFields.path}\n`);
+    }
+    if (card) {
+      const shown = pageFields.card ? core.record(pageFields.card) : null;
+      process.stdout.write(!shown ? 'card: not shown, this pi-dish is too old for cards. Give the user the link above.\n'
+        : shown.private === true ? 'card: shown in this session. The session is private, so the link above does not open; do not share it.\n'
+          : 'card: shown in this session. Values it sends arrive here as a "[page value: …]" message. After editing the file, run this again.\n');
     }
     if (hubFields) {
       process.stdout.write(hubFields.url

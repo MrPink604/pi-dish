@@ -26,6 +26,8 @@ export interface SessionStreamPorts {
   heartbeatMs?: number;
   /** A session's review deck changes (`review_updated`); returns the unsubscribe. `full`: the stream asked for full reviews (`?modes=full`). */
   reviewUpdates?(sessionId: string, listener: (data: unknown) => void, options: { full: boolean }): () => void;
+  /** A session's page cards changed (`page_cards`: read the list again); returns the unsubscribe. */
+  cardUpdates?(sessionId: string, listener: () => void): () => void;
   /** True while a session is restarting transparently (e.g. stale bot relay) and SSE should reconnect instead of ending. */
   isRestarting?(sessionId: string): boolean;
   /** Wait for an in-flight transparent restart to finish before resolving the live session. */
@@ -365,6 +367,7 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     if (ports.reviewUpdates) {
       offs.push(ports.reviewUpdates(sessionId, data => send('review_updated', data), { full: requestsFullReviews(req.query?.modes) }));
     }
+    if (ports.cardUpdates) offs.push(ports.cardUpdates(sessionId, () => send('page_cards', {})));
 
     let heartbeat: NodeJS.Timeout | null = null;
     const stopHeartbeat = () => {
