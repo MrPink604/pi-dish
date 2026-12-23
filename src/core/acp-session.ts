@@ -19,7 +19,7 @@ import { PendingRequests } from './pending-requests';
 import { asRecord, type ProtocolRecord } from './wire-protocol';
 import { record as isRecord, finite, text } from './helper-values';
 import { errorMessage } from './http-boundary';
-import type { AgyStartTrace } from './agy-start-log';
+import { describeStartError, type AgyStartTrace } from './agy-start-log';
 import { trackRunningToolCalls } from './running-tool-calls';
 import { reduceExtensionUIState } from './extension-ui-state';
 import { TransportSession } from './transport-session';
@@ -500,14 +500,20 @@ export class AcpSession extends TransportSession {
       try { this._handleFrame(message); } catch (error) { console.error(`[agy] event handler failed: ${errorMessage(error)}`); }
     }));
 
+    // The start log counts agy's stderr; its text may carry credentials or prompt text.
+    let stderrLines = 0;
+    let stderrBytes = 0;
     proc.stderr.on('data', (data) => {
       const output = data.toString().trim();
       if (!output) return;
-      for (const line of output.split('\n')) {
+      const lines = output.split('\n');
+      for (const line of lines) {
         this.stderrTail.push(line);
         if (this.stderrTail.length > 5) this.stderrTail.shift();
-        this.startupTrace?.('stderr', line);
       }
+      stderrLines += lines.length;
+      stderrBytes += Buffer.byteLength(output);
+      this.startupTrace?.('stderr', `${stderrLines} line(s), ${stderrBytes} bytes, not recorded`);
       console.error(`[agy:${this.id.slice(0, 8)}] ${output}`);
     });
 
@@ -579,7 +585,7 @@ export class AcpSession extends TransportSession {
       const sentAt = Date.now();
       trace('step', `${method} sent, no answer yet`);
       result.then(() => trace('step', `${method} answered in ${Date.now() - sentAt}ms`),
-        (error: unknown) => trace('step', `${method} failed after ${Date.now() - sentAt}ms: ${errorMessage(error)}`));
+        (error: unknown) => trace('step', `${method} failed after ${Date.now() - sentAt}ms: ${describeStartError(error)}`));
     }
     try {
       this._writeFrame({ jsonrpc: '2.0', id, method, params });
@@ -1485,7 +1491,7 @@ export class AcpSession extends TransportSession {
       throw new Error('Antigravity ACP does not support session resume');
     }
     this.agentVersion = typeof info.version === 'string' && info.version ? info.version : null;
-    this.startupTrace?.('info', `agy ${this.agentVersion ?? '(no version)'}`);
+    this.startupTrace?.('info', `agy ${this.agentVersion && /^\d+(?:\.\d+){1,3}$/.test(this.agentVersion) ? this.agentVersion : '(unrecognised version)'}`);
     this.initialized = true;
     this._warnUnverifiedVersion();
   }

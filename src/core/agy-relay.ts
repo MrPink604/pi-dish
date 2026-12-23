@@ -36,7 +36,7 @@ import { createSessionObserver } from './session-recovery';
 import type { RecoverySnapshot } from './session-recovery';
 import { errorMessage } from './http-boundary';
 import { relaySocketPath, relayWrapperVersion, takeSpawnToken } from './relay-socket';
-import { AGY_START_LOG_ENV, openAgyStartLog } from './agy-start-log';
+import { AGY_START_LOG_ENV, describeStartError, openAgyStartLog } from './agy-start-log';
 
 const REGISTRY_DIR = path.join(dishDir(), 'sessions');
 /** This launch's token, for the claim only: taken before agy is spawned, so it never inherits it. */
@@ -144,7 +144,7 @@ async function main(): Promise<void> {
       trace: START_LOG?.trace,
     });
   }
-  START_LOG?.trace('step', `Antigravity session ${session.id} is up; binding the bridge socket`);
+  START_LOG?.trace('step', 'Antigravity session is up; binding the bridge socket');
 
   const clients = new Set<net.Socket>();
   let server: net.Server | null = null;
@@ -722,7 +722,7 @@ async function main(): Promise<void> {
 if (require.main === module) {
   void main().catch((error: unknown) => {
     log(`failed to start: ${errorMessage(error)}`);
-    START_LOG?.trace('exit', `relay failed to start (exit status 1): ${errorMessage(error)}`);
+    START_LOG?.trace('exit', `relay failed to start (exit status 1): ${describeStartError(error)}`);
     process.exit(1);
   });
 }

@@ -19,7 +19,7 @@ import type { ModelRef } from './helper-types';
 import { dishDir } from './dish-store';
 import { record } from './helper-values';
 import { errorMessage, errorStatus, logSafeErrorMessage } from './http-boundary';
-import { AGY_START_LOG_ENV, newAgyStartLogPath, recordAgyStartFailure } from './agy-start-log';
+import { AGY_START_LOG_ENV, newAgyStartLogPath, recordAgyStartFailure, removeAgyStartLog } from './agy-start-log';
 import hostIdentity = require('./host-identity');
 import { CuBrokerUnavailableError, CuSeatBusyError, CuTransferUnavailableError, type CuAgentLeases, type CuAgentSpawnHandle } from './cu-agent-leases';
 import * as tmux from './tmux';
@@ -856,7 +856,7 @@ export function createSessionLaunch(observations: SessionLaunchObservations): Se
           });
           cuLeaseAttached = true;
         }
-        if (agyStartLog) fs.rmSync(agyStartLog, { force: true });
+        if (agyStartLog) removeAgyStartLog(agyStartLog);
         if (descriptor.id === 'pi') tmux.sendKeys(socket, paneId, '/dish-prime').catch(() => {});
         if (heldOnExit) await tmux.releasePaneHold(socket, paneId);
         return { kind: 'ready', id: routeId };

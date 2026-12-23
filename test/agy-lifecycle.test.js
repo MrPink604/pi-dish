@@ -179,12 +179,14 @@ async function boot(home, extraEnv = {}) {
     };
     const child = (0, node_child_process_1.spawn)(process.execPath, [SERVER], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
+    let stdout = '';
     child.stderr?.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
-    child.stdout?.resume();
+    child.stdout?.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
     const exited = new Promise(resolve => { child.once('close', () => resolve()); });
     const booted = {
         base: `http://127.0.0.1:${port}`,
         child,
+        output: () => stdout + stderr,
         async stop() {
             if (child.exitCode === null && child.signalCode === null) {
                 child.kill('SIGTERM');
@@ -428,7 +430,8 @@ test('an agy start that never registers keeps a bounded start log and names its 
     const error = String(created.body.error);
     assert.match(error, /Antigravity did not register within 3s/);
     assert.match(error, /Last startup step: session\/new sent, no answer yet \(\d+\.\ds before pi-dish gave up\)/);
-    assert.match(error, /agy stderr: fake agy: waiting for backend config/);
+    assert.match(error, /agy stderr: 1 line\(s\), \d+ bytes, not recorded\./);
+    assert.match(error, /Last agy log event: 04:10:58\.000001 W fetchUserInfo; status 503\./);
     assert.doesNotMatch(error, /pi-dish-bridge extension/, 'no Pi extension hint for the agy relay');
     const [file, ...others] = startLogs(home);
     assert.deepEqual(others, [], 'one start log for one launch');
@@ -438,10 +441,33 @@ test('an agy start that never registers keeps a bounded start log and names its 
     assert.match(log, / step: initialize answered in \d+ms\n/);
     assert.match(log, / info: agy 1\.5\.10\n/);
     assert.match(log, / step: session\/new sent, no answer yet\n/);
-    assert.match(log, / stderr: fake agy: waiting for backend config\n/);
+    assert.match(log, / stderr: 1 line\(s\), \d+ bytes, not recorded\n/);
     assert.match(log, / pi-dish: Antigravity did not register within 3s; closing the pane\n/);
-    assert.match(log, / agy-log-tail: I1223 04:10:48\.097508 .*FetchConfig flags \(fake stall\)\n/, 'agy\'s own log tail survives its pruning');
+    // agy's own log survives its pruning as allowlisted events only.
+    assert.match(log, / agy-log-event: 04:10:47\.202370 I request session\/new\n/);
+    assert.match(log, / agy-log-event: 04:10:48\.097508 I FetchConfig; serving AICode FetchConfig flags\n/);
+    assert.match(log, / agy-log-event: 04:10:58\.000001 W fetchUserInfo; status 503\n/);
+    assert.doesNotMatch(log, /04:10:59/, 'an unrecognised agy log line is dropped');
     assert.doesNotMatch(log, /PI_DISH_SPAWN_TOKEN|FAKE_AGY_SCRIPT|spawnToken/, 'no token or configured command');
+    // Raw agy output never leaves agy: not to the start log, the client or the server log.
+    for (const [where, text] of [['start log', log], ['HTTP response', JSON.stringify(created.body)], ['server log', server.output()]]) {
+        assert.doesNotMatch(text, /STDERR_CANARY|GLOG_CANARY|Bearer|prompt=/, `no raw agy output in the ${where}`);
+    }
+});
+test('unusable start-log storage never fails an agy launch', { timeout: 60000 }, async (t) => {
+    const home = makeHome(t, {});
+    // A file where the directory belongs: creating, pruning, writing and deleting start logs all fail.
+    fs.mkdirSync(path.join(home, '.pi', 'dish', 'agy'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.pi', 'dish', 'agy', 'start-logs'), '');
+    const server = await boot(home, { PI_DISH_AGY_COMMAND: agyCommand('default') });
+    t.after(() => server.stop());
+    const created = await post(server.base, '/api/sessions/new', { harness: 'agy', cwd: path.join(home, 'proj') });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    const sessionId = String((0, test_types_js_1.present)(created.body.id, 'the created agy route'));
+    const spawn = (0, test_types_js_1.present)(spawnOf(home, sessionId), 'the relay pane was recorded');
+    assert.equal(paneExists(String(spawn.socket), String(spawn.paneId)), true, 'the registered relay keeps running');
+    const closed = await post(server.base, sessionPath(sessionId, '/close'), {});
+    assert.equal(closed.status, 200, JSON.stringify(closed.body));
 });
 test('a busy agy relay is never hibernated', { timeout: 120000 }, async (t) => {
     const home = makeHome(t, { hibernation: 'pressure' });

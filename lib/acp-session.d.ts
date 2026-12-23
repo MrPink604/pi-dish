@@ -12,7 +12,7 @@
  */
 import { type ChildProcessWithoutNullStreams } from 'child_process';
 import { type ProtocolRecord } from './wire-protocol';
-import type { AgyStartTrace } from './agy-start-log';
+import { type AgyStartTrace } from './agy-start-log';
 import { TransportSession } from './transport-session';
 import type { NativeSessionId, PromptOptions } from './contracts';
 import { type NormalizedPlanEntry } from './acp-transcript';

@@ -304,8 +304,10 @@ its tokens. The client identifies itself to `agy` as `pi-dish`.
   interrupted `agy` run with the usual recovery prompt.
 - A start that does not register within the spawn timeout (30 s) keeps its
   record under `~/.pi/dish/agy/start-logs/` (the newest 20): the relay's
-  handshake steps, `agy`'s stderr and exit status, and the tail of `agy`'s own
-  log from `~/.pi/dish/agy/logs/`. The error names the last step and the file.
+  handshake steps with timings, the `agy` version and exit status, how much
+  `agy` wrote to stderr, and recognised events (Code Assist calls, HTTP
+  statuses, known errors) from `agy`'s own log in `~/.pi/dish/agy/logs/`. No
+  `agy` output is copied verbatim. The error names the last step and the file.
   Successful starts leave no record.
 - Conversations started in the `agy` TUI appear in pi-dish automatically: an
   import runs shortly after startup, every 15 minutes, and on

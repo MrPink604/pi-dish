@@ -23,7 +23,8 @@
  *   crash     - partial turn + completed tool, then the agent dies; a resumed process replies
  *   version   - agentInfo.version outside the verified set
  *   hang-new  - session/new is never answered (agy 1.6.3 stalled on a backend fetch);
- *               a stderr line and a line in its `--log-file` say where it waits
+ *               stderr and its `--log-file` carry recognisable events next to
+ *               STDERR_CANARY / GLOG_CANARY secrets that must never be copied
  * FAKE_AGY_VERSION overrides agentInfo.version for any script.
  */
 import { StringDecoder } from 'node:string_decoder';
@@ -861,9 +862,14 @@ function handleRequest(id: unknown, method: string, params: Frame): void {
       if (SCRIPT === 'hang-new') {
         const logFlag = cliArgs.indexOf('--log-file');
         if (logFlag >= 0 && cliArgs[logFlag + 1]) {
-          fs.appendFileSync(cliArgs[logFlag + 1], 'I1223 04:10:48.097508     261 code_assist_client.go:2054] serving FetchConfig flags (fake stall)\n');
+          fs.appendFileSync(cliArgs[logFlag + 1], [
+            'I1223 04:10:47.202370      58 server.go:239] ACP Request received: session/new',
+            'I1223 04:10:48.097508     261 code_assist_client.go:2054] prompt=GLOG_CANARY_91c2 serving AICode FetchConfig flags after 872ms',
+            'W1223 04:10:58.000001     262 cache.go:303] Cache(userInfo): UNAVAILABLE (code 503): GLOG_CANARY_91c2 https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo',
+            'E1223 04:10:59.000001     263 other.go:1] token=GLOG_CANARY_91c2 an unrecognised line',
+          ].join('\n') + '\n');
         }
-        process.stderr.write('fake agy: waiting for backend config\n');
+        process.stderr.write('Authorization: Bearer STDERR_CANARY_7f3a\n');
         return;
       }
       if (typeof params.cwd === 'string') cwd = params.cwd;
