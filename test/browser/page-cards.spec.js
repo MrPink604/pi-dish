@@ -125,7 +125,8 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     const evil = parts(page, token);
     await (0, fixtures_js_1.expect)(evil.frame.locator('#out')).toHaveText('SecurityError,SecurityError,SecurityError,SecurityError');
     await (0, fixtures_js_1.expect)(evil.value).toHaveText('"on load"');
-    await evil.frame.locator('#evil').click();
+    // Dispatched, here and below: a pointer click is lost when the layout moves the frame under it.
+    await evil.frame.locator('#evil').dispatchEvent('click');
     await (0, fixtures_js_1.expect)(evil.value).toHaveText('{\n  "a": "safe\\u202e\\u200b\\u3164\\u034fhidden \u2764\ufe0f"\n}');
     await (0, fixtures_js_1.expect)(evil.send).toBeDisabled();
     await (0, fixtures_js_1.expect)(evil.send).toBeEnabled();
@@ -153,7 +154,7 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     });
     await (0, fixtures_js_1.expect)(evil.value).toContainText('hidden');
     await (0, fixtures_js_1.expect)(calm.value).toBeHidden();
-    await evil.frame.locator('#big').click();
+    await evil.frame.locator('#big').dispatchEvent('click');
     await (0, fixtures_js_1.expect)(evil.frame.locator('#out')).toHaveText('RangeError');
     await (0, fixtures_js_1.expect)(evil.note).toHaveText('The page\'s value is too large');
     await (0, fixtures_js_1.expect)(evil.value).toBeHidden();
@@ -221,7 +222,7 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     const { token } = await publish(self, '<button id="one">one</button><button id="two">two</button><script>one.onclick=()=>pi.send(1);two.onclick=()=>pi.send(2)</script><button id="long" onclick="pi.send(Array.from({length:40},(_,i)=>i))">long</button>');
     const { card, frame, value, send, note } = parts(page, token);
     await page.route('**/send', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{"state":"deliv' }), { times: 1 });
-    await frame.locator('#one').click();
+    await frame.locator('#one').dispatchEvent('click');
     await send.click();
     await (0, fixtures_js_1.expect)(note).toContainText('No clear answer (HTTP 200). Send again to check');
     await (0, fixtures_js_1.expect)(value).toHaveText('1');
@@ -230,7 +231,7 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     await page.route('**/send', held.hold, { times: 1 });
     await send.click();
     const route = await held.received;
-    await frame.locator('#two').click();
+    await frame.locator('#two').dispatchEvent('click');
     await (0, fixtures_js_1.expect)(value).toHaveText('2');
     await route.continue();
     await (0, fixtures_js_1.expect)(note).toContainText('Earlier value: Sent');
@@ -241,7 +242,7 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     (0, fixtures_js_1.expect)(prompts(self)).toHaveLength(1);
     const more = card.getByText('More below');
     await (0, fixtures_js_1.expect)(more).toBeHidden();
-    await frame.locator('#long').click();
+    await frame.locator('#long').dispatchEvent('click');
     await (0, fixtures_js_1.expect)(more).toBeVisible();
     await shot(page, 'desktop-more-below');
     await value.evaluate(el => { el.scrollTop = el.scrollHeight; });
@@ -262,12 +263,16 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     await (0, fixtures_js_1.expect)(value).toHaveText('"on load"');
     await (0, fixtures_js_1.expect)(card.getByLabel('Send without asking')).toBeChecked();
     (0, fixtures_js_1.expect)(prompts(self)).toEqual([]);
-    const use = frame.getByRole('button', { name: 'Use these settings' });
-    await use.click();
+    // A real click, for the touch it counts as; one aimed while the bar moves the frame gets lost.
+    const use = async () => {
+        await card.locator('iframe').click({ trial: true });
+        await frame.getByRole('button', { name: 'Use these settings' }).click();
+    };
+    await use();
     await (0, fixtures_js_1.expect)(note).toContainText('Sent');
     (0, fixtures_js_1.expect)(prompts(self)).toHaveLength(1);
     (0, fixtures_js_1.expect)(prompts(self)[0]).toContain('sent automatically by the page (the user allowed this)');
-    await use.click();
+    await use();
     await (0, fixtures_js_1.expect)(note).toContainText('sending too often');
     await (0, fixtures_js_1.expect)(value).toContainText('"kick": 3');
     await send.click();

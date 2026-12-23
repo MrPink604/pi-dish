@@ -125,7 +125,8 @@ test('a page cannot press Send, flip a switch, speak for another card or hide wh
   const evil = parts(page, token);
   await expect(evil.frame.locator('#out')).toHaveText('SecurityError,SecurityError,SecurityError,SecurityError');
   await expect(evil.value).toHaveText('"on load"');
-  await evil.frame.locator('#evil').click();
+  // Dispatched, here and below: a pointer click is lost when the layout moves the frame under it.
+  await evil.frame.locator('#evil').dispatchEvent('click');
   await expect(evil.value).toHaveText('{\n  "a": "safe\\u202e\\u200b\\u3164\\u034fhidden \u2764\ufe0f"\n}');
   await expect(evil.send).toBeDisabled();
   await expect(evil.send).toBeEnabled();
@@ -152,7 +153,7 @@ test('a page cannot press Send, flip a switch, speak for another card or hide wh
   });
   await expect(evil.value).toContainText('hidden');
   await expect(calm.value).toBeHidden();
-  await evil.frame.locator('#big').click();
+  await evil.frame.locator('#big').dispatchEvent('click');
   await expect(evil.frame.locator('#out')).toHaveText('RangeError');
   await expect(evil.note).toHaveText('The page\'s value is too large');
   await expect(evil.value).toBeHidden();
@@ -223,7 +224,7 @@ test('an unclear answer keeps the value for a retry under the same id, and feedb
   const { token } = await publish(self, '<button id="one">one</button><button id="two">two</button><script>one.onclick=()=>pi.send(1);two.onclick=()=>pi.send(2)</script><button id="long" onclick="pi.send(Array.from({length:40},(_,i)=>i))">long</button>');
   const { card, frame, value, send, note } = parts(page, token);
   await page.route('**/send', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{"state":"deliv' }), { times: 1 });
-  await frame.locator('#one').click();
+  await frame.locator('#one').dispatchEvent('click');
   await send.click();
   await expect(note).toContainText('No clear answer (HTTP 200). Send again to check');
   await expect(value).toHaveText('1');
@@ -232,7 +233,7 @@ test('an unclear answer keeps the value for a retry under the same id, and feedb
   await page.route('**/send', held.hold, { times: 1 });
   await send.click();
   const route = await held.received;
-  await frame.locator('#two').click();
+  await frame.locator('#two').dispatchEvent('click');
   await expect(value).toHaveText('2');
   await route.continue();
   await expect(note).toContainText('Earlier value: Sent');
@@ -243,7 +244,7 @@ test('an unclear answer keeps the value for a retry under the same id, and feedb
   expect(prompts(self)).toHaveLength(1);
   const more = card.getByText('More below');
   await expect(more).toBeHidden();
-  await frame.locator('#long').click();
+  await frame.locator('#long').dispatchEvent('click');
   await expect(more).toBeVisible();
   await shot(page, 'desktop-more-below');
   await value.evaluate(el => { el.scrollTop = el.scrollHeight; });
@@ -265,12 +266,16 @@ test('"Send without asking" works from the first touch, per card, and falls back
   await expect(value).toHaveText('"on load"');
   await expect(card.getByLabel('Send without asking')).toBeChecked();
   expect(prompts(self)).toEqual([]);
-  const use = frame.getByRole('button', { name: 'Use these settings' });
-  await use.click();
+  // A real click, for the touch it counts as; one aimed while the bar moves the frame gets lost.
+  const use = async () => {
+    await card.locator('iframe').click({ trial: true });
+    await frame.getByRole('button', { name: 'Use these settings' }).click();
+  };
+  await use();
   await expect(note).toContainText('Sent');
   expect(prompts(self)).toHaveLength(1);
   expect(prompts(self)[0]).toContain('sent automatically by the page (the user allowed this)');
-  await use.click();
+  await use();
   await expect(note).toContainText('sending too often');
   await expect(value).toContainText('"kick": 3');
   await send.click();
