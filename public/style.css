@@ -11565,6 +11565,7 @@ mark.comment-mark {
   margin: 6px 0 8px; padding: 8px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   border: 1px solid var(--line); border-radius: 4px; background: var(--bg-darker); font-family: var(--font-mono); font-size: 12px;
 }
+.page-card-more { margin: 0 0 8px; color: var(--text-bright, var(--text)); font-size: 12px; font-weight: 600; }
 .page-card-value .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--text-on-accent); }
 .page-card-value .btn-primary:disabled { opacity: 0.6; cursor: default; }
 .page-card.is-full {

@@ -39,6 +39,7 @@ const SHELL = `<div class="page-card-head"><strong class="page-card-title"></str
   <button type="button" class="btn-sm" data-page-card="full" aria-label="Open full screen">⤢</button></div>
 <div class="page-card-stage"></div>
 <div class="page-card-value" hidden><div>The page wants to send:</div><pre tabindex="0"></pre>
+  <div class="page-card-more" hidden>↓ More below: scroll to see the whole value</div>
   <button type="button" class="btn-sm btn-primary" data-page-card="send">Send to agent</button>
   <button type="button" class="btn-sm" data-page-card="discard">Discard</button></div>
 <div class="page-card-foot"><label><input type="checkbox" data-page-card="auto"> Send without asking</label>
@@ -152,7 +153,7 @@ export function createPageCards(options: {
     if (pinned) options.scroll(container);
   }
 
-  win.addEventListener('resize', () => { for (const card of cards.values()) if (card.height) setHeight(card, card.height); });
+  win.addEventListener('resize', () => { for (const card of cards.values()) { if (card.height) setHeight(card, card.height); syncBar(card); } });
 
   // Only the frame's own window names its card; its message carries no identity.
   win.addEventListener('message', event => {
@@ -167,7 +168,8 @@ export function createPageCards(options: {
       const text = typeof data.json === 'string' && data.json.length <= MAX_CARD_VALUE ? cardValueText(data.json) : null;
       if (text === null) { setValue(card, null); return note(card, 'The page\'s value is too large'); }
       setValue(card, { id: randomId(), text, at: Date.now() });
-      // A page that sends by itself on load would repeat at every reload: automatic sending starts with the user's first touch.
+      // A page that sends by itself on load would repeat at every reload, so automatic sending waits for the user's first touch.
+      // The page reports that touch, so this is a courtesy, not a guard: the switch and the server's rate limit are what bound it.
       if (data.touched === true && isOn(card, 'auto') && Date.now() > card.autoPausedUntil) void send(card, true);
     }
   });
@@ -176,13 +178,20 @@ export function createPageCards(options: {
 
   function setValue(card: Card, value: Card['value']): void {
     card.value = value;
-    if (value) { part(card, '.page-card-value pre').textContent = value.text; note(card, ''); setTimeout(() => syncBar(card), SETTLE_MS); }
+    if (value) {
+      const pre = part(card, '.page-card-value pre');
+      if (pre.textContent !== value.text) { pre.textContent = value.text; pre.scrollTop = 0; }
+      note(card, '');
+      setTimeout(() => syncBar(card), SETTLE_MS);
+    }
     syncBar(card);
   }
   const settled = (card: Card) => !!card.value && Date.now() - card.value.at >= SETTLE_MS;
   function syncBar(card: Card): void {
     part(card, '.page-card-value').hidden = !card.value;
     part<HTMLButtonElement>(card, '[data-page-card="send"]').disabled = card.sending || !settled(card);
+    const pre = part(card, '.page-card-value pre');
+    part(card, '.page-card-more').hidden = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 2;
   }
 
   async function send(card: Card, auto: boolean): Promise<void> {
@@ -245,6 +254,7 @@ export function createPageCards(options: {
     const button = part(card, '[data-page-card="full"]'), open = full?.card === card;
     button.textContent = open ? '✕ Close' : '⤢';
     button.setAttribute('aria-label', open ? 'Close full screen' : 'Open full screen');
+    syncBar(card);
   }
 
   // ---- the cards ----
@@ -258,6 +268,7 @@ export function createPageCards(options: {
       token, title: '', anchor: null, updatedAt: -1, el, frame: null, load: 0, height: 0, placed: false, here: false, value: null, sending: false, autoPausedUntil: 0,
     };
     for (const name of ['auto', 'net'] as const) part<HTMLInputElement>(card, `[data-page-card="${name}"]`).checked = isOn(card, name);
+    part(card, '.page-card-value pre').addEventListener('scroll', () => syncBar(card));
     el.addEventListener('click', event => {
       const action = event.target instanceof Element ? event.target.closest<HTMLElement>('button[data-page-card]')?.dataset.pageCard : null;
       if (action === 'full') { if (full?.card === card) closeFull(); else openFull(card); }

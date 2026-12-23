@@ -1793,11 +1793,14 @@ and the whole message, footer and omission marker included, at 32 KiB of UTF-8.
 - `installFramePolicy` limits every frame of the app to the computer-use viewer
   paths. A new framed viewer needs its path added there; never add plain
   `'self'`, because `/page/<token>` may use the network.
-- The CSP alone is not enough: Chrome lets WebRTC and `<link rel=prerender>`
-  past it. The `LOCK` prelude removes both, and nested frames, which would bring
-  a fresh global. Still open: Chrome connects to the target of a navigation
-  before it blocks it (no request, but a hostname can carry a few bytes), and
-  `LOCK` relies on Trusted Types for markup built at run time.
+- "No internet" is best effort, not a boundary; the sandbox (no reach to
+  pi-dish) is one. The CSP alone is not enough: Chrome lets WebRTC and
+  `<link rel=prerender>` past it. The `LOCK` prelude removes both, and nested
+  frames, which would bring a fresh global, by closing each way known to make
+  such an element; a new browser API can open another. Still open: Chrome
+  connects once to the target of a navigation before it blocks it (no request,
+  but a hostname can carry a few bytes), and browsers without Trusted Types
+  (older Safari and Firefox) do not check markup built at run time.
 - Messages count only from a card's own `contentWindow`. The value sent is the
   text shown, hidden characters escaped; Send waits 500 ms after a change. For
   omp, `valueText` writes what `literalPrompt` would mark as `\u` escapes, so
@@ -1807,7 +1810,10 @@ and the whole message, footer and omission marker included, at 32 KiB of UTF-8.
 - Moving an iframe in the DOM reloads it (except by `moveBefore`), so `sync()`
   leaves a placed card alone and full screen is a class on the card. A card
   published again during full screen moves when that closes.
-- A private session's card is served only behind its PIN; its `/page/` link is 404.
+- A private session's card is served only behind its PIN, and its `/page/` link
+  is 404 on both listeners. `card.private` is stored at publishing or when first
+  seen, so this holds after the transcript is gone; `DELETE /api/sessions/:id`
+  revokes such cards (never the HTML file). `isPrivate` is the one check.
 
 ## Review decks (src/core/reviews.ts, src/core/review-handlers.ts, skills/pi-dish-review)
 

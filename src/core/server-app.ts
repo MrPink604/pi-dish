@@ -150,6 +150,13 @@ export function startServer(rootDirectory: string): Server {
     authTokenConfigured: accessHandlers.hasAuthToken,
     onBrokerEvent: event => { cuAgentLeases.handleBrokerEvent(event); },
   });
+  // A sandboxed page (published page, page card with internet access) has an opaque origin: it may
+  // not write to any API but its page's comments, even blind (`no-cors`) on an open network.
+  // First of all routes, so it also covers the raw computer-use proxy.
+  app.use(['/api', '/hosts'], (req, res, next) => {
+    if (req.headers.origin !== 'null' || /^(?:GET|HEAD|OPTIONS)$/.test(req.method) || /^\/api\/page-comments\//i.test(req.baseUrl + req.path)) return next();
+    res.status(403).set('Cache-Control', 'no-store').json({ error: 'a sandboxed page cannot call this API' });
+  });
   // Raw cua-spacesd viewer/gRPC-Web proxy: mounted before compression and
   // jsonBody so binary gRPC-Web payloads pass untouched, behind strict bearer auth.
   app.use('/api/cu/spaces', accessHandlers.requireBearer, cuHandlers.spacesProxy);
@@ -167,12 +174,6 @@ export function startServer(rootDirectory: string): Server {
     alertIntake.middleware(req, res, next);
   });
   app.use(accessHandlers.cors);
-  // A sandboxed page (published page, page card with internet access) has an opaque origin: it may
-  // not write to any API but its page's comments, even blind (`no-cors`) on an open network.
-  app.use(['/api', '/hosts'], (req, res, next) => {
-    if (req.headers.origin !== 'null' || /^(?:GET|HEAD|OPTIONS)$/.test(req.method) || /^\/api\/page-comments\//i.test(req.baseUrl + req.path)) return next();
-    res.status(403).set('Cache-Control', 'no-store').json({ error: 'a sandboxed page cannot call this API' });
-  });
   const publicRoot = path.join(rootDirectory, 'public');
   const staticAssets = createStaticAssetMiddleware(publicRoot);
   app.use(staticAssets.serve);
@@ -592,6 +593,8 @@ export function startServer(rootDirectory: string): Server {
     privateRefused: privateSessions.refused,
     lastMessageIndex,
     cardsChanged: id => pageCardHandlers.changed(id),
+    cardIsPrivate: (token, page) => pageCardHandlers.isPrivate(token, page),
+    cardRefused: (req, token, page) => pageCardHandlers.refused(req, token, page),
   });
   function lastMessageIndex(id: string): number | null {
     const source = findSessionSource(id);
@@ -765,6 +768,7 @@ export function startServer(rootDirectory: string): Server {
   const pageCardHandlers = createPageCardHandlers({
     sessionKnown,
     deliverMessage: (sessionId, text) => sessionCommandHandlers.deliverText(sessionId, text, 'this session is not running'),
+    sessionIsPrivate, unlocked: privateUnlocked, transcriptFile: id => findSessionFile(id, { exact: true }),
   });
   app.get('/api/sessions/:id/cards', pageCardHandlers.list);
   app.get('/api/sessions/:id/cards/:token', pageCardHandlers.html);
@@ -882,7 +886,9 @@ export function startServer(rootDirectory: string): Server {
   });
   app.delete('/api/sessions/:id', (req: ApplicationRequest, res: ApplicationResponse) => {
     try {
+      const revokeCards = pageCardHandlers.beforeDelete();
       const result = deleteSession(req.params.id);
+      revokeCards(result.deleted);
       uploadHandlers.removeSession(req.params.id);
       composerDrafts.removeSession(req.params.id);
       reviewHandlers.removeSession(req.params.id);

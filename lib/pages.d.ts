@@ -9,11 +9,15 @@ export interface CreatePageOptions {
     /** Shows the page as a live card in that session's transcript; publishing without it keeps an existing card. */
     card?: PageCard | null;
 }
-/** Where a page shows as a live card (page-cards.ts): after which message, and when it was last published there. */
+/**
+ * Where a page shows as a live card (page-cards.ts): after which message, and when it was last published there.
+ * `private` is set once its session was seen to be private, and outlives that session's transcript.
+ */
 export interface PageCard {
     sessionId: string;
     anchor: number | null;
     at: number;
+    private?: boolean;
 }
 /** A newly constructed persistence record, before a later untrusted disk read. */
 export interface PageRecord {
@@ -46,5 +50,6 @@ export declare function bindFormRecipient(token: string, sessionId: string): voi
 export declare function getPage(token: string): PageDto | null;
 /** A page's card, or null when it has none or the stored one is malformed. */
 export declare function pageCard(page: PageDto): PageCard | null;
+export declare function markCardPrivate(token: string): void;
 /** Newest first; do not drop malformed rows that the legacy list exposed. */
 export declare function listPages(): ListedPageDto[];

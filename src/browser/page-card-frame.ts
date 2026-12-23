@@ -9,7 +9,8 @@ export const MAX_CARD_VALUE = 16 * 1024;
 export const CARD_PING = 'pi-dish-card-ping';
 
 const LOCKED_POLICY = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; "
-  + "img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; require-trusted-types-for 'script'";
+  + "img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; "
+  + "require-trusted-types-for 'script'; trusted-types default";
 const INTERNET_POLICY = "default-src https: data: blob:; script-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; "
   + "style-src https: data: 'unsafe-inline'; connect-src https: wss: data: blob:; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
 
@@ -31,24 +32,30 @@ post({type:'height',height:document.documentElement.getBoundingClientRect().heig
  * Chrome (159) lets two things past the policy: WebRTC, and the GET that
  * `<link rel=prerender>` makes. The page therefore gets neither RTC
  * constructors nor any way to make a link or a nested frame (a fresh global
- * with its own RTC): not by tag name, constructor, markup (the default Trusted
- * Types policy) or a javascript: URL's document. It runs first and keeps its
- * own references, so page code cannot patch it out.
+ * with its own RTC): not by tag name, constructor, a new document's root,
+ * markup (the default Trusted Types policy, the only one the CSP allows) or a
+ * javascript: URL's document. It runs first and keeps its own references, so
+ * page code cannot patch it out. `trustedTypes` itself goes, so libraries use
+ * the default policy instead of failing to make their own. All this is best
+ * effort: a list of the ways known today, and without Trusted Types (older
+ * Safari and Firefox) markup built at run time is not covered.
  */
 const LOCK = String.raw`(()=>{
 const {apply}=Reflect,{exec}=RegExp.prototype,{slice}=String.prototype,D=Document.prototype;
-for(const k of Object.getOwnPropertyNames(window))if(/^(webkit)?RTC|^HTML(Link|IFrame|Frame|FrameSet|Object|Embed)Element$|^XSLTProcessor$/.test(k))delete window[k];
-for(const o of[Element.prototype,ShadowRoot.prototype,D,Document])for(const k of Object.getOwnPropertyNames(o))if(/^(setHTML|parseHTML|write|writeln|open)$|^stream/.test(k))delete o[k];
-const tag=/^(?:[^]*:)?(?:link|i?frame|frameset|object|embed)$/i,markup=/<(?=(?:[^\s<>\/]*:)?(?:link|i?frame|frameset|object|embed)[\s\/>]|!ENTITY)/i;
-const guard=(make,i)=>function(...a){a[i]=''+a[i];if(apply(exec,tag,[a[i]]))a[i]='x-blocked';return apply(make,this,a)};
-D.createElement=guard(D.createElement,0);D.createElementNS=guard(D.createElementNS,1);
+for(const k of Object.getOwnPropertyNames(window))if(/^(webkit)?RTC|^HTML(Link|(I|Fenced)?Frame|FrameSet|Object|Embed)Element$|^XSLTProcessor$/.test(k))delete window[k];
+for(const o of[Element.prototype,CharacterData.prototype,ShadowRoot.prototype,D,Document])for(const k of Object.getOwnPropertyNames(o))
+if(/^(?!inner|outer|get|insertAdjacent).*HTML(Unsafe)?$|^(write|writeln|open)$/.test(k))delete o[k];
+const tag=/^(?:[^]*:)?(?:link|(?:i|fenced)?frame|frameset|object|embed)$/i,markup=/<(?=(?:[^\s<>\/]*:)?(?:link|(?:i|fenced)?frame|frameset|object|embed)[\s\/>]|!ENTITY)/i;
+const guard=(o,k,i)=>{const make=o[k];o[k]=function(...a){a[i]=''+(a[i]??'');if(apply(exec,tag,[a[i]]))a[i]='x-blocked';return apply(make,this,a)}};
+guard(D,'createElement',0);guard(D,'createElementNS',1);guard(DOMImplementation.prototype,'createDocument',1);
 window.trustedTypes?.createPolicy('default',{createScriptURL:s=>s,createScript:(s,type,sink)=>sink==='Location href'?null:s,
 createHTML(s){let out='',m;while(m=apply(exec,markup,[s])){out+=apply(slice,s,[0,m.index+1])+'x-';s=apply(slice,s,[m.index+1])}return out+s}});
+delete window.trustedTypes;
 })()`;
 
 /** The frame's `srcdoc`. `<base>` comes before the policy that forbids the page another one: `#anchors` stay in the page. */
 export function cardDocument(html: string, internet: boolean): string {
-  const page = internet ? html : html.replace(/<(link|iframe|frameset|object|embed)(?=[\s/>])/gi,
+  const page = internet ? html : html.replace(/<(link|(?:i|fenced)?frame|frameset|object|embed)(?=[\s/>])/gi,
     (_match, tag: string) => tag.toLowerCase() === 'link' ? '<meta' : `<x-${tag}`);
   return '<!doctype html><meta charset="utf-8"><base href="about:srcdoc">'
     + `<meta http-equiv="Content-Security-Policy" content="${internet ? INTERNET_POLICY : LOCKED_POLICY}">`
@@ -64,13 +71,14 @@ export function cardDocument(html: string, internet: boolean): string {
 export function installFramePolicy(document: Document, origin: string): void {
   const meta = document.createElement('meta');
   meta.httpEquiv = 'Content-Security-Policy';
-  // CSP has no syntax for a literal IPv6 host.
-  meta.content = `frame-src ${origin.includes('[') ? "'self'" : `${origin}/api/cu/spaces/viewer/ ${origin}/hosts/`}`;
+  // CSP has no syntax for a literal IPv6 host: there the computer-use viewer stays out too.
+  meta.content = `frame-src ${origin.includes('[') ? "'none'" : `${origin}/api/cu/spaces/viewer/ ${origin}/hosts/`}`;
   document.head.append(meta);
 }
 
 // Characters that could hide or reorder text on screen; JSON.stringify already escapes the C0 controls.
-const HIDDEN_RE = /[\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]|\udb40[\udc00-\udfff]/g;
+// U+FE0F stays: ordinary emoji carry it.
+const HIDDEN_RE = /[\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0e\ufeff\uffa0\ufff9-\ufffb]|\udb40[\udc00-\udfff]/g;
 
 /** The exact text shown to the user and sent: valid JSON with hidden characters escaped. Null when it is not JSON or too large. */
 export function cardValueText(json: string): string | null {

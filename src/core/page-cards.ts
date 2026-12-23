@@ -5,7 +5,9 @@
  * HTML in its own sandboxed frame (src/browser/page-cards.ts); a value the
  * page proposes comes back here as text and reaches the session as a message.
  */
+import type { IncomingMessage } from 'http';
 import fs = require('fs');
+import path = require('path');
 import type { ApplicationRequest, ApplicationResponse, RouteHandler } from './http-boundary';
 import { errorMessage, errorStatus, requestBody } from './http-boundary';
 import { literalPrompt, visibleText } from './page-forms';
@@ -28,6 +30,11 @@ export interface PageCardPorts {
   sessionKnown(sessionId: string): boolean;
   /** Resolves to null once the session took it, or to why that is unconfirmed (SessionCommandHandlers.deliverText). */
   deliverMessage(sessionId: string, text: string): Promise<string | null>;
+  /** Whether the session's transcript is in a private root now. */
+  sessionIsPrivate(sessionId: string): boolean;
+  /** Whether the request carries the private-session PIN's unlock. */
+  unlocked(req: IncomingMessage): boolean;
+  transcriptFile(sessionId: string): string | null;
 }
 export interface PageCardHandlers {
   list: RouteHandler;
@@ -36,6 +43,12 @@ export interface PageCardHandlers {
   /** Tells a session's open streams that its cards changed; they read the list again. */
   changed(sessionId: string): void;
   subscribe(sessionId: string, listener: () => void): () => void;
+  /** Whether a page is a private session's card. Once seen private it stays so, whatever becomes of the transcript. */
+  isPrivate(token: string, page: pages.PageDto): boolean;
+  /** isPrivate, for a request without the unlock. */
+  refused(req: IncomingMessage, token: string, page: pages.PageDto): boolean;
+  /** Call before deleting transcripts, and the result with the files that went: it revokes their private sessions' cards. */
+  beforeDelete(): (deleted: readonly string[]) => void;
 }
 interface SendOutcome { state: 'delivered' | 'uncertain' | 'failed'; error: string | null }
 
@@ -75,6 +88,18 @@ export function createPageCardHandlers(ports: PageCardPorts): PageCardHandlers {
   const sends = new Map<string, Promise<SendOutcome>>();
   const automatic = new Map<string, number[]>();
 
+  function isPrivate(token: string, page: pages.PageDto): boolean {
+    const card = pages.pageCard(page);
+    if (!card || card.private) return !!card;
+    if (!ports.sessionIsPrivate(card.sessionId)) return false;
+    pages.markCardPrivate(token);
+    return true;
+  }
+  const refused = (req: IncomingMessage, token: string, page: pages.PageDto) => isPrivate(token, page) && !ports.unlocked(req);
+  function changed(sessionId: string): void {
+    for (const listener of listeners.get(sessionId) ?? []) { try { listener(); } catch {} }
+  }
+
   function route(handler: (req: ApplicationRequest, res: ApplicationResponse, sessionId: string) => unknown): RouteHandler {
     return async (req, res) => {
       try {
@@ -82,6 +107,7 @@ export function createPageCardHandlers(ports: PageCardPorts): PageCardHandlers {
         try { sessionId = canonicalSessionId(req.params.id); } catch { return void res.status(400).json({ error: 'Invalid session ID' }); }
         if (!ports.sessionKnown(sessionId)) return void res.status(404).json({ error: 'Session not found' });
         res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
         await handler(req, res, sessionId);
       } catch (error) {
         if (!res.headersSent) res.status(errorStatus(error, 500)).json({ error: errorMessage(error) });
@@ -91,15 +117,15 @@ export function createPageCardHandlers(ports: PageCardPorts): PageCardHandlers {
   /** The page behind a card, only while it is this session's card. */
   function cardOf(req: ApplicationRequest, res: ApplicationResponse, sessionId: string): pages.PageDto | null {
     const page = pages.getPage(req.params.token);
-    if (page && pages.pageCard(page)?.sessionId === sessionId) return page;
+    if (page && pages.pageCard(page)?.sessionId === sessionId && !refused(req, req.params.token, page)) return page;
     res.status(404).json({ error: 'This page is no longer published' });
     return null;
   }
 
-  const list = route((_req, res, sessionId) => {
+  const list = route((req, res, sessionId) => {
     const cards = pages.listPages().flatMap(page => {
       const card = pages.pageCard(page);
-      return card?.sessionId === sessionId
+      return card?.sessionId === sessionId && !refused(req, String(page.token), page)
         ? [{ token: page.token, title: typeof page.title === 'string' ? page.title : '', anchorMessageIndex: card.anchor, updatedAt: card.at }] : [];
     });
     res.json({ cards: cards.sort((a, b) => a.updatedAt - b.updatedAt).slice(-MAX_LISTED) });
@@ -157,8 +183,19 @@ export function createPageCardHandlers(ports: PageCardPorts): PageCardHandlers {
   });
 
   return {
-    list, html, send,
-    changed(sessionId) { for (const listener of listeners.get(sessionId) ?? []) { try { listener(); } catch {} } },
+    list, html, send, changed, isPrivate, refused,
+    beforeDelete() {
+      const cards = pages.listPages().flatMap(page => {
+        const token = String(page.token), sessionId = pages.pageCard(page)?.sessionId, file = sessionId && ports.transcriptFile(sessionId);
+        return file && isPrivate(token, page) ? [{ token, sessionId, file }] : [];
+      });
+      return deleted => {
+        // A deleted folder holds the session's subagent transcripts.
+        for (const { token, sessionId, file } of cards) {
+          if (deleted.some(gone => file === gone || file.startsWith(gone + path.sep)) && pages.revokePage(token)) changed(sessionId);
+        }
+      };
+    },
     subscribe(sessionId, listener) {
       let key: string;
       try { key = canonicalSessionId(sessionId); } catch { return () => {}; }

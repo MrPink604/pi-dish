@@ -10,27 +10,30 @@ import { execFile, fork } from 'node:child_process';
 import { once } from 'node:events';
 import fs = require('node:fs');
 import http = require('node:http');
+import net = require('node:net');
 import path = require('node:path');
 import { promisify } from 'node:util';
 import { formatCardMessage } from '../lib/page-cards.js';
 import { literalPrompt } from '../lib/page-forms.js';
-import { present, record, records } from './test-types.js';
+import { routeSessionId } from '../lib/session-ownership.js';
+import { nativeId, present, record, records } from './test-types.js';
 import { createTestTempDir, sanitizeTestEnv } from './test-env.js';
 import { sseReader } from './sse-reader.js';
 
 const CLI = path.join(__dirname, '..', 'skills', 'pi-dish-pages', 'scripts', 'pi-dish-pages.js');
-const SESSION = '2026-12-23T09-00-00-cards001', OTHER = '2026-12-23T09-00-00-cards002', PRIVATE = '2026-12-23T09-00-00-cards003';
+const SESSION = '2026-12-23T09-00-00-cards001', OTHER = '2026-12-23T09-00-00-cards002';
 const children: ChildProcess[] = [];
 const prompts: string[] = [];
 const home = createTestTempDir('pi-dish-cards-'), hubHome = createTestTempDir('pi-dish-cards-hub-');
 const tuner = path.join(home, 'project', 'tuner.html');
-let owner = '', hub = '';
+const sessions = path.join(home, '.pi', 'agent', 'sessions', 'project'), privateRoot = path.join(home, '.local', 'state', 'pi-dish', 'private-sessions');
+let owner = '', hub = '', share = '';
 test.after(() => { for (const child of children) child.kill('SIGKILL'); });
 
-async function boot(dir: string, live?: string): Promise<string> {
+async function boot(dir: string, live?: string, sharePort = ''): Promise<string> {
   fs.mkdirSync(path.join(dir, 'tmux'), { recursive: true });
   const child = fork(path.join(__dirname, 'fixtures', 'browser-server.js'), [], {
-    env: { ...sanitizeTestEnv(), HOME: dir, TMUX_TMPDIR: path.join(dir, 'tmux'), ...(live ? { PI_DISH_TEST_LIVE_SESSION: live } : {}) }, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    env: { ...sanitizeTestEnv(), HOME: dir, TMUX_TMPDIR: path.join(dir, 'tmux'), PI_DISH_SHARE_PORT: sharePort, ...(live ? { PI_DISH_TEST_LIVE_SESSION: live } : {}) }, stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
   children.push(child);
   child.on('message', event => {
@@ -42,7 +45,7 @@ async function boot(dir: string, live?: string): Promise<string> {
 function writeSession(dir: string, id: string): void {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, `${id}.jsonl`), [
-    { type: 'session', cwd: path.join(home, 'project'), timestamp: '2026-12-23T09:00:00.000Z' },
+    { type: 'session', id, cwd: path.join(home, 'project'), timestamp: '2026-12-23T09:00:00.000Z' },
     { type: 'message', message: { role: 'user', content: 'make a tuner' } },
     { type: 'message', message: { role: 'assistant', content: 'here it is' } },
   ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
@@ -76,12 +79,16 @@ test('a value is one message: named, marked as data, and literal text for omp', 
 });
 
 test('the CLI publishes a card; the hub lists it, serves its HTML as JSON and delivers one exact message', async () => {
-  const sessions = path.join(home, '.pi', 'agent', 'sessions', 'project');
   for (const id of [SESSION, OTHER]) writeSession(sessions, id);
-  writeSession(path.join(home, '.local', 'state', 'pi-dish', 'private-sessions', 'pi'), PRIVATE);
   fs.mkdirSync(path.dirname(tuner), { recursive: true });
   fs.writeFileSync(tuner, '<h1>Tuner</h1>');
-  owner = await boot(home, SESSION);
+  const probe = net.createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const address = probe.address();
+  assert.ok(address && typeof address === 'object');
+  probe.close();
+  share = `http://127.0.0.1:${address.port}`;
+  owner = await boot(home, SESSION, String(address.port));
   fs.mkdirSync(path.join(hubHome, '.pi', 'dish'), { recursive: true });
   fs.writeFileSync(path.join(hubHome, '.pi', 'dish', 'settings.json'), JSON.stringify({ remotes: [{ name: 'owner', url: owner }] }));
   hub = await boot(hubHome);
@@ -92,6 +99,7 @@ test('the CLI publishes a card; the hub lists it, serves its HTML as JSON and de
   assert.deepEqual({ ...card, updatedAt: 0 }, { token, title: 'Tuner', anchorMessageIndex: 1, updatedAt: 0 });
   const served = await fetch(cards(`/${token}`));
   assert.match(String(served.headers.get('content-type')), /^application\/json/);
+  assert.equal(served.headers.get('x-content-type-options'), 'nosniff');
   assert.deepEqual(await served.json(), { html: '<h1>Tuner</h1>' });
 
   const sent = { id: 'send-0001', value: '{"kick":3}' };
@@ -125,6 +133,9 @@ test('sends are bounded, checked, tied to the card\'s own session and rate limit
   assert.equal((await blind(cards(`/${token}/send`, SESSION, owner))).status, 403, 'a sandboxed page cannot call the API');
   assert.equal((await blind(cards(`/${token}/send`))).status, 403);
   assert.equal((await blind(`${owner}/api/sessions/${SESSION}/message`)).status, 403);
+  const spaces = `${owner}/api/cu/spaces/cua.env.v1.PresenceService/Join`;
+  assert.equal((await blind(spaces)).status, 403, 'nor the raw computer-use proxy');
+  assert.equal((await fetch(spaces, { method: 'POST', headers: { Origin: owner } })).status, 404, 'which answers the app itself: no broker here');
   assert.equal(prompts.length, before + 2);
 });
 
@@ -159,22 +170,84 @@ test('publishing again, a missing file and revoking all reach the open session',
   } finally { stream.close(); }
 });
 
-test('a private session\'s card stays behind the PIN', async () => {
-  fs.writeFileSync(tuner, 'private tuner');
+test('a private session\'s card stays shut without the PIN: also when the session is deleted, unlinked or made private later', async () => {
   await call(`${owner}/api/private-sessions/pin`, { pin: '4321' }, {}, 'PUT');
   const unlocked = { 'x-pi-dish-private-unlock': String((await call(`${owner}/api/private-sessions/unlock`, { pin: '4321' })).body.token) };
-  assert.match(await publish(owner, tuner, '--card', '--title', 'Private'), /card: shown/);
-  const { body } = await call(`${owner}/api/pages`, { path: tuner, card: true, sessionId: PRIVATE }, unlocked);
-  assert.deepEqual(body.card, { private: true });
-  const token = String(body.token);
-  assert.equal((await call(cards('', PRIVATE))).status, 404);
-  assert.equal((await call(cards(`/${token}`, PRIVATE))).status, 404);
-  assert.equal((await fetch(`${owner}/page/${token}`)).status, 404);
-  assert.ok(!(await (await fetch(`${owner}/api/pages`)).text()).includes(token));
-  assert.deepEqual((await call(cards(`/${token}`, PRIVATE), undefined, unlocked)).body, { html: 'private tuner' });
+  const file = (name: string) => path.join(home, 'project', `${name}.html`);
+  const card = async (name: string, sessionId: string) => {
+    fs.writeFileSync(file(name), name);
+    // A locked publish works: a private session's agent has no PIN.
+    const { status, body } = await call(`${owner}/api/pages`, { path: file(name), card: true, sessionId });
+    assert.equal(status, 200, name);
+    return { token: String(body.token), hidden: record(body.card).private };
+  };
+  /** What a request without the unlock gets from every way to a page. */
+  const reach = async (token: string) => {
+    const status = async (url: string, init?: RequestInit) => (await fetch(url, init)).status;
+    const anchor = { type: 'text', quote: 'x', prefix: '', suffix: '' }, comments = `${owner}/api/page-comments/${token}`;
+    const comment = (body: object) => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return {
+      page: await status(`${owner}/page/${token}`), share: await status(`${share}/page/${token}`), listed: (await (await fetch(`${owner}/api/pages`)).text()).includes(token),
+      comments: await status(comments), comment: await status(comments, comment({ body: 'hi', anchor })),
+      target: await status(`${owner}/api/comments`, comment({ body: 'hi', target: { kind: 'page', pageToken: token, anchor } })),
+    };
+  };
+  const shut = { page: 404, share: 404, listed: false, comments: 404, comment: 404, target: 400 };
+  const open = { page: 200, share: 200, listed: true, comments: 200, comment: 201, target: 201 };
+  const stored = () => fs.readFileSync(path.join(home, '.pi', 'dish', 'pages.json'), 'utf8');
+  const remove = async (id: string) => assert.equal((await call(`${owner}/api/sessions/${id}`, undefined, unlocked, 'DELETE')).status, 200);
+  const id = (name: string) => `2026-12-23T09-00-00-${name}`;
+
+  for (const how of ['deleted', 'unlinked']) {
+    writeSession(path.join(privateRoot, 'pi'), id(how));
+    const { token, hidden } = await card(how, id(how));
+    assert.equal(hidden, true);
+    assert.deepEqual(await reach(token), shut, how);
+    assert.equal((await call(cards('', id(how)))).status, 404);
+    assert.equal((await call(cards(`/${token}`, id(how)))).status, 404);
+    assert.deepEqual((await call(cards(`/${token}`, id(how)), undefined, unlocked)).body, { html: how });
+    if (how === 'deleted') await remove(id(how)); else fs.rmSync(path.join(privateRoot, 'pi', `${id(how)}.jsonl`));
+    assert.deepEqual(await reach(token), shut, how);
+    assert.equal(stored().includes(token), how === 'unlinked');
+    assert.ok(fs.existsSync(file(how)), 'the HTML file is the user\'s');
+  }
+
+  for (const how of ['later-deleted', 'later-unlinked']) {
+    writeSession(sessions, id(how));
+    const { token, hidden } = await card(how, id(how));
+    assert.equal(hidden, false);
+    assert.deepEqual(await reach(token), open, how);
+    const moved = path.join(privateRoot, 'pi', `${id(how)}.jsonl`);
+    fs.renameSync(path.join(sessions, `${id(how)}.jsonl`), moved);
+    if (how === 'later-deleted') await remove(id(how));
+    else {
+      assert.deepEqual(await reach(token), shut, how);
+      fs.rmSync(moved);
+    }
+    assert.deepEqual(await reach(token), shut, how);
+    assert.equal(stored().includes(token), how === 'later-unlinked');
+  }
+
+  // Deleting a private OMP session takes its subagents' transcripts, so their cards too.
+  const parent = id('omp-parent'), child = routeSessionId('omp', nativeId(id('omp-child')));
+  writeSession(path.join(privateRoot, 'omp'), parent);
+  writeSession(path.join(privateRoot, 'omp', parent), id('omp-child'));
+  const nested = await card('nested', child);
+  assert.equal(nested.hidden, true);
+  await remove(routeSessionId('omp', nativeId(parent)));
+  assert.deepEqual(await reach(nested.token), shut);
+  assert.ok(!stored().includes(nested.token));
+
+  // An ordinary session's link outlives it, as before cards.
+  writeSession(sessions, id('ordinary'));
+  const ordinary = await card('ordinary', id('ordinary'));
+  await remove(id('ordinary'));
+  const { page, share: shared, listed } = await reach(ordinary.token);
+  assert.deepEqual({ page, shared, listed }, { page: 200, shared: 200, listed: true });
 });
 
 test('with a pi-dish from before cards the CLI says that only the link works', async () => {
+  fs.writeFileSync(tuner, 'tuner');
   const old = http.createServer((_req, res) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ token: 'tok', path: '/page/tok', url: null, form: null })); });
   await once(old.listen(0, '127.0.0.1'), 'listening');
   try {

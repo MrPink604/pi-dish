@@ -1,6 +1,7 @@
 // Generated from src/core/publication-handlers.ts; edit that source and run npm run build:core.
 import type { Request, RequestHandler } from 'express';
 import type { ParsedQs } from 'qs';
+import * as pages from './pages';
 import type { SessionSource } from './session-source';
 import type { SessionOwnership } from './session-ownership';
 import type { CatalogRuntime } from './session-catalog-runtime';
@@ -28,8 +29,10 @@ export interface PublicationPorts {
     privateRefused(req: PublicationRequest, sessionId: string): boolean;
     /** The transcript's last message index, where a new page card goes; null when unknown. */
     lastMessageIndex(sessionId: string): number | null;
-    /** A session's page cards changed (published again or revoked). */
+    /** Page cards (PageCardHandlers): changed, isPrivate, refused. */
     cardsChanged(sessionId: string): void;
+    cardIsPrivate(token: string, page: pages.PageDto): boolean;
+    cardRefused(req: PublicationRequest, token: string, page: pages.PageDto): boolean;
 }
 export interface PublicationHandlers {
     importShare: PublicationHandler;

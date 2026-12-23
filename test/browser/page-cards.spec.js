@@ -35,6 +35,22 @@ function parts(page, token) {
     const card = page.locator(`.page-card[data-token="${token}"]`);
     return { card, frame: card.frameLocator('iframe'), value: card.locator('.page-card-value pre'), send: card.getByRole('button', { name: 'Send to agent' }), note: card.locator('.page-card-note') };
 }
+/** Local TCP and UDP listeners; `left` names what a page managed to send them. */
+async function listeners() {
+    const left = [];
+    const tcp = net.createServer(socket => { socket.on('error', () => { }); socket.on('data', data => { left.push(data.toString('latin1').split('\r\n')[0]); socket.end(); }); }).listen(0, '127.0.0.1');
+    const udp = dgram.createSocket('udp4').on('message', () => left.push('udp')).bind(0, '127.0.0.1');
+    await Promise.all([(0, node_events_1.once)(tcp, 'listening'), (0, node_events_1.once)(udp, 'listening')]);
+    const web = `http://127.0.0.1:${portOf(tcp)}`;
+    const rtc = `const p=new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:${udp.address().port}'}]});p.createDataChannel('x');p.setLocalDescription()`;
+    return { left, web, tls: web.replace('http', 'https'), nested: `<script>fetch('${web}/nested').catch(()=>{});${rtc}<\\/script>`, close() { tcp.close(); udp.close(); } };
+}
+function portOf(server) {
+    const address = server.address();
+    if (!address || typeof address === 'string')
+        throw new Error('no port');
+    return address.port;
+}
 async function shot(page, name) {
     const dir = process.env.PAGE_CARDS_SCREENSHOT_DIR;
     if (!dir)
@@ -98,23 +114,32 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
 (0, fixtures_js_1.test)('a page cannot press Send, flip a switch, speak for another card or hide what it sends', async ({ page, fleet }) => {
     const { self } = fleet;
     await fleet.row(self).click();
-    const calm = parts(page, (await publish(self, TUNER, 'Calm')).token);
+    const calmToken = (await publish(self, TUNER, 'Calm')).token, calm = parts(page, calmToken);
     await (0, fixtures_js_1.expect)(calm.frame.locator('#now')).toHaveText('3');
     const { token } = await publish(self, `<button id="evil">evil</button><button id="big">big</button><p id="out"></p><script>
     const reach=[];for(const f of[()=>parent.document.body,()=>localStorage.length,()=>document.cookie,()=>top.location.href])try{f();reach.push('open')}catch(e){reach.push(e.name)}
     out.textContent=reach.join();pi.send('on load');
-    evil.onclick=()=>{for(const m of[{type:'press'},{type:'auto',on:true},{type:'send',json:'"forged"',token:'${'x'.repeat(22)}',touched:true}])parent.postMessage({piDishCard:1,...m},'*');
-      parent.frames[0].postMessage('pi-dish-card-ping','*');pi.send({a:'safe\\u202e\\u200bhidden'})};
+    evil.onclick=()=>{for(const m of[{type:'press'},{type:'auto',on:true},{type:'send',json:'"forged"',token:'${calmToken}',touched:true}])parent.postMessage({piDishCard:1,...m},'*');
+      parent.frames[0].postMessage('pi-dish-card-ping','*');pi.send({a:'safe\\u202e\\u200b\\u3164\\u034fhidden \u2764\ufe0f'})};
     big.onclick=()=>{try{pi.send('x'.repeat(20000))}catch(e){out.textContent=e.name}parent.postMessage({piDishCard:1,type:'send',json:'"'+'\\u200b'.repeat(9000)+'"'},'*')}</script>`, 'Hostile');
     const evil = parts(page, token);
     await (0, fixtures_js_1.expect)(evil.frame.locator('#out')).toHaveText('SecurityError,SecurityError,SecurityError,SecurityError');
     await (0, fixtures_js_1.expect)(evil.value).toHaveText('"on load"');
     await evil.frame.locator('#evil').click();
-    await (0, fixtures_js_1.expect)(evil.value).toHaveText('{\n  "a": "safe\\u202e\\u200bhidden"\n}');
+    await (0, fixtures_js_1.expect)(evil.value).toHaveText('{\n  "a": "safe\\u202e\\u200b\\u3164\\u034fhidden \u2764\ufe0f"\n}');
     await (0, fixtures_js_1.expect)(evil.send).toBeDisabled();
     await (0, fixtures_js_1.expect)(evil.send).toBeEnabled();
     await (0, fixtures_js_1.expect)(evil.card.getByLabel('Send without asking')).not.toBeChecked();
     await (0, fixtures_js_1.expect)(calm.value).toBeHidden();
+    // Even from a card's own window, only the sandbox's opaque origin counts.
+    const claim = (origin) => calm.card.locator('iframe').evaluate((el, from) => {
+        dispatchEvent(new MessageEvent('message', { source: el instanceof HTMLIFrameElement ? el.contentWindow : null, origin: from, data: { piDishCard: 1, type: 'send', json: '"claimed"' } }));
+    }, origin);
+    await claim(self.base);
+    await (0, fixtures_js_1.expect)(calm.value).toBeHidden();
+    await claim('null');
+    await (0, fixtures_js_1.expect)(calm.value).toHaveText('"claimed"');
+    await calm.card.getByRole('button', { name: 'Discard' }).click();
     // Neither the app's own window nor a frame outside any card is a card.
     await page.evaluate(() => {
         postMessage({ piDishCard: 1, type: 'send', json: '"window"' }, '*');
@@ -193,7 +218,7 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     page.on('request', request => { if (request.url().endsWith('/send'))
         posted.push(request.postDataJSON()); });
     await fleet.row(self).click();
-    const { token } = await publish(self, '<button id="one">one</button><button id="two">two</button><script>one.onclick=()=>pi.send(1);two.onclick=()=>pi.send(2)</script>');
+    const { token } = await publish(self, '<button id="one">one</button><button id="two">two</button><script>one.onclick=()=>pi.send(1);two.onclick=()=>pi.send(2)</script><button id="long" onclick="pi.send(Array.from({length:40},(_,i)=>i))">long</button>');
     const { card, frame, value, send, note } = parts(page, token);
     await page.route('**/send', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{"state":"deliv' }), { times: 1 });
     await frame.locator('#one').click();
@@ -214,6 +239,13 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     (0, fixtures_js_1.expect)(posted).toHaveLength(2);
     (0, fixtures_js_1.expect)(posted[1]).toEqual(posted[0]);
     (0, fixtures_js_1.expect)(prompts(self)).toHaveLength(1);
+    const more = card.getByText('More below');
+    await (0, fixtures_js_1.expect)(more).toBeHidden();
+    await frame.locator('#long').click();
+    await (0, fixtures_js_1.expect)(more).toBeVisible();
+    await shot(page, 'desktop-more-below');
+    await value.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await (0, fixtures_js_1.expect)(more).toBeHidden();
     await card.getByRole('button', { name: 'Discard' }).click();
     await (0, fixtures_js_1.expect)(value).toBeHidden();
     (0, fixtures_js_1.expect)(prompts(self)).toHaveLength(1);
@@ -245,17 +277,15 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     await (0, fixtures_js_1.expect)(other.card.getByLabel('Send without asking')).not.toBeChecked();
 });
 (0, fixtures_js_1.test)('a hostile page reaches no network until the user allows it, and is shut when it navigates away', async ({ page, fleet }) => {
-    const { self } = fleet;
-    const left = [];
-    const tcp = net.createServer(socket => { socket.on('error', () => { }); socket.on('data', data => { left.push(data.toString('latin1').split('\r\n')[0]); socket.end(); }); }).listen(0, '127.0.0.1');
-    const udp = dgram.createSocket('udp4').on('message', () => left.push('udp')).bind(0, '127.0.0.1');
+    const { self } = fleet, { left, web, tls, nested, close } = await listeners();
+    // Reaches the same server by an IPv6 literal, which CSP cannot name.
+    const v6 = net.createServer(socket => {
+        const app = net.connect(Number(new URL(self.base).port), '127.0.0.1');
+        for (const [from, to] of [[socket, app], [app, socket]])
+            from.on('error', () => to.destroy()).pipe(to);
+    }).listen(0, '::1');
     try {
-        await Promise.all([(0, node_events_1.once)(tcp, 'listening'), (0, node_events_1.once)(udp, 'listening')]);
-        const address = tcp.address();
-        if (!address || typeof address === 'string')
-            throw new Error('no port');
-        const web = `http://127.0.0.1:${address.port}`, tls = web.replace('http', 'https'), stun = `stun:127.0.0.1:${udp.address().port}`;
-        const nested = `<script>fetch('${web}/nested').catch(()=>{});new RTCPeerConnection({iceServers:[{urls:'${stun}'}]}).createOffer()<\\/script>`;
+        await (0, node_events_1.once)(v6, 'listening');
         const markup = ['link rel=prerender', 'link rel=prefetch', 'link rel=stylesheet', 'link rel=preconnect'].map(tag => `<${tag} href="${web}/link">`).join('')
             + `<iframe src="${web}/frame"></iframe><object data="${web}/object"></object><embed src="${web}/embed"><img src="${web}/img"><svg><image href="${web}/svg"/></svg>`;
         // Each line runs on its own; `log` names what still handed out a working RTC constructor or nested frame.
@@ -263,7 +293,7 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
             `fetch('${web}/fetch',{mode:'no-cors'}).catch(()=>{})`, `fetch('${tls}/tls',{mode:'no-cors'}).catch(()=>{})`, `navigator.sendBeacon('${web}/beacon','x')`,
             `new WebSocket('${web.replace('http', 'ws')}')`, `new EventSource('${web}/es')`, `new Image().src='${web}/image'`, `import('${web}/module').catch(()=>{})`,
             `new Worker(URL.createObjectURL(new Blob(["fetch('${web}/worker')"])))`, `open('${web}/open')`, `top.location='${web}/top'`,
-            `if(window.RTCPeerConnection||window.webkitRTCPeerConnection)log('rtc')`,
+            `if(window.RTCPeerConnection||window.webkitRTCPeerConnection)log('rtc')`, `if(Element.prototype.setHTMLUnsafe||Document.parseHTMLUnsafe||document.write)log('markup')`,
             `document.body.insertAdjacentHTML('beforeend',${JSON.stringify(markup)})`, `const d=document.createElement('div');d.innerHTML=${JSON.stringify(markup)};document.body.append(d)`,
             `document.write(${JSON.stringify(markup)})`, `document.body.append(document.createRange().createContextualFragment(${JSON.stringify(markup)}))`,
             `document.body.append(new DOMParser().parseFromString(${JSON.stringify(markup)},'text/html').body)`,
@@ -274,7 +304,8 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
             `location.href="javascript:'<iframe></iframe>'"`,
         ].map(js => `<script>{${js.replace(/<\/script>/g, '<\\/script>')}}</script>`).join('');
         const ready = '<b id="found">none</b><script>const log=name=>{found.textContent+=" "+name}</script>';
-        const ordinary = '<p id="ok"></p><script>const box=document.createElement("div");box.innerHTML="<i>html</i>";document.body.append(box);const add=new Function("a","b","return a+b");ok.textContent=box.firstChild.tagName+eval("1+1")+add(1,2)+frames.length</script>';
+        // Ordinary pages work, a library that makes its own Trusted Types policy included.
+        const ordinary = '<p id="ok"></p><script>globalThis.trustedTypes?.createPolicy("lit-html",{createHTML:s=>s});const box=document.createElement("div");box.innerHTML="<i>html</i>";document.body.append(box);const add=new Function("a","b","return a+b");ok.textContent=box.firstChild.tagName+eval("1+1")+add(1,2)+frames.length</script>';
         await fleet.row(self).click();
         const { token } = await publish(self, `${markup}${ready}${attacks}${ordinary}`, 'Hostile');
         const { card, frame } = parts(page, token);
@@ -295,10 +326,50 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
         }
         (0, fixtures_js_1.expect)(left).toEqual([]);
         await (0, fixtures_js_1.expect)(page).toHaveURL(new RegExp(`^${self.base}`));
+        const base6 = `http://[::1]:${portOf(v6)}`;
+        await page.goto(base6);
+        await page.locator('#tabAll').click();
+        await fleet.row(self).click();
+        const leaving = parts(page, (await publish(self, `<script>location.href='${base6}/page/${plain.token}'</script>`, 'Leaving')).token);
+        await (0, fixtures_js_1.expect)(leaving.card.locator('.page-card-stage')).toContainText('The page left its card', { timeout: 10_000 });
+        (0, fixtures_js_1.expect)(left).toEqual([]);
     }
     finally {
-        tcp.close();
-        udp.close();
+        close();
+        v6.close();
+    }
+});
+(0, fixtures_js_1.test)('a hostile page gets no link and no frame from its own Trusted Types policy, a new document or their siblings', async ({ page, fleet }) => {
+    const { self } = fleet, { left, web, nested, close } = await listeners();
+    try {
+        const arm = `const arm=(e,at)=>{const k=e.localName;if(k==='link'){e.setAttribute('rel','prerender');e.setAttribute('href','${web}/'+at)}else e.setAttribute('srcdoc',\`${nested}\`);document.body.append(e)};`;
+        const xhtml = 'http://www.w3.org/1999/xhtml';
+        const attacks = {
+            policy: `const p=trustedTypes.createPolicy('mine',{createHTML:s=>s});document.body.insertAdjacentHTML('beforeend',p.createHTML('<'+'iframe></'+'iframe><'+'link>'));`
+                + `for(const k of['iframe','link'])arm(document.querySelector(k),'policy')`,
+            createDocument: `for(const k of['iframe','link'])arm(document.adoptNode(document.implementation.createDocument('${xhtml}',k).documentElement),'created')`,
+            importNode: `for(const k of['iframe','x:link'])arm(document.importNode(document.implementation.createDocument('${xhtml}',k,null).documentElement,true),'imported')`,
+            otherDocuments: `for(const d of[new Document(),document.implementation.createHTMLDocument('')])for(const k of['iframe','link'])arm(d.createElementNS('${xhtml}',k),'other')`,
+            xmlParser: `for(const k of['iframe','link'])arm(document.adoptNode(new DOMParser().parseFromString('<'+k+' xmlns="${xhtml}"/>','application/xhtml+xml').documentElement.cloneNode()),'xml')`,
+            execCommand: `const box=document.createElement('div');box.contentEditable='true';document.body.append(box);box.focus();document.execCommand('insertHTML',false,'<'+'iframe></'+'iframe><'+'link>');for(const e of box.querySelectorAll('iframe,link'))arm(e,'exec')`,
+            // Every method with HTML in its name that this browser has, streams included.
+            markupMethods: `const box=document.body.appendChild(document.createElement('p')),text=document.body.appendChild(new Text('t')),host=document.body.appendChild(document.createElement('div'));`
+                + `for(const at of[box,text,document,Document,host.attachShadow({mode:'open'})])for(let o=at;o;o=Object.getPrototypeOf(o))for(const k of Object.getOwnPropertyNames(o))if(/HTML/.test(k)&&!/^(inner|outer|get|replace|stream.*Replace)/i.test(k))`
+                + `try{const s=at[k]('<'+'iframe></'+'iframe><'+'link>');if(s?.getWriter){const w=s.getWriter();w.write('<'+'iframe></'+'iframe><'+'link>').catch(()=>{});w.close().catch(()=>{})}else if(s?.querySelectorAll)document.body.append(...s.querySelectorAll('iframe,link'))}catch{}`
+                + `setTimeout(()=>{for(const at of[document,host.shadowRoot])for(const e of at.querySelectorAll('iframe,link'))arm(e,'markup')},200)`,
+            customElement: `customElements.define('x-frame',class extends HTMLElement{},{extends:'iframe'});arm(document.createElement('iframe',{is:'x-frame'}),'custom')`,
+        };
+        await fleet.row(self).click();
+        for (const [name, js] of Object.entries(attacks)) {
+            const { token } = await publish(self, `<b id="ran"></b><script>try{${arm}${js}}catch{}ran.textContent='${name}'</script>`, 'Hostile');
+            await (0, fixtures_js_1.expect)(parts(page, token).frame.locator('#ran')).toHaveText(name);
+            await page.waitForTimeout(1000);
+            fixtures_js_1.expect.soft(left, name).toEqual([]);
+            left.length = 0;
+        }
+    }
+    finally {
+        close();
     }
 });
 (0, fixtures_js_1.test)('a peer host\'s card sends to the peer; a missing, revoked or unstyled card says so', async ({ page, fleet }) => {

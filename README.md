@@ -1169,7 +1169,8 @@ session's pages with revoke.
 
 Published with `pi-dish-pages publish <file.html> --card`, a single-file page
 (up to 2 MB) also appears live in the session's transcript, with a full-screen
-button. It runs sandboxed and without internet access. Its script can propose a
+button. It runs sandboxed and without internet access (best effort: browsers
+offer no complete switch for that, see CLAUDE.md). Its script can propose a
 JSON value with `pi.send(value)`; pi-dish shows the exact value under the page,
 and **Send to agent** delivers it as a message. Two switches on each card, off
 by default and kept in your browser, let a page send without asking (at most

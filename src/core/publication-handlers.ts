@@ -48,8 +48,10 @@ export interface PublicationPorts {
   privateRefused(req: PublicationRequest, sessionId: string): boolean;
   /** The transcript's last message index, where a new page card goes; null when unknown. */
   lastMessageIndex(sessionId: string): number | null;
-  /** A session's page cards changed (published again or revoked). */
+  /** Page cards (PageCardHandlers): changed, isPrivate, refused. */
   cardsChanged(sessionId: string): void;
+  cardIsPrivate(token: string, page: pages.PageDto): boolean;
+  cardRefused(req: PublicationRequest, token: string, page: pages.PageDto): boolean;
 }
 
 export interface PublicationHandlers {
@@ -348,6 +350,8 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     let sessionId: unknown = shortString(input.sessionId, 512);
     if (target.kind === 'page') {
       const page = pages.getPage(target.pageToken);
+      // As for an unknown page.
+      if (page && ports.cardRefused(req, target.pageToken, page)) return res.status(400).json({ error: 'valid anchored target required' });
       sessionId = page?.sessionId || sessionId || inferSessionForPath(page!.root);
     }
     const knownSessionId = sessionId && canonicalKnownSessionId(sessionId);
@@ -483,7 +487,7 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
 
   function commentablePage(req: PublicationRequest, res: PublicationResponse) {
     const page = pages.getPage(req.params.token);
-    if (page && page.renderer !== 'file') return page;
+    if (page && page.renderer !== 'file' && !ports.cardRefused(req, req.params.token, page)) return page;
     res.status(404).json({ error: 'page not found' });
     return null;
   }
@@ -641,8 +645,11 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
       replacedToken = existing.token;
     }
     const previousCard = existing && !replacedToken ? pages.pageCard(existing) : null;
-    const card = input.card === true && associatedSessionId
-      ? { sessionId: associatedSessionId, anchor: ports.lastMessageIndex(associatedSessionId), at: Date.now() } : null;
+    let card: pages.PageCard | null = null;
+    if (input.card === true && associatedSessionId) {
+      const hidden = ports.sessionIsPrivate(associatedSessionId) || (previousCard?.private && previousCard.sessionId === associatedSessionId);
+      card = { sessionId: associatedSessionId, anchor: ports.lastMessageIndex(associatedSessionId), at: Date.now(), ...(hidden ? { private: true } : {}) };
+    }
     const token = pages.createPage({
       root,
       title: title || null,
@@ -658,16 +665,13 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     }
     const formInfo = form ? { questions: form.spec.questions.length, answerPath: `/forms/${token}` } : null;
     // `card` tells the CLI this server shows cards; an older one ignores the request field.
-    const cardInfo = card ? { card: { private: ports.sessionIsPrivate(card.sessionId) } } : {};
+    const cardInfo = card ? { card: { private: !!card.private } } : {};
     res.json({ ...pagePayload(token, pages.getPage(token)!), form: formInfo, ...cardInfo, ...(replacedToken ? { replacedToken } : {}) });
   };
 
   const listPages: PublicationHandler = (req, res) => {
     // A locked private session's cards are not listed; its transcript is not either.
-    let list = pages.listPages().filter(page => {
-      const card = pages.pageCard(page);
-      return !card || !ports.privateRefused(req, card.sessionId);
-    });
+    let list = pages.listPages().filter(page => !ports.cardRefused(req, String(page.token), page));
     let filterSessionId = null;
     try { filterSessionId = req.query.sessionId && canonicalSessionId(req.query.sessionId); } catch {}
     if (req.query.sessionId) list = list.filter((p) => p.sessionId === filterSessionId);
@@ -1071,8 +1075,7 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     isolateArtifact(res, 'page');
     const notFound = () => { if (!res.headersSent) res.status(404).type('text/plain').send('Not found'); };
     // A private session's card shows only behind its PIN (page-cards.ts), never at the open page link.
-    const card = pages.pageCard(entry);
-    if (card && ports.sessionIsPrivate(card.sessionId)) return notFound();
+    if (ports.cardIsPrivate(req.params.token, entry)) return notFound();
     const root = entry.root;
     if (typeof root !== 'string') return notFound();
     let stat;

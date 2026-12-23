@@ -20,8 +20,11 @@ export interface CreatePageOptions {
   card?: PageCard | null;
 }
 
-/** Where a page shows as a live card (page-cards.ts): after which message, and when it was last published there. */
-export interface PageCard { sessionId: string; anchor: number | null; at: number }
+/**
+ * Where a page shows as a live card (page-cards.ts): after which message, and when it was last published there.
+ * `private` is set once its session was seen to be private, and outlives that session's transcript.
+ */
+export interface PageCard { sessionId: string; anchor: number | null; at: number; private?: boolean }
 
 /** A newly constructed persistence record, before a later untrusted disk read. */
 export interface PageRecord {
@@ -122,7 +125,17 @@ export function getPage(token: string): PageDto | null {
 export function pageCard(page: PageDto): PageCard | null {
   const card = asRecord(page.card ?? {}), sessionId = canonical(card.sessionId);
   if (typeof sessionId !== 'string') return null;
-  return { sessionId, anchor: typeof card.anchor === 'number' ? card.anchor : null, at: typeof card.at === 'number' ? card.at : 0 };
+  return {
+    sessionId, anchor: typeof card.anchor === 'number' ? card.anchor : null, at: typeof card.at === 'number' ? card.at : 0,
+    ...(card.private ? { private: true } : {}),
+  };
+}
+
+export function markCardPrivate(token: string): void {
+  const pages = readPages(), entry = asRecord(pages[token] ?? {});
+  if (!entry.card) return;
+  pages[token] = { ...entry, card: { ...asRecord(entry.card), private: true } };
+  writePages(pages);
 }
 
 /** Newest first; do not drop malformed rows that the legacy list exposed. */
