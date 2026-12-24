@@ -301,6 +301,155 @@ test('growing brain transcripts still use the brain projection', () => {
     assert.deepStrictEqual(actual, SF.readSessionMessages({ ...brain, file: file + '.cold' }));
     assert.equal(actual.filter(m => m.role === 'user').length, 2);
 });
+test('live leaf appends share one cache entry and respect the byte budget', t => {
+    SF.resetCaches();
+    const anchor = writeSession([{ ...userMsg('keep'), id: 'a0', parentId: null }]);
+    const live = writeSession([{ ...userMsg('m0'), id: 'm0', parentId: null }]);
+    const omp = { file: live, profileId: 'omp-v1', harnessId: 'omp' };
+    SF.readSessionMessages(anchor);
+    const cold = SF.readSessionMessagesAtLeaf(omp, 'm0');
+    const open = t.mock.method(fs, 'openSync');
+    for (let i = 1; i <= 12; i++) {
+        fs.appendFileSync(live, JSON.stringify({ ...userMsg(`m${i}`), id: `m${i}`, parentId: `m${i - 1}` }) + '\n');
+        const rows = SF.readSessionMessagesAtLeaf(omp, `m${i}`);
+        assert.strictEqual(rows[0], cold[0], `step ${i} must extend without a full parse`);
+        assert.equal(rows.length, i + 1);
+    }
+    open.mock.resetCalls();
+    assert.equal(SF.readSessionMessages(omp).length, 13);
+    assert.equal(SF.readSessionMessages(anchor).length, 1);
+    assert.equal(open.mock.calls.filter(c => c.arguments[0] === anchor || c.arguments[0] === live).length, 0);
+    const prevLimit = process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES;
+    process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES = '8000';
+    try {
+        SF.resetCaches();
+        const f1 = writeSession([{ ...userMsg('x'.repeat(5000)), id: 'b1', parentId: null }]);
+        const f2 = writeSession([{ ...userMsg('y'.repeat(5000)), id: 'b2', parentId: null }]);
+        SF.readSessionMessages(f1);
+        SF.readSessionMessages(f2);
+        open.mock.resetCalls();
+        SF.readSessionMessages(f2);
+        assert.equal(open.mock.calls.filter(c => c.arguments[0] === f2).length, 0);
+        SF.readSessionMessages(f1);
+        assert.ok(open.mock.calls.filter(c => c.arguments[0] === f1).length > 0, 'byte cap evicted older file');
+    }
+    finally {
+        if (prevLimit === undefined)
+            delete process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES;
+        else
+            process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES = prevLimit;
+    }
+});
+test('incremental append works past 16 MiB and falls back on rewrites, branches, and torn lines', t => {
+    const file = path.join(tmpDir, `large-${fileSeq++}.jsonl`);
+    const payload = 'a'.repeat(100_000);
+    const lines = Array.from({ length: 170 }, (_, i) => JSON.stringify({ ...userMsg(i === 0 ? 'hello-0 ' + payload : payload), id: `l${i}`, parentId: i ? `l${i - 1}` : null }));
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+    const src = { file, profileId: 'omp-v1', harnessId: 'omp' };
+    const compare = (actual, leaf, why) => {
+        const copy = file + '.cold';
+        fs.copyFileSync(file, copy);
+        try {
+            const coldSrc = { ...src, file: copy };
+            assert.deepStrictEqual(actual, leaf ? SF.readSessionMessagesAtLeaf(coldSrc, leaf) : SF.readSessionMessages(coldSrc), why);
+        }
+        finally {
+            fs.rmSync(copy, { force: true });
+        }
+    };
+    try {
+        const cold = SF.readSessionMessagesAtLeaf(src, 'l169');
+        const read = t.mock.method(fs, 'readSync');
+        fs.appendFileSync(file, [
+            { type: 'custom', customType: 'tool_execution_start', id: 'e1', parentId: 'l169', data: { tool: 'bash' } },
+            { ...userMsg('tool-out'), id: 'e2', parentId: 'e1' },
+            { type: 'compaction', id: 'e3', parentId: 'e2', summary: 'compacted' },
+            { ...assistantMsg('done'), id: 'e4', parentId: 'e3' },
+        ].map(r => JSON.stringify(r) + '\n').join(''));
+        const extended = SF.readSessionMessagesAtLeaf(src, 'e4');
+        const bytesRead = read.mock.calls.reduce((n, c) => n + Number(c.result || 0), 0);
+        assert.strictEqual(extended[0], cold[0], 'must extend past 16 MiB without full parse');
+        assert.ok(bytesRead < 512 * 1024, `expected bounded anchor+delta read, got ${bytesRead} bytes`);
+        compare(extended, 'e4', 'large linear append');
+        const torn = JSON.stringify({ ...userMsg('torn'), id: 'e5', parentId: 'e4' }) + '\n';
+        fs.appendFileSync(file, torn.slice(0, -10));
+        compare(SF.readSessionMessages(src), undefined, 'large partial line');
+        fs.appendFileSync(file, torn.slice(-10));
+        compare(SF.readSessionMessagesAtLeaf(src, 'e5'), 'e5', 'large completed line');
+        fs.appendFileSync(file, JSON.stringify({ ...userMsg('fork'), id: 'e6', parentId: 'l168' }) + '\n');
+        compare(SF.readSessionMessagesAtLeaf(src, 'e6'), 'e6', 'large branch switch');
+        const off = fs.readFileSync(file, 'utf8').indexOf('hello-0');
+        const fd = fs.openSync(file, 'r+');
+        try {
+            fs.writeSync(fd, Buffer.from('world-0'), 0, 7, off);
+        }
+        finally {
+            fs.closeSync(fd);
+        }
+        const sameSize = SF.readSessionMessagesAtLeaf(src, 'e6');
+        assert.ok(String(messageText(sameSize[0])).startsWith('world-0'));
+        compare(sameSize, 'e6', 'large same-size rewrite');
+        const fd2 = fs.openSync(file, 'r+');
+        try {
+            fs.writeSync(fd2, Buffer.from('again-0'), 0, 7, off);
+        }
+        finally {
+            fs.closeSync(fd2);
+        }
+        fs.appendFileSync(file, JSON.stringify({ ...userMsg('after-edit'), id: 'e7', parentId: 'e6' }) + '\n');
+        const growingRewrite = SF.readSessionMessagesAtLeaf(src, 'e7');
+        assert.ok(String(messageText(growingRewrite[0])).startsWith('again-0'));
+        compare(growingRewrite, 'e7', 'large growing rewrite');
+        fs.truncateSync(file, 1000);
+        compare(SF.readSessionMessages(src), undefined, 'large truncation');
+    }
+    finally {
+        fs.rmSync(file, { force: true });
+    }
+});
+test('live leaf incremental projections match cold parses across omp and pi formats', () => {
+    const row = (id, parentId, text = id) => ({ ...userMsg(text), id, parentId });
+    const line = (entry) => JSON.stringify(entry) + '\n';
+    for (const profile of [{ profileId: 'omp-v1', harnessId: 'omp' }, { profileId: 'pi-v3', harnessId: 'pi' }]) {
+        const file = writeSession([
+            { type: 'session', id: `s-${profile.harnessId}`, cwd: '/fixture' },
+            row('m1', null, 'hello'),
+            { ...assistantMsg('a1', { cacheWrite: 100 }), id: 'm2', parentId: 'm1', timestamp: '2026-07-01T10:00:00Z' },
+        ]);
+        const src = { file, ...profile };
+        const check = (leaf, why) => {
+            const actual = leaf ? SF.readSessionMessagesAtLeaf(src, leaf) : SF.readSessionMessages(src);
+            const copy = path.join(tmpDir, `cold-${fileSeq++}.jsonl`);
+            fs.copyFileSync(file, copy);
+            const coldSrc = { file: copy, ...profile };
+            assert.deepStrictEqual(actual, leaf ? SF.readSessionMessagesAtLeaf(coldSrc, leaf) : SF.readSessionMessages(coldSrc), `${profile.harnessId}: ${why}`);
+            assert.deepStrictEqual(SF.readSessionMessages(src), SF.readSessionMessages(coldSrc), `${profile.harnessId}: ${why} (tip)`);
+            return actual;
+        };
+        const base = check('m2', 'initial');
+        fs.appendFileSync(file, [
+            { type: 'custom', customType: 'tool_execution_start', id: 'm3', parentId: 'm2', data: {} },
+            { type: 'mode_change', id: 'm4', parentId: 'm3', mode: 'normal' },
+            row('m5', 'm4', 'step'),
+            { type: 'compaction', id: 'm6', parentId: 'm5', summary: 'compact' },
+            { ...assistantMsg('after-compact', { cacheRead: 90 }), id: 'm7', parentId: 'm6', timestamp: '2026-07-01T10:02:00Z' },
+        ].map(line).join(''));
+        assert.strictEqual(check('m7', 'append + compaction')[0], base[0]);
+        fs.appendFileSync(file, line(row('b1', 'm2', 'branch')));
+        check('b1', 'branch switch');
+        const torn = line(row('b2', 'b1', 'partial'));
+        fs.appendFileSync(file, torn.slice(0, -10));
+        check(undefined, 'partial last line');
+        fs.appendFileSync(file, torn.slice(-10));
+        const done = check('b2', 'completed last line');
+        fs.appendFileSync(file, line(row('b3', 'b2', 'resumed')));
+        assert.strictEqual(check('b3', 'resumed')[0], done[0]);
+        fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('hello', 'world'));
+        check('b3', 'same-size rewrite');
+        fs.writeFileSync(file, line({ type: 'session', id: `s-${profile.harnessId}`, cwd: '/fixture' }) + line(row('m1', null, 'hello')));
+        check('m1', 'truncation');
+    }
+});
 test('OMP entry tolerance renders async/interruption/unknown custom rows without leaking hidden state', () => {
     const file = path.join(__dirname, 'fixtures', 'omp-entry-tolerance.jsonl');
     const source = { file, profileId: 'omp-v1', profileVersion: 1, harnessId: 'omp' };
