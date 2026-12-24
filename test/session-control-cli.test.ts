@@ -96,6 +96,26 @@ async function run(args: string[], base: string) {
   });
 }
 
+test('message text with option-like words arrives unaltered', async t => {
+  const { server, requests } = mockServer();
+  const base = await listenServer(server);
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const cases: Array<[string[], string]> = [
+    [['send', 'peer-1', 'run --url X hosts, then --json  list', '--url', base], 'run --url X hosts, then --json  list'],
+    [['--url', base, 'send', 'peer-1', 'list hosts --help'], 'list hosts --help'],
+    [['--url', base, 'send', 'peer-1', '--', '--json', 'is', '--', 'broken', '-h'], '--json is -- broken -h'],
+    [['--url', base, 'send', '--', 'peer-1', '- one\n- two'], '- one\n- two'],
+  ];
+  for (const [args, message] of cases) {
+    requests.length = 0;
+    await execFileAsync(process.execPath, [cli, ...args], {
+      env: { ...process.env, HOME: callerHome, PI_DISH_SESSION_ID: 'source-1' },
+    });
+    const sent = requests.filter(request => request.url === '/api/sessions/peer-1/prompt');
+    assert.deepEqual(sent.map(request => request.body?.message), [message]);
+  }
+});
+
 test('peer-session CLI attributes spawn and uses semantic control routes', async t => {
   const { server, requests } = mockServer();
   const base = await listenServer(server);

@@ -369,6 +369,45 @@ test('an unknown command errors and points at the command list', async () => {
   });
 });
 
+test('flags before the command parse the same as flags after it', async () => {
+  const same = async (before: string[], after: string[]) =>
+    assert.equal((await run(before)).stdout, (await run(after)).stdout, before.join(' '));
+  await same(['--url', base, 'hosts'], ['hosts', '--url', base]);
+  await same(['--json', '--url', base, 'hosts'], ['hosts', '--json']);
+  await same(['--limit', '2', 'read', '2026-08-24'], ['read', '2026-08-24', '--limit', '2']);
+  await same(['--help', 'read'], ['read', '--help']);
+  // A flag's value is never the command, even when it names one.
+  await same(['--session', 'hosts', 'session'], ['session', '--session', 'hosts']);
+  assert.equal((await run(['--session', 'hosts', 'session'])).stdout, 'hosts\n');
+});
+
+test('no command still lists, with or without flags', async () => {
+  const listed = (await run(['list'])).stdout;
+  assert.equal((await run([])).stdout, listed);
+  assert.equal((await run(['--url', base])).stdout, listed);
+  assert.equal((await run(['--session', 'hosts'])).stdout, listed);
+});
+
+test('an unknown command or option never falls back to list', async () => {
+  const cases: Array<[string[], RegExp]> = [
+    [['--url', base, 'frobnicate'], /unknown command: frobnicate/],
+    [['--json', 'frobnicate', '--help'], /unknown command: frobnicate/],
+    [[''], /unknown command: /],
+    [['--frobnicate', 'hosts'], /unknown option: --frobnicate/],
+    [['--frobnicate'], /unknown option: --frobnicate/],
+    [['--url'], /--url needs a value/],
+  ];
+  for (const [argv, expected] of cases) {
+    await assert.rejects(run(argv), (error: unknown) => {
+      const detail = record(error);
+      assert.equal(detail.code, 1, argv.join(' '));
+      assert.equal(detail.stdout, '', argv.join(' '));
+      assert.match(String(detail.stderr), expected);
+      return true;
+    });
+  }
+});
+
 test('a ref for a session that does not exist is a plain not-found', async () => {
   await assert.rejects(run(['read', 'zzzz-no-such-session']), (error: unknown) => {
     const message = errorMessage(error);

@@ -26,6 +26,7 @@ const SHARED_FLAGS = [
     ['--host NAME', 'act on a fleet host (see `hosts`); a host-qualified ref implies it'],
     ['--url URL', 'pi-dish base URL (default $PI_DISH_URL, else http://127.0.0.1:3333)'],
     ['--session ID', "this caller's own session id, when discovery cannot infer it"],
+    ['--', 'end of flags: every later word is literal text, even one starting with a dash'],
 ];
 // Default bounds for agent callers: unbounded transcripts and session lists
 // were the bulk of what agents read and then cut down with head/grep/jq. Each
@@ -421,12 +422,22 @@ const BOOL_FLAGS = new Map([
     ['--if-idle', 'if_idle'], ['--exact', 'exact'],
 ]);
 function parseArgs(argv) {
-    const leading = argv[0];
-    const hasCommand = !!leading && !leading.startsWith('-');
-    const result = { command: hasCommand ? leading : 'list', explicitCommand: hasCommand, positional: [] };
-    for (let i = hasCommand ? 1 : 0; i < argv.length; i++) {
+    const result = { command: 'list', explicitCommand: false, positional: [] };
+    let literal = false;
+    for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
-        if (arg === '--help' || arg === '-h')
+        if (literal || !arg.startsWith('-')) {
+            // The first bare word is the command, whatever flags precede it.
+            if (result.explicitCommand)
+                result.positional.push(arg);
+            else {
+                result.command = arg;
+                result.explicitCommand = true;
+            }
+        }
+        else if (arg === '--')
+            literal = true;
+        else if (arg === '--help' || arg === '-h')
             result.help = true;
         else if (BOOL_FLAGS.has(arg))
             result[BOOL_FLAGS.get(arg)] = true;
@@ -435,10 +446,8 @@ function parseArgs(argv) {
                 throw new Error(`${arg} needs a value`);
             result[VALUE_FLAGS.get(arg)] = argv[++i];
         }
-        else if (arg.startsWith('-'))
-            throw new Error(`unknown option: ${arg}`);
         else
-            result.positional.push(arg);
+            throw new Error(`unknown option: ${arg}`);
     }
     return result;
 }
@@ -1409,9 +1418,11 @@ async function main() {
         return fail(core.errorMessage(e));
     }
     const spec = BY_NAME.get(args.command);
+    if (!spec)
+        return fail(`unknown command: ${args.command} (run --help for the command list)`);
     if (args.help) {
         // A bare `--help` (no command word) is the global help, not `list`'s.
-        const help = args.explicitCommand && spec && spec.name !== 'help' ? commandHelp(spec.name) : globalHelp();
+        const help = args.explicitCommand && spec.name !== 'help' ? commandHelp(spec.name) : globalHelp();
         return process.stdout.write(help + '\n');
     }
     if (args.command === 'help') {
@@ -1423,8 +1434,6 @@ async function main() {
             return fail(`unknown command: ${wanted} (run --help for the command list)`);
         return process.stdout.write(help + '\n');
     }
-    if (!spec)
-        return fail(`unknown command: ${args.command} (run --help for the command list)`);
     if (args.if_idle && spec.name !== 'close')
         return fail('--if-idle is only valid with close');
     if (args.exact && spec.name !== 'close')
