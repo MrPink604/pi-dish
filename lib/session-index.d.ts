@@ -28,6 +28,7 @@ export declare function getSessionInfo(input: SessionSource): SessionInfo;
 export declare const isReindexing: (file?: string) => boolean;
 export declare const isReindexDeferred: (file: string) => boolean;
 export declare const waitForReindex: (file?: string) => Promise<void>;
+export declare function waitForCompaction(): Promise<void>;
 /**
  * Filtered skill-activation records from the in-memory index only; files
  * still in the backlog are absent.
@@ -38,7 +39,7 @@ export declare function getSkillActivations(filter?: {
     cwd?: string;
     kind?: string;
 }): SkillActivation[];
-/** Flush pending index writes in WAL order (text -> skills -> meta). */
+/** Flush pending index writes in WAL order (text -> skills -> meta); aborts in-flight compaction cleanly. */
 export declare function flushIndex(): void;
 /** Test hook: flush pending appends and forget in-memory state. */
 export declare function resetForTests(): void;

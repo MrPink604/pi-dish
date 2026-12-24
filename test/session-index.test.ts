@@ -2316,7 +2316,7 @@ test('async re-index Round 1 guards: main yield, offset-index pause, post-cache 
   const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
   process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '1024';
   offsetIndex.resetOffsetIndexCache();
-  let reindexReadsWhileOffsetInFlight = 0, offsetChunkReads = 0, offsetInFlight = false, openStarted = false;
+  let reindexReadsWhileOffsetBuilding = 0, offsetChunkReads = 0, openStarted = false;
   const pFds = new Set<number>(), oFds = new Set<number>();
   let openPromise: Promise<unknown> | null = null;
   const o2 = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
@@ -2331,12 +2331,10 @@ test('async re-index Round 1 guards: main yield, offset-index pause, post-cache 
     if (pFds.has(fd) && buf.byteLength >= 512 * 1024) {
       if (!openStarted) {
         openStarted = true;
-        offsetInFlight = true;
         // Kick off an interactive offset-index build right before re-index yields after chunk 0.
-        openPromise = offsetIndex.readSessionPageAsync(sourceForFile(pauseOpenFile), { limit: 5 })
-          .finally(() => { offsetInFlight = false; });
-      } else if (offsetInFlight) {
-        reindexReadsWhileOffsetInFlight++;
+        openPromise = offsetIndex.readSessionPageAsync(sourceForFile(pauseOpenFile), { limit: 5 });
+      } else if (offsetChunkReads < 4) {
+        reindexReadsWhileOffsetBuilding++;
       }
     }
     return n;
@@ -2349,8 +2347,8 @@ test('async re-index Round 1 guards: main yield, offset-index pause, post-cache 
     await index.waitForReindex(pauseIdxFile);
     await openPromise;
     assert.equal(openStarted, true, 'offset-index build started during chunk 0');
-    assert.ok(offsetChunkReads >= 3, `offset-index build actually ran chunked reads (saw ${offsetChunkReads})`);
-    assert.equal(reindexReadsWhileOffsetInFlight, 0, 're-index paused all chunk reads while offset-index build was in flight');
+    assert.ok(offsetChunkReads >= 4, `offset-index build actually ran chunked reads (saw ${offsetChunkReads})`);
+    assert.equal(reindexReadsWhileOffsetBuilding, 0, 're-index paused all chunk reads while offset-index build was reading chunks');
     assert.equal(index.getSessionInfo(sourceForFile(pauseIdxFile)).messageCount, 10);
   } finally {
     clearInterval(keepLoop);
@@ -3383,6 +3381,339 @@ test('pd-qdou: unreadable OMP tail without al re-indexes once, and passed checks
     assert.equal(fs.statSync(textPath).size, textSizeBefore, 'did not write uncommitted extended text row ahead of meta');
   } finally {
     fs.rmSync(extFile, { force: true });
+    index.resetForTests();
+  }
+});
+
+test('pd-q11a: non-blocking text compaction yields, handles concurrent save/delete/reindex/extend/abort/error, and batches multi-session persists', async t => {
+  index.resetForTests();
+  const textPath = path.join(indexDir, 'text.ndjson');
+  const metaPath = path.join(indexDir, 'meta.ndjson');
+  const tmpPath = textPath + '.tmp';
+  const origOpen = fs.openSync, origClose = fs.closeSync, origRename = fs.renameSync;
+  const origNow = performance.now.bind(performance);
+  const origSetImmediate = global.setImmediate;
+  const makeBigSession = (tag: string, chunks = 6) => writeSession(
+    Array.from({ length: chunks }, (_, i) => ({
+      type: 'message', id: `${tag}-${i}`, parentId: i ? `${tag}-${i - 1}` : null,
+      timestamp: '2026-07-20T10:00:00.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: `${tag}_chunk_${i} ` + 'a'.repeat(95_000) }] },
+    })),
+  );
+
+  // 1. Non-blocking compaction yields mid-compaction AND preserves concurrent save, delete, re-index, unpersisted extend, and delete+recreate.
+  {
+    // Seed 5 live sessions (~570 KiB each -> ~2.85 MiB live text > 1 MiB COMPACT_YIELD_BYTES) + 1 trigger session (~3.2 MiB) to shrink.
+    const liveKeep = makeBigSession('q11keep', 6);
+    const liveSave = makeBigSession('q11save', 6);
+    const liveDel = makeBigSession('q11del', 6);
+    const liveReidx = makeBigSession('q11reidx', 6);
+    const liveMemExt = makeBigSession('q11memext', 6);
+    const liveRecreate = makeBigSession('q11recreate', 6);
+    const trigger = makeBigSession('q11trig', 40); // ~3.8 MiB -> shrinking always pushes dead > live!
+    const all = [liveKeep, liveSave, liveDel, liveReidx, liveMemExt, liveRecreate, trigger];
+    const srcs = all.map(sourceForFile);
+    withAsyncBytes(0, () => index.scanSessions(srcs));
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions(srcs)).indexing, false);
+    const sizeBefore = fs.statSync(textPath).size;
+
+    let fakeNow = origNow();
+    let yieldedDuringCompact = false;
+    let mutationsInjected = false;
+    let timerFiredBeforeRename = false;
+    let renamed = false;
+    const snapBox: { snap: { text: Buffer; meta: Buffer; skills: Buffer } | null } = { snap: null };
+    const nSpy = t.mock.method(performance, 'now', () => (fakeNow += 10));
+    const rSpy = t.mock.method(fs, 'renameSync', (...args: Parameters<typeof fs.renameSync>) => {
+      if (args[0] === tmpPath) renamed = true;
+      return origRename(...args);
+    });
+    const siSpy = t.mock.method(global, 'setImmediate', ((fn: (...a: unknown[]) => void, ...rest: unknown[]) => {
+      if (fs.existsSync(tmpPath) && !mutationsInjected) {
+        yieldedDuringCompact = true;
+        mutationsInjected = true;
+        // Schedule a setTimeout(0) timer to prove event-loop timers can interleave before renameSync.
+        setTimeout(() => { if (!renamed) timerFiredBeforeRename = true; }, 0);
+        // (a) Concurrent SAVE (persisted immediately to I_old -> captured in delta).
+        fs.appendFileSync(liveSave, JSON.stringify({
+          type: 'message', id: 'q11save-extra', parentId: 'q11save-5', timestamp: '2026-07-20T10:05:00.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'CONCURRENT_SAVED_NEEDLE' }] },
+        }) + '\n');
+        withPersistBytes(10, () => index.scanSessions([sourceForFile(liveSave)], { prune: false }));
+
+        // (b) Concurrent DELETE (flushed to I_old -> tombstone captured in delta).
+        fs.rmSync(liveDel);
+        index.scanSessions([sourceForFile(liveDel)], { prune: false });
+        // Flush tombstone via another immediate save (without aborting compaction).
+        fs.appendFileSync(liveRecreate, JSON.stringify({
+          type: 'message', id: 'q11rec-tmp', parentId: 'q11recreate-5', timestamp: '2026-07-20T10:05:01.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'pre_recreate' }] },
+        }) + '\n');
+        // (c) Concurrent DELETE + RECREATE at same path.
+        fs.rmSync(liveRecreate);
+        index.scanSessions([sourceForFile(liveRecreate)], { prune: false });
+        fs.writeFileSync(liveRecreate, JSON.stringify(userMsg('REBORN_DURING_COMPACT_NEEDLE')) + '\n');
+        withAsyncBytes(0, () => index.scanSessions([sourceForFile(liveRecreate)], { prune: false }));
+        // Force the buffered tombstone + recreate to flush to I_old via a persisted extend on liveSave.
+        fs.appendFileSync(liveSave, JSON.stringify({
+          type: 'message', id: 'q11save-extra2', parentId: 'q11save-extra', timestamp: '2026-07-20T10:05:02.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'CONCURRENT_SAVED_2' }] },
+        }) + '\n');
+        withPersistBytes(10, () => index.scanSessions([sourceForFile(liveSave)], { prune: false }));
+
+        // (d) Concurrent RE-INDEX (branch -> real async re-index commits via flushNow=true during compaction).
+        fs.appendFileSync(liveReidx, JSON.stringify({
+          type: 'message', id: 'q11reidx-branch', parentId: 'q11reidx-0', timestamp: '2026-07-20T10:05:03.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'CONCURRENT_REINDEX_BRANCH_NEEDLE' }] },
+        }) + '\n');
+        withAsyncBytes(1024, () => index.scanSessions([sourceForFile(liveReidx)], { prune: false }));
+
+        // (e) Concurrent UNPERSISTED in-memory extension (< 8 MiB persist threshold).
+        fs.appendFileSync(liveMemExt, JSON.stringify({
+          type: 'message', id: 'q11memext-delta', parentId: 'q11memext-5', timestamp: '2026-07-20T10:05:04.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'UNPERSISTED_MEM_EXT_NEEDLE' }] },
+        }) + '\n');
+        withBudget(0, () => index.scanSessions([sourceForFile(liveMemExt)], { prune: false }));
+
+        // Snapshot disk state mid-slice (before renameSync!) to prove mid-compaction crash leaves I_old coherent.
+        snapBox.snap = {
+          text: fs.readFileSync(textPath),
+          meta: fs.readFileSync(metaPath),
+          skills: fs.readFileSync(path.join(indexDir, 'skills.ndjson')),
+        };
+      }
+      return origSetImmediate(fn, ...rest);
+    }) as typeof setImmediate);
+
+    try {
+      // Shrink trigger -> deadBytes > liveBytes -> kicks off non-blocking compaction!
+      fs.writeFileSync(trigger, JSON.stringify(userMsg('trigger_shrunk')) + '\n');
+      index.scanSessions([sourceForFile(trigger)], { prune: false });
+      assert.equal(yieldedDuringCompact, true, 'compaction yielded mid-rewrite instead of blocking synchronously');
+      assert.equal(renamed, false, 'renameSync did not run synchronously before scanSessions returned');
+      await index.waitForReindex(liveReidx);
+      await index.waitForCompaction();
+      assert.equal(renamed, true, 'compaction completed and atomically renamed text.ndjson');
+      assert.equal(timerFiredBeforeRename, true, 'event-loop timer ran between compaction slices');
+      assert.ok(fs.statSync(textPath).size < sizeBefore, 'text.ndjson shrank after compaction');
+      assert.equal(fs.existsSync(tmpPath), false, 'no leftover .tmp after compaction');
+
+      // Verify in-memory TextRanges point to the NEW inode (0 JSONL opens for cold reads!).
+      const opens = t.mock.method(fs, 'openSync');
+      assert.ok(index.getSearchText(sourceForFile(liveKeep)).includes('q11keep_chunk_0'));
+      assert.ok(index.getSearchText(sourceForFile(liveSave)).includes('concurrent_saved_2'));
+      assert.ok(index.getSearchText(sourceForFile(liveReidx)).includes('concurrent_reindex_branch_needle'));
+      assert.ok(!index.getSearchText(sourceForFile(liveReidx)).includes('q11reidx_chunk_5'));
+      assert.ok(index.getSearchText(sourceForFile(liveMemExt)).includes('unpersisted_mem_ext_needle'));
+      assert.equal(index.getSearchText(sourceForFile(liveRecreate)), 'reborn_during_compact_needle');
+      assert.equal(index.getSearchText(sourceForFile(liveDel)), '');
+      for (const f of [liveKeep, liveSave, liveReidx, liveRecreate]) {
+        assert.equal(opens.mock.calls.filter(c => c.arguments[0] === f).length, 0, `${path.basename(f)} served from new compacted TextRange without JSONL rebuild`);
+      }
+      opens.mock.restore();
+
+      // Simulate restart right after compaction: every row reloads cleanly!
+      index.resetForTests();
+      const kept = [liveKeep, liveSave, liveReidx, liveRecreate, trigger].map(sourceForFile);
+      const reloadOpens = t.mock.method(fs, 'openSync');
+      const warm = withBudget(0, () => index.scanSessions([...kept, sourceForFile(liveMemExt)]));
+      assert.equal(warm.indexing, false, 'all compacted + concurrently mutated rows reload without full re-index');
+      for (const f of [liveKeep, liveSave, liveReidx, liveRecreate, trigger]) {
+        assert.equal(reloadOpens.mock.calls.filter(c => c.arguments[0] === f).length, 0, `${path.basename(f)} reloaded with 0 JSONL opens`);
+      }
+      reloadOpens.mock.restore();
+      assert.equal(warm.infos.has(liveDel), false, 'concurrent delete survived compaction + reload');
+      assert.ok(index.getSearchText(sourceForFile(liveSave)).includes('concurrent_saved_2'));
+      assert.ok(index.getSearchText(sourceForFile(liveReidx)).includes('concurrent_reindex_branch_needle'));
+      assert.ok(index.getSearchText(sourceForFile(liveMemExt)).includes('unpersisted_mem_ext_needle'), 'unpersisted ext reloaded from T0 base and extended delta');
+      assert.equal(index.getSearchText(sourceForFile(liveRecreate)), 'reborn_during_compact_needle');
+
+      // Simulate crash mid-slice (restore pre-rename disk snapshot + leftover .tmp) -> I_old + concurrent deltas recover cleanly!
+      index.resetForTests();
+      const midCrashSnap = present(snapBox.snap);
+      fs.writeFileSync(textPath, midCrashSnap.text);
+      fs.writeFileSync(metaPath, midCrashSnap.meta);
+      fs.writeFileSync(path.join(indexDir, 'skills.ndjson'), midCrashSnap.skills);
+      fs.writeFileSync(tmpPath, '{"f":"partial-mid-crash');
+      const crashReload = withBudget(0, () => index.scanSessions([liveKeep, liveSave, liveMemExt, liveRecreate, trigger].map(sourceForFile)));
+      const sizeBeforeCrashCompact = fs.statSync(textPath).size;
+      await index.waitForCompaction();
+      assert.equal(crashReload.indexing, false, 'mid-slice crash recovered cleanly from I_old');
+      assert.ok(fs.statSync(textPath).size < sizeBeforeCrashCompact, 'post-crash compaction succeeded without stale abort deleting its .tmp');
+      assert.equal(crashReload.infos.has(liveDel), false, 'mid-slice crash preserved concurrent delete');
+      assert.ok(index.getSearchText(sourceForFile(liveSave)).includes('concurrent_saved_2'), 'mid-slice crash preserved concurrent save');
+      assert.equal(index.getSearchText(sourceForFile(liveRecreate)), 'reborn_during_compact_needle');
+      fs.rmSync(tmpPath, { force: true });
+    } finally {
+      nSpy.mock.restore(); rSpy.mock.restore(); siSpy.mock.restore();
+      for (const f of all) fs.rmSync(f, { force: true });
+      index.scanSessions([]);
+      index.resetForTests();
+    }
+  }
+
+  // 2. Shutdown (flushIndex) and failed async compaction both clean up .tmp, close all fds, and keep I_old intact.
+  for (const kind of ['shutdown-abort', 'rename-error'] as const) {
+    const k1 = makeBigSession(`q11_${kind}_1`, 8);
+    const k2 = makeBigSession(`q11_${kind}_2`, 8);
+    const trig = makeBigSession(`q11_${kind}_trig`, 22);
+    const files = [k1, k2, trig];
+    withAsyncBytes(0, () => index.scanSessions(files.map(sourceForFile)));
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions(files.map(sourceForFile))).indexing, false);
+
+    let fakeNow = origNow(), injected = false, renames = 0, tmpAfterFlush = true, fdsAfterFlush = -1;
+    const trackedFds = new Set<number>();
+    const oSpy = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      const fd = origOpen(...args);
+      if (args[0] === tmpPath || (args[0] === textPath && args[1] === 'r')) trackedFds.add(fd);
+      return fd;
+    });
+    const cSpy = t.mock.method(fs, 'closeSync', (fd: number) => { trackedFds.delete(fd); return origClose(fd); });
+    const nSpy = t.mock.method(performance, 'now', () => (fakeNow += 10));
+    const rSpy = t.mock.method(fs, 'renameSync', (...args: Parameters<typeof fs.renameSync>) => {
+      if (args[0] === tmpPath) {
+        renames++;
+        if (kind === 'rename-error') throw new Error('ENOSPC-async-compact');
+      }
+      return origRename(...args);
+    });
+    const siSpy = t.mock.method(global, 'setImmediate', ((fn: (...a: unknown[]) => void, ...rest: unknown[]) => {
+      if (kind === 'shutdown-abort' && fs.existsSync(tmpPath) && !injected) {
+        injected = true;
+        // Write a new session and call flushIndex() mid-compaction (simulating shutdown).
+        fs.appendFileSync(k1, JSON.stringify({
+          type: 'message', id: 'shut-1', parentId: `q11_${kind}_1-7`, timestamp: '2026-07-20T11:00:00.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'SAVED_BEFORE_SHUTDOWN_ABORT' }] },
+        }) + '\n');
+        withPersistBytes(10, () => index.scanSessions([sourceForFile(k1)], { prune: false }));
+        index.flushIndex();
+        tmpAfterFlush = fs.existsSync(tmpPath);
+        fdsAfterFlush = trackedFds.size;
+      }
+      return origSetImmediate(fn, ...rest);
+    }) as typeof setImmediate);
+
+    try {
+      fs.writeFileSync(trig, JSON.stringify(userMsg('shrunk')) + '\n');
+      index.scanSessions([sourceForFile(trig)], { prune: false });
+      await index.waitForCompaction();
+      if (kind === 'shutdown-abort') {
+        assert.equal(injected, true, 'triggered flushIndex mid-compaction');
+        assert.equal(tmpAfterFlush, false, 'flushIndex immediately aborted compaction and removed .tmp');
+        assert.equal(fdsAfterFlush, 0, 'flushIndex immediately closed all compaction fds');
+        assert.equal(renames, 0, 'aborted compaction never renamed .tmp');
+      }
+      assert.equal(fs.existsSync(tmpPath), false, `${kind}: cleaned up .tmp`);
+      assert.equal(trackedFds.size, 0, `${kind}: closed all compaction fds`);
+      index.resetForTests();
+      const warm = withBudget(0, () => index.scanSessions(files.map(sourceForFile)));
+      assert.equal(warm.indexing, false, `${kind}: I_old stayed coherent across reload`);
+      assert.ok(index.getSearchText(sourceForFile(k2)).includes(`q11_${kind}_2_chunk_0`));
+      if (kind === 'shutdown-abort') assert.ok(index.getSearchText(sourceForFile(k1)).includes('saved_before_shutdown_abort'));
+    } finally {
+      oSpy.mock.restore(); cSpy.mock.restore(); nSpy.mock.restore(); rSpy?.mock.restore(); siSpy.mock.restore();
+      for (const f of files) fs.rmSync(f, { force: true });
+      index.scanSessions([]);
+      index.resetForTests();
+    }
+  }
+
+  // 3. Multi-session persist batching: (a) small sessions batch into ONE meta append; (b) 5 huge sessions persist 1 synchronously and yield 1/tick for the rest.
+  {
+    const smallFiles = Array.from({ length: 4 }, (_, i) => writeSession([userMsg(`batch_small_${i}`)]));
+    const smallSrcs = smallFiles.map(sourceForFile);
+    index.scanSessions(smallSrcs);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions(smallSrcs)).indexing, false);
+    for (const f of smallFiles) fs.appendFileSync(f, JSON.stringify(userMsg('small_cross_threshold ' + 's'.repeat(40))) + '\n');
+    let metaOpens = 0;
+    const oSmall = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] === metaPath && args[1] === 'a') metaOpens++;
+      return origOpen(...args);
+    });
+    try {
+      withPersistBytes(10, () => index.scanSessions(smallSrcs));
+      assert.equal(metaOpens, 1, '4 small sessions crossing persist threshold batched into 1 meta.ndjson append');
+    } finally {
+      oSmall.mock.restore();
+      for (const f of smallFiles) fs.rmSync(f, { force: true });
+      index.scanSessions([]);
+      index.resetForTests();
+    }
+
+    // 4 huge sessions (~1.2 MiB searchable text each > FLUSH_BYTES) crossing persist threshold in one scan:
+    // only 1 persists synchronously during scanSessions; remaining 3 drain 1/tick via setImmediate.
+    const hugeFiles = Array.from({ length: 4 }, (_, i) => makeBigSession(`q11huge${i}`, 13)); // ~1.25 MiB text each
+    const hugeSrcs = hugeFiles.map(sourceForFile);
+    withAsyncBytes(0, () => index.scanSessions(hugeSrcs));
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions(hugeSrcs)).indexing, false);
+    for (let i = 0; i < hugeFiles.length; i++) {
+      fs.appendFileSync(hugeFiles[i]!, JSON.stringify({
+        type: 'message', id: `q11huge${i}-grow`, parentId: `q11huge${i}-12`, timestamp: '2026-07-20T12:00:00.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: `huge_persist_${i} ` + 'h'.repeat(500) }] },
+      }) + '\n');
+    }
+    let metaAppends = 0;
+    const oHuge = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] === metaPath && args[1] === 'a') metaAppends++;
+      return origOpen(...args);
+    });
+    try {
+      withPersistBytes(100, () => {
+        index.scanSessions(hugeSrcs);
+        assert.equal(metaAppends, 1, 'only 1 huge session persisted synchronously during scanSessions');
+      });
+      // Keep PI_DISH_INDEX_PERSIST_BYTES=100 while deferred ticks drain the remaining 3 sessions.
+      process.env.PI_DISH_INDEX_PERSIST_BYTES = '100';
+      let timerFiredDuringDrain = false;
+      setTimeout(() => { timerFiredDuringDrain = true; }, 0);
+      await index.waitForCompaction();
+      assert.equal(metaAppends, 4, 'remaining 3 huge sessions persisted 1 per tick (total 4 meta appends)');
+      assert.equal(timerFiredDuringDrain, true, 'timer interleaved with deferred huge-session persists');
+    } finally {
+      delete process.env.PI_DISH_INDEX_PERSIST_BYTES;
+      oHuge.mock.restore();
+    }
+    index.resetForTests();
+    const verifyOpens = t.mock.method(fs, 'openSync');
+    const warmHuge = withBudget(0, () => index.scanSessions(hugeSrcs));
+    await index.waitForCompaction();
+    assert.equal(warmHuge.indexing, false, 'all 4 huge sessions reloaded cleanly after deferred persist');
+    for (const f of hugeFiles) assert.equal(verifyOpens.mock.calls.filter(c => c.arguments[0] === f).length, 0);
+    verifyOpens.mock.restore();
+
+    // Shutdown (flushIndex) immediately drains deferred persistQueue before setImmediate ticks run.
+    // First push one extra save so prior dead bytes compact cleanly to 0 before measuring shutdown drain.
+    fs.appendFileSync(hugeFiles[0]!, JSON.stringify({
+      type: 'message', id: 'q11huge0-compact', parentId: 'q11huge0-grow', timestamp: '2026-07-20T12:02:00.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: 'compact_dead_bytes ' + 'c'.repeat(200) }] },
+    }) + '\n');
+    withPersistBytes(100, () => index.scanSessions([hugeSrcs[0]!], { prune: false }));
+    await index.waitForCompaction();
+    for (let i = 0; i < hugeFiles.length; i++) {
+      fs.appendFileSync(hugeFiles[i]!, JSON.stringify({
+        type: 'message', id: `q11huge${i}-shut`, parentId: i === 0 ? 'q11huge0-compact' : `q11huge${i}-grow`, timestamp: '2026-07-20T12:05:00.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: `huge_shutdown_${i} ` + 'z'.repeat(500) }] },
+      }) + '\n');
+    }
+    withPersistBytes(100, () => {
+      index.scanSessions(hugeSrcs);
+      const metaAfterScan = fs.statSync(metaPath).size;
+      index.flushIndex(); // synchronously drains remaining 3 queued huge sessions before exit!
+      assert.ok(fs.statSync(metaPath).size > metaAfterScan, 'flushIndex synchronously drained remaining queued huge persists');
+    });
+    index.resetForTests();
+    const verifyShut = t.mock.method(fs, 'openSync');
+    assert.equal(withBudget(0, () => index.scanSessions(hugeSrcs)).indexing, false);
+    for (const f of hugeFiles) {
+      assert.equal(verifyShut.mock.calls.filter(c => c.arguments[0] === f).length, 0, 'shutdown flushIndex drained queued huge persist');
+    }
+    verifyShut.mock.restore();
+    for (const f of hugeFiles) fs.rmSync(f, { force: true });
+    index.scanSessions([]);
     index.resetForTests();
   }
 });

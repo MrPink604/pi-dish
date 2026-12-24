@@ -78,12 +78,14 @@ interface TextEntry extends CacheStamp { text: string | TextRange; endsNl: boole
 interface SkillsEntry extends CacheStamp { records: SkillActivation[]; state: SkillState | null }
 type IndexEntry = MetaEntry | TextEntry | SkillsEntry;
 interface ReindexFailure { until: number; count: number; mtimeMs: number; size: number }
+interface PersistBatch { bytes: number; dirty: boolean }
 interface IndexState {
   dir: string;
   metaLog: NdjsonLog; textLog: NdjsonLog; skillsLog: NdjsonLog;
   meta: Map<string, MetaEntry>; text: Map<string, TextEntry>; skills: Map<string, SkillsEntry>;
-  backlog: Map<string, SessionSource>;
-  alPending: Set<string>;
+  backlog: Map<string, SessionSource>; alPending: Set<string>;
+  persistQueue: Set<string>; persistDone: Promise<void> | null; persistFinish: (() => void) | null;
+  textCompacting: { promise: Promise<void>; abort: () => void } | null;
   reindexing: Map<string, Promise<void>>; reindexQueue: Map<string, { candidate: SessionSource; done: () => void }>;
   reindexRunning: number; reindexFailed: Map<string, ReindexFailure>;
   flushTimer: NodeJS.Timeout | null;
@@ -101,9 +103,7 @@ const EXTEND_PERSIST_DEFAULT = 8 * 1024 * 1024;
 const ASYNC_INDEX_DEFAULT = 8 * 1024 * 1024;
 const REINDEX_CHUNK_BYTES = 512 * 1024, REINDEX_YIELD_MS = 6, REINDEX_CONCURRENCY = 2, REINDEX_RETRY_BASE_MS = 5_000;
 const REINDEX_PAUSE_STEP_MS = 20, REINDEX_PAUSE_MAX_MS = 30_000, SKILL_HOLD_MAX = 64;
-const FLUSH_MS = 500;
-const FLUSH_BYTES = 1024 * 1024;
-const AL_FLUSH_BUDGET_BYTES = 256 * 1024;
+const FLUSH_MS = 500, FLUSH_BYTES = 1024 * 1024, AL_FLUSH_BUDGET_BYTES = 256 * 1024, COMPACT_YIELD_BYTES = 1024 * 1024;
 const SEARCH_IDLE_MS = 15 * 60_000;
 const COMPACT_MIN_DEAD_BYTES = 1_000_000;
 // Bumping a schema version re-indexes stale entries through the bounded backlog.
@@ -193,7 +193,7 @@ function* logLines(fd: number) {
   }
 }
 
-interface PendingLine { line: string; bytes: number; entry?: IndexEntry; size?: number }
+interface PendingLine { file: string; isDel: boolean; line: string; bytes: number; entry?: IndexEntry; size?: number }
 
 /** One append-only NDJSON file: load-latest-wins, buffered appends, compaction. */
 class NdjsonLog {
@@ -201,6 +201,7 @@ class NdjsonLog {
   bufferedBytes = 0;
   liveBytes = 0;
   deadBytes = 0;
+  onFlushed: ((items: readonly PendingLine[]) => void) | null = null;
   private compactRetryAt = 0;
   private unterminated = false;
   constructor(readonly filePath: string) {}
@@ -250,9 +251,8 @@ class NdjsonLog {
   }
 
   append(obj: unknown, entry?: IndexEntry): number {
-    const line = JSON.stringify(obj);
-    const bytes = Buffer.byteLength(line);
-    const pending: PendingLine = { line, bytes };
+    const line = JSON.stringify(obj), bytes = Buffer.byteLength(line);
+    const pending: PendingLine = { file: isRecord(obj) && typeof obj.f === 'string' ? obj.f : '', isDel: !!(isRecord(obj) && obj.del), line, bytes };
     if (entry && ('text' in entry || 'info' in entry)) { pending.entry = entry; pending.size = entry.size; }
     this.buffer.push(pending);
     this.bufferedBytes += bytes + 1;
@@ -290,6 +290,7 @@ class NdjsonLog {
         if (entry && 'info' in entry && size !== undefined) { entry.persistedSize = size; entry.lastAttemptSize = undefined; }
         offset += bytes + 1;
       }
+      this.onFlushed?.(this.buffer);
       ok = true;
       return true;
     } catch (e) {
@@ -302,7 +303,7 @@ class NdjsonLog {
     }
   }
 
-  /** Publish new offsets only after the whole replacement is visible. */
+  /** Publish new offsets only after the whole replacement is visible (used for small meta/skills logs). */
   compact<T extends IndexEntry>(entries: Map<string, T>, encode: Encoder<T>): void {
     this.flush();
     const tmp = this.filePath + '.tmp';
@@ -311,19 +312,9 @@ class NdjsonLog {
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       const fd = fs.openSync(tmp, 'w');
-      let log;
       try {
-        log = logFile(this.filePath, fd);
         for (const [file, entry] of entries) {
-          let row: unknown;
-          try { row = encode(file, entry); } catch (error) {
-            if (!('text' in entry && entry.text instanceof TextRange)) throw error;
-            // A lost range is rebuildable from JSONL. Don't abort the rewrite
-            // and retry every healthy row on the next append.
-            sizes.push(0);
-            continue;
-          }
-          const line = JSON.stringify(row);
+          const line = JSON.stringify(encode(file, entry));
           const size = Buffer.byteLength(line);
           fs.writeFileSync(fd, line + '\n');
           sizes.push(size);
@@ -331,24 +322,18 @@ class NdjsonLog {
         }
       } finally { fs.closeSync(fd); }
       fs.renameSync(tmp, this.filePath);
-      let offset = 0, i = 0;
-      for (const [file, entry] of entries) {
-        const size = sizes[i++]!;
-        if (!size) { entries.delete(file); continue; }
-        entry._bytes = size;
-        if ('text' in entry) entry.text = new TextRange(log, offset, entry._bytes);
-        offset += entry._bytes + 1;
-      }
-      this.unterminated = false;
-      this.liveBytes = bytes;
-      this.deadBytes = 0;
-      this.compactRetryAt = 0;
+      let i = 0;
+      for (const entry of entries.values()) entry._bytes = sizes[i++]!;
+      this.finishCompaction(bytes, 0);
     } catch (e) {
-      this.compactRetryAt = Math.max(this.deadBytes * 2, COMPACT_MIN_DEAD_BYTES * 2);
+      this.failCompaction();
       try { fs.rmSync(tmp, { force: true }); } catch {}
       console.error(`session-index: compact of ${this.filePath} failed:`, errorMessage(e));
     }
   }
+
+  finishCompaction(live: number, dead: number): void { this.unterminated = false; this.liveBytes = live; this.deadBytes = dead; this.compactRetryAt = 0; }
+  failCompaction(): void { this.compactRetryAt = Math.max(this.deadBytes * 2, COMPACT_MIN_DEAD_BYTES * 2); }
 
   markDead(bytes: number): void {
     this.deadBytes += bytes;
@@ -377,7 +362,7 @@ function getState(): IndexState {
       text: new Map(),
       skills: new Map(),
       backlog: new Map(), // file -> candidate pending background indexing
-      alPending: new Set(),
+      alPending: new Set(), persistQueue: new Set(), persistDone: null, persistFinish: null, textCompacting: null,
       reindexing: new Map(), reindexQueue: new Map(), reindexRunning: 0, reindexFailed: new Map(),
       flushTimer: null,
       building: false,
@@ -419,10 +404,10 @@ function getState(): IndexState {
         version: finite(e.ver) ? e.ver : 0, _bytes: e._bytes,
       });
     }
+    states.set(dir, st);
     if (st.textLog.needsCompaction()) compactText(st);
     if (st.skillsLog.needsCompaction()) compactSkills(st);
     if (st.metaLog.needsCompaction()) compactMeta(st);
-    states.set(dir, st);
   }
   return st;
 }
@@ -437,8 +422,107 @@ const encodeText = (f: string, e: TextEntry) => ({
 const encodeSkills = (f: string, e: SkillsEntry) => ({ f, m: e.mtimeMs, s: e.size, ver: SKILLS_SCHEMA_VERSION, st: e.state || undefined, r: e.records });
 
 function compactMeta(st: IndexState) { st.metaLog.compact(st.meta, encodeMeta); }
-function compactText(st: IndexState) { st.textLog.compact(st.text, encodeText); }
 function compactSkills(st: IndexState) { st.skillsLog.compact(st.skills, encodeSkills); }
+
+/** Read/validate one snapshotted text row using the shared old-log fd; reuses raw bytes when unchanged. */
+function readCompactedTextLine(srcFd: number | undefined, srcLog: LogFile | undefined, file: string, row: TextEntry): Buffer {
+  if (typeof row.text === 'string') return Buffer.from(JSON.stringify(encodeText(file, row)) + '\n');
+  if (srcFd === undefined || !srcLog || row.text.log.dev !== srcLog.dev || row.text.log.ino !== srcLog.ino) throw new Error('Replaced search log');
+  const buf = Buffer.allocUnsafe(row.text.bytes + 1);
+  for (let n = 0; n < row.text.bytes;) {
+    const c = fs.readSync(srcFd, buf, n, row.text.bytes - n, row.text.offset + n);
+    if (!c) throw new Error('Short index read');
+    n += c;
+  }
+  const parsed: unknown = JSON.parse(buf.toString('utf8', 0, row.text.bytes));
+  if (!isRecord(parsed) || parsed.f !== file || parsed.m !== row.mtimeMs || parsed.s !== row.size ||
+      (parsed.ver ?? 0) !== row.version || typeof parsed.t !== 'string') throw new Error('Stale search text range');
+  if (!!parsed.nl === row.endsNl && !!parsed.tr === row.tree && (typeof parsed.l === 'string' ? parsed.l : null) === row.leafId &&
+      (parsed.al === 1) === !!row.activeLeafChecked) { buf[row.text.bytes] = 10; return buf; }
+  return Buffer.from(JSON.stringify(encodeText(file, { ...row, text: parsed.t })) + '\n');
+}
+
+/** Non-blocking time-sliced compaction of text.ndjson; small logs (<1 MiB live) finish synchronously in slice 0. */
+function compactText(st: IndexState): void {
+  if (st.textCompacting) return;
+  const log = st.textLog;
+  if (!log.flush()) return;
+  const snap = [...st.text.entries()].map(([file, entry]) => ({ file, entry, row: { ...entry } }));
+  const tmp = log.filePath + '.tmp', delta: PendingLine[] = [];
+  const onFlushed = (items: readonly PendingLine[]) => { delta.push(...items); };
+  let tmpFd: number | undefined, srcFd: number | undefined, aborted = false, cleaned = false;
+  const cleanup = (rmTmp: boolean) => {
+    if (cleaned) return;
+    cleaned = true;
+    if (log.onFlushed === onFlushed) log.onFlushed = null;
+    if (tmpFd !== undefined) { try { fs.closeSync(tmpFd); } catch {} tmpFd = undefined; }
+    if (srcFd !== undefined) { try { fs.closeSync(srcFd); } catch {} srcFd = undefined; }
+    if (rmTmp) try { fs.rmSync(tmp, { force: true }); } catch {}
+    if (st.textCompacting === handle) st.textCompacting = null;
+  };
+  const handle = { promise: Promise.resolve(), abort: () => { aborted = true; cleanup(true); } };
+  st.textCompacting = handle;
+  const run = async () => {
+    try {
+      fs.mkdirSync(path.dirname(log.filePath), { recursive: true });
+      tmpFd = fs.openSync(tmp, 'w');
+      const newLog = logFile(log.filePath, tmpFd);
+      let srcLog: LogFile | undefined;
+      try { srcFd = fs.openSync(log.filePath, 'r'); srcLog = logFile(log.filePath, srcFd); } catch {}
+      log.onFlushed = onFlushed;
+      let offset = 0, dead = 0, sliceBytes = 0, deadline = performance.now() + REINDEX_YIELD_MS;
+      const written = new Map<string, { entry?: TextEntry; size?: number; offset: number; bytes: number }>();
+      const skipped: { file: string; entry: TextEntry; size: number }[] = [], compactedAl: string[] = [];
+      const recordWrite = (file: string, bytes: number, isDel: boolean, entry?: TextEntry, size?: number) => {
+        const prev = written.get(file);
+        if (prev) dead += prev.bytes;
+        if (isDel) { written.delete(file); dead += bytes; }
+        else written.set(file, { entry, size, offset, bytes });
+        offset += bytes + 1;
+      };
+      for (let i = 0; i < snap.length; i++) {
+        const { file, entry, row } = snap[i]!;
+        let lineBuf: Buffer;
+        try { lineBuf = readCompactedTextLine(srcFd, srcLog, file, row); } catch { skipped.push({ file, entry, size: row.size }); continue; }
+        fs.writeFileSync(tmpFd, lineBuf);
+        recordWrite(file, lineBuf.length - 1, false, entry, row.size);
+        if (row.activeLeafChecked) compactedAl.push(file);
+        sliceBytes += lineBuf.length - 1;
+        if (i < snap.length - 1 && sliceBytes >= COMPACT_YIELD_BYTES && performance.now() >= deadline) {
+          await new Promise<void>(r => setImmediate(r));
+          if (aborted || states.get(st.dir) !== st) { cleanup(true); return; }
+          sliceBytes = 0; deadline = performance.now() + REINDEX_YIELD_MS;
+        }
+      }
+      if (aborted || states.get(st.dir) !== st) { cleanup(true); return; }
+      for (const d of delta) { fs.writeFileSync(tmpFd, d.line + '\n'); recordWrite(d.file, d.bytes, d.isDel, d.entry && 'text' in d.entry ? d.entry : undefined, d.size); }
+      fs.closeSync(tmpFd); tmpFd = undefined;
+      if (srcFd !== undefined) { fs.closeSync(srcFd); srcFd = undefined; }
+      fs.renameSync(tmp, log.filePath);
+      let live = 0;
+      for (const [file, w] of written) {
+        live += w.bytes;
+        const cur = st.text.get(file);
+        if (!cur || cur !== w.entry) continue;
+        cur._bytes = w.bytes;
+        if (cur.size === w.size && cur.text instanceof TextRange) cur.text = new TextRange(newLog, w.offset, w.bytes);
+      }
+      for (const p of log.buffer) {
+        const prev = written.get(p.file);
+        if (prev) { live -= prev.bytes; dead += prev.bytes; written.delete(p.file); }
+        live += p.bytes;
+      }
+      for (const s of skipped) { const cur = st.text.get(s.file); if (!written.has(s.file) && cur === s.entry && cur.size === s.size) st.text.delete(s.file); }
+      for (const file of compactedAl) st.alPending.delete(file);
+      log.finishCompaction(live, dead);
+      cleanup(false);
+    } catch (e) {
+      log.failCompaction(); cleanup(true);
+      console.error(`session-index: compact of ${log.filePath} failed:`, errorMessage(e));
+    }
+  };
+  handle.promise = run();
+}
 
 /**
  * Route -> validated identity. Routes are pure and the harness registry is
@@ -564,7 +648,7 @@ function isEntryFresh(st: IndexState, file: string, candidate: SessionSource, st
  * Persists once unsaved growth passes `PI_DISH_INDEX_PERSIST_BYTES` (8 MiB).
  */
 function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs.Stats,
-  ctx: ScanContext): IndexedSessionInfo | null {
+  ctx: ScanContext, persistBatch?: PersistBatch): IndexedSessionInfo | null {
   if (candidate.profileId === AGY_BRAIN_PROFILE_ID) return null;
   const file = candidate.file;
   const meta = st.meta.get(file), text = st.text.get(file), skills = st.skills.get(file);
@@ -634,7 +718,9 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
   const threshold = extendPersistBytes();
   const baseSize = Math.max(meta.persistedSize ?? 0, meta.lastAttemptSize ?? 0);
   if (threshold > 0 && stats.size - baseSize >= threshold) {
-    persistEntries(st, file, meta, text, skills, true);
+    if (!persistBatch) persistEntries(st, file, meta, text, skills, true);
+    else if (persistBatch.bytes > 0 && persistBatch.bytes + (typeof text.text === 'string' ? text.text.length : (text._bytes || 0)) > FLUSH_BYTES) st.persistQueue.add(file);
+    else { stagePersistRow(st, file, meta, text, skills); persistBatch.bytes += text._bytes || 0; persistBatch.dirty = true; }
   }
   return meta.info;
 }
@@ -677,11 +763,14 @@ function stageAlPending(st: IndexState): string[] {
   return staged;
 }
 
-function flushLogs(st: IndexState): boolean {
+function flushLogs(st: IndexState, allowCompact = true): boolean {
   if (st.flushTimer) { clearTimeout(st.flushTimer); st.flushTimer = null; }
   const stagedAl = stageAlPending(st);
   if (!flushOrder(st, () => { for (const f of stagedAl) st.alPending.delete(f); })) return false;
-  if (st.textLog.needsCompaction() || st.skillsLog.needsCompaction() || st.metaLog.needsCompaction()) {
+  const needText = allowCompact && !st.textCompacting && st.textLog.needsCompaction();
+  const needSkills = allowCompact && st.skillsLog.needsCompaction();
+  const needMeta = allowCompact && st.metaLog.needsCompaction();
+  if (needText || needSkills || needMeta) {
     // Commit unpersisted in-memory extensions before single-log compaction overwrites their base.
     let staged = false;
     for (const [file, meta] of st.meta) {
@@ -704,27 +793,32 @@ function flushLogs(st: IndexState): boolean {
       staged = true;
     }
     if (staged && !flushOrder(st)) return false;
-    if (st.textLog.needsCompaction()) { compactText(st); if (st.textLog.deadBytes === 0) st.alPending.clear(); }
-    if (st.skillsLog.needsCompaction()) compactSkills(st);
-    if (st.metaLog.needsCompaction()) compactMeta(st);
+    if (needText && st.textLog.needsCompaction()) compactText(st);
+    if (needSkills && st.skillsLog.needsCompaction()) compactSkills(st);
+    if (needMeta && st.metaLog.needsCompaction()) compactMeta(st);
   }
   return true;
 }
 
 function scheduleFlush(st: IndexState): void {
   const buffered = st.textLog.bufferedBytes + st.skillsLog.bufferedBytes + st.metaLog.bufferedBytes;
-  if (buffered > FLUSH_BYTES || st.textLog.needsCompaction() || st.skillsLog.needsCompaction() || st.metaLog.needsCompaction()) {
+  if (buffered > FLUSH_BYTES || (!st.textCompacting && st.textLog.needsCompaction()) || st.skillsLog.needsCompaction() || st.metaLog.needsCompaction()) {
     flushLogs(st);
   } else if (buffered > 0 && !st.flushTimer) {
     st.flushTimer = setTimeout(() => flushLogs(st), FLUSH_MS).unref();
   }
 }
 
-function persistEntries(st: IndexState, file: string, meta: MetaEntry, text: TextEntry, skills: SkillsEntry, flushNow = false): void {
+function stagePersistRow(st: IndexState, file: string, meta: MetaEntry, text: TextEntry, skills: SkillsEntry): void {
+  st.persistQueue.delete(file);
   st.alPending.delete(file);
   setEntry(st.text, st.textLog, file, text, encodeText);
   setEntry(st.skills, st.skillsLog, file, skills, encodeSkills);
   setEntry(st.meta, st.metaLog, file, meta, encodeMeta);
+}
+
+function persistEntries(st: IndexState, file: string, meta: MetaEntry, text: TextEntry, skills: SkillsEntry, flushNow = false): void {
+  stagePersistRow(st, file, meta, text, skills);
   if (flushNow) flushLogs(st);
   else scheduleFlush(st);
 }
@@ -740,8 +834,42 @@ function dropEntry(st: IndexState, file: string): void {
   scheduleFlush(st);
   st.backlog.delete(file);
   st.alPending.delete(file);
+  st.persistQueue.delete(file);
   st.reindexFailed.delete(file);
   forgetCacheLifetimeFile(file);
+}
+
+function stageQueuedPersist(st: IndexState, file: string, threshold: number): boolean {
+  const meta = st.meta.get(file), text = st.text.get(file), skills = st.skills.get(file);
+  const base = meta ? Math.max(meta.persistedSize ?? 0, meta.lastAttemptSize ?? 0) : 0;
+  if (!meta || !text || !skills || threshold <= 0 || meta.size - base < threshold) return false;
+  stagePersistRow(st, file, meta, text, skills);
+  return true;
+}
+
+/** Drain deferred multi-session >=8 MiB saves one file per tick so requests interleave freely. */
+function kickPersist(st: IndexState): void {
+  if (st.persistDone || !st.persistQueue.size) return;
+  let done!: () => void;
+  st.persistDone = new Promise<void>(r => { done = r; });
+  st.persistFinish = () => { st.persistDone = null; st.persistFinish = null; done(); };
+  const step = () => {
+    if (states.get(st.dir) !== st || !st.persistQueue.size) { st.persistFinish?.(); return; }
+    const file = st.persistQueue.values().next().value!;
+    st.persistQueue.delete(file);
+    if (stageQueuedPersist(st, file, extendPersistBytes())) flushLogs(st);
+    if (st.persistQueue.size) setImmediate(step);
+    else st.persistFinish?.();
+  };
+  setImmediate(step);
+}
+
+function drainPersistQueue(st: IndexState): void {
+  if (!st.persistQueue.size) return;
+  const threshold = extendPersistBytes(), files = [...st.persistQueue];
+  st.persistQueue.clear();
+  for (const file of files) stageQueuedPersist(st, file, threshold);
+  st.persistFinish?.();
 }
 
 function envInt(name: string, fallback: number, nonNeg = true): number {
@@ -973,17 +1101,17 @@ function enqueueAsyncReindex(st: IndexState, candidate: SessionSource, stats: fs
 }
 
 /** Resolve via fresh entry, O(delta) extend, or non-blocking large-file async re-index; null means small-file sync build. */
-function resolveOrQueueLarge(st: IndexState, candidate: SessionSource, stats: fs.Stats, ctx: ScanContext): { info: IndexedSessionInfo | null } | null {
+function resolveOrQueueLarge(st: IndexState, candidate: SessionSource, stats: fs.Stats, ctx: ScanContext, persistBatch?: PersistBatch): { info: IndexedSessionInfo | null } | null {
   const file = candidate.file;
   if (isEntryFresh(st, file, candidate, stats, ctx)) { st.reindexFailed.delete(file); return { info: st.meta.get(file)!.info }; }
   if (!st.reindexing.has(file)) {
     if (!isLargeIndexCandidate(candidate, stats)) {
       st.reindexFailed.delete(file);
-      const extended = tryExtendIndexEntry(st, candidate, stats, ctx);
+      const extended = tryExtendIndexEntry(st, candidate, stats, ctx, persistBatch);
       return extended ? { info: extended } : null;
     }
     if (!isReindexBackedOff(st, file, stats)) {
-      const extended = tryExtendIndexEntry(st, candidate, stats, ctx);
+      const extended = tryExtendIndexEntry(st, candidate, stats, ctx, persistBatch);
       if (extended) { st.reindexFailed.delete(file); return { info: extended }; }
     }
   }
@@ -1020,6 +1148,7 @@ export function scanSessions(files: readonly SessionSource[], { prune = true } =
   const seen = prune ? new Set<string>() : null;
   let budget = syncBudget();
   const ctx = scanContext();
+  const persistBatch: PersistBatch = { bytes: 0, dirty: false };
 
   for (const input of files) {
     const candidate = normalize(input);
@@ -1027,7 +1156,7 @@ export function scanSessions(files: readonly SessionSource[], { prune = true } =
     seen?.add(file);
     let stats;
     try { stats = fs.statSync(file); } catch { dropEntry(st, file); continue; }
-    const hit = resolveOrQueueLarge(st, candidate, stats, ctx);
+    const hit = resolveOrQueueLarge(st, candidate, stats, ctx, persistBatch);
     if (hit) {
       st.backlog.delete(file);
       if (hit.info) infos.set(file, hit.info);
@@ -1047,6 +1176,8 @@ export function scanSessions(files: readonly SessionSource[], { prune = true } =
     if (!seen.has(file) && !fs.existsSync(file)) dropEntry(st, file);
   }
 
+  if (persistBatch.dirty) flushLogs(st);
+  kickPersist(st);
   kickBuilder(st);
   flushCacheLifetime();
   flushPlanLimits();
@@ -1102,6 +1233,13 @@ export const isReindexing = (file?: string): boolean => file ? getState().reinde
 export const isReindexDeferred = (file: string): boolean => { const st = getState(); return st.reindexing.has(file) || st.reindexFailed.has(file); };
 export const waitForReindex = (file?: string): Promise<void> =>
   file ? (getState().reindexing.get(file) ?? Promise.resolve()) : Promise.all(getState().reindexing.values()).then(() => {});
+export async function waitForCompaction(): Promise<void> {
+  const st = getState();
+  while (st.persistDone || st.textCompacting) {
+    if (st.persistDone) await st.persistDone;
+    if (st.textCompacting) await st.textCompacting.promise;
+  }
+}
 
 function readByteRange(file: string, start: number, end: number, generation?: LogFile): string {
   const fd = fs.openSync(file, 'r');
@@ -1143,9 +1281,9 @@ export function getSkillActivations(filter: { skill?: string; sinceMs?: number; 
   return out;
 }
 
-/** Flush pending index writes in WAL order (text -> skills -> meta). */
+/** Flush pending index writes in WAL order (text -> skills -> meta); aborts in-flight compaction cleanly. */
 export function flushIndex(): void {
-  for (const st of states.values()) flushLogs(st);
+  for (const st of states.values()) { st.textCompacting?.abort(); drainPersistQueue(st); flushLogs(st, false); }
 }
 process.on('exit', flushIndex);
 
@@ -1153,12 +1291,14 @@ process.on('exit', flushIndex);
 export function resetForTests(): void {
   clearHotText();
   for (const st of states.values()) {
+    st.textCompacting?.abort();
     st.backlog.clear();
     for (const job of st.reindexQueue.values()) job.done();
     st.reindexQueue.clear();
     st.reindexing.clear();
     st.reindexFailed.clear();
-    flushLogs(st);
+    drainPersistQueue(st);
+    flushLogs(st, false);
   }
   states.clear();
 }
