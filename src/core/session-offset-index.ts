@@ -65,8 +65,10 @@ interface InFlightBuild { promise: Promise<OffsetIndex>; waiters: number; skippe
 class StaleIndexReadError extends Error {}
 
 const MAX_ASSISTANT_PREVIEW_SCAN = 64;
+const SLOW_PARSE_FILES_MAX = 64;
 const indexCache = new Map<string, OffsetIndex>();
 const inFlight = new Map<string, InFlightBuild>();
+const slowParseFiles = new Set<string>();
 let buildChain: Promise<void> = Promise.resolve();
 let buildCountForTest = 0;
 
@@ -75,11 +77,18 @@ onResetCaches(() => resetOffsetIndexCache());
 export function resetOffsetIndexCache(): void {
   indexCache.clear();
   inFlight.clear();
+  slowParseFiles.clear();
   buildCountForTest = 0;
 }
 
-export function offsetIndexMetrics(): { readonly cachedFiles: number; readonly builds: number; readonly inFlight: number } {
-  return { cachedFiles: indexCache.size, builds: buildCountForTest, inFlight: inFlight.size };
+export function offsetIndexMetrics(): { readonly cachedFiles: number; readonly builds: number; readonly inFlight: number; readonly slowParseFiles: number } {
+  return { cachedFiles: indexCache.size, builds: buildCountForTest, inFlight: inFlight.size, slowParseFiles: slowParseFiles.size };
+}
+
+function markSlowParse(file: string): void {
+  slowParseFiles.delete(file);
+  if (slowParseFiles.size >= SLOW_PARSE_FILES_MAX) slowParseFiles.delete(slowParseFiles.values().next().value!);
+  slowParseFiles.add(file);
 }
 
 function envInt(name: string, fallback: number, min: number): number {
@@ -135,20 +144,27 @@ function hasToolCall(content: unknown, name: string): boolean {
   return Array.isArray(content) && content.some(b => isRecord(b) && b.type === 'toolCall' && b.name === name);
 }
 
+function matchFastToolResult(lineBuf: Buffer): RegExpExecArray | null {
+  const len = lineBuf.length;
+  if (len <= 512 || lineBuf[0] !== 123 || lineBuf[len - 1] !== 125) return null;
+  const m = TOOL_RESULT_FAST_RE.exec(lineBuf.toString('utf8', 0, Math.min(len, 512)));
+  return m && m[3] !== 'task' && lineBuf.indexOf('"parentId":', Buffer.byteLength(m[0])) < 0 ? m : null;
+}
+
 function classifyAndStepLine(
   lineBuf: Buffer, offset: number, allowFast: boolean,
   candidate: SessionFileSource, state: ProjectionState, cacheConfig: CacheRetentionConfig,
+  onFastFooled?: () => void,
 ): ScannedLine | null {
   const len = lineBuf.length;
   if (!len) return null;
-  if (allowFast && len > 512 && lineBuf[0] === 123 && lineBuf[len - 1] === 125) {
-    const m = TOOL_RESULT_FAST_RE.exec(lineBuf.toString('utf8', 0, Math.min(len, 512)));
-    if (m && m[3] !== 'task' && lineBuf.indexOf('"parentId":', Buffer.byteLength(m[0])) < 0) {
-      return { offset, length: len, flags: FLAG_VISIBLE, id: m[1], parentId: m[2] === 'null' ? null : m[2].slice(1, -1), isSession: false };
-    }
+  if (allowFast) {
+    const m = matchFastToolResult(lineBuf);
+    if (m) return { offset, length: len, flags: FLAG_VISIBLE, id: m[1], parentId: m[2] === 'null' ? null : m[2].slice(1, -1), isSession: false };
   }
   let raw: unknown;
-  try { raw = parseSessionEntry(lineBuf.toString('utf8')); } catch { return null; }
+  try { raw = parseSessionEntry(lineBuf.toString('utf8')); }
+  catch { if (onFastFooled && matchFastToolResult(lineBuf)) onFastFooled(); return null; }
   if (!isRecord(raw)) return null;
   let flags = 0;
   try {
@@ -187,13 +203,15 @@ function classifyAndStepLine(
 async function scanRange(
   fd: number, startPos: number, endPos: number, baseCount: number,
   candidate: SessionFileSource, state: ProjectionState, cacheConfig: CacheRetentionConfig,
+  allowFast: boolean,
   onBatch?: (batch: readonly ScannedLine[], state: ProjectionState) => void,
-): Promise<{ lines: ScannedLine[]; endsNl: boolean }> {
+): Promise<{ lines: ScannedLine[]; endsNl: boolean; fastFooled: number }> {
   const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
   const out: ScannedLine[] = [];
-  let pos = startPos, lineStart = startPos, count = baseCount, partialLen = 0, endsNl = false;
+  let pos = startPos, lineStart = startPos, count = baseCount, partialLen = 0, endsNl = false, fastFooled = 0;
   let partial: Buffer[] = [];
   let sliceStart = performance.now();
+  const trackFooled = allowFast ? undefined : () => { fastFooled++; };
 
   while (pos < endPos) {
     const n = readExact(fd, buf, Math.min(READ_CHUNK_BYTES, endPos - pos), pos);
@@ -203,7 +221,7 @@ async function scanRange(
       const seg = buf.subarray(start, nl);
       const lineBuf = partial.length ? Buffer.concat([...partial, seg], partialLen + seg.length) : seg;
       partial = []; partialLen = 0;
-      const item = classifyAndStepLine(lineBuf, lineStart, true, candidate, state, cacheConfig);
+      const item = classifyAndStepLine(lineBuf, lineStart, allowFast, candidate, state, cacheConfig, trackFooled);
       if (item) {
         if (++count % CHECKPOINT_STRIDE === 0) item.checkpoint = createProjectionState(state);
         out.push(item);
@@ -227,11 +245,11 @@ async function scanRange(
   if (partialLen > 0) {
     endsNl = false;
     const lineBuf = partial.length === 1 ? partial[0]! : Buffer.concat(partial, partialLen);
-    const item = classifyAndStepLine(lineBuf, lineStart, false, candidate, state, cacheConfig);
+    const item = classifyAndStepLine(lineBuf, lineStart, false, candidate, state, cacheConfig, trackFooled);
     if (item) out.push(item);
   }
   if (onBatch && out.length) { onBatch(out, state); out.length = 0; }
-  return { lines: out, endsNl };
+  return { lines: out, endsNl, fastFooled };
 }
 
 function appendScannedLines(index: OffsetIndex, scanned: readonly ScannedLine[], state: ProjectionState): void {
@@ -317,7 +335,7 @@ async function extendOffsetIndex(index: OffsetIndex, candidate: SessionFileSourc
   try {
     if (!anchoredDigest(fd, index.stats.size)?.equals(index.digest)) return false;
     const nextState = createProjectionState(index.endState);
-    const { lines, endsNl } = await scanRange(fd, index.stats.size, stats.size, index.count, candidate, nextState, loadCacheRetentionConfig());
+    const { lines, endsNl } = await scanRange(fd, index.stats.size, stats.size, index.count, candidate, nextState, loadCacheRetentionConfig(), !slowParseFiles.has(index.file));
     const after = fs.fstatSync(fd);
     if (!sameInodeUnchangedOrGrown(stats, after)) return false;
     if (!sameFile(stats, after) && !anchoredDigest(fd, index.stats.size)?.equals(index.digest)) return false;
@@ -350,13 +368,16 @@ async function buildOffsetIndex(candidate: SessionFileSource, variant: string): 
     };
     const fd = fs.openSync(file, 'r');
     const state = createProjectionState();
-    let endsNl = false;
+    const allowFast = !slowParseFiles.has(file);
+    let endsNl = false, fastFooled = 0;
     try {
       buildCountForTest++;
-      ({ endsNl } = await scanRange(fd, 0, stats.size, 0, candidate, state, cacheConfig, (batch, st) => appendScannedLines(index, batch, st)));
+      ({ endsNl, fastFooled } = await scanRange(fd, 0, stats.size, 0, candidate, state, cacheConfig, allowFast, (batch, st) => appendScannedLines(index, batch, st)));
     } finally { fs.closeSync(fd); }
     const verified = stableAnchoredDigest(file, stats, preDigest);
     if (!verified || !sameInodeUnchangedOrGrown(stats, fs.statSync(file))) continue;
+    // Healthy file that only hit a transient mid-read rewrite auto-clears slow mode.
+    if (!allowFast && fastFooled === 0) slowParseFiles.delete(file);
     index.endsNl = endsNl;
     index.digest = endsNl ? verified : undefined;
     index.endState = state;
@@ -371,6 +392,7 @@ async function refreshOrBuild(candidate: SessionFileSource, variant: string): Pr
   const existing = indexCache.get(file);
   if (existing && existing.variant === variant) {
     if (sameFile(existing.stats, stats)) return existing;
+    if (existing.stats.dev !== stats.dev || existing.stats.ino !== stats.ino) slowParseFiles.delete(file);
     if (await extendOffsetIndex(existing, candidate, stats)) { pruneIndexCache(0, file); return existing; }
     indexCache.delete(file);
   }
@@ -503,7 +525,7 @@ async function withValidatedRead<T>(
       if (!stale) return value;
       indexCache.delete(index.file);
     } catch (error) {
-      if (error instanceof StaleIndexReadError) { indexCache.delete(index.file); continue; }
+      if (error instanceof StaleIndexReadError) { markSlowParse(index.file); indexCache.delete(index.file); continue; }
       throw error;
     } finally { if (fd >= 0) fs.closeSync(fd); }
   }

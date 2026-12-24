@@ -6875,6 +6875,42 @@ test('blockers 1 & 2: privacy recheck after await (locked, made-private, deleted
         await new Promise(r => setTimeout(r, 40));
         assert.equal(abortedWhileActive, true);
         assert.equal(OI.offsetIndexMetrics().inFlight, 0);
+        // pd-8zc6 over HTTP: damaged toolResult cut off at "}" with writer continuing from it returns 200 matching sync, including on later extends.
+        const dmgId = '2026-12-24T12-30-00-dmghttp1';
+        const dmgFile = path.join(sessionDir, `${dmgId}.jsonl`);
+        const badLine = (id, parentId) => `{"type":"message","id":"${id}","parentId":"${parentId}","message":{"role":"toolResult","toolCallId":"tc_${id}","toolName":"bash","content":[{"type":"text","text":"${'z'.repeat(600)}"}\n`;
+        try {
+            fs.writeFileSync(dmgFile, [
+                JSON.stringify({ type: 'session', version: 3, id: dmgId, cwd: realCwd, timestamp: '2026-12-24T12:30:00.000Z' }) + '\n',
+                JSON.stringify({ type: 'message', id: 'u1', parentId: null, timestamp: '2026-12-24T12:30:01.000Z', message: { role: 'user', content: 'first' } }) + '\n',
+                badLine('bad1', 'u1'),
+                JSON.stringify({ type: 'message', id: 'u2', parentId: 'bad1', timestamp: '2026-12-24T12:30:02.000Z', message: { role: 'user', content: 'continued' } }) + '\n',
+            ].join(''));
+            await get('/api/sessions');
+            delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+            SF.resetCaches();
+            const sync1 = await get(`/api/sessions/${dmgId}/messages?limit=50&view=client`);
+            assert.equal(sync1.status, 200);
+            process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+            SF.resetCaches();
+            const idx1 = await get(`/api/sessions/${dmgId}/messages?limit=50&view=client`);
+            assert.equal(idx1.status, 200);
+            assert.deepStrictEqual(idx1.body, sync1.body);
+            const buildsAfterFirst = OI.offsetIndexMetrics().builds;
+            fs.appendFileSync(dmgFile, badLine('bad2', 'u2')
+                + JSON.stringify({ type: 'message', id: 'u3', parentId: 'bad2', timestamp: '2026-12-24T12:30:03.000Z', message: { role: 'user', content: 'continued2' } }) + '\n');
+            const idx2 = await get(`/api/sessions/${dmgId}/messages?limit=50&view=client`);
+            assert.equal(idx2.status, 200);
+            assert.equal(OI.offsetIndexMetrics().builds, buildsAfterFirst, 'later damaged append extends with slow parse without rebuilding');
+            delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+            SF.resetCaches();
+            const sync2 = await get(`/api/sessions/${dmgId}/messages?limit=50&view=client`);
+            assert.deepStrictEqual(idx2.body, sync2.body);
+        }
+        finally {
+            process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+            fs.rmSync(dmgFile, { force: true });
+        }
     }
     finally {
         fs.readSync = origRead;

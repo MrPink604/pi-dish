@@ -1,6 +1,6 @@
 ---
 id: pd-8zc6
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-24T12:10:42Z
