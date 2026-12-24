@@ -97,7 +97,11 @@ export function createVaultPicker(options: {
         const ttlSec = ttlSelect.value === '3600' ? 3600 : ttlSelect.value === '86400' ? 86400 : null;
         pickBtn.disabled = true; setStatus('');
         void Promise.resolve(options.onPick({ itemId: item.id, item: item.name, fields, ttlSec, device })).then(() => {
-          if (!disposed) { setOpen(entry, false); if (openRow === entry) openRow = null; head.focus(); }
+          if (!disposed) {
+            const active = doc.activeElement, free = !active || active === doc.body || body.contains(active);
+            setOpen(entry, false); if (openRow === entry) openRow = null;
+            if (free) head.focus();
+          }
         }, caught => { if (!disposed) setStatus(`Attach failed: ${errorMessage(caught)}`, true); }).finally(() => { if (!disposed) syncPickBtn(); });
       }, sig);
       row.append(head, body); resultsEl.append(row);

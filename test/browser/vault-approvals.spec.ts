@@ -256,14 +256,16 @@ test.describe('session vault attachments UI (desktop 1280x800)', () => {
     await expect(panel).toBeVisible();
     // Desktop panel opened from the session key button sits below the header, right-aligned near the button, leaving the title uncovered.
     const desktopPos = await page.evaluate(() => {
-      const p = document.querySelector<HTMLElement>('.vault-panel')!.getBoundingClientRect();
+      const p = document.querySelector<HTMLElement>('.vault-panel')!;
+      const pr = p.getBoundingClientRect();
       const b = document.getElementById('btnSessionVault')!.getBoundingClientRect();
       const t = document.getElementById('sessionName')!.getBoundingClientRect();
-      return { panelTop: p.top, panelLeft: p.left, panelRight: p.right, btnRight: b.right, titleBottom: t.bottom };
+      return { panelTop: pr.top, panelLeft: pr.left, panelRight: pr.right, btnRight: b.right, titleBottom: t.bottom, maxHeight: p.style.maxHeight };
     });
     expect(desktopPos.panelTop).toBeGreaterThanOrEqual(desktopPos.titleBottom);
     expect(desktopPos.panelLeft).toBeGreaterThan(500);
     expect(Math.abs(desktopPos.panelRight - desktopPos.btnRight)).toBeLessThanOrEqual(2);
+    expect(desktopPos.maxHeight).toMatch(/^calc\(100dvh - \d+px\)$/);
     await expect(panel).toContainText('This session');
     await expect(panel).toContainText('No items attached.');
     await expect(panel.locator('.vault-other summary')).toHaveText('Other sessions (1)');
@@ -488,6 +490,86 @@ test.describe('session vault attachments UI (desktop 1280x800)', () => {
       badgeHidden: document.getElementById('sessionVaultBadge')?.hidden,
       hints: fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length,
     }))).toEqual({ badgeHidden: true, hints: 0 });
+  });
+
+  test('focus is never stolen from typing after Attach, Remove, or panel close, and hidden anchor falls back to default position', async ({ page, fleet }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await fleet.select(fleet.self, ROOT);
+    const selfLabel = await page.evaluate(() => fixtureApp.features.hostDirectory.self.label as string || 'self');
+    const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }];
+    const attachments: FakeAttachment[] = [];
+    let heldAttach: ReturnType<typeof heldRoute> | null = null;
+    let heldRemove: ReturnType<typeof heldRoute> | null = null;
+
+    await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+      json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments },
+    }));
+    await page.route(`${fleet.self.base}/api/vault/items/search`, route => route.fulfill({ json: { results: [FAKE_ITEMS[0]], truncated: false } }));
+    await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
+      if (heldAttach) { const h = heldAttach; heldAttach = null; h.hold(route); return; }
+      return route.fulfill({ status: 400, json: { error: 'unexpected' } });
+    });
+    await page.route(`${fleet.self.base}/api/vault/attachments/*`, route => {
+      if (heldRemove) { const h = heldRemove; heldRemove = null; h.hold(route); return; }
+      return route.fulfill({ status: 204, body: '' });
+    });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.locator('#btnSessionVault').click();
+    const panel = page.locator('.vault-panel');
+    await panel.locator('.vault-find-btn').click();
+    await panel.locator('.vault-result-head').first().click();
+
+    // 1. After Attach: user moves to composer while POST is in flight; typing must continue uninterrupted.
+    const attachWait = heldRoute();
+    heldAttach = attachWait;
+    await panel.locator('.vault-pick-btn').first().click();
+    const attachReq: Route = await attachWait.received;
+    const composer = page.locator('#promptInput');
+    await composer.click();
+    await composer.type('hello ');
+    const created: FakeAttachment = {
+      id: 'att-focus-1', hostId: fleet.self.hostId, sessionId: ROOT, nativeId: ROOT, sessionName: 'Live',
+      device: devices[0]!, itemId: FAKE_ITEMS[0]!.id, item: FAKE_ITEMS[0]!.name, fields: ['password'],
+      createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
+    };
+    attachments.push(created);
+    await attachReq.fulfill({ status: 201, json: { attachment: created } });
+    await expect(page.locator('#sessionVaultBadge')).toHaveText('1');
+    await page.keyboard.type('world');
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe('promptInput');
+    await expect(composer).toHaveValue('hello world');
+
+    // 2. After Remove: user moves to composer while DELETE is in flight; typing must continue uninterrupted.
+    const removeWait = heldRoute();
+    heldRemove = removeWait;
+    await panel.locator('button[data-vault-remove="att-focus-1"]').click();
+    const removeReq: Route = await removeWait.received;
+    await composer.click();
+    await page.keyboard.type(' keep');
+    attachments.length = 0;
+    await removeReq.fulfill({ status: 204, body: '' });
+    await expect(page.locator('#sessionVaultBadge')).toBeHidden();
+    await page.keyboard.type(' typing');
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe('promptInput');
+    await expect(composer).toHaveValue('hello world keep typing');
+
+    // 3. On close: Escape while typing in composer closes panel WITHOUT pulling focus away from composer.
+    await page.keyboard.press('Escape');
+    await expect(panel).toBeHidden();
+    await page.keyboard.type(' done');
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe('promptInput');
+    await expect(composer).toHaveValue('hello world keep typing done');
+
+    // 4. Opening New session while panel is open falls back to default top-left position (anchor width === 0).
+    await page.locator('#btnSessionVault').click();
+    await expect(panel).toBeVisible();
+    await page.locator('[data-app-click="openNewSessionView"]').click();
+    await page.evaluate(() => fixtureApp.features.vaultApprovals.render());
+    const fallbackPos = await page.evaluate(() => {
+      const p = document.querySelector<HTMLElement>('.vault-panel')!;
+      return { left: Math.round(p.getBoundingClientRect().left), top: Math.round(p.getBoundingClientRect().top), maxHeight: p.style.maxHeight };
+    });
+    expect(fallbackPos).toEqual({ left: 16, top: 56, maxHeight: '' });
   });
 
   test('gates: private, unsupported harness, hibernated/resumable/non-resumable, old host, peer routing, and error states', async ({ page, fleet }) => {

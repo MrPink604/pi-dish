@@ -81,24 +81,30 @@ export function createVaultApprovals(options: {
 
   function positionPanel(): void {
     if (!panel) return;
-    if (window.innerWidth > 768 && panelAnchor?.id === 'btnSessionVault' && panelAnchor.isConnected && !panelAnchor.hidden) {
-      const r = panelAnchor.getBoundingClientRect();
+    const r = window.innerWidth > 768 && panelAnchor?.id === 'btnSessionVault' && panelAnchor.isConnected && !panelAnchor.hidden
+      ? panelAnchor.getBoundingClientRect() : null;
+    if (r && r.width > 0) {
       panel.style.top = `${Math.round(r.bottom + 6)}px`;
       panel.style.right = `${Math.min(Math.max(16, Math.round(window.innerWidth - r.right)), Math.max(16, window.innerWidth - 396))}px`;
       panel.style.left = 'auto';
-    } else { panel.style.top = ''; panel.style.right = ''; panel.style.left = ''; }
+      panel.style.maxHeight = `calc(100dvh - ${Math.round(r.bottom + 22)}px)`;
+    } else { panel.style.top = ''; panel.style.right = ''; panel.style.left = ''; panel.style.maxHeight = ''; }
   }
   function focusPanelFallback(): void {
-    const target = panel?.querySelector<HTMLElement>('[data-vault-remove]:not(:disabled), .vault-search-input:not(:disabled), [data-vault-action="close"]');
-    target?.focus();
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    (liveTop?.querySelector<HTMLElement>('[data-vault-remove]:not(:disabled)')
+      ?? (!pickerHost?.hidden ? pickerHost?.querySelector<HTMLElement>('.vault-search-input:not(:disabled)') : null)
+      ?? liveTop?.querySelector<HTMLElement>('[data-vault-action="close"]'))?.focus();
   }
   function showPanel(open: boolean, restoreFocus = false): void {
-    const prevAnchor = panelAnchor;
+    const prevAnchor = panelAnchor, active = document.activeElement;
+    const free = !active || active === document.body || !!panel?.contains(active);
     panelOpen = open;
     notice = '';
     if (!open) { dropPicker(); lastTopHtml = ''; lastBottomHtml = ''; panelAnchor = null; }
     render();
-    if (!open && restoreFocus) {
+    if (!open && restoreFocus && free) {
       const fallback = prevAnchor?.isConnected && !prevAnchor.hidden ? prevAnchor
         : document.getElementById('btnSessionVault')?.hidden === false ? document.getElementById('btnSessionVault') : document.getElementById('btnVault');
       fallback?.focus();
