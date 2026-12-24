@@ -91,4 +91,24 @@ test('a failed background spawn discards only its composer while the current fai
   assert.ok(!f.events.some(event => event[0] === 'discard' && event[1] === current));
 });
 
+test('onReady runs after ready and before host load/migration, and errors never block selection', async () => {
+  const f = fixture();
+  const order: string[] = [];
+  const wait = deferred<void>();
+  const submit = f.controller.submit({
+    host, ownsView: () => true,
+    onReady: async sessionId => { order.push(`onReady:${sessionId}`); await wait.promise; throw new Error('attach boom'); },
+  });
+  present(f.reads[0]).resolve(response({ spawnId: 'sp1' }));
+  await submit;
+  present(f.reads[1]).resolve(response({ status: 'ready', sessionId: 'sess-ready-1' }));
+  await settle();
+  assert.deepEqual(order, ['onReady:sess-ready-1']);
+  assert.ok(!f.events.some(event => event[0] === 'migrate' || event[0] === 'select'), 'migration waits for onReady');
+  wait.resolve();
+  await settle();
+  assert.ok(f.events.some(event => event[0] === 'migrate' && event[3] === 'sess-ready-1'));
+  assert.ok(f.events.some(event => event[0] === 'select' && event[1] === 'sess-ready-1'));
+});
+
 export {};

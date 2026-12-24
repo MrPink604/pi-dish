@@ -1804,16 +1804,17 @@ password never reaches the agent host; the agent gets the new id and uses it
 with `run`, approved separately. A name that a visible item already has is
 refused before reaching pi-dish.
 
-Agents can also use Bitwarden items pre-approved for one session
-(`POST /api/vault/attachments`, `DELETE /api/vault/attachments/:id`,
-`POST /api/vault/items/search`; design in
+You can also pre-approve (attach) Bitwarden items for one session from the
+session header's key button (or the phone header's `🔑 Vault` chip), the
+vault panel's **This session** section, or the **Vault credentials** section
+of **+ New session** (design in
 [docs/design/vault-session-secrets.md](docs/design/vault-session-secrets.md)).
 Attachments persist only metadata on the hub (`~/.pi/dish/vault/attachments.json`,
 0600, never secrets) and match only verified device fingerprint + full
 process-ancestry session id (`pi`, `omp`, or `agy`, never private) + item id +
 subset of chosen fields, with per-device policy and strict audit still enforced
-before release. Send routes accept optional `vault` hints and append a
-`<vault-attachments>` notice for the agent.
+before release. While items are attached, messages carry a `vault` hint rendered
+as a `🔑 <item>` chip and appended as `<vault-attachments>` for the agent.
 
 Setup, on the host whose pi-dish your phone uses:
 

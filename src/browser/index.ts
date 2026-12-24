@@ -70,7 +70,11 @@ export { createRoutinesView } from './routines-view';
 export { decodeRoutine, decodeRoutineList, decodeRoutineInvocations } from './routines-data';
 
 export { createVaultApprovals } from './vault-approvals';
-export { decodeVaultOverview, vaultCardsHtml, vaultPanelHtml, vaultListenerText, vaultRequestSession } from './vault-approvals-data';
+export {
+  decodeVaultOverview, decodeVaultAttachment, canAttach, isAttachableHarness, matchPairedDevice,
+  vaultCardsHtml, vaultPanelHtml, vaultOtherAttachmentsHtml, vaultListenerText, vaultRequestSession,
+} from './vault-approvals-data';
+export { createVaultPicker, defaultCheckedVaultFields } from './vault-picker';
 
 export { createSessionInfo } from './session-info';
 export { decodeSessionStats, decodeSessionShare, decodePublishedPages } from './session-info-data';

@@ -1,11 +1,12 @@
 import { formatTime } from './helper-format';
 import { sessionRefKey } from './helper-identity';
 import { record } from '../core/helper-values';
+import type { VaultAttachmentHint } from '../core/helper-refs';
 import { formatByteSize } from '../core/attachment-text';
 import { errorMessage, jsonResponse, sendJson, type ApiRequest, type ApiUpload, type HostEndpoint } from './api-client';
 import { isComposerFile, type ComposerAttachment, type ComposerFile, type ComposerImage } from './composer-images';
 import { appendFileManifest, formatPromptForHistory, resolveAttachmentsForSend, type AttachmentRefDescriptor } from './composer-refs';
-import type { SelectionOwner, SessionState } from './session-state';
+import type { SelectionOwner, SessionEntry, SessionState } from './session-state';
 import type { createComposerDrafts } from './composer-drafts';
 import type { createPromptDelivery } from './prompt-delivery';
 import type { createSessionActivity } from './session-activity';
@@ -19,6 +20,7 @@ export function createComposerSubmit(options: {
   document: Document; sessionState: SessionState; drafts: ReturnType<typeof createComposerDrafts>; delivery: ReturnType<typeof createPromptDelivery>;
   activity: ReturnType<typeof createSessionActivity>; sideChat: SideChatController; request: ApiRequest; upload: ApiUpload; endpoint: (host: string | null) => HostEndpoint;
   spawnId: () => string | null; spawnPending: () => boolean; refs: ReturnType<typeof createSessionReferences>['hints'];
+  vault?: (session: SessionEntry | null) => readonly VaultAttachmentHint[];
   status: (text: string, type?: string) => void; openTree: () => void; hideAutocomplete: () => void; refresh: () => unknown;
   /** The dismissable note above the composer: a refused command's reason stays there to be read. `hide` takes the id `show` returned. */
   note: { show(text: string): number; hide(id: number): void };
@@ -255,9 +257,10 @@ async function sendPrompt() {
   const preUploadHistory = formatPromptForHistory(resolved.message, resolved.imageTokens);
   const provisionalHistory = !!preUploadHistory && composerDrafts.record(preUploadHistory, ownerKey);
   composerDrafts.clearDraft(ownerKey);
+  const ownerSession = sessionState.currentSession;
   const images = resolved.images;
   const refs = options.refs(resolved.message);
-  const hibernated = !sessionState.currentSession.isActive && !!sessionState.currentSession.hibernation;
+  const hibernated = !ownerSession.isActive && !!ownerSession.hibernation;
   // Without files the send stays synchronous up to the request, as before.
   const text = resolved.files.length
     ? await withUploads(endpoint, sessionId, ownerKey, owns, message, resolved.message, resolved.hasFileTokens, resolved.files, attachments)
@@ -266,6 +269,7 @@ async function sendPrompt() {
     if (provisionalHistory) composerDrafts.unrecord(preUploadHistory, ownerKey);
     return;
   }
+  const vault = options.vault?.(sessionState.findSession(owner.id, owner.host) ?? ownerSession) ?? [];
   if (resolved.files.length) {
     const historyText = formatPromptForHistory(text, resolved.imageTokens);
     if (historyText) composerDrafts.record(historyText, ownerKey, provisionalHistory ? { replaceLast: preUploadHistory } : undefined);
@@ -286,6 +290,7 @@ async function sendPrompt() {
     const template = document.createElement('template');
     template.innerHTML = options.renderUser({
       role: 'user', content: optimisticContent, timestamp: Date.now(), sessionRefs: refs,
+      ...(vault.length ? { vaultAttachments: vault } : {}),
     }, formatTime(Date.now()), ` data-client-prompt-id="${clientPromptId}"`);
     optimisticElement = template.content.firstElementChild;
     if (optimisticElement) container.appendChild(optimisticElement);
@@ -302,6 +307,7 @@ async function sendPrompt() {
   try {
     const body: Record<string, unknown> = images.length ? { message: text, images } : { message: text };
     if (refs.length) body.refs = refs;
+    if (vault.length) body.vault = vault;
     const resp = await send(endpoint, `/api/sessions/${encodeURIComponent(sessionId)}/prompt`, body);
     if (!disposed) delivery.acknowledge(clientPromptId, !!resp.result?.queued);
     if (!owns()) return;
@@ -386,6 +392,7 @@ async function sendQueuedMessage(kind: 'steer' | 'followUp') {
   const preUploadHistory = formatPromptForHistory(resolved.message, resolved.imageTokens);
   const provisionalHistory = !!preUploadHistory && composerDrafts.record(preUploadHistory, ownerKey);
   composerDrafts.clearDraft(ownerKey);
+  const ownerSession = sessionState.currentSession;
   const images = resolved.images;
   const text = resolved.files.length
     ? await withUploads(endpoint, sessionId, ownerKey, owns, message, resolved.message, resolved.hasFileTokens, resolved.files, attachments)
@@ -394,6 +401,7 @@ async function sendQueuedMessage(kind: 'steer' | 'followUp') {
     if (provisionalHistory) composerDrafts.unrecord(preUploadHistory, ownerKey);
     return;
   }
+  const vault = options.vault?.(sessionState.findSession(owner.id, owner.host) ?? ownerSession) ?? [];
   if (resolved.files.length) {
     const historyText = formatPromptForHistory(text, resolved.imageTokens);
     if (historyText) composerDrafts.record(historyText, ownerKey, provisionalHistory ? { replaceLast: preUploadHistory } : undefined);
@@ -404,6 +412,7 @@ async function sendQueuedMessage(kind: 'steer' | 'followUp') {
   if (images.length) body.images = images;
   const refs = options.refs(resolved.message);
   if (refs.length) body.refs = refs;
+  if (vault.length) body.vault = vault;
   try {
     const resp = await send(endpoint, `/api/sessions/${encodeURIComponent(sessionId)}${steer ? '/steer' : '/prompt'}`, body);
     if (!owns()) return;

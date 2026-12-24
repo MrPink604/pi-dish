@@ -1,3 +1,5 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Page } from '@playwright/test';
 import { test, expect, ROOT } from './fixtures.js';
 
@@ -164,6 +166,590 @@ test.describe('desktop approval cards (1280x800)', () => {
     await panel.locator('.vault-card[data-vault-request="vault-req-legacy-1"] [data-vault-decision="approve-window"]').click();
     await expect(panel.locator('.vault-notice')).toContainText('Window approvals are disabled by policy for this device');
   });
+});
+
+const SELF_DEVICE = { name: 'self-host', fingerprint: 'aa'.repeat(32) };
+const PEER_DEVICE = { name: 'peer', fingerprint: 'bb'.repeat(32) };
+const FAKE_ITEMS = [
+  { id: 'bw-reg-1', name: 'Container Registry', kind: 'login', uris: ['https://ghcr.io/v2'], fields: ['username', 'password', 'uri', 'totp', 'notes', 'field:api_token'] },
+  { id: 'bw-note-1', name: 'Deploy Key Note', kind: 'note', uris: [], fields: ['notes'] },
+  { id: 'bw-xss-1', name: '<b>Evil</b><img src=x onerror=alert(1)>', kind: 'login', uris: ['https://evil.example'], fields: ['password'] },
+];
+
+interface FakeAttachment {
+  id: string; hostId: string; sessionId: string; nativeId: string; sessionName: string | null;
+  device: { name: string; fingerprint: string }; itemId: string; item: string; fields: string[];
+  createdAt: number; expiresAt: number | null; uses: number; lastUsedAt: number | null;
+}
+
+test.describe('session vault attachments UI (desktop 1280x800)', () => {
+  test.use({ liveSessions: true });
+
+  test('attach flow, field defaults, 3 s poll stability, hints on prompt/steer/follow-up, XSS escaping, device select, and remove', async ({ page, fleet }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await fleet.select(fleet.self, ROOT);
+    const selfLabel = await page.evaluate(() => fixtureApp.features.hostDirectory.self.label as string || 'self');
+    const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }, PEER_DEVICE];
+    const attachments: FakeAttachment[] = [{
+      id: 'att-other-1', hostId: fleet.peer.hostId, sessionId: '2026-09-09T00-01-00-shared-child', nativeId: '2026-09-09T00-01-00-shared-child',
+      sessionName: 'Other Peer Session', device: PEER_DEVICE, itemId: 'bw-other', item: 'Other Host Secret', fields: ['password'],
+      createdAt: Date.now() - 3600_000, expiresAt: Date.now() + 7_200_000, uses: 1, lastUsedAt: Date.now() - 300_000,
+    }];
+    let overviewCalls = 0;
+    const searchBodies: { url: string; body: Record<string, unknown> }[] = [];
+    const attachBodies: Record<string, unknown>[] = [];
+    const removedIds: string[] = [];
+    const sendRequests: { path: string; body: Record<string, unknown> }[] = [];
+
+    await page.route(`${fleet.self.base}/api/vault`, route => {
+      overviewCalls++;
+      return route.fulfill({ json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments } });
+    });
+    await page.route(`${fleet.self.base}/api/vault/items/search`, route => {
+      const body = JSON.parse(route.request().postData() || '{}') as Record<string, unknown>;
+      searchBodies.push({ url: route.request().url(), body });
+      return route.fulfill({ json: { results: FAKE_ITEMS, truncated: false } });
+    });
+    await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
+      const body = JSON.parse(route.request().postData() || '{}') as Record<string, unknown>;
+      attachBodies.push(body);
+      const dev = devices.find(d => d.fingerprint === body.device) || devices[0]!;
+      const created: FakeAttachment = {
+        id: `att-${attachBodies.length}`, hostId: String(body.hostId), sessionId: String(body.sessionId), nativeId: String(body.sessionId),
+        sessionName: typeof body.sessionName === 'string' ? body.sessionName : null, device: dev,
+        itemId: String(body.itemId), item: String(body.item), fields: body.fields as string[],
+        createdAt: Date.now(), expiresAt: typeof body.ttlSec === 'number' ? Date.now() + body.ttlSec * 1000 : null, uses: 0, lastUsedAt: null,
+      };
+      attachments.push(created);
+      return route.fulfill({ status: 201, json: { attachment: created } });
+    });
+    await page.route(`${fleet.self.base}/api/vault/attachments/*`, route => {
+      const id = decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop() || '');
+      removedIds.push(id);
+      const idx = attachments.findIndex(a => a.id === id);
+      if (idx >= 0) attachments.splice(idx, 1);
+      return route.fulfill({ status: 204, body: '' });
+    });
+    await page.route(`${fleet.self.base}/api/sessions/${ROOT}/*`, async route => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname.endsWith('/prompt') || pathname.endsWith('/steer')) {
+        sendRequests.push({ path: pathname, body: JSON.parse(route.request().postData() || '{}') as Record<string, unknown> });
+        return route.fulfill({ json: { ok: true } });
+      }
+      return route.continue();
+    });
+
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    const headerBtn = page.locator('#btnSessionVault');
+    await expect(headerBtn).toBeVisible();
+    await expect(headerBtn).toHaveAttribute('aria-label', 'Attach vault credentials');
+    // Desktop button sits before .session-actions, never inside it.
+    const placement = await page.evaluate(() => {
+      const btn = document.getElementById('btnSessionVault');
+      const actions = document.querySelector('.session-actions');
+      return { inside: !!actions?.contains(btn), before: btn?.nextElementSibling === actions };
+    });
+    expect(placement).toEqual({ inside: false, before: true });
+
+    await headerBtn.click();
+    const panel = page.locator('.vault-panel');
+    await expect(panel).toBeVisible();
+    await expect(panel).toContainText('This session');
+    await expect(panel).toContainText('No items attached.');
+    await expect(panel.locator('.vault-other summary')).toHaveText('Other sessions (1)');
+
+    // Typing never fires search per keystroke; submitting uses POST body, never URL/storage.
+    const searchInput = panel.locator('.vault-search-input');
+    await searchInput.fill('registry-secret-query');
+    expect(searchBodies).toHaveLength(0);
+    await searchInput.press('Enter');
+    await expect.poll(() => searchBodies.length).toBe(1);
+    expect(searchBodies[0]!.url).not.toContain('registry-secret-query');
+    expect(searchBodies[0]!.body).toEqual({ text: 'registry-secret-query' });
+    const leaked = await page.evaluate(() => JSON.stringify({ ls: { ...localStorage }, ss: { ...sessionStorage } }).includes('registry-secret-query'));
+    expect(leaked).toBe(false);
+
+    // Login defaults: username, password, uri, field:api_token ticked; totp & notes unticked; 24h preselected.
+    const regRow = panel.locator('.vault-result[data-vault-item-id="bw-reg-1"]');
+    await regRow.locator('.vault-result-head').click();
+    await expect(regRow.locator('input[value="username"]')).toBeChecked();
+    await expect(regRow.locator('input[value="password"]')).toBeChecked();
+    await expect(regRow.locator('input[value="uri"]')).toBeChecked();
+    await expect(regRow.locator('input[value="field:api_token"]')).toBeChecked();
+    await expect(regRow.locator('input[value="totp"]')).not.toBeChecked();
+    await expect(regRow.locator('input[value="notes"]')).not.toBeChecked();
+    await expect(regRow.locator('.vault-ttl-select')).toHaveValue('86400');
+
+    // Secure note defaults: notes starts ticked.
+    const noteRow = panel.locator('.vault-result[data-vault-item-id="bw-note-1"]');
+    await noteRow.locator('.vault-result-head').click();
+    await expect(noteRow.locator('input[value="notes"]')).toBeChecked();
+
+    // 3 s poll stability: typing, ticked checkbox, focus, and scroll survive a poll untouched.
+    await regRow.locator('.vault-result-head').click();
+    await regRow.locator('input[value="totp"]').check();
+    await searchInput.fill('keep-this-draft');
+    await searchInput.focus();
+    const beforeCalls = overviewCalls;
+    attachments[0]!.uses = 2; // forces liveBottom update during poll
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect.poll(() => overviewCalls).toBeGreaterThan(beforeCalls);
+    await expect(searchInput).toHaveValue('keep-this-draft');
+    expect(await page.evaluate(() => document.activeElement?.className)).toContain('vault-search-input');
+    await expect(regRow.locator('input[value="totp"]')).toBeChecked();
+
+    // Attach hostile-named item to verify XSS safety AND immediate local view update.
+    const xssRow = panel.locator('.vault-result[data-vault-item-id="bw-xss-1"]');
+    await xssRow.locator('.vault-result-head').click();
+    await xssRow.locator('.vault-pick-btn').click();
+    await expect(page.locator('#sessionVaultBadge')).toHaveText('1');
+    const sessionAtts = panel.locator('.vault-panel-live .vault-attachments');
+    await expect(sessionAtts).toContainText('<b>Evil</b><img src=x onerror=alert(1)>');
+    expect(await panel.locator('img').count()).toBe(0);
+
+    // Also attach Container Registry; verify count updates to 2 and use-count / last-used renders after poll.
+    await regRow.locator('.vault-result-head').click();
+    await regRow.locator('.vault-pick-btn').click();
+    await expect(page.locator('#sessionVaultBadge')).toHaveText('2');
+    attachments[attachments.length - 1]!.uses = 3;
+    attachments[attachments.length - 1]!.lastUsedAt = Date.now() - 120_000;
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(sessionAtts).toContainText('used 3×, last');
+
+    // Escape closes panel on desktop.
+    await page.keyboard.press('Escape');
+    await expect(panel).toBeHidden();
+
+    // Send prompt, steer, and follow-up: all carry `vault` hints, and optimistic + persisted chips escape HTML.
+    await page.locator('#promptInput').fill('Check registry');
+    await page.locator('#promptInput').press('Enter');
+    await expect.poll(() => sendRequests.length).toBe(1);
+    expect(sendRequests[0]!.path).toContain('/prompt');
+    expect(Array.isArray(sendRequests[0]!.body.vault)).toBe(true);
+    expect((sendRequests[0]!.body.vault as Array<{ item: string }>).map(v => v.item)).toEqual(['bw-xss-1', 'bw-reg-1']);
+    await expect(page.locator('.vault-msg-chip').first()).toContainText('🔑 <b>Evil</b><img src=x onerror=alert(1)>');
+    expect(await page.locator('#messages img').count()).toBe(0);
+
+    await page.evaluate(() => fixtureApp.features.sessionActivity.setTurn(true));
+    await page.locator('#promptInput').fill('Steer with secret');
+    await page.locator('#btnSteer').click();
+    await expect.poll(() => sendRequests.length).toBe(2);
+    expect(sendRequests[1]!.path).toContain('/steer');
+    expect((sendRequests[1]!.body.vault as Array<{ item: string }>).length).toBe(2);
+
+    await page.locator('#promptInput').fill('Follow up with secret');
+    await page.locator('#btnFollowUp').click();
+    await expect.poll(() => sendRequests.length).toBe(3);
+    expect(sendRequests[2]!.body.deliverAs).toBe('followUp');
+    expect((sendRequests[2]!.body.vault as Array<{ item: string }>).length).toBe(2);
+
+    // Persisted <vault-attachments> block strips into chips cleanly.
+    const rendered = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
+      role: 'user',
+      content: 'Run deploy\n\n<vault-attachments>\npreamble\n- {"item":"bw-reg-1","name":"<b>Prod</b>","fields":["password"]}\n</vault-attachments>',
+    }, '12:00', ''));
+    expect(rendered).toContain('🔑 &lt;b&gt;Prod&lt;/b&gt;');
+    expect(rendered).not.toContain('<vault-attachments>');
+
+    // Remove both attachments -> count drops to 0 and next prompt omits `vault`.
+    await headerBtn.click();
+    await sessionAtts.locator('button[data-vault-remove]').first().click();
+    await expect(page.locator('#sessionVaultBadge')).toHaveText('1');
+    await sessionAtts.locator('button[data-vault-remove]').first().click();
+    await expect(page.locator('#sessionVaultBadge')).toBeHidden();
+    expect(removedIds).toHaveLength(2);
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => fixtureApp.features.sessionActivity.setTurn(false));
+    await page.locator('#promptInput').fill('No secrets now');
+    await page.locator('#promptInput').press('Enter');
+    await expect.poll(() => sendRequests.length).toBe(4);
+    expect(sendRequests[3]!.body.vault).toBeUndefined();
+  });
+
+  test('gates: private, unsupported harness, hibernated/resumable/non-resumable, old host, peer routing, and error states', async ({ page, fleet }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await fleet.select(fleet.self, ROOT);
+    const devices = [{ name: 'unmatched-device', fingerprint: 'cc'.repeat(32) }, PEER_DEVICE];
+    let listenerState: { state: 'ready' | 'locked'; account: string; stale: boolean; devices: typeof devices } = {
+      state: 'ready', account: 'op@example.com', stale: false, devices,
+    };
+    const attachments: FakeAttachment[] = [{
+      id: 'att-lock-1', hostId: fleet.self.hostId, sessionId: ROOT, nativeId: ROOT, sessionName: 'Live',
+      device: devices[0]!, itemId: 'bw-1', item: 'Locked Test Item', fields: ['password'],
+      createdAt: Date.now() - 1000, expiresAt: Date.now() + 3600_000, uses: 0, lastUsedAt: null,
+    }];
+    let searchMode: 'empty' | 'fail' | 'ok' = 'empty';
+    let attachFail = false;
+    let removeFail = false;
+    const attachPosts: { origin: string; body: Record<string, unknown> }[] = [];
+
+    await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+      json: { listener: listenerState, pending: [], recent: [], grants: [], attachments },
+    }));
+    await page.route(`${fleet.self.base}/api/vault/items/search`, route => {
+      if (searchMode === 'fail') return route.fulfill({ status: 502, json: { error: 'relay unreachable' } });
+      if (searchMode === 'empty') return route.fulfill({ json: { results: [], truncated: false } });
+      return route.fulfill({ json: { results: [FAKE_ITEMS[0]], truncated: false } });
+    });
+    await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
+      const body = JSON.parse(route.request().postData() || '{}') as Record<string, unknown>;
+      attachPosts.push({ origin: new URL(route.request().url()).origin, body });
+      if (attachFail) return route.fulfill({ status: 403, json: { error: 'Policy disables standing approvals for this device' } });
+      const created: FakeAttachment = {
+        id: `att-new-${attachPosts.length}`, hostId: String(body.hostId), sessionId: String(body.sessionId), nativeId: String(body.sessionId),
+        sessionName: null, device: PEER_DEVICE, itemId: String(body.itemId), item: String(body.item), fields: body.fields as string[],
+        createdAt: Date.now(), expiresAt: null, uses: 0, lastUsedAt: null,
+      };
+      attachments.push(created);
+      return route.fulfill({ status: 201, json: { attachment: created } });
+    });
+    await page.route(`${fleet.self.base}/api/vault/attachments/*`, route => {
+      if (removeFail) return route.fulfill({ status: 500, json: { error: 'save failed' } });
+      return route.fulfill({ status: 204, body: '' });
+    });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+
+    // Unmatched device shows "Paired device for this host" select and remembers choice in localStorage.
+    await page.locator('#btnSessionVault').click();
+    const panel = page.locator('.vault-panel');
+    await expect(panel.locator('.vault-device-row')).toBeVisible();
+    await panel.locator('.vault-device-select').selectOption(PEER_DEVICE.fingerprint);
+    expect(await page.evaluate(id => localStorage.getItem(`pi-dish-vault-device:${id}`), fleet.self.hostId)).toBe(PEER_DEVICE.fingerprint);
+
+    // Nothing found, search failed, attach failed, remove failed.
+    await panel.locator('.vault-find-btn').click();
+    await expect(panel.locator('.vault-picker-status')).toHaveText('Nothing found.');
+    searchMode = 'fail';
+    await panel.locator('.vault-find-btn').click();
+    await expect(panel.locator('.vault-picker-status')).toHaveText('Vault search failed: relay unreachable');
+    searchMode = 'ok'; attachFail = true;
+    await panel.locator('.vault-find-btn').click();
+    await panel.locator('.vault-result-head').first().click();
+    await panel.locator('.vault-pick-btn').first().click();
+    await expect(panel.locator('.vault-picker-status')).toContainText('Attach failed: Policy disables standing approvals for this device');
+    removeFail = true;
+    await panel.locator('button[data-vault-remove="att-lock-1"]').click();
+    await expect(panel.locator('.vault-notice')).toContainText('Remove failed: save failed');
+
+    // Vault locked & listener offline: clear status, search disabled, attachment still listed & removable.
+    listenerState = { ...listenerState, state: 'locked' };
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(panel.locator('.vault-status')).toContainText('Vault locked');
+    await expect(panel.locator('.vault-search-input')).toBeDisabled();
+    await expect(panel.locator('button[data-vault-remove="att-lock-1"]')).toBeEnabled();
+
+    listenerState = { ...listenerState, state: 'ready', stale: true };
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(panel.locator('.vault-status')).toContainText('Vault listener offline');
+    await expect(panel.locator('.vault-search-input')).toBeDisabled();
+    await expect(panel.locator('button[data-vault-remove="att-lock-1"]')).toBeEnabled();
+
+    listenerState = { ...listenerState, state: 'ready', stale: false };
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.keyboard.press('Escape');
+
+    // Hibernated, resumable, and non-resumable inactive sessions (using CHILD, which is genuinely inactive on the server).
+    const CHILD_ID = '2026-09-09T00-01-00-shared-child';
+    await page.evaluate(({ id, host }) => {
+      window.fixtureSessionListPatch(id, { isActive: false, hibernation: { hibernatedAt: Date.now() - 60_000, reason: 'memory pressure', freedBytes: 512 * 1024 * 1024, discarded: [] } }, host);
+      return fixtureApp.features.sessionView.select(id, { host });
+    }, { id: CHILD_ID, host: fleet.self.hostId });
+    await expect(page.locator('.session-actions')).toBeHidden();
+    await expect(page.locator('#btnSessionVault')).toBeVisible();
+
+    await page.evaluate(({ id, host }) => {
+      window.fixtureSessionListPatch(id, { isActive: false, hibernation: undefined, capabilities: { resume: true } }, host);
+      return fixtureApp.features.sessionView.select(id, { host });
+    }, { id: CHILD_ID, host: fleet.self.hostId });
+    await expect(page.locator('#btnSessionVault')).toBeVisible();
+
+    await page.evaluate(({ id, host }) => {
+      window.fixtureSessionListPatch(id, { isActive: false, hibernation: undefined, capabilities: { resume: false } }, host);
+      return fixtureApp.features.sessionView.select(id, { host });
+    }, { id: CHILD_ID, host: fleet.self.hostId });
+    await expect(page.locator('#btnSessionVault')).toBeHidden();
+    await page.locator('#btnVault').click();
+    await expect(panel).not.toContainText('This session');
+    await expect(panel.locator('.vault-picker')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+
+    // Private session: button hidden, hints empty, AND sidebar lock button shows NO picker or "This session".
+    await page.evaluate(({ id, host }) => {
+      window.fixtureSessionListPatch(id, { isActive: true, private: true, capabilities: { resume: true } }, host);
+      return fixtureApp.features.sessionView.select(id, { host });
+    }, { id: ROOT, host: fleet.self.hostId });
+    await expect(page.locator('#btnSessionVault')).toBeHidden();
+    expect(await page.evaluate(() => fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length)).toBe(0);
+    await page.locator('#btnVault').click();
+    await expect(panel).toBeVisible();
+    await expect(panel).not.toContainText('This session');
+    await expect(panel.locator('.vault-picker')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+
+    // Unsupported harness (prime, bot): hidden everywhere including sidebar lock button.
+    for (const harnessId of ['prime', 'bot']) {
+      await page.evaluate(({ id, host, harnessId }) => {
+        window.fixtureSessionListPatch(id, { isActive: true, private: false, harnessId }, host);
+        return fixtureApp.features.sessionView.select(id, { host });
+      }, { id: ROOT, host: fleet.self.hostId, harnessId });
+      await expect(page.locator('#btnSessionVault')).toBeHidden();
+      await page.locator('#btnVault').click();
+      await expect(panel).not.toContainText('This session');
+      await expect(panel.locator('.vault-picker')).toHaveCount(0);
+      await page.keyboard.press('Escape');
+    }
+
+    // Peer host routing: posts to front-door origin with peer hostId and auto-matches `peer` device.
+    attachFail = false;
+    await fleet.select(fleet.peer, ROOT);
+    await expect(page.locator('#btnSessionVault')).toBeVisible();
+    await page.locator('#btnSessionVault').click();
+    await expect(panel.locator('.vault-device-row')).toBeHidden();
+    await panel.locator('.vault-find-btn').click();
+    await panel.locator('.vault-result-head').first().click();
+    await panel.locator('.vault-pick-btn').first().click();
+    await expect.poll(() => attachPosts.length).toBe(2);
+    expect(attachPosts[1]!.origin).toBe(new URL(fleet.self.base).origin);
+    expect(attachPosts[1]!.body.hostId).toBe(fleet.peer.hostId);
+    expect(attachPosts[1]!.body.device).toBe(PEER_DEVICE.fingerprint);
+    await page.keyboard.press('Escape');
+
+    // Hub-proxied peer (/hosts/peer): attach STILL posts to front-door /api/vault/attachments with peer hostId.
+    writeFileSync(join(fleet.self.home, '.pi/dish/settings.json'), JSON.stringify({
+      remotes: [{ name: 'peer', url: fleet.peer.base, token: fleet.peer.token }],
+    }));
+    await page.reload();
+    await page.locator('#tabAll').click();
+    await expect.poll(() => page.evaluate(id => fixtureApp.features.hostDirectory.resolveHost(id).base, fleet.peer.hostId)).toBe('/hosts/peer');
+    await fleet.select(fleet.peer, ROOT);
+    await page.locator('#btnSessionVault').click();
+    await panel.locator('.vault-find-btn').click();
+    await panel.locator('.vault-result-head').first().click();
+    await panel.locator('.vault-pick-btn').first().click();
+    await expect.poll(() => attachPosts.length).toBe(3);
+    expect(attachPosts[2]!.origin).toBe(new URL(fleet.self.base).origin);
+    expect(attachPosts[2]!.body.hostId).toBe(fleet.peer.hostId);
+    await page.keyboard.press('Escape');
+
+    // Old peer host (no vaultAttachmentsV1): intercept /api/hosts and /hosts/peer/api/host so real host discovery sees an old peer.
+    await page.route(`${fleet.self.base}/api/hosts`, async route => {
+      const resp = await route.fetch();
+      const data = await resp.json() as { hosts: Array<Record<string, unknown>> };
+      for (const h of data.hosts || []) if (h.hostId === fleet.peer.hostId) { h.capabilities = {}; h.label = 'old-peer'; }
+      await route.fulfill({ response: resp, json: data });
+    });
+    await page.route(`${fleet.self.base}/hosts/peer/api/host`, route => route.fulfill({
+      json: { hostId: fleet.peer.hostId, label: 'old-peer', version: '0.9.0', capabilities: {} },
+    }));
+    await page.reload();
+    await page.locator('#tabAll').click();
+    await expect(fleet.row(fleet.peer)).toBeVisible();
+    await fleet.select(fleet.peer, ROOT);
+    await expect(page.locator('#btnSessionVault')).toBeVisible();
+    await page.locator('#btnSessionVault').click();
+    await expect(panel).toContainText('Update pi-dish on old-peer to attach credentials');
+    await expect(panel.locator('.vault-picker')).toHaveCount(0);
+  });
+
+  test('new-session picker clears on open/close/host/private/harness, workspace + sends none, failed attach still opens session', async ({ page, fleet }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    const selfLabel = await page.evaluate(() => fixtureApp.features.hostDirectory.self.label as string || 'self');
+    const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }, PEER_DEVICE];
+    const events: string[] = [];
+    const attachments: FakeAttachment[] = [];
+    const promptBodies: Record<string, unknown>[] = [];
+
+    await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+      json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments },
+    }));
+    await page.route(`${fleet.self.base}/api/vault/items/search`, route => route.fulfill({ json: { results: FAKE_ITEMS.slice(0, 2), truncated: false } }));
+    await page.route(`${fleet.self.base}/api/harnesses`, route => route.fulfill({ json: { harnesses: [
+      { id: 'pi', label: 'Pi', available: true, privateSessions: true },
+      { id: 'prime', label: 'Prime', available: true, privateSessions: false },
+    ] } }));
+    await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
+      const body = JSON.parse(route.request().postData() || '{}') as Record<string, unknown>;
+      events.push(`attach:${body.itemId}`);
+      if (body.itemId === 'bw-note-1') return route.fulfill({ status: 403, json: { error: 'Policy refused notes' } });
+      const created: FakeAttachment = {
+        id: 'att-spawn-1', hostId: String(body.hostId), sessionId: String(body.sessionId), nativeId: String(body.sessionId),
+        sessionName: null, device: devices[0]!, itemId: String(body.itemId), item: String(body.item), fields: body.fields as string[],
+        createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
+      };
+      attachments.push(created);
+      return route.fulfill({ status: 201, json: { attachment: created } });
+    });
+    await page.route(`${fleet.self.base}/api/sessions/new`, route => route.fulfill({ json: { spawnId: 'sp-vault-1' } }));
+    await page.route(`${fleet.self.base}/api/session-spawns/sp-vault-1`, route => {
+      events.push('spawn-ready');
+      return route.fulfill({ json: { status: 'ready', sessionId: ROOT } });
+    });
+    await page.route(`${fleet.self.base}/api/sessions/${ROOT}/prompt`, route => {
+      promptBodies.push(JSON.parse(route.request().postData() || '{}') as Record<string, unknown>);
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+
+    // Unlock private sessions so Private checkbox is enabled for testing.
+    await page.evaluate(() => {
+      const selfHost = fixtureApp.features.hostDirectory.entryFor(null);
+      if (selfHost) fixtureApp.ports.newSessionController.privateUnlocked = () => true;
+    });
+
+    await page.locator('[data-app-click="openNewSessionView"]').click();
+    const nsVault = page.locator('#nsVaultSection');
+    await expect(nsVault).toBeVisible();
+
+    const addItem = async (id: string) => {
+      await nsVault.locator('.vault-find-btn').click();
+      const row = nsVault.locator(`.vault-result[data-vault-item-id="${id}"]`);
+      await row.locator('.vault-result-head').click();
+      await row.locator('.vault-pick-btn').click();
+    };
+
+    // Add & remove chip.
+    await addItem('bw-reg-1');
+    await expect(nsVault.locator('.ns-vault-chip')).toHaveCount(1);
+    await nsVault.locator('.ns-vault-chip button').click();
+    await expect(nsVault.locator('.ns-vault-chip')).toHaveCount(0);
+
+    // Host change clears picks.
+    await addItem('bw-reg-1');
+    await page.selectOption('#nsHostSelect', fleet.peer.hostId);
+    await expect(nsVault.locator('.ns-vault-chip')).toHaveCount(0);
+    await page.selectOption('#nsHostSelect', fleet.self.hostId);
+
+    // Private toggle hides section and clears picks.
+    await addItem('bw-reg-1');
+    await page.locator('#nsPrivateToggle').check();
+    await expect(nsVault).toBeHidden();
+    await page.locator('#nsPrivateToggle').uncheck();
+    await expect(nsVault).toBeVisible();
+    await expect(nsVault.locator('.ns-vault-chip')).toHaveCount(0);
+
+    // Unsupported harness hides section and clears picks.
+    await addItem('bw-reg-1');
+    await page.selectOption('#nsHarnessSelect', 'prime');
+    await expect(nsVault).toBeHidden();
+    await page.selectOption('#nsHarnessSelect', 'pi');
+    await expect(nsVault).toBeVisible();
+    await expect(nsVault.locator('.ns-vault-chip')).toHaveCount(0);
+
+    // Close and reopen clears picks.
+    await addItem('bw-reg-1');
+    await page.locator('[data-app-click="closeNewSessionView"]').click();
+    await page.locator('[data-app-click="openNewSessionView"]').click();
+    await expect(nsVault.locator('.ns-vault-chip')).toHaveCount(0);
+
+    // Sidebar workspace `+` (create()) NEVER sends vault picks even if picks exist in the form.
+    await addItem('bw-reg-1');
+    await page.evaluate(() => fixtureApp.features.newSessionController.create('/tmp/quick'));
+    await expect.poll(() => events.includes('spawn-ready')).toBe(true);
+    expect(events.filter(e => e.startsWith('attach:'))).toEqual([]);
+
+    // Reopen form, pick 2 items (one succeeds, one fails with 403), and click Start session.
+    events.length = 0;
+    await page.locator('[data-app-click="openNewSessionView"]').click();
+    await addItem('bw-reg-1');
+    await addItem('bw-note-1');
+    await expect(nsVault.locator('.ns-vault-chip')).toHaveCount(2);
+    await page.locator('#nsSpawnBtn').click();
+
+    await expect(page.locator('.ext-ui-toast')).toContainText('Could not attach Deploy Key Note');
+    await expect(page.locator('#sessionView')).toBeVisible();
+    expect(events).toEqual(['spawn-ready', 'attach:bw-reg-1', 'attach:bw-note-1']);
+    // First message carries the succeeded item's vault hint immediately.
+    await page.locator('#promptInput').fill('First prompt');
+    await page.locator('#promptInput').press('Enter');
+    await expect.poll(() => promptBodies.length).toBe(1);
+    expect((promptBodies[0]!.vault as Array<{ item: string }>).map(v => v.item)).toEqual(['bw-reg-1']);
+  });
+});
+
+test('phone layout (390x844): chip, 44px tap targets, 16px inputs, zero sideways overflow, and version skew', async ({ page, fleet }) => {
+  await page.setViewportSize(PHONE_VIEWPORT);
+  // Version skew check 1: raw HTML has new controls hidden so cached old app.js never renders dead controls.
+  const rawHtml = await (await fetch(`${fleet.self.base}/`)).text();
+  for (const id of ['btnSessionVault', 'sessionVaultBadge', 'sessionVaultChip', 'nsVaultSection']) {
+    expect(rawHtml).toMatch(new RegExp(`id="${id}"[^>]*\\bhidden\\b`));
+  }
+
+  // Version skew check 2: new app.js against old server (no attachments/devices in /api/vault, no vaultAttachmentsV1).
+  await fleet.select(fleet.self, ROOT);
+  await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+    json: { listener: { state: 'ready', account: 'op@example.com', stale: false }, pending: [], recent: [], grants: [] },
+  }));
+  const savedCaps = await page.evaluate(() => {
+    const s = fixtureApp.features.hostDirectory.self;
+    const prev = { ...(s.capabilities as Record<string, boolean> || {}) };
+    const stripped = { ...prev };
+    delete stripped.vaultAttachmentsV1;
+    fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId!, label: s.label as string, version: s.version as string, capabilities: stripped });
+    window.dispatchEvent(new Event('focus'));
+    return prev;
+  });
+  const phoneChip = page.locator('#sessionVaultChip');
+  await expect(phoneChip).toBeVisible();
+  await expect(phoneChip).toHaveText('🔑 Vault');
+  await expect(page.locator('#btnSessionVault')).toBeHidden();
+  await phoneChip.click();
+  await expect(page.locator('.vault-panel')).toContainText('Update pi-dish on');
+  await page.locator('.vault-panel [data-vault-action="close"]').click();
+
+  // Restore capability + full phone attach layout checks.
+  const selfLabel = await page.evaluate(caps => {
+    const s = fixtureApp.features.hostDirectory.self;
+    fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId!, label: s.label as string, version: s.version as string, capabilities: caps });
+    return (s.label as string) || 'self';
+  }, savedCaps);
+  const longItem = { id: 'bw-long-1', name: 'VeryLongProductionKubernetesClusterAdminCredentialWithoutSpaces', kind: 'login', uris: ['https://k8s.internal.example.com/auth'], fields: ['username', 'password', 'notes'] };
+  const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }];
+  const attachments: FakeAttachment[] = [];
+  await page.unroute(`${fleet.self.base}/api/vault`);
+  await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+    json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments },
+  }));
+  await page.route(`${fleet.self.base}/api/vault/items/search`, route => route.fulfill({ json: { results: [longItem], truncated: false } }));
+  await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
+    const body = JSON.parse(route.request().postData() || '{}') as Record<string, unknown>;
+    const created: FakeAttachment = {
+      id: 'att-phone-1', hostId: String(body.hostId), sessionId: String(body.sessionId), nativeId: String(body.sessionId),
+      sessionName: null, device: devices[0]!, itemId: longItem.id, item: longItem.name, fields: body.fields as string[],
+      createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
+    };
+    attachments.push(created);
+    return route.fulfill({ status: 201, json: { attachment: created } });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+
+  expect((await phoneChip.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await phoneChip.click();
+  const panel = page.locator('.vault-panel');
+  await panel.locator('.vault-find-btn').click();
+  await panel.locator('.vault-result-head').click();
+
+  const metrics = await page.evaluate(() => {
+    const p = document.querySelector<HTMLElement>('.vault-panel')!;
+    const heights = ['.vault-search-input', '.vault-find-btn', '.vault-result-head', '.vault-field-opt', '.vault-ttl-select', '.vault-pick-btn', '.vault-head .btn-icon']
+      .map(sel => [sel, Math.round(p.querySelector<HTMLElement>(sel)!.getBoundingClientRect().height)] as const);
+    const fonts = ['.vault-search-input', '.vault-ttl-select']
+      .map(sel => [sel, parseFloat(getComputedStyle(p.querySelector<HTMLElement>(sel)!).fontSize)] as const);
+    return {
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      panelOverflow: p.scrollWidth - p.clientWidth,
+      heights, fonts,
+    };
+  });
+  expect(metrics.docOverflow).toBeLessThanOrEqual(1);
+  expect(metrics.panelOverflow).toBeLessThanOrEqual(1);
+  for (const [sel, h] of metrics.heights) expect(h, `${sel} height >= 44px`).toBeGreaterThanOrEqual(44);
+  for (const [sel, fs] of metrics.fonts) expect(fs, `${sel} font-size >= 16px`).toBeGreaterThanOrEqual(16);
+
+  await panel.locator('.vault-pick-btn').click();
+  await expect(phoneChip).toHaveText('🔑 1');
+  expect((await panel.locator('button[data-vault-remove="att-phone-1"]').boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  const afterOverflow = await panel.evaluate(el => el.scrollWidth - el.clientWidth);
+  expect(afterOverflow).toBeLessThanOrEqual(1);
 });
 
 export {};

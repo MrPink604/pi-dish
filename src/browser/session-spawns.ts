@@ -15,6 +15,7 @@ export interface SessionSpawnInput {
   readonly draft?: string | null;
   readonly ownsView: () => boolean;
   readonly onAccepted?: () => void;
+  readonly onReady?: (sessionId: string) => Promise<void>;
 }
 export interface PendingSessionSpawn {
   readonly spawnId: string;
@@ -74,7 +75,7 @@ export function createSessionSpawns(options: {
   status: (message: string, kind?: 'working' | 'error') => void;
 }) {
   const pending = new Map<string, PendingSessionSpawn>();
-  async function monitor(key: string, spawn: PendingSessionSpawn): Promise<void> {
+  async function monitor(key: string, spawn: PendingSessionSpawn, onReady?: (sessionId: string) => Promise<void>): Promise<void> {
     try {
       let sessionId: string;
       for (let attempt = 0; ; attempt++) {
@@ -87,6 +88,9 @@ export function createSessionSpawns(options: {
         if (status.status === 'error') throw new Error(status.error);
         sessionId = status.sessionId;
         break;
+      }
+      if (onReady) {
+        try { await onReady(sessionId); } catch {}
       }
       // Registration may finish during an older list request; wait for the
       // authoritative host-qualified row before transferring composer state.
@@ -117,7 +121,7 @@ export function createSessionSpawns(options: {
   async function submit(input: SessionSpawnInput): Promise<string> {
     const host = Object.freeze({ ...input.host });
     const target = input.target ? Object.freeze({ ...input.target }) : undefined;
-    const { name, cwd, model, thinking, draft, ownsView, onAccepted } = input;
+    const { name, cwd, model, thinking, draft, ownsView, onAccepted, onReady } = input;
     const harness = input.harness || 'pi';
     const label = options.harnessLabel(harness);
     const data = await sendJson(options.request, host, '/api/sessions/new', {
@@ -133,7 +137,7 @@ export function createSessionSpawns(options: {
     onAccepted?.();
     if (ownsView()) options.showPending(key);
     else options.changed();
-    void monitor(key, spawn);
+    void monitor(key, spawn, onReady);
     return key;
   }
   return { submit,

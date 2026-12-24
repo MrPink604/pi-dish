@@ -296,6 +296,8 @@ function hostsChanged() {
   routinesController.updateButton();
   composerSpeech.updateButton();
   cuViewerController.syncSessionChip();
+  vaultApprovals.render();
+  if (newSessionController.isOpen()) newSessionController.syncVault();
   reviewDecks.sync();
   void reviewInbox.refresh();
   void bots.sync();
@@ -859,6 +861,7 @@ function refreshSessionControls() {
   terminalController.updateButtons();
   composerSpeech.updateButton();
   cuViewerController.syncSessionChip();
+  vaultApprovals.render();
 }
 
 const sessionView: ReturnType<typeof createSessionView> = createSessionView({ document, sessionState, storage: localStorage, endpoint: resolveHost,
@@ -937,11 +940,15 @@ const pushNotifications: PushNotifications = createPushNotifications({
 });
 
 const vaultApprovals: VaultApprovalsController = createVaultApprovals({
-  document, window, request,
+  document, window, request, storage: localStorage,
   sessions: () => [...sessionState.sessions.active, ...sessionState.sessions.previous],
   current: () => sessionState.currentSession,
+  selfHostId: () => hostDirectory.self.hostId,
+  host: hostEntryFor,
+  supportsHost: hostId => hostSupportsCapability(hostEntryFor(hostId), 'vaultAttachmentsV1', appConfig),
   reveal: (id, host) => { void revealSession(id, host); },
   toast: (message, open) => extensionUI.toast(message, 'warning', open),
+  onChanged: () => { if (newSessionController.isOpen()) newSessionController.syncVault(); },
 });
 
 function closeSettingsModal() { displayPreferences.close(); }
@@ -1226,7 +1233,7 @@ const sideChat: SideChatController = createSideChat({ document, sessionState, ma
 
 const composerSubmit: ReturnType<typeof createComposerSubmit> = createComposerSubmit({ document, sessionState, drafts: composerDrafts, delivery: promptDelivery, activity: sessionActivity, sideChat,
   request, upload, endpoint: resolveHost, spawnId: () => sessionView.spawnId, spawnPending: () => !!sessionView.spawnId && pendingSessionSpawns.has(sessionView.spawnId),
-  refs: message => sessionReferences.hints(message), status: setStatus, openTree: () => transcriptTree.open(), hideAutocomplete: () => composerAutocomplete.hide(),
+  refs: message => sessionReferences.hints(message), vault: session => vaultApprovals.hintsFor(session), status: setStatus, openTree: () => transcriptTree.open(), hideAutocomplete: () => composerAutocomplete.hide(),
   note: { show: text => composerNotes.show(text), hide: id => composerNotes.hide(id) },
   openSession: (id, host) => openSessionTarget(host, id, null), sent: () => composerPrediction.sent(),
   openTasks: () => { const owner = sessionState.captureSelection(), endpoint = owner ? hostEntryFor(owner.host) : null; if (owner && endpoint) subagentsController.open(owner, endpoint, sessionRelationsController.data, { kind: 'tasks', initialTasks: sessionRelationsController.tasks }); },
@@ -1257,6 +1264,12 @@ const newSessionController: ReturnType<typeof createNewSession> = createNewSessi
   closeSettings: () => harnessSettingsController.close(),
   harnessCacheChanged: () => { if (sessionState.currentSession) sessionHeader.update(); }, status: setStatus,
   privateUnlocked: host => !!privateSessions.token(host.base),
+  vault: {
+    listener: () => vaultApprovals.listener(),
+    supportsHost: hostId => hostSupportsCapability(hostEntryFor(hostId), 'vaultAttachmentsV1', appConfig),
+    attach: (target, pick) => vaultApprovals.attachToSession(target, pick),
+    toast: message => extensionUI.toast(message, 'warning'),
+  },
 });
 
 const harnessDiscovery = newSessionController.harnesses;
@@ -1493,6 +1506,8 @@ document.addEventListener('keydown', function(e) {
     e.preventDefault(); lightbox.remove();
   } else if (privateSessions.isOpen()) {
     e.preventDefault(); privateSessions.close();
+  } else if (vaultApprovals.isPanelOpen()) {
+    e.preventDefault(); vaultApprovals.closePanel();
   } else if (bots.chatMenuOpen) {
     e.preventDefault(); bots.closeChatMenu();
   } else if (sidebarControls.menuOpen) {
@@ -1561,6 +1576,7 @@ async function loadConfig() {
   routinesController.updateButton();
   composerSpeech.updateButton();
   cuViewerController.syncSessionChip();
+  vaultApprovals.render();
 }
 
 const themesController: ReturnType<typeof createThemes> = createThemes({ document, storage: localStorage, request, host: () => hostEntryFor(null)!,

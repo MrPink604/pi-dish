@@ -1,7 +1,10 @@
 import { loadBrowser } from './browser-vm.js';
 import test = require('node:test');
 import assert = require('node:assert/strict');
-const { decodeVaultOverview, vaultCardsHtml, vaultPanelHtml, vaultListenerText, vaultRequestSession } = loadBrowser({ atob });
+const {
+  decodeVaultOverview, decodeVaultAttachment, canAttach, isAttachableHarness, matchPairedDevice, defaultCheckedVaultFields,
+  vaultCardsHtml, vaultPanelHtml, vaultOtherAttachmentsHtml, vaultListenerText, vaultRequestSession,
+} = loadBrowser({ atob });
 
 const NOW = Date.parse('2026-10-19T00:00:00Z');
 const wire = {
@@ -176,6 +179,79 @@ test('cards show origin, match badge, policy name, and hide timed approval when 
   assert.equal(legacyDecoded[0].id, 'r-match');
   assert.equal(legacyDecoded[0].item, 'Acme Portal');
   assert.deepEqual(legacyDecoded[0].fields, ['username', 'password']);
+});
+
+test('attachments, paired devices, canAttach gates, field defaults, and short ref display', () => {
+  const plain = (value: unknown) => JSON.parse(JSON.stringify(value));
+  const device = { name: 'desktop', fingerprint: 'ab'.repeat(32) };
+  const att = {
+    id: 'att-1', hostId: 'h-desktop', sessionId: '2026-11-21T02-49-15-846Z_01a1fc02-0f45-76a5-a102-3240a8883b41',
+    sessionName: 'Deploy <b>job</b>', device, itemId: 'bw-1', item: 'github <img src=x>', fields: ['password'],
+    createdAt: NOW - 3600_000, expiresAt: NOW + 7_200_000, uses: 3, lastUsedAt: NOW - 60_000,
+  };
+  const decoded = decodeVaultOverview({
+    ...wire,
+    listener: { state: 'ready', account: 'me@example.com', stale: false, devices: [device, { name: '', fingerprint: 'bad' }] },
+    attachments: [att, { id: 'bad', item: 'missing-fields' }],
+  });
+  assert.deepEqual(plain(decoded.listener?.devices), [device]);
+  assert.equal(decoded.attachments.length, 1);
+  assert.equal(decoded.attachments[0].item, 'github <img src=x>');
+  assert.equal(decodeVaultAttachment({ ...att, expiresAt: null })?.expiresAt, null);
+  assert.equal(decodeVaultAttachment({ ...att, fields: [] }), null);
+  // Old server omits devices and attachments: defaults to empty arrays.
+  const oldServer = decodeVaultOverview(wire);
+  assert.deepEqual(plain(oldServer.listener?.devices), []);
+  assert.deepEqual(plain(oldServer.attachments), []);
+
+  // canAttach single gate
+  const listener = decoded.listener;
+  assert.equal(canAttach({ id: 's1', harnessId: 'pi', isActive: true }, null), false);
+  assert.equal(canAttach({ id: 's1', harnessId: 'pi', isActive: true }, listener), true);
+  assert.equal(canAttach({ id: 's1', harnessId: 'omp', isActive: false, hibernation: { at: NOW } }, listener), true);
+  assert.equal(canAttach({ id: 's1', harnessId: 'agy', isActive: false, capabilities: { resume: true } }, listener), true);
+  assert.equal(canAttach({ id: 's1', harnessId: 'pi', isActive: false, capabilities: { resume: false } }, listener), false);
+  assert.equal(canAttach({ id: 's1', harnessId: 'pi', isActive: true, private: true }, listener), false);
+  assert.equal(canAttach({ id: 's1', harnessId: 'prime', isActive: true }, listener), false);
+  assert.equal(canAttach({ id: 's1', harnessId: 'bot', isActive: true }, listener), false);
+  assert.equal(isAttachableHarness('omp'), true);
+  assert.equal(isAttachableHarness('prime'), false);
+
+  // matchPairedDevice unique case-insensitive match
+  const devs = [device, { name: 'beelink', fingerprint: 'cd'.repeat(32) }];
+  assert.equal(matchPairedDevice({ name: 'Desktop', label: 'Desktop' }, devs)?.fingerprint, device.fingerprint);
+  assert.equal(matchPairedDevice({ name: 'desktop', label: 'beelink' }, devs), null);
+  assert.equal(matchPairedDevice({ name: 'unknown', label: 'other' }, devs), null);
+
+  // defaultCheckedVaultFields
+  assert.deepEqual(plain(defaultCheckedVaultFields(['username', 'password', 'uri', 'totp', 'notes', 'field:token'])), ['username', 'password', 'uri', 'field:token']);
+  assert.deepEqual(plain(defaultCheckedVaultFields(['notes'])), ['notes']);
+  assert.deepEqual(plain(defaultCheckedVaultFields(['totp', 'notes'])), ['notes']);
+  assert.deepEqual(plain(defaultCheckedVaultFields(['totp'])), []);
+
+  // Short ref display on full native-id cards & grants + escaped "This session" & "Other sessions"
+  const fullRef = 'desktop/2026-11-21T02-49-15-846Z_01a1fc02-0f45-76a5-a102-3240a8883b41';
+  const longView = decodeVaultOverview({
+    ...wire,
+    pending: [{ ...wire.pending[0], session: { ref: fullRef, name: '', host: 'desktop' } }],
+    grants: [{ ...wire.grants[0], sessionRef: fullRef }],
+  });
+  const panelFull = vaultPanelHtml(longView, { ...options, canAttach: true, sessionAttachments: decoded.attachments });
+  assert.match(panelFull, /desktop\/01a1fc02/);
+  assert.ok(!panelFull.includes('3240a8883b41'), 'full UUID is shortened in panel display');
+  assert.match(panelFull, /github &lt;img src=x&gt;/);
+  assert.ok(!panelFull.includes('<img'), 'attachment item name is escaped');
+  assert.match(panelFull, /used 3×/);
+  assert.match(panelFull, /2h left/);
+  assert.match(panelFull, /data-vault-remove="att-1"/);
+
+  const oldHostPanel = vaultPanelHtml(decoded, { ...options, canAttach: true, updateHost: 'desktop' });
+  assert.match(oldHostPanel, /Update pi-dish on desktop to attach credentials/);
+  const noAttachPanel = vaultPanelHtml(decoded, { ...options, canAttach: false, sessionAttachments: decoded.attachments });
+  assert.ok(!noAttachPanel.includes('This session'), 'This session hidden when canAttach is false');
+  const otherHtml = vaultOtherAttachmentsHtml(decoded.attachments, { now: NOW, busy: new Set(), collapsible: true, open: false });
+  assert.match(otherHtml, /Other sessions \(1\)/);
+  assert.match(otherHtml, /Deploy &lt;b&gt;job&lt;\/b&gt;/);
 });
 
 export {};

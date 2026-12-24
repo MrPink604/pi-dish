@@ -4510,7 +4510,7 @@ pre.tool-code code.hljs {
 /* Desktop shows cwd in the stats modal; the chip is a phone affordance.
    !important beats the inline display app.js manages. */
 @media (min-width: 769px) {
-  #sessionCwdChip {
+  #sessionCwdChip, #sessionVaultChip {
     display: none !important;
   }
 }
@@ -5765,14 +5765,56 @@ body:has(.main.usage-open) .ext-ui-toasts {
 .vault-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .vault-actions .vault-approve { background: var(--success); }
 .vault-actions .vault-deny { background: none; color: var(--error); border: 1px solid var(--error-dim); }
-.vault-actions button:disabled { opacity: 0.5; cursor: default; }
+.vault-actions button:disabled, .vault-picker :disabled, .vault-attachments button:disabled { opacity: 0.5; cursor: default; }
 .vault-grants { list-style: none; margin: 4px 0 0; padding: 0; }
 .vault-grants li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 0; }
 .vault-grants small, .vault-empty { color: var(--text-muted); }
 .vault-notice { color: var(--warning); margin: 6px 0 0; }
+.vault-session-btn[hidden], .vault-session-chip[hidden], .vault-badge[hidden], .ns-vault-section[hidden], .ns-vault-note[hidden], .vault-result-body[hidden], .vault-device-row[hidden], .vault-picker-status[hidden], .vault-panel-picker[hidden], .ns-vault-chips:empty { display: none !important; }
+.vault-session-btn.vault-has-items { color: var(--accent); }
+.vault-session-chip { cursor: pointer; border: 1px solid var(--border); background: var(--bg-card); color: var(--text); flex-shrink: 0; }
+.vault-session-chip.vault-has-items { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 14%, var(--bg-card)); color: var(--text-bright); }
+.vault-msg-chip, .ns-vault-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-card); font-size: 12px; }
+.vault-msg-chip { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ns-vault-chip { overflow-wrap: anywhere; }
+.ns-vault-chip button { background: none; border: 0; color: var(--text-muted); cursor: pointer; padding: 0 4px; font: inherit; }
+.vault-attachments { list-style: none; margin: 4px 0 0; padding: 0; }
+.vault-attachments li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+.vault-attachments button { background: var(--bg-dark); color: var(--text); border: 1px solid var(--border); }
+.vault-att-info, .vault-picker, .vault-results, .vault-device-row, .vault-result-body { display: flex; flex-direction: column; }
+.vault-att-info { gap: 1px; min-width: 0; overflow-wrap: anywhere; }
+.vault-att-info strong, .vault-result-name { color: var(--text-bright); }
+.vault-att-info small, .vault-picker-status, .ns-vault-note, .vault-device-row, .vault-ttl-label { color: var(--text-muted); font-size: 12px; }
+.vault-other { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line); }
+.vault-other summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-muted); }
+.vault-picker, .vault-results { gap: 6px; }
+.vault-picker { margin-top: 8px; }
+.vault-search-form { display: flex; gap: 6px; }
+.vault-search-input, .vault-device-select, .vault-ttl-select { padding: 6px 8px; font-size: 13px; font-family: inherit; color: var(--text); background: var(--bg-dark); border: 1px solid var(--border); border-radius: 6px; max-width: 100%; }
+.vault-search-input { flex: 1; min-width: 0; }
+.vault-device-row { gap: 4px; }
+.vault-picker-status { margin: 0; overflow-wrap: anywhere; }
+.vault-picker-status.warn { color: var(--warning); }
+.vault-result { border: 1px solid var(--line); border-radius: 6px; background: var(--bg-dark); }
+.vault-result-head { width: 100%; display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: none; border: 0; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.vault-result-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.vault-result-sub { color: var(--text-muted); font-size: 11px; max-width: 45%; overflow-wrap: anywhere; text-align: right; }
+.vault-result-body { padding: 6px 8px 8px; border-top: 1px solid var(--line); gap: 8px; }
+.vault-field-list, .ns-vault-chips { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+.vault-field-opt, .vault-ttl-label { display: inline-flex; align-items: center; gap: 5px; }
+.vault-field-opt { font-size: 12px; color: var(--text); cursor: pointer; overflow-wrap: anywhere; }
+.vault-result-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 @media (max-width: 768px) {
   .vault-panel { left: 8px; right: 8px; width: auto; }
   .vault-actions button { flex: 1 1 auto; padding: 9px 12px; }
+  .vault-session-btn { display: none !important; }
+  .vault-session-chip { display: inline-flex; align-items: center; min-height: 44px; padding: 6px 10px; }
+  .vault-search-input, .vault-device-select, .vault-ttl-select { font-size: 16px; min-height: 44px; }
+  .vault-find-btn, .vault-result-head, .vault-field-opt, .vault-pick-btn, .vault-attachments button, .vault-other summary, .vault-head .btn-icon, .ns-vault-chip button { min-height: 44px; }
+  .vault-other summary { line-height: 44px; }
+  .vault-head .btn-icon, .ns-vault-chip button { min-width: 44px; }
+  .vault-result-controls { flex-direction: column; align-items: stretch; }
+  .vault-ttl-label { justify-content: space-between; }
 }
 
 .ext-ui-toast-body {

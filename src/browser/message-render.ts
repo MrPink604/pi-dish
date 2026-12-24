@@ -17,7 +17,7 @@ import {
 import { parseReviewResponseMessage } from './review-deck-data';
 import { extractImageBlocks, extractVideoBlocks, extractTextContent, messageHasVisibleText, getToolSummary, parseIpythonResult } from '../core/helper-content';
 import { mediaFileName } from '../core/helper-media';
-import { splitSessionRefContext } from '../core/helper-refs';
+import { splitSessionRefContext, type VaultAttachmentHint } from '../core/helper-refs';
 import type { RenderVideoPreview } from './video-player';
 export function createMessageRenderer(options: {
   document: Document; sessionState: SessionState; details: ReturnType<typeof createResponseDetails>;
@@ -116,12 +116,11 @@ function messageActionsHtml(msg: RenderMessage, role: 'user' | 'assistant' | nul
   return branch + link + '<button type="button" class="msg-more-btn" title="Message actions" aria-label="Message actions">⋯</button>';
 }
 
-// The <session-refs> block is model context: show one chip per ref instead.
-// Optimistic bubbles carry the entries on `msg.sessionRefs` (the echo is suppressed).
-function sessionRefChipsHtml(refs?: readonly RefContextEntry[]) {
-  if (!refs || !refs.length) return '';
+// The <session-refs> and <vault-attachments> blocks are model context: show chips instead.
+// Optimistic bubbles carry the entries on `msg.sessionRefs` / `msg.vaultAttachments`.
+function sessionRefChipsHtml(refs?: readonly RefContextEntry[], vault?: readonly VaultAttachmentHint[]) {
   const contextHost = renderHost() ?? null;
-  const chips = refs.map((entry) => {
+  const refHtml = (refs || []).map((entry) => {
     const session = options.matchRef(entry.ref);
     const label = entry.name || session?.name || entry.ref;
     return renderAgentRefChip({
@@ -134,7 +133,10 @@ function sessionRefChipsHtml(refs?: readonly RefContextEntry[]) {
       hostLabel: entry.host || undefined,
     });
   }).join('');
-  return `<div class="session-ref-chips">${chips}</div>`;
+  const vaultHtml = (vault || []).map(entry =>
+    `<span class="vault-msg-chip" title="${escapeHtml(entry.fields.join(', '))}">🔑 ${escapeHtml(entry.name)}</span>`).join('');
+  const inner = refHtml + vaultHtml;
+  return inner ? `<div class="session-ref-chips">${inner}</div>` : '';
 }
 
 // Peer messages arrive as an `irc:incoming` custom message or an interrupted-wait
@@ -278,10 +280,10 @@ function renderUserMessage(msg: RenderMessage, time: string, attrs = '') {
       </details>
     </div>`;
   }
-  const { text, refs } = splitSessionRefContext(rawText);
+  const { text, refs, vault } = splitSessionRefContext(rawText);
   const imagesHtml = imageBlocksHtml(msg.content, 'attached image');
   const videosHtml = videoBlocksHtml(msg.content);
-  const chipsHtml = sessionRefChipsHtml(msg.sessionRefs || refs);
+  const chipsHtml = sessionRefChipsHtml(msg.sessionRefs || refs, msg.vaultAttachments || vault);
   const sourceEntries = parseUserSourceEntries(text);
   const bodyHtml = sourceEntries
     ? sourceEntries.map(entry =>

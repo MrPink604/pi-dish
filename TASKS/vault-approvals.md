@@ -38,8 +38,11 @@ pi-dish-vault run --item X ...  ──►  aac run --domain <envelope>  ──(E
 - **pi-dish server** (`src/core/vault-approvals.ts`): in-memory pending requests,
   decisions, time-boxed grants and listener status; push notification kind `vault`;
   bridge routes for the listener; UI routes for the browser.
-- **Browser** (`src/browser/vault-approvals.ts`): a host-level approval card visible
-  regardless of the selected session, opened by the push notification.
+- **Browser** (`src/browser/vault-approvals.ts`, `src/browser/vault-picker.ts`,
+  `src/browser/vault-approvals-data.ts`): approval cards (docked in the requesting
+  session or listed in the panel), session header button and phone `🔑 Vault` chip,
+  panel **This session** attach/list/remove and **Other sessions**, new-session
+  **Vault credentials** picker, and `🔑 <item>` message chips / send hints.
 - **Agent side** (`skills/pi-dish-vault/`): wrapper CLI that builds the envelope from the
   calling session's identity and execs `aac run`; `pair` for one-time host pairing.
 

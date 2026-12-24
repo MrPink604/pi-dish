@@ -11,6 +11,8 @@ import type { createModelCatalog, ModelPicker } from './model-catalog';
 import { createModelPicker, modelsCacheKey } from './model-catalog';
 import type { createSessionSpawns, SessionSpawnInput } from './session-spawns';
 import type { SessionState } from './session-state';
+import { isAttachableHarness, vaultListenerText, type VaultListenerView } from './vault-approvals-data';
+import { createVaultPicker, type VaultPickerController, type VaultPickerPick } from './vault-picker';
 import { escapeHtml } from '../core/helper-format';
 import { shortCwd } from './helper-format';
 import { hostDisplayLabel } from './helper-identity';
@@ -50,6 +52,11 @@ export function createNewSession(options: {
   status: (message: string, kind?: 'working' | 'error') => void;
   /** A private spawn is only offered where the private-session PIN has unlocked the host. */
   privateUnlocked: (host: Readonly<NewSessionHost>) => boolean;
+  vault?: {
+    listener: () => VaultListenerView | null; supportsHost: (hostId: string | null | undefined) => boolean;
+    attach: (target: { readonly hostId: string; readonly sessionId: string; readonly sessionName?: string | null }, pick: VaultPickerPick) => Promise<unknown>;
+    toast: (message: string) => void;
+  };
 }) {
   const { root, storage, models, request } = options;
   function element(id: string): HTMLElement {
@@ -80,7 +87,10 @@ export function createNewSession(options: {
   const spawnElement = element('nsSpawnBtn');
   if (!(spawnElement instanceof HTMLButtonElement)) throw new Error('Invalid spawn button');
   const spawnButton: HTMLButtonElement = spawnElement;
-  const workspaceRoot = element('nsWorkspaces');
+  const workspaceRoot = element('nsWorkspaces'), vaultSection = root.querySelector<HTMLElement>('#nsVaultSection');
+  const vaultChips = root.querySelector<HTMLElement>('#nsVaultChips'), vaultNote = root.querySelector<HTMLElement>('#nsVaultNote'), vaultPickerHost = root.querySelector<HTMLElement>('#nsVaultPicker');
+  const lifetime = new AbortController();
+  let vaultPicks: VaultPickerPick[] = [], vaultPicker: VaultPickerController | null = null;
   let selectedHostId = storage.getItem(HOST_KEY) || null;
   let harnessId = 'pi';
   // Only harnesses with an alternate session root outside the backup set can
@@ -155,16 +165,55 @@ export function createNewSession(options: {
   const savedCwd = storage.getItem('pi-dish-cwd');
   if (savedCwd) cwdInput.value = savedCwd;
 
+  function renderVaultChips(): void {
+    if (!vaultChips) return;
+    vaultChips.replaceChildren(...vaultPicks.map((pick, index) => {
+      const chip = root.ownerDocument.createElement('span'), label = root.ownerDocument.createElement('span'), btn = root.ownerDocument.createElement('button');
+      chip.className = 'ns-vault-chip'; label.textContent = `🔑 ${pick.item} (${pick.fields.join(', ')})`;
+      btn.type = 'button'; btn.setAttribute('aria-label', `Remove ${pick.item}`); btn.textContent = '✕';
+      btn.addEventListener('click', () => { vaultPicks.splice(index, 1); renderVaultChips(); }, { signal: lifetime.signal });
+      chip.append(label, btn); return chip;
+    }));
+  }
+  const clearVaultPicks = () => { vaultPicks = []; vaultPicker?.reset(); renderVaultChips(); };
+  function syncVaultSection(): void {
+    if (disposed || !vaultSection || !vaultPickerHost || !options.vault) return;
+    const listener = options.vault.listener();
+    if (!listener || !isAttachableHarness(selectedHarness()) || (privateSupported && privateToggle.checked)) { clearVaultPicks(); vaultSection.hidden = true; return; }
+    vaultSection.hidden = false;
+    const currentHost = host(), targetHostId = currentHost.hostId || null;
+    const targetOk = !!targetHostId && options.vault.supportsHost(targetHostId), selfOk = options.vault.supportsHost(null);
+    if (!targetOk || !selfOk) {
+      clearVaultPicks();
+      if (vaultNote) { vaultNote.textContent = `Update pi-dish on ${hostDisplayLabel(targetOk ? options.self() : currentHost) || 'this host'} to attach credentials`; vaultNote.hidden = false; }
+      vaultPickerHost.hidden = true; return;
+    }
+    if (vaultNote) {
+      const warn = listener.stale || listener.state !== 'ready';
+      vaultNote.textContent = warn ? vaultListenerText(listener) : '';
+      vaultNote.hidden = !warn;
+      vaultNote.classList.toggle('warn', warn);
+    }
+    vaultPickerHost.hidden = false;
+    vaultPicker ??= createVaultPicker({ root: vaultPickerHost, request, storage, actionLabel: 'Add', onPick: pick => {
+      vaultPicks = vaultPicks.filter(p => !(p.itemId === pick.itemId && p.device.fingerprint === pick.device.fingerprint));
+      vaultPicks.push(pick); renderVaultChips();
+    } });
+    vaultPicker.sync({ listener, hostId: targetHostId, hostName: currentHost.name, hostLabel: hostDisplayLabel(currentHost) });
+  }
+  privateToggle.addEventListener('change', () => { if (privateToggle.checked) clearVaultPicks(); syncVaultSection(); }, { signal: lifetime.signal });
+
   function renderHosts(): void {
     if (disposed) return;
     if (isOpen() && directoryTree && !directoryTree.isCurrent()) {
       autocomplete.hide(); initTree(); void directories.load(); renderWorkspaces();
     }
     const row = element('nsHostRow'), available = hostOptions();
-    if (available.length < 2) { row.style.display = 'none'; return; }
+    if (available.length < 2) { row.style.display = 'none'; syncVaultSection(); return; }
     row.style.display = '';
     hostSelect.innerHTML = available.map(value => `<option value="${escapeHtml(value.hostId || '')}">${escapeHtml(hostDisplayLabel(value))}</option>`).join('');
     hostSelect.value = hostId() || '';
+    syncVaultSection();
   }
   function setHostId(value: string | null): void {
     if (disposed) return;
@@ -173,7 +222,7 @@ export function createNewSession(options: {
   }
   function changeHost(value: string): void {
     if (disposed) return;
-    autocomplete.hide(); setHostId(value); models.clear();
+    autocomplete.hide(); clearVaultPicks(); setHostId(value); models.clear();
     void directories.load(); void targets.load(); void harnesses.load();
     renderWorkspaces(); initTree(); changeHarness(selectedHarness());
   }
@@ -205,6 +254,8 @@ export function createNewSession(options: {
       harnessSelect.value = harnessId;
     }
     preferences.restore(harnessId); models.clear(); renderHarnessInputs(); preferences.render(); renderPrivate();
+    if (!isAttachableHarness(harnessId)) clearVaultPicks();
+    syncVaultSection();
     // Harness discovery may report more than once; only reload when target support actually changes.
     if (previouslySupportedTargets !== supportsSpawnTargets(harnessId)) void targets.load();
     refresh();
@@ -223,6 +274,7 @@ export function createNewSession(options: {
     privateNote.textContent = unlocked
       ? 'Hidden until the PIN is entered; stored outside backed-up session folders'
       : 'Unlock this host in the sidebar first.';
+    syncVaultSection();
   }
   function refresh(): void {
     if (!isOpen()) return;
@@ -275,6 +327,7 @@ export function createNewSession(options: {
     // A private launch is deliberate: never carry a checked box from an
     // earlier takeover into the next spawn.
     privateToggle.checked = false;
+    clearVaultPicks();
     harnessId = storage.getItem(NEW_SESSION_HARNESS_KEY) || 'pi';
     renderHarnesses(); preferences.restore(harnessId);
     if (models.scope?.harnessId !== harnessId || !sameDirectoryHost(models.scope?.host || null, host())) {
@@ -292,7 +345,7 @@ export function createNewSession(options: {
     if (isOpen()) { generation++; models.retire(); }
     targets.retire(); targetPicker.hide(); directories.retire(); directoryTree?.dispose(); directoryTree = null;
     workspaceEvents.abort(); root.classList.remove('new-session-open'); options.closeSettings();
-    clearTimeout(refreshTimer); config.retire(); autocomplete.hide(); modelPicker?.hide(); privateToggle.checked = false;
+    clearTimeout(refreshTimer); config.retire(); autocomplete.hide(); modelPicker?.hide(); privateToggle.checked = false; clearVaultPicks();
   }
   function captureView(): () => boolean {
     const view = generation, open = isOpen(), selection = options.sessionState.captureSelection(), pending = options.currentSpawn();
@@ -336,20 +389,28 @@ export function createNewSession(options: {
       try { target = selectedTarget(); } catch (caught) { error(errorMessage(caught)); return; }
     }
     const name = agy ? '' : nameInput.value.trim(), directory = cwd();
+    const isPrivate = privateSupported && privateToggle.checked, targetHostId = hostId();
+    const picks = !isPrivate && isAttachableHarness(selectedHarness()) && targetHostId && options.vault ? [...vaultPicks] : [];
+    const onReady = picks.length && targetHostId && options.vault ? async (sessionId: string) => {
+      for (const pick of picks) {
+        try { await options.vault!.attach({ hostId: targetHostId, sessionId, sessionName: name || null }, pick); }
+        catch (caught) { options.vault!.toast(`Could not attach ${pick.item}: ${errorMessage(caught)}`); }
+      }
+    } : undefined;
     error(''); spawnButton.disabled = true; spawnButton.textContent = 'Starting…';
     try {
       if (directory) storage.setItem('pi-dish-cwd', directory);
       await submit({ name, cwd: directory, model: preferences.selectedModel() || undefined, thinking: thinkingSelect.value || undefined,
-        target, harness: selectedHarness(), ownsView, private: privateSupported && privateToggle.checked });
+        target, harness: selectedHarness(), ownsView, private: isPrivate, onReady });
     } catch (caught) { if (ownsView()) error(errorMessage(caught)); }
     finally { if (view === generation) { spawnButton.disabled = false; spawnButton.textContent = 'Start session'; } }
   }
   return { open, close, isOpen, host, hostId, hostOptions, supports, setHostId, changeHost,
     cwd, setCwd, selectedHarness, changeHarness, harnessLabel, renderHosts, renderHarnesses, renderWorkspaces,
-    refresh, scheduleRefresh, initTree, selectedTarget, captureView, submit, create, spawn,
+    refresh, scheduleRefresh, initTree, selectedTarget, captureView, submit, create, spawn, syncVault: syncVaultSection,
     preferences, config, harnesses, directories, targets, targetPicker,
     hideCwd: () => autocomplete.hide(), error,
     get generation() { return generation; }, get pendingDraft() { return draft; },
-    dispose() { close(); disposed = true; autocomplete.dispose(); targetPicker.dispose(); modelPicker?.dispose(); },
+    dispose() { close(); disposed = true; lifetime.abort(); vaultPicker?.dispose(); autocomplete.dispose(); targetPicker.dispose(); modelPicker?.dispose(); },
   };
 }
