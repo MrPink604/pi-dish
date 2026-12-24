@@ -1627,6 +1627,16 @@ test('pd-v5p6: OMP activeLeafId side entries preserve active messages, increment
   assert.deepEqual(realBranch.ids, ['root', 'b2']);
   assert.equal(SF.extendSearchIndexFromEntries([a('b2', 'root', 'second')], true, 'b1', 'omp-v1'), null);
 
+  // Side entry missing parentId (undefined) in extendMessages must bail to full parse (pre-tree linear), matching cold activeTree.
+  const noParentBefore = SF.readSessionMessages(edgeSrc);
+  assert.deepEqual(noParentBefore.map(m => m.id), ['root', 'b2']);
+  fs.appendFileSync(edgeFile, line({ type: 'message', id: 'side-no-parent', activeLeafId: 'b2', message: { role: 'user', content: [{ type: 'text', text: 'pre-tree trigger' }] } }));
+  const noParentAfter = SF.readSessionMessages(edgeSrc);
+  assert.deepEqual(noParentAfter.map(m => m.id), ['root', 'b1', 'b2', 'side-no-parent'],
+    'side entry without parentId must trigger full pre-tree parse rather than incrementally skipping');
+  SF.resetCaches();
+  assert.deepEqual(SF.readSessionMessages(edgeSrc).map(m => m.id), noParentAfter.map(m => m.id));
+
   // 3. Non-OMP profiles (pi, agy) ignore activeLeafId and remain completely unchanged.
   const piFile = path.join(tmpDir, 'pd-v5p6-pi-unchanged.jsonl');
   const piEntries = [
