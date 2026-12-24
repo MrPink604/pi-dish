@@ -498,8 +498,9 @@ synchronously and drains the rest via a setImmediate builder, reporting
 `indexing: true` while the served list is partial (`/api/sessions` forwards
 the flag; the client shows "Indexing sessions…" and re-polls at 1s until it
 settles). `getSearchText` extends a grown file's text from the appended byte
-range only (in memory, not logged — streaming sessions churn too fast to
-persist per delta), so searching while a turn streams never re-reads a
+range only (kept in memory until unsaved growth crosses
+`PI_DISH_INDEX_PERSIST_BYTES`, default 8 MiB, when `text`, `skills`, and `meta`
+flush in WAL order so restarts avoid re-parsing the full growth), so searching while a turn streams never re-reads a
 multi-MB file. What's indexed (`searchTextFromEntries`, session-files.js):
 prose up to 100K chars/message, tool results 500 (bulky, low recall value),
 and tool-call names + string args at 300/call with path/command args first —

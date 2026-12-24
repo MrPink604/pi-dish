@@ -1297,3 +1297,213 @@ test('upgrade from origin/main index files and downgrade back to last-line-wins 
     assert.equal(mRow.m, sRow.m);
     assert.ok(String(tRow.t).includes('extended by 2a'));
 });
+test('persistent skills or meta write failure bounds text.ndjson growth, never commits meta on skills error, and recovers', t => {
+    for (const failingLog of ['skills.ndjson', 'meta.ndjson']) {
+        index.resetForTests();
+        const file = writeSession([userMsg('persist fail base ' + 'x'.repeat(2000))]);
+        const source = sourceForFile(file);
+        index.scanSessions([source]);
+        index.resetForTests();
+        assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+        const textPath = path.join(indexDir, 'text.ndjson');
+        const metaPath = path.join(indexDir, 'meta.ndjson');
+        const textSizeBefore = fs.statSync(textPath).size;
+        const metaSizeBefore = fs.statSync(metaPath).size;
+        const origOpen = fs.openSync;
+        const failSpy = t.mock.method(fs, 'openSync', (...args) => {
+            if (args[1] === 'a' && args[0] === path.join(indexDir, failingLog))
+                throw new Error('EACCES');
+            return origOpen(...args);
+        });
+        // Cross threshold once while failing: text.ndjson gets at most one write, then 60 tiny appends must NOT write again.
+        withPersistBytes(1000, () => {
+            fs.appendFileSync(file, JSON.stringify(userMsg('cross once ' + 'y'.repeat(1100))) + '\n');
+            index.scanSessions([source]);
+            const textSizeAfterFirstFail = fs.statSync(textPath).size;
+            assert.ok(textSizeAfterFirstFail > textSizeBefore, `${failingLog}: initial attempt wrote text`);
+            assert.equal(fs.statSync(metaPath).size, metaSizeBefore, `${failingLog}: meta was not committed`);
+            for (let i = 0; i < 60; i++) {
+                fs.appendFileSync(file, JSON.stringify(userMsg(`tiny ${i}`)) + '\n');
+                index.scanSessions([source]);
+            }
+            // 60 tiny rows (~5.5 KiB total) cross threshold at most ~5 times, NOT 60 times.
+            const growthBytes = fs.statSync(textPath).size - textSizeAfterFirstFail;
+            const singleRowBytes = textSizeAfterFirstFail - textSizeBefore;
+            assert.ok(growthBytes < singleRowBytes * 10, `${failingLog}: text.ndjson growth stayed bounded (${growthBytes} < ${singleRowBytes * 10})`);
+            assert.equal(fs.statSync(metaPath).size, metaSizeBefore, `${failingLog}: meta still uncommitted`);
+        });
+        failSpy.mock.restore();
+        // Recovery: once writes work again and growth crosses threshold, persistence succeeds cleanly.
+        withPersistBytes(1000, () => {
+            fs.appendFileSync(file, JSON.stringify(userMsg('recovered ' + 'z'.repeat(1100))) + '\n');
+            index.scanSessions([source]);
+        });
+        assert.ok(fs.statSync(metaPath).size > metaSizeBefore, `${failingLog}: recovered once writable`);
+        index.resetForTests();
+        const warm = withBudget(0, () => index.scanSessions([source]));
+        assert.equal(warm.indexing, false, `${failingLog}: recovered state survives reload`);
+        assert.equal((0, test_types_js_1.present)(warm.infos.get(file)).messageCount, 63);
+        // Replacing with a smaller file after a failed attempt must not be blocked by an old lastAttemptSize.
+        const failSpy2 = t.mock.method(fs, 'openSync', (...args) => {
+            if (args[1] === 'a' && args[0] === path.join(indexDir, failingLog))
+                throw new Error('EACCES');
+            return origOpen(...args);
+        });
+        withPersistBytes(1000, () => {
+            fs.appendFileSync(file, JSON.stringify(userMsg('fail before replace ' + 'w'.repeat(1100))) + '\n');
+            index.scanSessions([source]);
+        });
+        failSpy2.mock.restore();
+        fs.writeFileSync(file + '.small', JSON.stringify(userMsg('tiny replacement')) + '\n');
+        fs.renameSync(file + '.small', file);
+        index.scanSessions([source]);
+        index.flushIndex();
+        const metaSizeAfterReplace = fs.statSync(metaPath).size;
+        withPersistBytes(500, () => {
+            fs.appendFileSync(file, JSON.stringify(userMsg('small grow ' + 'q'.repeat(600))) + '\n');
+            index.scanSessions([source]);
+        });
+        assert.ok(fs.statSync(metaPath).size > metaSizeAfterReplace, `${failingLog}: smaller replacement file is not blocked by prior lastAttemptSize`);
+    }
+    // Keeping persistedSize = 0 on failure ensures compaction still sees an unpersisted indexFile entry as unsaved.
+    index.resetForTests();
+    const bigComp = writeSession(Array.from({ length: 12 }, () => userMsg('c'.repeat(95_000))));
+    const failedNew = writeSession([userMsg('failed initial meta save')]);
+    const srcBigComp = sourceForFile(bigComp), srcFailedNew = sourceForFile(failedNew);
+    index.scanSessions([srcBigComp]);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([srcBigComp])).indexing, false);
+    const origOpen2 = fs.openSync;
+    const failNewMeta = t.mock.method(fs, 'openSync', (...args) => {
+        if (args[1] === 'a' && args[0] === path.join(indexDir, 'meta.ndjson'))
+            throw new Error('EACCES');
+        return origOpen2(...args);
+    });
+    index.scanSessions([srcFailedNew]);
+    index.flushIndex(); // meta write fails -> persistedSize must reset to 0
+    failNewMeta.mock.restore();
+    // Now writes work again; shrinking bigComp forces compaction, which must stage and persist failedNew too.
+    fs.writeFileSync(bigComp, JSON.stringify(userMsg('bigComp shrunk')) + '\n');
+    index.scanSessions([srcBigComp]);
+    index.resetForTests();
+    const afterComp = withBudget(0, () => index.scanSessions([srcFailedNew]));
+    assert.equal(afterComp.indexing, false, 'failed initial entry was committed before compaction once writable');
+    assert.equal((0, test_types_js_1.present)(afterComp.infos.get(failedNew)).name, 'failed initial meta save');
+    fs.rmSync(bigComp, { force: true });
+    index.scanSessions([srcFailedNew]);
+    index.resetForTests();
+});
+test('pre-compaction flush failure aborts compaction, and unreadable cold text skips without half-saving', t => {
+    index.resetForTests();
+    const big = writeSession(Array.from({ length: 12 }, () => userMsg('m'.repeat(95_000))));
+    const live = writeSession([userMsg('live compaction victim ' + 'v'.repeat(500))]);
+    const healthy = writeSession([userMsg('healthy sibling')]);
+    const srcBig = sourceForFile(big), srcLive = sourceForFile(live), srcHealthy = sourceForFile(healthy);
+    index.scanSessions([srcBig, srcLive, srcHealthy]);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([srcBig, srcLive, srcHealthy])).indexing, false);
+    // Case 1: pre-compaction flush fails -> compaction must NOT proceed.
+    fs.appendFileSync(live, JSON.stringify(userMsg('unpersisted before compact')) + '\n');
+    assert.equal(withBudget(0, () => index.scanSessions([srcLive])).indexing, false);
+    const origOpen = fs.openSync;
+    const renameSpy = t.mock.method(fs, 'renameSync');
+    let metaAppends = 0;
+    const failSecondMeta = t.mock.method(fs, 'openSync', (...args) => {
+        if (args[1] === 'a' && args[0] === path.join(indexDir, 'meta.ndjson')) {
+            metaAppends++;
+            if (metaAppends === 2)
+                throw new Error('EACCES-pre-compact');
+        }
+        return origOpen(...args);
+    });
+    fs.writeFileSync(big, JSON.stringify(userMsg('big shrunk 1')) + '\n');
+    index.scanSessions([srcBig]);
+    failSecondMeta.mock.restore();
+    assert.equal(renameSpy.mock.calls.length, 0, 'compaction did not run when pre-compaction flush failed');
+    renameSpy.mock.restore();
+    // Case 2: after a failed meta write leaves a cold TextRange on `live`, removing text.ndjson
+    // before compaction skips `live` (never throws or half-saves) and keeps `healthy` intact.
+    index.resetForTests();
+    const SKIP_SKILL = path.join(tmpHome, '.pi', 'agent', 'skills', 'skip-half', 'SKILL.md');
+    index.setSkillRoots([SKIP_SKILL]);
+    const big2 = writeSession(Array.from({ length: 12 }, () => userMsg('n'.repeat(95_000))));
+    const srcBig2 = sourceForFile(big2);
+    index.scanSessions([srcBig2, srcLive, srcHealthy]);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([srcBig2, srcLive, srcHealthy])).indexing, false);
+    const failMeta = t.mock.method(fs, 'openSync', (...args) => {
+        if (args[1] === 'a' && args[0] === path.join(indexDir, 'meta.ndjson'))
+            throw new Error('EACCES');
+        return origOpen(...args);
+    });
+    withPersistBytes(10, () => {
+        fs.appendFileSync(live, [
+            userMsg('failed meta with cold text'),
+            { type: 'message', id: 'sk-skip', timestamp: '2026-07-20T10:03:00.000Z', message: { role: 'assistant', content: [
+                        { type: 'toolCall', id: 'tc-skip', name: 'read', arguments: { path: SKIP_SKILL, offset: 1, limit: 5 } },
+                    ] } },
+        ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+        index.scanSessions([srcLive]);
+    });
+    failMeta.mock.restore();
+    // Remove text.ndjson so live's cold TextRange throws on encodeText during pre-compaction staging.
+    fs.rmSync(path.join(indexDir, 'text.ndjson'));
+    fs.writeFileSync(big2, JSON.stringify(userMsg('big2 shrunk')) + '\n');
+    assert.doesNotThrow(() => index.scanSessions([srcBig2]));
+    // `live` was dropped from all tables instead of half-saved; zero-budget scan marks it stale for clean rebuild.
+    assert.equal(index.getSkillActivations({ skill: SKIP_SKILL }).length, 0, 'skipped entry skills were dropped, not left half-saved');
+    const afterSkip = withBudget(0, () => index.scanSessions([srcLive, srcHealthy]));
+    assert.equal(afterSkip.infos.has(live), false, 'skipped entry is not served half-saved');
+    assert.equal(afterSkip.indexing, true, 'skipped entry queues for re-index');
+    assert.equal(index.getSessionInfo(srcLive).messageCount, 3, 're-indexes cleanly on demand');
+    assert.equal(index.getSkillActivations({ skill: SKIP_SKILL }).length, 1, 're-index restores skills cleanly');
+    fs.rmSync(big, { force: true });
+    fs.rmSync(big2, { force: true });
+    index.scanSessions([srcLive, srcHealthy]);
+    index.resetForTests();
+});
+test('default persist threshold is 8 MiB', t => {
+    index.resetForTests();
+    delete process.env.PI_DISH_INDEX_PERSIST_BYTES;
+    const file = writeSession([userMsg('default 8 MiB base')]);
+    const source = sourceForFile(file);
+    index.scanSessions([source]);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+    const metaPath = path.join(indexDir, 'meta.ndjson');
+    const baseMetaSize = fs.statSync(metaPath).size;
+    // ~7.5 MiB growth: below default 8 MiB threshold, so not persisted yet.
+    const line512k = JSON.stringify(userMsg('p'.repeat(512 * 1024))) + '\n';
+    fs.appendFileSync(file, line512k.repeat(15));
+    assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+    assert.equal(fs.statSync(metaPath).size, baseMetaSize, '7.5 MiB growth stays below default 8 MiB threshold');
+    // +1 MiB more (total ~8.5 MiB >= 8 MiB): persists immediately and reloads with 0 JSONL opens.
+    fs.appendFileSync(file, line512k.repeat(2));
+    assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+    assert.ok(fs.statSync(metaPath).size > baseMetaSize, 'crossing 8 MiB persists under default threshold');
+    index.resetForTests();
+    const opens = t.mock.method(fs, 'openSync');
+    const reloaded = withBudget(0, () => index.scanSessions([source]));
+    assert.equal(reloaded.indexing, false);
+    assert.equal(opens.mock.calls.filter(call => call.arguments[0] === file).length, 0);
+    assert.equal((0, test_types_js_1.present)(reloaded.infos.get(file)).messageCount, 18);
+    fs.rmSync(file, { force: true });
+    index.scanSessions([]);
+    index.resetForTests();
+});
+test('dropEntry schedules a flush for tombstones within 500ms', t => {
+    index.resetForTests();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const file = writeSession([userMsg('to be dropped')]);
+    const source = sourceForFile(file);
+    index.scanSessions([source]);
+    index.flushIndex();
+    const metaPath = path.join(indexDir, 'meta.ndjson');
+    const sizeBeforeDrop = fs.statSync(metaPath).size;
+    fs.rmSync(file);
+    index.scanSessions([]);
+    assert.equal(fs.statSync(metaPath).size, sizeBeforeDrop, 'tombstone buffered before 500ms timer');
+    t.mock.timers.tick(500);
+    assert.ok(fs.statSync(metaPath).size > sizeBeforeDrop, 'dropEntry scheduled flush persisted tombstone');
+    t.mock.timers.reset();
+});
