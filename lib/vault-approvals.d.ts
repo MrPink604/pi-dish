@@ -7,6 +7,7 @@ import type { PushPayload } from './push-notifications';
 export { VAULT_FIELDS, VAULT_ATTACHMENTS_FILE, decodeVaultFields as decodeFields, type VaultField, type VaultAttachment };
 export declare const BRIDGE_HEADER = "x-pi-dish-vault-bridge";
 export declare const GRANT_WINDOW_MS: number;
+export declare const SESSION_ATTACH_TTL_SEC = 86400;
 export declare const LISTENER_STALE_MS: number;
 export declare const MAX_REQUEST_LIFETIME_MS: number;
 export declare const RECENT_LIMIT = 20;
@@ -25,7 +26,7 @@ export interface VaultSessionClaim {
     readonly host: string | null;
 }
 export type VaultRequestStatus = 'pending' | 'approved' | 'denied' | 'expired';
-export type VaultDecision = 'approve' | 'approve-window' | 'deny';
+export type VaultDecision = 'approve' | 'approve-window' | 'approve-session' | 'deny';
 /** `release` hands existing fields to one command; `create` adds one login with a listener-generated password. */
 export type VaultAction = 'release' | 'create';
 export type VaultOriginMatch = 'match' | 'mismatch' | 'no-origin';
@@ -157,7 +158,7 @@ export interface VaultApprovals {
     createRequest(body: unknown): Result<VaultRequest>;
     requestStatus(id: string): Result<VaultRequest>;
     abandon(id: string): Result<VaultRequest>;
-    decide(id: string, decision: unknown): Result<VaultRequest>;
+    decide(id: string, decision: unknown, target?: unknown): Result<VaultRequest>;
     revokeGrant(id: string): Result<VaultGrant>;
     attach(body: unknown): Result<VaultAttachment>;
     removeAttachment(id: string): Result<VaultAttachment>;

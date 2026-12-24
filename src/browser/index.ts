@@ -71,7 +71,7 @@ export { decodeRoutine, decodeRoutineList, decodeRoutineInvocations } from './ro
 
 export { createVaultApprovals } from './vault-approvals';
 export {
-  decodeVaultOverview, decodeVaultAttachment, canAttach, isAttachableHarness, matchPairedDevice,
+  decodeVaultOverview, decodeVaultAttachment, canAttach, isAttachableHarness, matchPairedDevice, vaultAllowSessionTarget,
   vaultCardsHtml, vaultPanelHtml, vaultOtherAttachmentsHtml, vaultListenerText, vaultRequestSession,
 } from './vault-approvals-data';
 export { createVaultPicker, defaultCheckedVaultFields } from './vault-picker';

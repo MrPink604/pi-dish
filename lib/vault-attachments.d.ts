@@ -50,7 +50,10 @@ export type AttachmentResult<T> = {
 };
 export interface VaultAttachmentsStore {
     list(): readonly VaultAttachment[];
-    attach(input: VaultAttachmentInput): AttachmentResult<VaultAttachment>;
+    canFit(nativeId: string, fingerprint: string, itemId: string): boolean;
+    attach(input: VaultAttachmentInput, options?: {
+        readonly merge?: boolean;
+    }): AttachmentResult<VaultAttachment>;
     remove(id: string): AttachmentResult<VaultAttachment>;
     match(query: VaultAttachmentMatchQuery): VaultAttachment | null;
     recordUse(id: string, at: number): void;

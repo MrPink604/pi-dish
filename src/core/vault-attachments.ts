@@ -37,7 +37,8 @@ export interface VaultAttachmentMatchQuery {
 export type AttachmentResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly status: 400 | 404 | 409 | 500; readonly error: string };
 export interface VaultAttachmentsStore {
   list(): readonly VaultAttachment[];
-  attach(input: VaultAttachmentInput): AttachmentResult<VaultAttachment>;
+  canFit(nativeId: string, fingerprint: string, itemId: string): boolean;
+  attach(input: VaultAttachmentInput, options?: { readonly merge?: boolean }): AttachmentResult<VaultAttachment>;
   remove(id: string): AttachmentResult<VaultAttachment>;
   match(query: VaultAttachmentMatchQuery): VaultAttachment | null;
   recordUse(id: string, at: number): void;
@@ -126,16 +127,26 @@ export function createVaultAttachments(ports: { file(): string; now(): number })
     const at = ports.now();
     for (const [id, entry] of byId) if (entry.expiresAt !== null && entry.expiresAt <= at) byId.delete(id);
   }
+  const findByKey = (nativeId: string, fp: string, itemId: string) => {
+    const key = keyOf(nativeId, fp, itemId);
+    return [...byId.values()].find(c => keyOf(c.nativeId, c.device.fingerprint, c.itemId) === key);
+  };
   loadOnce();
 
   return {
     list() { sweep(); return [...byId.values()].map(clone); },
-    attach(input) {
+    canFit(nativeId, fingerprint, itemId) { sweep(); return !!findByKey(nativeId, fingerprint, itemId) || byId.size < MAX_VAULT_ATTACHMENTS; },
+    attach(input, options) {
       sweep();
-      const targetKey = keyOf(input.nativeId, input.device.fingerprint, input.itemId);
-      const existing = [...byId.values()].find(c => keyOf(c.nativeId, c.device.fingerprint, c.itemId) === targetKey);
+      const existing = findByKey(input.nativeId, input.device.fingerprint, input.itemId);
       if (!existing && byId.size >= MAX_VAULT_ATTACHMENTS) return { ok: false, status: 409, error: `At most ${MAX_VAULT_ATTACHMENTS} vault attachments are allowed` };
-      const next: VaultAttachment = { id: crypto.randomUUID(), ...input, device: { ...input.device }, fields: [...input.fields], uses: 0, lastUsedAt: null };
+      const merge = options?.merge === true && !!existing;
+      const fields = merge ? (decodeVaultFields([...new Set([...existing.fields, ...input.fields])]) ?? [...input.fields]) : [...input.fields];
+      const expiresAt = merge ? (existing.expiresAt === null || input.expiresAt === null ? null : Math.max(existing.expiresAt, input.expiresAt)) : input.expiresAt;
+      const next: VaultAttachment = {
+        id: merge ? existing.id : crypto.randomUUID(), ...input, sessionName: input.sessionName ?? (merge ? existing.sessionName : null),
+        device: { ...input.device }, fields, expiresAt, uses: merge ? existing.uses : 0, lastUsedAt: merge ? existing.lastUsedAt : null,
+      };
       const candidateList = [...byId.values()].filter(entry => entry.id !== existing?.id).concat(next);
       try { save(candidateList); }
       catch (error) { console.error(`[vault] could not save attachments: ${error instanceof Error ? error.message : String(error)}`); return { ok: false, status: 500, error: 'Could not save vault attachment' }; }

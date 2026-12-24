@@ -15,7 +15,7 @@ import dishStore = require('./dish-store');
 import {
   VAULT_CUSTOM_FIELD_RE, VAULT_FIELDS, decodeVaultFieldList, decodeVaultFields, shortSessionRef, type VaultField,
 } from './helper-refs';
-import { VAULT_ATTACHMENTS_FILE, createVaultAttachments, decodeAttachRequest, type VaultAttachment } from './vault-attachments';
+import { MAX_VAULT_ATTACHMENTS, VAULT_ATTACHMENTS_FILE, createVaultAttachments, decodeAttachRequest, type DecodedAttachRequest, type VaultAttachment } from './vault-attachments';
 import type { VaultSearchReply, VaultSearchResult } from './vault-search';
 import { asRecord } from './wire-protocol';
 import type { NextFunction, Request, Response } from 'express';
@@ -26,6 +26,7 @@ const CUSTOM_FIELD_RE = VAULT_CUSTOM_FIELD_RE;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 export const BRIDGE_HEADER = 'x-pi-dish-vault-bridge';
 export const GRANT_WINDOW_MS = 15 * 60 * 1000;
+export const SESSION_ATTACH_TTL_SEC = 86400;
 export const LISTENER_STALE_MS = 45 * 1000;
 export const MAX_REQUEST_LIFETIME_MS = 10 * 60 * 1000;
 export const RECENT_LIMIT = 20;
@@ -51,7 +52,7 @@ const POLICY_KEYS = new Set(['name', 'allowFolder', 'allowFolderId', 'allowedFie
 export interface VaultDevice { readonly name: string; readonly fingerprint: string }
 export interface VaultSessionClaim { readonly ref: string; readonly name: string | null; readonly host: string | null }
 export type VaultRequestStatus = 'pending' | 'approved' | 'denied' | 'expired';
-export type VaultDecision = 'approve' | 'approve-window' | 'deny';
+export type VaultDecision = 'approve' | 'approve-window' | 'approve-session' | 'deny';
 /** `release` hands existing fields to one command; `create` adds one login with a listener-generated password. */
 export type VaultAction = 'release' | 'create';
 export type VaultOriginMatch = 'match' | 'mismatch' | 'no-origin';
@@ -184,7 +185,7 @@ export interface VaultApprovals {
   createRequest(body: unknown): Result<VaultRequest>;
   requestStatus(id: string): Result<VaultRequest>;
   abandon(id: string): Result<VaultRequest>;
-  decide(id: string, decision: unknown): Result<VaultRequest>;
+  decide(id: string, decision: unknown, target?: unknown): Result<VaultRequest>;
   revokeGrant(id: string): Result<VaultGrant>;
   attach(body: unknown): Result<VaultAttachment>;
   removeAttachment(id: string): Result<VaultAttachment>;
@@ -1138,9 +1139,9 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
       return found;
     },
 
-    decide(id, decision) {
-      if (decision !== 'approve' && decision !== 'approve-window' && decision !== 'deny') {
-        return fail(400, "decision must be 'approve', 'approve-window' or 'deny'");
+    decide(id, decision, target) {
+      if (decision !== 'approve' && decision !== 'approve-window' && decision !== 'approve-session' && decision !== 'deny') {
+        return fail(400, "decision must be 'approve', 'approve-window', 'approve-session' or 'deny'");
       }
       const found = find(id);
       if (!found.ok) return found;
@@ -1155,7 +1156,8 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
         return { ok: true, value: request };
       }
 
-      if (decision === 'approve-window' && request.action === 'create') {
+      const standing = decision === 'approve-window' || decision === 'approve-session';
+      if (standing && request.action === 'create') {
         return fail(400, 'A create is approved once; it opens no window');
       }
 
@@ -1163,7 +1165,7 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
       const meta = requestMeta.get(request.id);
       if (!meta) return fail(500, 'Missing immutable request metadata; refusing approval');
 
-      // Reload policy and re-evaluate the FULL policy before BOTH approve and approve-window.
+      // Reload policy and re-evaluate the FULL policy before approve, approve-window, and approve-session.
       const resolved = resolveDevicePolicy(request.device.fingerprint, policyFile(), enrolledFile(), request.policyName !== null);
       if (resolved.state === 'refused') {
         recordAuditBestEffort({
@@ -1188,7 +1190,7 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
         }, at);
         return fail(403, verdict.error);
       }
-      if (decision === 'approve-window' && (!request.allowWindow || !verdict.allowWindow)) {
+      if (standing && (!request.allowWindow || !verdict.allowWindow)) {
         recordAuditBestEffort({
           ...requestAuditBase(request),
           event: 'decision',
@@ -1200,12 +1202,27 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
         return fail(400, 'Window approvals are disabled by policy for this device');
       }
 
-      // Write audit BEFORE publishing a positive decision or grant; refuse (500) on write/rotation failure.
+      let sessionAttach: DecodedAttachRequest | null = null;
+      if (decision === 'approve-session') {
+        if (resolved.state === 'legacy' && (!loadVaultPolicies(policyFile(), null).ok || loadEnrolledFingerprints(enrolledFile()).state === 'error')) return fail(403, 'Vault policy configuration is invalid; refusing attachment');
+        if (request.originMatch === 'mismatch' || CONTROL_CHAR_RE.test(request.device.name)) return fail(400, 'Request cannot be attached to a session');
+        const body = asRecord(target);
+        const parsed = decodeAttachRequest({ hostId: body.hostId, sessionId: body.sessionId, sessionName: body.sessionName, device: request.device.fingerprint, itemId: request.itemId, item: request.item, fields: request.fields, ttlSec: SESSION_ATTACH_TTL_SEC });
+        if (!parsed.ok) return parsed;
+        const claimed = request.session ? request.session.ref.slice(request.session.ref.lastIndexOf('/') + 1) : '';
+        if (claimed.length <= 8 || parsed.value.nativeId !== claimed) return fail(400, 'Session does not match the request');
+        if (ports.isPrivateSession?.(parsed.value.sessionId)) return fail(403, 'Private sessions cannot hold vault attachments');
+        if (!attachments.canFit(parsed.value.nativeId, request.device.fingerprint, parsed.value.itemId)) return fail(409, `At most ${MAX_VAULT_ATTACHMENTS} vault attachments are allowed`);
+        sessionAttach = parsed.value;
+      }
+
+      // Write audit BEFORE saving an attachment or publishing a positive decision; refuse (500) on failure.
       const written = recordAuditStrict({
         ...requestAuditBase(request),
         event: 'decision',
-        decision: decision === 'approve-window' ? 'approved-window' : 'approved',
+        decision: decision === 'approve-window' ? 'approved-window' : sessionAttach ? 'approved-session' : 'approved',
         by: 'operator',
+        ...(sessionAttach && request.session ? { sessionRef: request.session.ref } : {}),
         policyResult: verdict.policyResult,
         policyName: verdict.policyName,
       }, at);
@@ -1213,8 +1230,17 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
         return fail(500, 'Could not write vault audit record; refusing approval');
       }
 
+      let savedAttachment: VaultAttachment | null = null;
+      if (sessionAttach) {
+        const { hostId, sessionId, nativeId, sessionName, itemId, item, fields } = sessionAttach;
+        const saved = attachments.attach({ hostId, sessionId, nativeId, sessionName, device: request.device, itemId, item, fields, createdAt: at, expiresAt: at + SESSION_ATTACH_TTL_SEC * 1000 }, { merge: true });
+        if (!saved.ok) return fail(saved.status, saved.error);
+        savedAttachment = saved.value;
+      }
+
       settle(request, 'approved', at);
-      if (decision === 'approve-window') {
+      if (savedAttachment) request.grantId = savedAttachment.id;
+      else if (decision === 'approve-window') {
         const grant: VaultGrant = {
           id: crypto.randomUUID(),
           device: request.device,
@@ -1375,7 +1401,7 @@ export function createVaultHandlers(vault: VaultApprovals, token: () => string =
       }
       res.json({ entries: vault.audit({ limit, device, decision }) });
     },
-    decide: (req, res) => reply(res, vault.decide(req.params.id, asRecord(req.body).decision), request => res.json({ request })),
+    decide: (req, res) => reply(res, vault.decide(req.params.id, asRecord(req.body).decision, req.body), request => res.json({ request })),
     revokeGrant: (req, res) => reply(res, vault.revokeGrant(req.params.id), () => res.status(204).end()),
     searchItems(req, res) {
       res.setHeader('Cache-Control', 'private, no-store');

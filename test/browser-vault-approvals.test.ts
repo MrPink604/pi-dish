@@ -2,7 +2,7 @@ import { loadBrowser } from './browser-vm.js';
 import test = require('node:test');
 import assert = require('node:assert/strict');
 const {
-  decodeVaultOverview, decodeVaultAttachment, canAttach, isAttachableHarness, matchPairedDevice, defaultCheckedVaultFields,
+  decodeVaultOverview, decodeVaultAttachment, canAttach, isAttachableHarness, matchPairedDevice, defaultCheckedVaultFields, vaultAllowSessionTarget,
   vaultCardsHtml, vaultPanelHtml, vaultOtherAttachmentsHtml, vaultListenerText, vaultRequestSession,
 } = loadBrowser({ atob });
 
@@ -252,6 +252,57 @@ test('attachments, paired devices, canAttach gates, field defaults, and short re
   const otherHtml = vaultOtherAttachmentsHtml(decoded.attachments, { now: NOW, busy: new Set(), collapsible: true, open: false });
   assert.match(otherHtml, /Other sessions \(1\)/);
   assert.match(otherHtml, /Deploy &lt;b&gt;job&lt;\/b&gt;/);
+});
+
+test('vaultAllowSessionTarget and card button enforce full native id, itemId, allowWindow, origin, canAttach, and host capabilities', () => {
+  const piFull = '01a0a845-cc06-772e-9e2c-51ae78b25cf6';
+  const ompNative = '2026-09-05T09-07-03-291Z_01a0a846-cc06-772e-9e2c-51ae78b25cf6';
+  const ompRoute = '~sk1_' + Buffer.from(JSON.stringify(['omp', ompNative])).toString('base64url');
+  const primeRoute = '~sk1_' + Buffer.from(JSON.stringify(['prime', piFull])).toString('base64url');
+  const listener = { state: 'ready' as const, account: 'op@example.com', stale: false, devices: [] };
+  const sessions = [
+    { id: piFull, host: 'h-desktop', hostLabel: 'desktop', harnessId: 'pi', isActive: true, name: 'Deploy\nProd' },
+    { id: ompRoute, host: 'h-peer', hostLabel: 'tycho', harnessId: 'omp', isActive: true, name: 'OMP Worker' },
+    { id: '01a0a847-cc06-772e-9e2c-51ae78b25cf6', host: 'h-desktop', hostLabel: 'desktop', harnessId: 'pi', isActive: true, private: true },
+    { id: primeRoute, host: 'h-prime', hostLabel: 'primebox', harnessId: 'prime', isActive: true },
+  ];
+  const hostOf = (s: { host?: string | null }) => s.host || 'h-desktop';
+  const allCapable = () => true;
+
+  const decoded = decodeVaultOverview({
+    ...wire,
+    pending: [
+      { id: 'r-pi', device: { name: 'desktop' }, itemId: 'bw-1', item: 'github', fields: ['password'], session: { ref: `desktop/${piFull}`, host: 'desktop' }, expiresAt: NOW + 60_000 },
+      { id: 'r-omp', device: { name: 'tycho' }, itemId: 'bw-2', item: 'registry', fields: ['password'], session: { ref: `tycho/${ompNative}`, host: 'tycho' }, expiresAt: NOW + 60_000 },
+      { id: 'r-short', device: { name: 'desktop' }, itemId: 'bw-1', item: 'github', fields: ['password'], session: { ref: 'desktop/01a0a845', host: 'desktop' }, expiresAt: NOW + 60_000 },
+      { id: 'r-tail', device: { name: 'tycho' }, itemId: 'bw-2', item: 'registry', fields: ['password'], session: { ref: 'tycho/01a0a846-cc06-772e-9e2c-51ae78b25cf6', host: 'tycho' }, expiresAt: NOW + 60_000 },
+      { id: 'r-noitem', device: { name: 'desktop' }, item: 'github', fields: ['password'], session: { ref: `desktop/${piFull}`, host: 'desktop' }, expiresAt: NOW + 60_000 },
+      { id: 'r-nowin', device: { name: 'desktop' }, itemId: 'bw-1', item: 'github', fields: ['password'], allowWindow: false, session: { ref: `desktop/${piFull}`, host: 'desktop' }, expiresAt: NOW + 60_000 },
+      { id: 'r-create', device: { name: 'desktop' }, action: 'create', itemId: 'bw-1', item: 'github', folder: 'dev', fields: ['password'], session: { ref: `desktop/${piFull}`, host: 'desktop' }, expiresAt: NOW + 60_000 },
+      { id: 'r-mis', device: { name: 'desktop' }, itemId: 'bw-1', item: 'github', fields: ['password'], origin: 'https://evil.example', originMatch: 'mismatch', session: { ref: `desktop/${piFull}`, host: 'desktop' }, expiresAt: NOW + 60_000 },
+      { id: 'r-priv', device: { name: 'desktop' }, itemId: 'bw-1', item: 'github', fields: ['password'], session: { ref: 'desktop/01a0a847-cc06-772e-9e2c-51ae78b25cf6', host: 'desktop' }, expiresAt: NOW + 60_000 },
+      { id: 'r-prime', device: { name: 'primebox' }, itemId: 'bw-1', item: 'github', fields: ['password'], session: { ref: `primebox/${piFull}`, host: 'primebox' }, expiresAt: NOW + 60_000 },
+    ],
+  });
+  const byId = new Map(decoded.pending.map(r => [r.id, r]));
+  assert.equal(byId.get('r-pi')!.itemId, 'bw-1');
+  assert.equal(byId.get('r-noitem')!.itemId, '');
+
+  assert.deepEqual(JSON.parse(JSON.stringify(vaultAllowSessionTarget(byId.get('r-pi')!, sessions, listener, hostOf, allCapable))), { hostId: 'h-desktop', sessionId: piFull, sessionName: 'Deploy Prod' });
+  assert.deepEqual(JSON.parse(JSON.stringify(vaultAllowSessionTarget(byId.get('r-omp')!, sessions, listener, hostOf, allCapable))), { hostId: 'h-peer', sessionId: ompRoute, sessionName: 'OMP Worker' });
+
+  for (const denied of ['r-short', 'r-tail', 'r-noitem', 'r-nowin', 'r-create', 'r-mis', 'r-priv', 'r-prime']) {
+    assert.equal(vaultAllowSessionTarget(byId.get(denied)!, sessions, listener, hostOf, allCapable), null, denied);
+  }
+  assert.equal(vaultAllowSessionTarget(byId.get('r-pi')!, sessions, null, hostOf, allCapable), null, 'null listener');
+  assert.equal(vaultAllowSessionTarget(byId.get('r-omp')!, sessions, listener, hostOf, h => h !== 'h-peer'), null, 'old peer host');
+  assert.equal(vaultAllowSessionTarget(byId.get('r-pi')!, sessions, listener, hostOf, h => h !== null), null, 'old hub');
+
+  const html = vaultCardsHtml([byId.get('r-pi')!, byId.get('r-short')!], { ...options, inSession: true, allowSessionIds: new Set(['r-pi']) });
+  assert.equal((html.match(/data-vault-decision="approve-session"/g) || []).length, 1);
+  assert.match(html, /Allow for this session \(24 h\)/);
+  const busyHtml = vaultCardsHtml([byId.get('r-pi')!], { ...options, busy: new Set(['r-pi']), inSession: true, allowSessionIds: new Set(['r-pi']) });
+  assert.equal((busyHtml.match(/data-vault-decision="[a-z-]+" disabled/g) || []).length, 4);
 });
 
 export {};
