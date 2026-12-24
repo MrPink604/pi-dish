@@ -18,6 +18,7 @@ import { parseReviewResponseMessage } from './review-deck-data';
 import { extractImageBlocks, extractVideoBlocks, extractTextContent, messageHasVisibleText, getToolSummary, parseIpythonResult } from '../core/helper-content';
 import { mediaFileName } from '../core/helper-media';
 import { splitSessionRefContext, type VaultAttachmentHint } from '../core/helper-refs';
+import { VAULT_KEY_ICON_HTML } from './vault-approvals-data';
 import type { RenderVideoPreview } from './video-player';
 export function createMessageRenderer(options: {
   document: Document; sessionState: SessionState; details: ReturnType<typeof createResponseDetails>;
@@ -134,7 +135,7 @@ function sessionRefChipsHtml(refs?: readonly RefContextEntry[], vault?: readonly
     });
   }).join('');
   const vaultHtml = (vault || []).map(entry =>
-    `<span class="vault-msg-chip" title="${escapeHtml(entry.fields.join(', '))}">🔑 ${escapeHtml(entry.name)}</span>`).join('');
+    `<span class="vault-msg-chip" title="${escapeHtml(entry.fields.join(', '))}">${VAULT_KEY_ICON_HTML}<span class="vault-chip-label">${escapeHtml(entry.name)}</span></span>`).join('');
   const inner = refHtml + vaultHtml;
   return inner ? `<div class="session-ref-chips">${inner}</div>` : '';
 }
