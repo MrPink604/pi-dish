@@ -272,7 +272,7 @@ function decodeVaultHint(raw: unknown): VaultAttachmentHint | null {
   return { item: row.item, name, fields, until: row.until };
 }
 
-export const VAULT_ATTACHMENTS_BLOCK_RE = /\n*<vault-attachments>\n((?:(?!<\/vault-attachments>)[\s\S])*)\n<\/vault-attachments>[ \t]*$/;
+export const VAULT_ATTACHMENTS_BLOCK_RE = /\n*<vault-attachments>\n((?:(?!<\/?vault-attachments>)[\s\S])*)\n<\/vault-attachments>[ \t]*$/;
 export const VAULT_ATTACHMENTS_PREAMBLE =
   'The operator pre-approved these Bitwarden items for this session. When a command needs one, use the pi-dish-vault\n'
   + 'skill: run --item <item> --env VAR=<field> -- <command>. It runs without an approval card. Never print or store a value.';

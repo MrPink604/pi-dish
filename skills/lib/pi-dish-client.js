@@ -336,8 +336,9 @@ function registryEntries() {
     }
   });
 }
+var harnessOf = (entry) => record2(entry?.wrapper ?? {}).harnessId || entry?.harnessId || "pi";
 function registryRouteId(entry) {
-  const harnessId = record2(entry?.wrapper ?? {}).harnessId || entry?.harnessId || "pi";
+  const harnessId = harnessOf(entry);
   const nativeSessionId2 = entry?.nativeSessionId || entry?.sessionId;
   if (harnessId === "pi") return nativeSessionId2;
   return "~sk1_" + Buffer.from(JSON.stringify([harnessId, nativeSessionId2]), "utf8").toString("base64url");
@@ -370,7 +371,7 @@ function discoverSessionWithSource(explicit, options = {}) {
   if (process.env.PI_DISH_SESSION_ID) return { id: process.env.PI_DISH_SESSION_ID, source: "env" };
   const entries = registryEntries();
   const ancestors = ancestorPidDepths();
-  const byPid = entries.filter((entry) => typeof entry.pid === "number" && Number.isInteger(entry.pid) && ancestors.has(entry.pid));
+  const byPid = entries.filter((entry) => typeof entry.pid === "number" && Number.isInteger(entry.pid) && ancestors.has(entry.pid)).filter((entry, _i, all) => harnessOf(entry) !== "pi" || !all.some((other) => other.pid === entry.pid && harnessOf(other) !== "pi"));
   if (byPid.length) {
     byPid.sort((a, b) => ancestors.get(a.pid) - ancestors.get(b.pid) || Number(isNestedSessionFile(a)) - Number(isNestedSessionFile(b)) || String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
     return { id: registryRouteId(byPid[0]), source: "pid" };

@@ -139,7 +139,8 @@ at most 100 entries) store pre-approvals (never secrets) for one paired device
 fingerprint, one session's full native id (>8 characters; `pi`, `omp` or `agy`,
 never private), one Bitwarden `itemId`, chosen fields, and an optional expiry.
 `pi-dish-vault run` sends the full native id in `session.ref` only when session
-discovery matched by process ancestry (`pid`, nearest non-nested ancestor); `explicit`,
+discovery matched by process ancestry (`pid`, dropping any `pi` claim when another
+harness claims the same pid, then nearest non-nested ancestor); `explicit`,
 `env`, and `cwd` sources send an 8-character short ref that never matches an
 attachment. On a matching release (non-`create`, `allowWindow` true, non-mismatch
 origin, requested fields a subset of attached fields), the hub writes a strict audit

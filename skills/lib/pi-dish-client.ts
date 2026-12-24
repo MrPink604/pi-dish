@@ -234,9 +234,11 @@ function registryEntries(): RegistryEntry[] {
   });
 }
 
+const harnessOf = (entry: RegistryEntry) => record(entry?.wrapper ?? {}).harnessId || entry?.harnessId || 'pi';
+
 /** The id the HTTP routes speak for a registry entry (harness-qualified). */
 function registryRouteId(entry: RegistryEntry): unknown {
-  const harnessId = record(entry?.wrapper ?? {}).harnessId || entry?.harnessId || 'pi';
+  const harnessId = harnessOf(entry);
   const nativeSessionId = entry?.nativeSessionId || entry?.sessionId;
   if (harnessId === 'pi') return nativeSessionId;
   return '~sk1_' + Buffer.from(JSON.stringify([harnessId, nativeSessionId]), 'utf8').toString('base64url');
@@ -291,7 +293,9 @@ function discoverSessionWithSource(explicit?: string, options: { noneMessage?: s
   if (process.env.PI_DISH_SESSION_ID) return { id: process.env.PI_DISH_SESSION_ID, source: 'env' };
   const entries = registryEntries();
   const ancestors = ancestorPidDepths();
-  const byPid = entries.filter((entry) => typeof entry.pid === 'number' && Number.isInteger(entry.pid) && ancestors.has(entry.pid));
+  const byPid = entries
+    .filter((entry) => typeof entry.pid === 'number' && Number.isInteger(entry.pid) && ancestors.has(entry.pid))
+    .filter((entry, _i, all) => harnessOf(entry) !== 'pi' || !all.some((other) => other.pid === entry.pid && harnessOf(other) !== 'pi'));
   if (byPid.length) {
     byPid.sort((a, b) => (ancestors.get(a.pid as number)! - ancestors.get(b.pid as number)!)
       || (Number(isNestedSessionFile(a)) - Number(isNestedSessionFile(b)))

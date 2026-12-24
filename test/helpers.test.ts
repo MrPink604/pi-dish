@@ -1958,6 +1958,14 @@ test('vault attachments block round-trips with and without refs, handles image-o
   assert.equal(H.splitSessionRefContext(imageOnly).text, '');
   assert.equal(H.splitSessionRefContext(imageOnly).vault?.length, 1);
 
+  // User typing an unclosed <vault-attachments> tag must not have their own prose hidden.
+  const userWithUnclosed = 'Explain <vault-attachments>\nwhy this tag is unclosed here';
+  const withTrailingBlock = appendVaultAttachmentsContext(userWithUnclosed, [hints[0]]);
+  const splitUnclosed = H.splitSessionRefContext(withTrailingBlock);
+  assert.equal(splitUnclosed.text, userWithUnclosed);
+  assert.equal(splitUnclosed.vault?.length, 1);
+  assert.deepEqual(H.splitSessionRefContext(userWithUnclosed), { text: userWithUnclosed, refs: [] });
+
   // Cap at 20 valid rows.
   const many = Array.from({ length: 25 }, (_, i) => ({ item: `id_${i}`, name: `item ${i}`, fields: ['password'] }));
   assert.equal(H.splitSessionRefContext(appendVaultAttachmentsContext('hi', many)).vault?.length, 20);

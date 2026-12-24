@@ -38,8 +38,11 @@ against the bridge registry, then a unique cwd match. Runs with fake registries 
 
 The same weaknesses affect today's 15-minute grants. The CLI change in §3 fixes them for both.
 
-One live OMP process also had two registry claims, `omp` and `pi`, with the same native id. Route ids therefore disagree between the
-CLI and the UI, so **match on the native id, never the route id**.
+One live OMP process can also hold two registry claims, `omp` and `pi`, under the same pid (the stock Pi bridge no longer stands down
+under OMP 19.8.14 and has no `session_switch` handler). Route ids therefore disagree between the CLI and the UI, so **match on the native
+id, never the route id**, and after `/new`, `/fork`, `/clone`, `/resume`, or `handoff` in OMP only the `omp` claim moves while the stale `pi`
+claim keeps the old session id and keeps refreshing `updatedAt`. `byPid` therefore drops any `pi` claim whose pid is also claimed by another
+harness before sorting.
 
 ## 2. User experience
 
@@ -142,10 +145,12 @@ no card appears. An item that is not attached still asks."
 - Only `source === 'pid'` sends the full native id: `ref: "<label>/<native id>"`.
 - `explicit`, `env` and `cwd` sources send the short ref as today, or the first 8 characters when the id cannot be shortened. The hub
   only attaches to and matches ids **longer than 8 characters**, so these can never match, even for a session file named `ops.jsonl`.
-- `byPid` sorts by nearest ancestor, then entries that are not nested, then `updatedAt`. An entry is nested when
-  `fs.existsSync(path.dirname(entry.sessionFile) + '.jsonl')`. Add `sessionFile?: unknown` to `RegistryEntry`.
-- Do **not** limit the nested check to `harnessId === 'omp'`. One OMP process can hold both an `omp` and a `pi` claim (§1). With a nested `pi`
-  claim present, a fake-registry run of the `omp`-only check still returned the subagent; checking the path alone returned the parent.
+- `byPid` drops any `pi` claim when another harness claims the same pid (so a stale co-resident stock Pi bridge inside OMP cannot outrank the
+  updated `omp` claim after `/new`, `/fork`, `/clone`, `/resume`, or `handoff`), then sorts by nearest ancestor, then entries that are not
+  nested, then `updatedAt`. An entry is nested when `fs.existsSync(path.dirname(entry.sessionFile) + '.jsonl')`. Add `sessionFile?: unknown`
+  to `RegistryEntry`.
+- Do **not** limit the nested check to `harnessId === 'omp'`; check the session file path alone so nested subagents on any harness lose to their
+  parent.
 - Change the stderr line to "requesting <item>; approve it in pi-dish if asked".
 
 | Harness | Works | Reason |
@@ -172,7 +177,7 @@ until this time.*
 | Listener restart or lock | Kept, but unusable until unlocked |
 | Session deleted | Entry is inert and goes at expiry or on Remove. No delete hook, because the hub does not see remote deletes reliably |
 | In-process subagents (OMP `task`, agy workers) | **Share it.** They run in the parent's process and are resolved to the parent (§3) |
-| Spawned workers, `/new`, `/fork`, `/clone`, handoff | **Do not inherit.** They have a new session id; attach again |
+| Spawned workers, `/new`, `/fork`, `/clone`, handoff | **Do not inherit.** They have a new session id; attach again. On OMP, only the dedicated `omp` bridge updates its registry claim on `session_switch` (a co-resident stock `pi` bridge keeps the pre-switch id), so `byPid` drops the same-pid `pi` claim instead of relying on the `pi` file being overwritten |
 | `create` requests | Never covered |
 
 **Other hosts.** Attachments live on the front-door host, where the listener and the browser's `/api/vault` already are. The agent host needs

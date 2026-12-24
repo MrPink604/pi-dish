@@ -140,23 +140,88 @@ process.exit(res.status ?? 1);
     ref: `desktop/${parentId}`, name: 'Inner', host: 'desktop',
   });
 
-  // 2. Same-pid nested subagent claim (both omp and pi harnessId) with newer updatedAt must lose to parent.
-  for (const nestedHarness of ['omp', 'pi'] as const) {
+  // 2. Same-pid nested subagent claim (both omp and pi harnesses) with newer updatedAt must lose to parent.
+  for (const harness of ['omp', 'pi'] as const) {
     for (const f of fs.readdirSync(registry)) fs.unlinkSync(path.join(registry, f));
     fs.writeFileSync(path.join(registry, 'parent.json'), JSON.stringify({
-      sessionId: '2026-09-05_parent-11111111', harnessId: 'omp', sessionFile: parentFile,
+      sessionId: '2026-09-05_parent-11111111', harnessId: harness, sessionFile: parentFile,
       pid: process.pid, cwd: '/nowhere', name: 'Parent session', updatedAt: '2026-12-24T10:00:00.000Z',
     }));
     fs.writeFileSync(path.join(registry, 'subagent.json'), JSON.stringify({
-      sessionId: '2026-09-05_subagent-222222', harnessId: nestedHarness, sessionFile: nestedFile,
+      sessionId: '2026-09-05_subagent-222222', harnessId: harness, sessionFile: nestedFile,
       pid: process.pid, cwd: '/nowhere', name: 'Nested worker', updatedAt: '2026-12-24T12:00:00.000Z',
     }));
     await run(process.execPath, [cli, 'run', '--item', 'gh', '--env', 'T=password', '--', 'true'], { env }).catch(() => {});
     const argv: string[] = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
     assert.deepEqual(decode(argv[argv.indexOf('--domain') + 1]!).session, {
       ref: 'desktop/2026-09-05_parent-11111111', name: 'Parent session', host: 'desktop',
-    }, `parent must win over newer nested ${nestedHarness} claim`);
+    }, `parent must win over newer nested ${harness} claim`);
   }
+
+  // 3. Stale co-resident pi claim on same pid as omp (after /new, /fork, /clone, handoff):
+  //    omp wins when pi is newer, when timestamps are equal, and when a nested omp subagent is also present.
+  const claimNow = async () => {
+    await run(process.execPath, [cli, 'run', '--item', 'gh', '--env', 'T=password', '--', 'true'], { env }).catch(() => {});
+    const argv: string[] = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
+    return decode(argv[argv.indexOf('--domain') + 1]!).session;
+  };
+  for (const [label, piUpdatedAt, withNested] of [
+    ['stale newer pi claim', '2026-12-24T13:00:00.000Z', false],
+    ['equal timestamps', '2026-12-24T11:00:00.000Z', false],
+    ['stale newer pi + nested omp subagent', '2026-12-24T13:00:00.000Z', true],
+  ] as const) {
+    for (const f of fs.readdirSync(registry)) fs.unlinkSync(path.join(registry, f));
+    fs.writeFileSync(path.join(registry, 'a-stale-pi.json'), JSON.stringify({
+      sessionId: '2026-09-05_old-session-1111', sessionFile: parentFile,
+      pid: process.pid, cwd: '/nowhere', name: 'Old session', updatedAt: piUpdatedAt,
+    }));
+    fs.writeFileSync(path.join(registry, 'z-current-omp.json'), JSON.stringify({
+      sessionId: '2026-09-05_new-session-2222', wrapper: { harnessId: 'omp' }, sessionFile: parentFile,
+      pid: process.pid, cwd: '/nowhere', name: 'New session', updatedAt: '2026-12-24T11:00:00.000Z',
+    }));
+    if (withNested) {
+      fs.writeFileSync(path.join(registry, 'm-nested-omp.json'), JSON.stringify({
+        sessionId: '2026-09-05_subagent-3333', harnessId: 'omp', sessionFile: nestedFile,
+        pid: process.pid, cwd: '/nowhere', name: 'Subagent', updatedAt: '2026-12-24T14:00:00.000Z',
+      }));
+    }
+    assert.deepEqual(await claimNow(), {
+      ref: 'desktop/2026-09-05_new-session-2222', name: 'New session', host: 'desktop',
+    }, label);
+  }
+
+  // 4. Plain pi session (only pi on this pid) is still identified.
+  for (const f of fs.readdirSync(registry)) fs.unlinkSync(path.join(registry, f));
+  fs.writeFileSync(path.join(registry, 'plain-pi.json'), JSON.stringify({
+    sessionId: '2026-09-05_plain-pi-444444', pid: process.pid, cwd: '/nowhere', name: 'Plain Pi', updatedAt: '2026-12-24T11:00:00.000Z',
+  }));
+  assert.deepEqual(await claimNow(), {
+    ref: 'desktop/2026-09-05_plain-pi-444444', name: 'Plain Pi', host: 'desktop',
+  }, 'plain pi session still identified');
+
+  // 5. A pi process started from inside omp (distinct pids) still identifies as the inner pi session.
+  const piInsideOmpHelper = path.join(home, 'spawn-pi-in-omp.js');
+  const innerPiId = '2026-09-05_inner-pi-555555';
+  fs.writeFileSync(piInsideOmpHelper, `
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const reg = ${JSON.stringify(registry)};
+for (const f of fs.readdirSync(reg)) fs.unlinkSync(path.join(reg, f));
+fs.writeFileSync(path.join(reg, 'outer-omp.json'), JSON.stringify({
+  sessionId: '2026-09-05_outer-omp-6666', harnessId: 'omp', pid: process.ppid, cwd: '/nowhere', name: 'Outer OMP', updatedAt: '2026-12-24T13:00:00.000Z',
+}));
+fs.writeFileSync(path.join(reg, 'inner-pi.json'), JSON.stringify({
+  sessionId: ${JSON.stringify(innerPiId)}, harnessId: 'pi', pid: process.pid, cwd: '/nowhere', name: 'Inner Pi', updatedAt: '2026-12-24T11:00:00.000Z',
+}));
+const res = spawnSync(process.execPath, [${JSON.stringify(cli)}, 'run', '--item', 'gh', '--env', 'T=password', '--', 'true'], { stdio: 'inherit', env: process.env });
+process.exit(res.status ?? 1);
+`);
+  await run(process.execPath, [piInsideOmpHelper], { env }).catch(() => {});
+  const piInOmpArgv: string[] = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
+  assert.deepEqual(decode(piInOmpArgv[piInOmpArgv.indexOf('--domain') + 1]!).session, {
+    ref: `desktop/${innerPiId}`, name: 'Inner Pi', host: 'desktop',
+  }, 'pi child started inside omp keeps its own session identity');
 });
 
 test('a refused run asks the listener why and prints the reason, keeping aac exit 4', async (t) => {
