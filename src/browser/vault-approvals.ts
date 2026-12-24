@@ -86,14 +86,14 @@ export function createVaultApprovals(options: {
     const vv = window.visualViewport, vvTop = vv?.offsetTop ?? 0, vvHeight = vv?.height ?? window.innerHeight, vvBottom = vvTop + vvHeight;
     if (r && r.width > 0) {
       const mobile = window.innerWidth <= 768, anchorTop = Math.min(r.top, vvBottom), above = Math.round(anchorTop - vvTop - 16);
-      if (mobile && above < 200) {
-        panel.style.top = `${Math.round(vvTop + 8)}px`; panel.style.bottom = 'auto'; panel.style.left = ''; panel.style.right = '';
-        panel.style.maxHeight = `${Math.max(140, Math.round(vvHeight - 16))}px`;
+      panel.style.left = mobile ? '' : `${Math.max(16, Math.min(Math.round(r.left), window.innerWidth - 396))}px`;
+      panel.style.right = mobile ? '' : 'auto';
+      if (above < 120) {
+        panel.style.top = `${Math.round(vvTop + 8)}px`; panel.style.bottom = 'auto';
+        panel.style.maxHeight = `${Math.max(80, Math.round(vvHeight - 16))}px`;
       } else {
         panel.style.top = 'auto'; panel.style.bottom = `${Math.max(8, Math.round(window.innerHeight - anchorTop + 8))}px`;
-        panel.style.left = mobile ? '' : `${Math.max(16, Math.min(Math.round(r.left), window.innerWidth - 396))}px`;
-        panel.style.right = mobile ? '' : 'auto';
-        panel.style.maxHeight = `${Math.max(160, Math.min(above, mobile ? 560 : 620))}px`;
+        panel.style.maxHeight = `${Math.min(above, mobile ? 560 : 620)}px`;
       }
     } else {
       panel.style.top = ''; panel.style.bottom = ''; panel.style.left = ''; panel.style.right = '';
@@ -326,7 +326,8 @@ export function createVaultApprovals(options: {
       window.addEventListener('resize', reposition);
       window.visualViewport?.addEventListener('resize', reposition);
       window.visualViewport?.addEventListener('scroll', reposition);
-      document.getElementById('promptInput')?.addEventListener('input', reposition);
+      const box = document.querySelector('.composer-box');
+      if (box && typeof ResizeObserver === 'function') new ResizeObserver(reposition).observe(box);
       void poll();
     },
     render,

@@ -237,18 +237,61 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await vaultBtn.click();
         const panel = page.locator('.vault-panel');
         await (0, fixtures_js_1.expect)(panel).toBeVisible();
-        await (0, fixtures_js_1.expect)(panel.locator('.vault-head svg.vault-key-icon')).toHaveCount(1);
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-head svg.vault-key-icon')).toHaveAttribute('width', '13');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-head svg.vault-key-icon')).toHaveAttribute('height', '13');
         // Desktop panel opened from the composer key sits just above the composer, left-aligned with it, and never covers typing.
         const desktopPos = await page.evaluate(() => {
             const p = document.querySelector('.vault-panel');
             const pr = p.getBoundingClientRect();
             const box = document.querySelector('.composer-box').getBoundingClientRect();
-            return { panelTop: pr.top, panelBottom: pr.bottom, panelLeft: pr.left, boxTop: box.top, boxLeft: box.left, bottom: p.style.bottom };
+            return {
+                panelTop: pr.top, panelBottom: pr.bottom, panelLeft: pr.left, boxTop: box.top, boxLeft: box.left, bottom: p.style.bottom,
+                panelZ: Number(getComputedStyle(p).zIndex),
+                keyX: document.querySelector('#btnComposerVault svg').getBoundingClientRect().x,
+            };
         });
         (0, fixtures_js_1.expect)(desktopPos.panelTop).toBeGreaterThanOrEqual(8);
         (0, fixtures_js_1.expect)(desktopPos.panelBottom).toBeLessThanOrEqual(desktopPos.boxTop);
         (0, fixtures_js_1.expect)(Math.abs(desktopPos.panelLeft - desktopPos.boxLeft)).toBeLessThanOrEqual(2);
         (0, fixtures_js_1.expect)(desktopPos.bottom).toMatch(/^\d+px$/);
+        // Autocomplete dropdown stacks above the open vault panel (z-index 340 > 330).
+        const acZ = await page.evaluate(() => {
+            const el = document.createElement('div');
+            el.className = 'autocomplete-dropdown';
+            document.querySelector('.input-area').appendChild(el);
+            const z = Number(getComputedStyle(el).zIndex);
+            el.remove();
+            return z;
+        });
+        (0, fixtures_js_1.expect)(acZ).toBeGreaterThan(desktopPos.panelZ);
+        // ResizeObserver moves the panel when composer grows without an `input` event (e.g., draft restore / history recall).
+        await page.evaluate(() => {
+            const ta = document.getElementById('promptInput');
+            ta.style.height = '130px';
+        });
+        await fixtures_js_1.expect.poll(() => page.evaluate(() => {
+            const pr = document.querySelector('.vault-panel').getBoundingClientRect();
+            const br = document.querySelector('.composer-box').getBoundingClientRect();
+            return pr.bottom <= br.top;
+        })).toBe(true);
+        await page.evaluate(() => { document.getElementById('promptInput').style.height = ''; });
+        // Short viewports (1280x300 and 844x220): panel stays on screen with close button visible.
+        for (const [w, h, mustClearComposer] of [[1280, 300, true], [844, 220, false]]) {
+            await page.setViewportSize({ width: w, height: h });
+            await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+            const shortPos = await page.evaluate(() => {
+                const pr = document.querySelector('.vault-panel').getBoundingClientRect();
+                const closeTop = document.querySelector('.vault-panel [data-vault-action="close"]').getBoundingClientRect().top;
+                const boxTop = document.querySelector('.composer-box').getBoundingClientRect().top;
+                return { top: pr.top, bottom: pr.bottom, closeTop, boxTop };
+            });
+            (0, fixtures_js_1.expect)(shortPos.top, `panel top on screen at ${w}x${h}`).toBeGreaterThanOrEqual(0);
+            (0, fixtures_js_1.expect)(shortPos.closeTop, `close button on screen at ${w}x${h}`).toBeGreaterThanOrEqual(0);
+            if (mustClearComposer)
+                (0, fixtures_js_1.expect)(shortPos.bottom, `clears composer at ${w}x${h}`).toBeLessThanOrEqual(shortPos.boxTop);
+        }
+        await page.setViewportSize(DESKTOP_VIEWPORT);
+        await page.evaluate(() => window.dispatchEvent(new Event('resize')));
         await (0, fixtures_js_1.expect)(panel).toContainText('This session');
         await (0, fixtures_js_1.expect)(panel).toContainText('No items attached.');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-other summary')).toHaveText('Other sessions (1)');
@@ -288,11 +331,13 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await (0, fixtures_js_1.expect)(searchInput).toHaveValue('keep-this-draft');
         (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.className)).toContain('vault-search-input');
         await (0, fixtures_js_1.expect)(regRow.locator('input[value="totp"]')).toBeChecked();
-        // Attach hostile-named item to verify XSS safety, focus staying in panel, AND immediate local view update.
+        // Attach hostile-named item to verify XSS safety, focus staying in panel, stable key icon x, AND immediate local view update.
         const xssRow = panel.locator('.vault-result[data-vault-item-id="bw-xss-1"]');
         await xssRow.locator('.vault-result-head').click();
         await xssRow.locator('.vault-pick-btn').click();
         await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toHaveText('1');
+        const keyXAfter = await page.evaluate(() => document.querySelector('#btnComposerVault svg').getBoundingClientRect().x);
+        (0, fixtures_js_1.expect)(Math.abs(keyXAfter - desktopPos.keyX)).toBeLessThanOrEqual(0.2);
         await (0, fixtures_js_1.expect)(vaultBtn).toHaveAttribute('aria-label', 'Vault: 1 item attached');
         await (0, fixtures_js_1.expect)(vaultBtn).toHaveClass(/\bactive\b/);
         (0, fixtures_js_1.expect)(await page.evaluate(() => document.querySelector('.vault-panel')?.contains(document.activeElement))).toBe(true);
@@ -993,8 +1038,11 @@ fixtures_js_1.test.describe('phone layout (390x844 & 320px)', () => {
             (0, fixtures_js_1.expect)(h, `${sel} height >= 44px`).toBeGreaterThanOrEqual(44);
         for (const [sel, fs] of metrics.fonts)
             (0, fixtures_js_1.expect)(fs, `${sel} font-size >= 16px`).toBeGreaterThanOrEqual(16);
+        const phoneKeyXBefore = await page.evaluate(() => document.querySelector('#btnComposerVault svg').getBoundingClientRect().x);
         await panel.locator('.vault-pick-btn').click();
         await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toHaveText('1');
+        const phoneKeyXAfter = await page.evaluate(() => document.querySelector('#btnComposerVault svg').getBoundingClientRect().x);
+        (0, fixtures_js_1.expect)(Math.abs(phoneKeyXAfter - phoneKeyXBefore)).toBeLessThanOrEqual(0.2);
         await (0, fixtures_js_1.expect)(vaultBtn).toHaveAttribute('aria-label', 'Vault: 1 item attached');
         (0, fixtures_js_1.expect)((await panel.locator('button[data-vault-remove="att-phone-1"]').boundingBox()).height).toBeGreaterThanOrEqual(44);
         const afterOverflow = await panel.evaluate(el => el.scrollWidth - el.clientWidth);

@@ -7,7 +7,7 @@ import { formatTime } from './helper-format';
 export type VaultDecision = 'approve' | 'approve-window' | 'deny';
 export type VaultOriginMatchView = 'match' | 'mismatch' | 'no-origin';
 export const ATTACHABLE_HARNESSES: ReadonlySet<string> = new Set(['pi', 'omp', 'agy']);
-export const VAULT_KEY_ICON_HTML = '<svg class="vault-key-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="16" r="4.8"/><path d="M10.9 12.6 21 2.5M18 5.5l2.8 2.8M15 8.5l2.3 2.3"/></svg>';
+export const VAULT_KEY_ICON_HTML = '<svg class="vault-key-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="16" r="4.8"/><path d="M10.9 12.6 21 2.5M18 5.5l2.8 2.8M15 8.5l2.3 2.3"/></svg>';
 export interface VaultDeviceView { readonly name: string; readonly fingerprint: string }
 export interface VaultRequestView {
   readonly id: string; readonly device: string; readonly action: 'release' | 'create'; readonly item: string; readonly folder: string; readonly fields: readonly string[];

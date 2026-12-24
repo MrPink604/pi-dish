@@ -264,18 +264,62 @@ test.describe('session vault attachments UI (desktop 1280x800)', () => {
     await vaultBtn.click();
     const panel = page.locator('.vault-panel');
     await expect(panel).toBeVisible();
-    await expect(panel.locator('.vault-head svg.vault-key-icon')).toHaveCount(1);
+    await expect(panel.locator('.vault-head svg.vault-key-icon')).toHaveAttribute('width', '13');
+    await expect(panel.locator('.vault-head svg.vault-key-icon')).toHaveAttribute('height', '13');
     // Desktop panel opened from the composer key sits just above the composer, left-aligned with it, and never covers typing.
     const desktopPos = await page.evaluate(() => {
       const p = document.querySelector<HTMLElement>('.vault-panel')!;
       const pr = p.getBoundingClientRect();
       const box = document.querySelector<HTMLElement>('.composer-box')!.getBoundingClientRect();
-      return { panelTop: pr.top, panelBottom: pr.bottom, panelLeft: pr.left, boxTop: box.top, boxLeft: box.left, bottom: p.style.bottom };
+      return {
+        panelTop: pr.top, panelBottom: pr.bottom, panelLeft: pr.left, boxTop: box.top, boxLeft: box.left, bottom: p.style.bottom,
+        panelZ: Number(getComputedStyle(p).zIndex),
+        keyX: document.querySelector<SVGElement>('#btnComposerVault svg')!.getBoundingClientRect().x,
+      };
     });
     expect(desktopPos.panelTop).toBeGreaterThanOrEqual(8);
     expect(desktopPos.panelBottom).toBeLessThanOrEqual(desktopPos.boxTop);
     expect(Math.abs(desktopPos.panelLeft - desktopPos.boxLeft)).toBeLessThanOrEqual(2);
     expect(desktopPos.bottom).toMatch(/^\d+px$/);
+    // Autocomplete dropdown stacks above the open vault panel (z-index 340 > 330).
+    const acZ = await page.evaluate(() => {
+      const el = document.createElement('div');
+      el.className = 'autocomplete-dropdown';
+      document.querySelector('.input-area')!.appendChild(el);
+      const z = Number(getComputedStyle(el).zIndex);
+      el.remove();
+      return z;
+    });
+    expect(acZ).toBeGreaterThan(desktopPos.panelZ);
+
+    // ResizeObserver moves the panel when composer grows without an `input` event (e.g., draft restore / history recall).
+    await page.evaluate(() => {
+      const ta = document.getElementById('promptInput') as HTMLTextAreaElement;
+      ta.style.height = '130px';
+    });
+    await expect.poll(() => page.evaluate(() => {
+      const pr = document.querySelector<HTMLElement>('.vault-panel')!.getBoundingClientRect();
+      const br = document.querySelector<HTMLElement>('.composer-box')!.getBoundingClientRect();
+      return pr.bottom <= br.top;
+    })).toBe(true);
+    await page.evaluate(() => { (document.getElementById('promptInput') as HTMLTextAreaElement).style.height = ''; });
+
+    // Short viewports (1280x300 and 844x220): panel stays on screen with close button visible.
+    for (const [w, h, mustClearComposer] of [[1280, 300, true], [844, 220, false]] as const) {
+      await page.setViewportSize({ width: w, height: h });
+      await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+      const shortPos = await page.evaluate(() => {
+        const pr = document.querySelector<HTMLElement>('.vault-panel')!.getBoundingClientRect();
+        const closeTop = document.querySelector<HTMLElement>('.vault-panel [data-vault-action="close"]')!.getBoundingClientRect().top;
+        const boxTop = document.querySelector<HTMLElement>('.composer-box')!.getBoundingClientRect().top;
+        return { top: pr.top, bottom: pr.bottom, closeTop, boxTop };
+      });
+      expect(shortPos.top, `panel top on screen at ${w}x${h}`).toBeGreaterThanOrEqual(0);
+      expect(shortPos.closeTop, `close button on screen at ${w}x${h}`).toBeGreaterThanOrEqual(0);
+      if (mustClearComposer) expect(shortPos.bottom, `clears composer at ${w}x${h}`).toBeLessThanOrEqual(shortPos.boxTop);
+    }
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await page.evaluate(() => window.dispatchEvent(new Event('resize')));
     await expect(panel).toContainText('This session');
     await expect(panel).toContainText('No items attached.');
     await expect(panel.locator('.vault-other summary')).toHaveText('Other sessions (1)');
@@ -320,11 +364,13 @@ test.describe('session vault attachments UI (desktop 1280x800)', () => {
     expect(await page.evaluate(() => document.activeElement?.className)).toContain('vault-search-input');
     await expect(regRow.locator('input[value="totp"]')).toBeChecked();
 
-    // Attach hostile-named item to verify XSS safety, focus staying in panel, AND immediate local view update.
+    // Attach hostile-named item to verify XSS safety, focus staying in panel, stable key icon x, AND immediate local view update.
     const xssRow = panel.locator('.vault-result[data-vault-item-id="bw-xss-1"]');
     await xssRow.locator('.vault-result-head').click();
     await xssRow.locator('.vault-pick-btn').click();
     await expect(page.locator('#composerVaultCount')).toHaveText('1');
+    const keyXAfter = await page.evaluate(() => document.querySelector<SVGElement>('#btnComposerVault svg')!.getBoundingClientRect().x);
+    expect(Math.abs(keyXAfter - desktopPos.keyX)).toBeLessThanOrEqual(0.2);
     await expect(vaultBtn).toHaveAttribute('aria-label', 'Vault: 1 item attached');
     await expect(vaultBtn).toHaveClass(/\bactive\b/);
     expect(await page.evaluate(() => document.querySelector('.vault-panel')?.contains(document.activeElement))).toBe(true);
@@ -1052,8 +1098,11 @@ test.describe('phone layout (390x844 & 320px)', () => {
   for (const [sel, h] of metrics.heights) expect(h, `${sel} height >= 44px`).toBeGreaterThanOrEqual(44);
   for (const [sel, fs] of metrics.fonts) expect(fs, `${sel} font-size >= 16px`).toBeGreaterThanOrEqual(16);
 
+  const phoneKeyXBefore = await page.evaluate(() => document.querySelector<SVGElement>('#btnComposerVault svg')!.getBoundingClientRect().x);
   await panel.locator('.vault-pick-btn').click();
   await expect(page.locator('#composerVaultCount')).toHaveText('1');
+  const phoneKeyXAfter = await page.evaluate(() => document.querySelector<SVGElement>('#btnComposerVault svg')!.getBoundingClientRect().x);
+  expect(Math.abs(phoneKeyXAfter - phoneKeyXBefore)).toBeLessThanOrEqual(0.2);
   await expect(vaultBtn).toHaveAttribute('aria-label', 'Vault: 1 item attached');
   expect((await panel.locator('button[data-vault-remove="att-phone-1"]').boundingBox())!.height).toBeGreaterThanOrEqual(44);
   const afterOverflow = await panel.evaluate(el => el.scrollWidth - el.clientWidth);

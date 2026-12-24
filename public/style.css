@@ -3795,7 +3795,7 @@ pre.tool-code code.hljs {
   border-radius: 8px;
   max-height: 260px;
   overflow-y: auto;
-  z-index: 50;
+  z-index: 340;
   box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.4);
 }
 
@@ -5774,7 +5774,8 @@ body:has(.main.usage-open) .ext-ui-toasts {
 .vault-empty { margin: 0 0 4px; }
 .vault-notice { color: var(--warning); margin: 8px 0 0; font-size: 12px; }
 .composer-box .tool-vault[hidden], .tool-vault-count[hidden], .vault-badge[hidden], .ns-vault-section[hidden], .ns-vault-note[hidden], .vault-result-body[hidden], .vault-device-row[hidden], .vault-picker-status[hidden], .vault-panel-picker[hidden], .ns-vault-chips:empty { display: none !important; }
-.composer-box .tool-vault.active { width: auto; gap: 2px; padding: 0 4px; }
+.composer-box .tool-vault.active { width: auto; gap: 2px; padding: 0 5px; }
+@media (min-width: 769px) { .composer-box .tool-vault.active { padding: 0 4.5px; } }
 .tool-vault-count { font-size: 11px; line-height: 1; }
 .vault-key-icon { width: 13px; height: 13px; flex-shrink: 0; color: var(--text-muted); }
 .vault-head .vault-key-icon { width: 15px; height: 15px; color: var(--accent); }
@@ -5787,7 +5788,7 @@ body:has(.main.usage-open) .ext-ui-toasts {
 .vault-attachments { list-style: none; margin: 0; padding: 0; }
 .vault-attachments li { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); }
 .vault-attachments li:first-child { border-top: 0; padding-top: 2px; }
-.vault-attachments button { background: var(--bg-hover); color: var(--text-muted); border: 1px solid var(--border); }
+.vault-attachments button { background: var(--bg-hover); color: var(--text); border: 1px solid var(--border); }
 .vault-attachments button:hover { color: var(--text); border-color: var(--accent); filter: none; }
 .vault-att-info, .vault-picker, .vault-results, .vault-device-row, .vault-result-body { display: flex; flex-direction: column; }
 .vault-att-info { gap: 2px; min-width: 0; overflow-wrap: anywhere; }
@@ -5821,12 +5822,14 @@ body:has(.main.usage-open) .ext-ui-toasts {
   .vault-find-btn, .vault-result-head, .vault-field-opt, .vault-pick-btn, .vault-attachments button, .vault-other summary, .vault-head .btn-icon, .ns-vault-chip button { min-height: 44px; }
   .vault-other summary { line-height: 44px; }
   .vault-head .btn-icon, .ns-vault-chip button { min-width: 44px; }
+  .vault-head .btn-icon { margin-right: -14px; }
   .vault-result-controls { flex-direction: column; align-items: stretch; }
   .vault-ttl-label { justify-content: space-between; }
 }
 @media (max-width: 360px) {
   .composer-tools { gap: 2px; }
   .composer-box .tool-btn { min-width: 26px; }
+  .composer-box .tool-vault.active { padding: 0 3px; }
 }
 
 .ext-ui-toast-body {
