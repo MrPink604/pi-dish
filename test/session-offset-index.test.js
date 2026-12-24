@@ -1020,3 +1020,73 @@ test('post-await handler guards: throwing privacy checks, moved file during wait
     assert.equal(rev2.out().statusCode, 201);
     assert.equal(reviewsMod.readReviews(revSid).length, 2, 'review create must re-read stored reviews after await and keep concurrent writes');
 });
+test('pd-8zc6: damaged toolResult cut off at "}" falls back to slow parse for rebuild and later extends, while healthy files auto-clear', async () => {
+    SF.resetCaches();
+    const dmgFile = path.join(tmpDir, 'pd-8zc6-damaged.jsonl');
+    const dmgSrc = makeSource(dmgFile, true);
+    const badRow = (id, parentId) => `{"type":"message","id":"${id}","parentId":"${parentId}","message":{"role":"toolResult","toolCallId":"tc_${id}","toolName":"bash","content":[{"type":"text","text":"${'z'.repeat(600)}"}\n`;
+    // Writer carried on from the damaged row (u2.parentId = 'bad1').
+    fs.writeFileSync(dmgFile, [
+        jline({ type: 'session', version: 3, id: 'pd-8zc6', cwd: '/tmp' }),
+        jline({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: 'before' } }),
+        badRow('bad1', 'u1'),
+        jline({ type: 'message', id: 'u2', parentId: 'bad1', message: { role: 'user', content: 'after-damaged' } }),
+    ].join(''));
+    const ref1 = SF.readSessionMessages(dmgSrc);
+    const got1 = await OI.readSessionPageAsync(dmgSrc, { limit: 10 });
+    assert.deepEqual(got1.pageMessages, ref1);
+    assert.equal(got1.totalMessages, ref1.length);
+    assert.equal(OI.offsetIndexMetrics().builds, 2, 'StaleIndexReadError rebuilds with slow parse');
+    assert.equal(OI.offsetIndexMetrics().slowParseFiles, 1, 'damaged file stays marked slow');
+    // Later append with a second damaged toolResult + continuation must extend with slow parse (no rebuild, no 500).
+    fs.appendFileSync(dmgFile, badRow('bad2', 'u2') + jline({ type: 'message', id: 'u3', parentId: 'bad2', message: { role: 'user', content: 'after-second-damaged' } }));
+    const ref2 = SF.readSessionMessages(dmgSrc);
+    const got2 = await OI.readSessionPageAsync(dmgSrc, { limit: 10 });
+    assert.deepEqual(got2.pageMessages, ref2);
+    assert.equal(got2.totalMessages, ref2.length);
+    assert.equal(OI.offsetIndexMetrics().builds, 2, 'slow flag applies during extend without triggering a rebuild');
+    // Healthy file hitting a transient mid-read rewrite auto-clears slowParseFiles once slow rebuild finds 0 fastFooled lines.
+    SF.resetCaches();
+    const healthyFile = path.join(tmpDir, 'pd-8zc6-healthy.jsonl');
+    const healthySrc = makeSource(healthyFile, true);
+    let out = jline({ type: 'session', version: 3, id: 'healthy', cwd: '/tmp' });
+    let prev = null;
+    for (let i = 1; i <= 20; i++) {
+        const id = `h${i}`;
+        out += jline({ type: 'message', id, parentId: prev, message: { role: 'user', content: `row-${i}-${'x'.repeat(80)}` } });
+        prev = id;
+    }
+    fs.writeFileSync(healthyFile, out);
+    await OI.readSessionPageAsync(healthySrc, { limit: 5 });
+    const origRead = fs.readSync;
+    let shifted = false;
+    fs.readSync = ((...args) => {
+        if (!shifted && typeof args[4] === 'number' && args[4] > 0 && typeof args[3] === 'number' && args[3] < 4096) {
+            shifted = true;
+            let grown = jline({ type: 'session', version: 3, id: 'healthy-rewritten', cwd: '/tmp/rew' });
+            let p = null;
+            for (let i = 1; i <= 25; i++) {
+                const id = `n${i}`;
+                grown += jline({ type: 'message', id, parentId: p, message: { role: 'user', content: `shifted-${i}-${'y'.repeat(120)}` } });
+                p = id;
+            }
+            const wfd = fs.openSync(healthyFile, 'r+');
+            try {
+                fs.writeSync(wfd, grown, 0, 'utf8');
+            }
+            finally {
+                fs.closeSync(wfd);
+            }
+        }
+        return Reflect.apply(origRead, fs, args);
+    });
+    try {
+        const res = await OI.readSessionPageAsync(healthySrc, { limit: 5 });
+        assert.equal(shifted, true);
+        assert.equal(res.totalMessages, 25);
+        assert.equal(OI.offsetIndexMetrics().slowParseFiles, 0, 'healthy file must auto-clear slowParseFiles after transient rewrite');
+    }
+    finally {
+        fs.readSync = origRead;
+    }
+});

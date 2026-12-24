@@ -36,6 +36,7 @@ export declare function offsetIndexMetrics(): {
     readonly cachedFiles: number;
     readonly builds: number;
     readonly inFlight: number;
+    readonly slowParseFiles: number;
 };
 export declare function isOffsetIndexCandidate(filePath: string | SessionFileSource, stats?: fs.Stats): boolean;
 export declare function readSessionPageAsync(filePath: string | SessionFileSource, options: IndexedPageOptions): Promise<IndexedPageResult>;
