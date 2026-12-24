@@ -7,6 +7,7 @@ import net = require('node:net');
 import { ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
 import { decodeRPCFrame, decodeBridgeFrame, type ProtocolRecord } from '../lib/wire-protocol.js';
 import { record as isRecord } from '../lib/helper-values.js';
 import { createSessionStreamHandler } from '../lib/session-stream-handler.js';
@@ -254,6 +255,63 @@ function createFakeLiveSession() {
     extUIState: null,
   });
 }
+
+test('session stream sends omp\'s stored prediction once per finished turn and on reconnect, never a retired one', async (t) => {
+  const file = path.join(tmp, 'prediction.jsonl');
+  const append = (...entries: unknown[]) => fs.appendFileSync(file, entries.map(entry => JSON.stringify(entry) + '\n').join(''));
+  const message = (id: string, parentId: string | null, role: string) => ({ type: 'message', id, parentId, message: { role, content: [] } });
+  const predicted = (id: string, parentId: string, reply: string) => ({ type: 'model_usage', id, parentId, purpose: 'composer-prediction', stopReason: 'stop', completion: { reply, offered: true } });
+  append({ type: 'session', id: 's' }, message('u1', null, 'user'), message('a1', 'u1', 'assistant'));
+  const id = 'predicting';
+  assert.ok(validSessionId(id));
+  let leaf = 'a1';
+  const bridge = (harnessId: string) => {
+    const live = new BridgeSession({ sessionId: id, socketPath: path.join(tmp, 'none.sock'), pid: process.pid, harnessId, sessionFile: file });
+    live.readTreeLeaf = async () => ({ leafId: leaf });
+    return live;
+  };
+  const open = async (live: InstanceType<typeof BridgeSession>) => {
+    const sse = createMockSse({});
+    t.after(sse.close);
+    await createSessionStreamHandler({
+      getLiveSession: async () => live, viewers: new Map(), heartbeatMs: 0, predictionPollMs: 5, privateUnlocked: () => true, mayBePrivate: () => false,
+    })(sse.req, sse.res, () => {});
+    return () => sse.frames().filter(frame => frame.event === 'prompt_prediction').map(frame => frame.data);
+  };
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const settle = async () => {
+    for (let poll = 0; poll < 4; poll++) { t.mock.timers.tick(5); await setImmediate(); }
+  };
+  const omp = bridge('omp');
+  const predictions = await open(omp);
+  omp.emit('agent_end', {});
+  await settle();
+  assert.deepEqual(predictions(), [], 'nothing before omp stores one');
+  append(predicted('p1', 'a1', 'run the tests')); leaf = 'p1';
+  await settle();
+  assert.deepEqual(predictions(), [{ id: 'p1', text: 'run the tests' }]);
+
+  assert.deepEqual((await open(omp))(), [], 'the connect replay is not synchronous');
+  const reconnected = await open(omp), pi = await open(bridge('pi'));
+  await settle();
+  assert.deepEqual(reconnected(), [{ id: 'p1', text: 'run the tests' }]);
+  assert.deepEqual(pi(), [], 'other harnesses have no such entry');
+
+  leaf = 'u1'; // omp's /tree moved the leaf without writing it
+  const moved = await open(omp);
+  await settle();
+  assert.deepEqual(moved(), []);
+
+  append(message('u2', 'p1', 'user'), message('a2', 'u2', 'assistant')); leaf = 'a2';
+  const late = await open(omp);
+  omp.emit('agent_end', {});
+  omp.turnInProgress = true;
+  omp.emit('turn_start', {});
+  append(predicted('p2', 'a2', 'too late')); leaf = 'p2';
+  await settle();
+  assert.deepEqual(late(), [], 'a new turn retires the lookup');
+  assert.equal(predictions().length, 1);
+});
 
 test('session stream handler sends byte-identical full frames to old clients without delta=1', async () => {
   const live = createFakeLiveSession();

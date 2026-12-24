@@ -4965,6 +4965,8 @@ body.sidebar-open .edge-handle:not(.edge-handle-preview) {
     backdrop-filter: blur(10px);
   }
 
+  .composer-prediction { min-height: 44px; font-size: 14px; }
+
   .input-area textarea {
     min-height: 40px; /* one line; the control row is its own strip below */
     max-height: 132px;
@@ -6527,6 +6529,48 @@ button.badge-context {
 }
 
 .composer-note-action:hover { color: var(--text); }
+
+/* Predicted next prompt: one quiet, tappable row, in the queue strip's dress. */
+.composer-prediction {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin: 4px 0;
+  padding: 5px 6px;
+  background: var(--bg-darker);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer-prediction:hover, .composer-prediction:focus-visible { color: var(--text); border-color: var(--accent); }
+
+.composer-prediction-label {
+  flex: none;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--accent);
+}
+
+.composer-prediction-text {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+@media (hover: hover) {
+  .composer-prediction::after { content: '→'; flex: none; }
+}
 
 /* Sent-prompt sheet: anchored above the composer like the control panel.
    Desktop keeps it beside Send; a phone spans the input area. Rows show a

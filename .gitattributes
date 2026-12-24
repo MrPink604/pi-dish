@@ -459,6 +459,7 @@ test/browser/bounce.spec.js linguist-generated=true
 test/browser/composer-autocomplete.spec.js linguist-generated=true
 test/browser/composer-drafts.spec.js linguist-generated=true
 test/browser/composer-draft-sync.spec.js linguist-generated=true
+test/browser/composer-prediction.spec.js linguist-generated=true
 test/browser/composer-ownership.spec.js linguist-generated=true
 test/browser/composer-refs.spec.js linguist-generated=true
 test/browser/composer-speech.spec.js linguist-generated=true

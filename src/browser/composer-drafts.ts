@@ -24,7 +24,7 @@ export function storedPromptHistories(storage: Pick<Storage, 'length' | 'key' | 
 export function createComposerDrafts(options: {
   document: Document; storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>; keyForSession: (id: string) => string;
   currentSessionId: () => string | null; autosize: (input: HTMLTextAreaElement) => void; status: (text: string, type?: string) => void;
-  isBotTarget?: (owner: string) => boolean; historyChanged?: () => void; showNote?: (text: string) => void;
+  isBotTarget?: (owner: string) => boolean; historyChanged?: () => void; attachmentsChanged?: () => void; showNote?: (text: string) => void;
   /** Syncs drafts with the session's host; omitted, drafts stay on this device. */
   remote?: Pick<DraftSyncPorts, 'request' | 'target' | 'offer' | 'hideOffer' | 'offerShown'>;
 }) {
@@ -139,6 +139,7 @@ export function createComposerDrafts(options: {
       if (disposed) return;
       writeRefs(owner, images.tokens(owner));
       syncSendDisabled();
+      options.attachmentsChanged?.();
     },
   });
   const sync = options.remote ? createDraftSync({

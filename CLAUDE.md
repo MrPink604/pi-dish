@@ -3194,6 +3194,22 @@ and outside-click policy remain with the shell.
   key through `storedPromptHistories()`/`promptHistoryOwner()` in
   composer-drafts; clears go through `composerDrafts.clearHistory()` so the
   live ArrowUp list follows.
+- **Predicted next prompt** (`src/browser/composer-prediction.ts`): OMP only.
+  OMP asks the active model for the user's next message after each completed
+  turn while its own TUI composer is empty (`composer.predictions`, default on)
+  and announces it nowhere but in the transcript, as a `model_usage` entry with
+  `purpose: "composer-prediction"`. `readPromptPrediction` reads the file from
+  its end and returns it only while no message or compaction follows it on the
+  active leaf (side requests such as `title-fork` name that leaf in
+  `activeLeafId`; `/tree` moves it unwritten, so the stream handler checks the
+  bridge's live leaf too). The session stream looks for up to 65s after
+  `agent_end` and once more on every connect, then sends `prompt_prediction
+  {id, text}`; pi-dish makes no model call and needs no bridge change. The row
+  shows only over an empty composer with no attachment, side chat, turn or
+  compaction, and is dropped when a turn starts, something is sent, or the
+  selection moves. A tap or → inserts the text through the `input` event;
+  nothing sends it. Tab stays focus navigation. agy's equivalent
+  (`GetSuggestedUserInput`) is absent from ACP and calls the model on request.
 - **Queue strip**: `renderQueueStatus(data)` renders `queue_update` into
   `#queuePanel` as an always-visible-when-non-empty strip above the composer —
   one row per pending steering/follow-up message (including ones typed in the

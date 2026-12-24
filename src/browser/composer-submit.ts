@@ -22,6 +22,8 @@ export function createComposerSubmit(options: {
   status: (text: string, type?: string) => void; openTree: () => void; hideAutocomplete: () => void; refresh: () => unknown;
   /** The dismissable note above the composer: a refused command's reason stays there to be read. `hide` takes the id `show` returned. */
   note: { show(text: string): number; hide(id: number): void };
+  /** A message or command is leaving the composer for the session. */
+  sent?: () => void;
   /** A command answered with a session to open (a bot's /login opens a pi session to sign in): select it. */
   openSession: (id: string, host: string | null) => unknown;
   openTasks?: () => void; openSubagents?: () => void; openSwarm?: () => void; hasSwarm?: () => boolean;
@@ -239,6 +241,7 @@ async function sendPrompt() {
       && openLocalView(options.openSwarm)) return;
   }
   options.hideAutocomplete();
+  options.sent?.();
 
   if (message.startsWith('/')) { await runSlashCommand(message, input, owner, ownerKey, endpoint, owns); return; }
 
@@ -374,6 +377,7 @@ async function sendQueuedMessage(kind: 'steer' | 'followUp') {
       : 'OMP model mentions cannot be queued as follow-ups; steer or send after this turn', 'error');
     return;
   }
+  options.sent?.();
 
   input.value = '';
   input.style.height = '';

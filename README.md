@@ -78,7 +78,11 @@ Rules of thumb:
   pi-dish UI continues on another (a newer draft from another device is
   offered, never typed over; private sessions keep drafts on the device), and
   prompt history (ArrowUp, or the composer's history button on
-  touch; Settings → Sent prompts copies or clears it per session), `@file`
+  touch; Settings → Sent prompts copies or clears it per session), OMP's
+  predicted next prompt (a "Suggested" row above the empty composer once a turn
+  finishes: tap it, or press → in the composer, to edit it before sending; OMP
+  makes the prediction itself, one extra billed request per turn, unless its
+  `composer.predictions` setting is off), `@file`
   fuzzy autocomplete, and `#` fuzzy autocomplete over your sessions — picking one inserts its ref, and the
   agent receives it as a resolved handle it can read or message rather than an
   opaque id.

@@ -97,6 +97,16 @@ export declare function readSessionFileEntries(file: string, stats?: fs.Stats, p
     endsNl: boolean;
 };
 export declare function getSessionInfo(filePath: string | SessionFileSource): SessionInfo;
+/** The next prompt omp predicted for its latest finished turn; `text` is null when that turn has none to offer. */
+export interface PromptPrediction {
+    readonly id: string;
+    readonly text: string | null;
+}
+/**
+ * omp's stored `composer-prediction` for the turn `leaf` is on (default: the leaf the file ends at); null when a
+ * later message or compaction retired it, or none is stored yet. Reads backwards, no further than the last message.
+ */
+export declare function readPromptPrediction(file: string, leaf?: unknown): PromptPrediction | null;
 export declare function parseSessionEntries(content: string): SessionEntries;
 type ServiceTierFamily = 'openai' | 'anthropic' | 'google';
 type ServiceTierContinuity = Partial<Record<ServiceTierFamily, string>> | null;

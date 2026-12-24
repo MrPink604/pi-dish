@@ -61,6 +61,8 @@ export function createMessageStream(options: {
   reviews?: (owner: SelectionOwner) => unknown;
   /** Reads the session's page cards: on every connect and on `page_cards`. */
   cards?: (owner: SelectionOwner) => unknown;
+  /** The harness's predicted next prompt for the turn that just finished (`prompt_prediction`). */
+  prediction?: (value: unknown, owner: SelectionOwner) => void;
   status: (message: string, type?: string) => void; catchup: (owner: SelectionOwner, preserveLive?: boolean) => unknown; refresh: () => unknown; artifacts: (owner: SelectionOwner) => unknown;
   pinned: (container: HTMLElement) => boolean; follow: () => boolean; scroll: (container: HTMLElement) => void; jump: (container: HTMLElement) => void; highlight: (root: Element) => void;
   select: (id: string, options: { forceTranscriptReload: boolean; host: string | null }) => unknown;
@@ -415,6 +417,9 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
     });
 
     addOwnedListener('page_cards', () => { options.cards?.(owner); });
+    addOwnedListener('prompt_prediction', (e) => {
+      try { options.prediction?.(parseRecord(e.data), owner); } catch {}
+    });
 
     // Dialog answered elsewhere (TUI or another browser) — dismiss ours.
     addOwnedListener('extension_ui_resolved', (e) => {

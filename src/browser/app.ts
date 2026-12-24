@@ -56,6 +56,7 @@ import { createComposerDrafts } from './composer-drafts';
 import { atomicDeleteRange } from './composer-refs';
 import { createPromptHistory, type PromptHistoryController } from './prompt-history';
 import { createComposerNotes } from './composer-notes';
+import { createComposerPrediction, type ComposerPrediction } from './composer-prediction';
 import { createComposerSpeech } from './composer-speech';
 import { createPromptDelivery } from './prompt-delivery';
 import { createSessionActivity } from './session-activity';
@@ -382,7 +383,10 @@ const responseDetailsController: ReturnType<typeof createResponseDetails> = crea
 });
 
 const appChrome = createAppChrome({ document, storage: localStorage, older: container => transcriptController.maybeOlder(container) });
-function autosizePromptInput(input: HTMLTextAreaElement) { input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 160)}px`; }
+function autosizePromptInput(input: HTMLTextAreaElement) {
+  input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+  composerPrediction.sync();
+}
 
 async function startApp(): Promise<void> {
   const startupSelection = sessionState.selectionGeneration;
@@ -404,6 +408,8 @@ async function startApp(): Promise<void> {
       }
       if (e.key === 'Escape') { e.preventDefault(); composerAutocomplete.hide(); return; }
     }
+    // omp's own accept key. Tab also accepts there, but here it has to keep moving focus.
+    if (e.key === 'ArrowRight' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && composerPrediction.accept()) { e.preventDefault(); return; }
     // History recall: ArrowUp with the caret at the very start (or empty box)
     // steps back through sent prompts; ArrowDown at the end steps forward and
     // finally restores whatever was being typed.
@@ -1139,12 +1145,19 @@ const messageStreamController: ReturnType<typeof createMessageStream> = createMe
   probeOrigin: () => probeOriginFailure(requestOrigin),
   get activity() { return sessionActivity; }, renderer: messageRenderer, get streaming() { return streamingRenderer; }, tools: liveToolsController, get delivery() { return promptDelivery; }, get extensionUI() { return extensionUI; }, get sideChat() { return sideChat; },
   reviewUpdate: (payload, session) => { reviewDecks.applyUpdate(payload, session); reviewView.applyUpdate(payload, session); void reviewInbox.refresh(); },
-  reviews: owner => reviewDecks.load(owner), cards: owner => pageCards.load(owner),
+  reviews: owner => reviewDecks.load(owner), cards: owner => pageCards.load(owner), prediction: (value, owner) => composerPrediction.offer(value, owner),
   status: setStatus, catchup: (owner, preserveLive) => transcriptController.catchup(owner, preserveLive), refresh: refreshSessions, artifacts: owner => sessionInfo.refreshArtifacts(owner),
   ...chromeScroll, follow: () => appChrome.following, highlight: root => richText.highlight(root),
   select: selectSession, deleteCached: key => transcriptController.deleteCached(key), loadSessions: (query, options) => sidebarLists.load(query, options),
 });
 
+
+const composerPrediction: ComposerPrediction = createComposerPrediction({
+  document, sessionState, ...chromeScroll,
+  busy: () => sessionActivity.turn || sessionActivity.compacting,
+  occupied: () => !!sideChat.active() || composerDrafts.images.current().length > 0
+    || (composerDrafts.key !== null && composerDrafts.images.isPreparing(composerDrafts.key)),
+});
 
 const composerDrafts: ReturnType<typeof createComposerDrafts> = createComposerDrafts({
   document, storage: localStorage, keyForSession: keyForSessionId, currentSessionId: () => sessionState.currentSession?.id || null,
@@ -1157,6 +1170,7 @@ const composerDrafts: ReturnType<typeof createComposerDrafts> = createComposerDr
   },
   autosize: input => autosizePromptInput(input), status: setStatus,
   historyChanged: () => promptHistory.update(),
+  attachmentsChanged: () => composerPrediction.sync(),
   showNote: text => composerNotes.show(text),
   // Text syncs with the session's own host (through the hub's proxy for a peer); private sessions, sessions this
   // page has no row for and hosts without the route keep drafts on this device.
@@ -1196,12 +1210,13 @@ const promptDelivery: ReturnType<typeof createPromptDelivery> = createPromptDeli
 });
 
 const sessionActivity: ReturnType<typeof createSessionActivity> = createSessionActivity({ document, sessionState, clearQueue: () => promptDelivery.render(null), status: setStatus,
-  sideChatActive: () => !!sideChat.active() });
+  sideChatActive: () => !!sideChat.active(), changed: () => composerPrediction.sync() });
 
 function syncComposerMode(active: boolean) {
   sessionActivity.syncComposerButtons();
   const input = document.getElementById('promptInput') as HTMLTextAreaElement | null;
   if (input) input.placeholder = active ? 'Ask a follow-up in the side chat…' : 'Send a message...';
+  composerPrediction.sync();
 }
 const sideChat: SideChatController = createSideChat({ document, sessionState, markdown: text => richText.format(text), copy: copyTextToClipboard,
   request, endpoint: resolveHost, status: setStatus,
@@ -1211,7 +1226,7 @@ const composerSubmit: ReturnType<typeof createComposerSubmit> = createComposerSu
   request, upload, endpoint: resolveHost, spawnId: () => sessionView.spawnId, spawnPending: () => !!sessionView.spawnId && pendingSessionSpawns.has(sessionView.spawnId),
   refs: message => sessionReferences.hints(message), status: setStatus, openTree: () => transcriptTree.open(), hideAutocomplete: () => composerAutocomplete.hide(),
   note: { show: text => composerNotes.show(text), hide: id => composerNotes.hide(id) },
-  openSession: (id, host) => openSessionTarget(host, id, null),
+  openSession: (id, host) => openSessionTarget(host, id, null), sent: () => composerPrediction.sent(),
   openTasks: () => { const owner = sessionState.captureSelection(), endpoint = owner ? hostEntryFor(owner.host) : null; if (owner && endpoint) subagentsController.open(owner, endpoint, sessionRelationsController.data, { kind: 'tasks', initialTasks: sessionRelationsController.tasks }); },
   openSubagents: () => { const owner = sessionState.captureSelection(), endpoint = owner ? hostEntryFor(owner.host) : null; if (owner && endpoint) subagentsController.open(owner, endpoint, sessionRelationsController.data); },
   openSwarm: () => { const owner = sessionState.captureSelection(), endpoint = owner ? hostEntryFor(owner.host) : null; if (owner && endpoint) subagentsController.open(owner, endpoint, sessionRelationsController.data, { kind: 'swarm' }); },

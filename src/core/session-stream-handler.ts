@@ -1,5 +1,6 @@
 import type { RouteHandler } from './http-boundary';
 import type { IncomingMessage } from 'http';
+import fs = require('fs');
 import { BridgeSession } from './bridge-session';
 import { PrimeDaemonSession } from './prime-daemon';
 import { getHarness } from './harnesses';
@@ -7,6 +8,8 @@ import { errorMessage } from './http-boundary';
 import { canonicalSessionId } from './session-key';
 import { createNestedSubsessionResolver } from './session-discovery';
 import { liveSessionRouteId, sessionSwitchRouteData } from './session-ownership';
+import { liveTreeLeafId } from './session-read-handlers';
+import { readPromptPrediction, type PromptPrediction } from './session-files';
 import { createToolEventStream, sanitizeAssistantTaskBlocks } from './tool-event-stream';
 import { record as isRecord } from './helper-values';
 import { assistantEnvelopeSignature, computeDeltaPatches, deltaBlocksIntegrity, extractDeltaBlocks, type StreamDeltaBlock } from './stream-delta';
@@ -24,6 +27,8 @@ export interface SessionStreamPorts {
   viewers: Map<string, number>;
   /** Interval for observable SSE heartbeats, also below reverse-proxy idle timeouts. */
   heartbeatMs?: number;
+  /** Interval for looking up omp's predicted next prompt after a run ends. */
+  predictionPollMs?: number;
   /** A session's review deck changes (`review_updated`); returns the unsubscribe. `full`: the stream asked for full reviews (`?modes=full`). */
   reviewUpdates?(sessionId: string, listener: (data: unknown) => void, options: { full: boolean }): () => void;
   /** A session's page cards changed (`page_cards`: read the list again); returns the unsubscribe. */
@@ -65,6 +70,9 @@ const DEFAULT_HEARTBEAT_MS = 25_000;
 // Bridges before pd-tzro (no `switchFirst` capability) project the destination's
 // widgets and statuses just before announcing a switch; a locked reader holds them this long.
 const LOCKED_UI_HOLD_MS = 250;
+const PREDICTION_POLL_MS = 1000;
+// omp's longest offered `composer.predictionTimeoutMs` is 60s.
+const PREDICTION_WAIT_MS = 65_000;
 
 export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHandler {
   const heartbeatMs = ports.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
@@ -191,7 +199,36 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     let lastDeltaEnvelope: string | null = null, lastDeltaBlocks: StreamDeltaBlock[] | null = null;
     const resetDeltaState = () => { deltaSeq = 0; lastDeltaEnvelope = null; lastDeltaBlocks = null; };
 
-    sub('turn_start', () => { resetDeltaState(); send('turn_start', {}); });
+    // omp announces a predicted next prompt nowhere but in the transcript, a moment after the run ends.
+    let predictionTimer: NodeJS.Timeout | null = null;
+    let predictionWatch = 0;
+    const stopPrediction = () => {
+      predictionWatch++;
+      if (predictionTimer) { clearTimeout(predictionTimer); predictionTimer = null; }
+    };
+    const watchPrediction = (delayMs: number): void => {
+      stopPrediction();
+      if (!(session instanceof BridgeSession) || getHarness(session.harnessId)?.profileId !== 'omp-v1') return;
+      const live = session, file = live.sessionFile, watch = predictionWatch, until = Date.now() + PREDICTION_WAIT_MS;
+      if (typeof file !== 'string' || !file) return;
+      let seen = '';
+      const check = async (): Promise<void> => {
+        predictionTimer = null;
+        let found: PromptPrediction | null = null;
+        try {
+          const stats = fs.statSync(file), stamp = `${stats.size}:${stats.mtimeMs}`;
+          // omp's /tree moves the leaf without writing it, so a stored prediction counts only from the live one.
+          if (stamp !== seen && readPromptPrediction(file)) found = readPromptPrediction(file, await liveTreeLeafId(live));
+          seen = stamp;
+        } catch { /* Not written yet, or the bridge is reconnecting: look again. */ }
+        if (watch !== predictionWatch || live.turnInProgress || live.sessionFile !== file) return;
+        if (found) { if (found.text) send('prompt_prediction', found); return; }
+        if (Date.now() < until) predictionTimer = setTimeout(() => { void check(); }, ports.predictionPollMs ?? PREDICTION_POLL_MS);
+      };
+      predictionTimer = setTimeout(() => { void check(); }, delayMs);
+    };
+
+    sub('turn_start', () => { stopPrediction(); resetDeltaState(); send('turn_start', {}); });
     sub('message_start', () => resetDeltaState());
 
     let pendingUpdate: unknown = null;
@@ -247,7 +284,7 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
 
     sub('turn_end', () => { clearPendingUpdate(); toolEvents.push('turn_end', {}); });
     // Aborted/errored turns can end without a paired turn_end.
-    sub('agent_end', () => { clearPendingUpdate(); toolEvents.push('agent_end', {}); });
+    sub('agent_end', () => { clearPendingUpdate(); toolEvents.push('agent_end', {}); watchPrediction(ports.predictionPollMs ?? PREDICTION_POLL_MS); });
     // Modern Pi may retry, compact or drain queued messages after agent_end.
     // Expose its final-idle boundary so clients need not infer it from timing.
     sub('agent_settled', (data) => send('agent_settled', data || {}));
@@ -275,6 +312,7 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
       if (moved) {
         // Discard any coalesced update from the outgoing session before announcing the switch.
         clearPendingUpdate();
+        stopPrediction();
         toolEvents.clear();
         send('session_switch', routed);
       }
@@ -360,7 +398,9 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
     });
     if (session instanceof BridgeSession) send('side_chat', { sideChat: session.sideChat ?? null });
 
-    sub('compaction_start', (data) => send('compaction_start', data));
+    // A reload or reconnect gets the standing prediction again.
+    if (!session.turnInProgress && !session.compacting) watchPrediction(0);
+    sub('compaction_start', (data) => { stopPrediction(); send('compaction_start', data); });
     sub('compaction_end', (data) => send('compaction_end', data));
     sub('auto_retry_start', (data) => send('auto_retry_start', data));
     sub('auto_retry_end', (data) => send('auto_retry_end', data));
@@ -384,6 +424,7 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
 
     const onClose = () => {
       stopHeartbeat();
+      stopPrediction();
       clearPendingUpdate();
       clearSideChatTimer();
       toolEvents.clear();
@@ -408,6 +449,7 @@ export function createSessionStreamHandler(ports: SessionStreamPorts): RouteHand
       if (released) return;
       released = true;
       stopHeartbeat();
+      stopPrediction();
       clearPendingUpdate();
       clearSideChatTimer();
       toolEvents.clear();

@@ -17,7 +17,7 @@ import { createUsageCostEstimator, isPlanProvider, pricingRevision } from './har
 import type { UsageCostEstimator } from './harness-pricing.js';
 import { TURN_ERROR_ENTRY_TYPE, turnErrorData } from './turn-error-entry.js';
 import { AGY_BRAIN_PROFILE_ID, isAgyBrainTranscriptPath, parseAgyBrainEntries } from './agy-brain.js';
-import { forEachLine } from './file-lines.js';
+import { forEachLine, linesFromEnd } from './file-lines.js';
 import { canonicalPlanProvider, parseUtcSlotMs, planTierOf, SLOT_RETENTION_MS, utcSlotKey } from './plan-limits.js';
 import type { PlanProvider, PlanServiceTier, UsageSlotBucket } from './plan-limits.js';
 
@@ -276,6 +276,55 @@ function parseEntry(line: string): unknown {
     }
   }
   return JSON.parse(line);
+}
+
+/** The next prompt omp predicted for its latest finished turn; `text` is null when that turn has none to offer. */
+export interface PromptPrediction { readonly id: string; readonly text: string | null }
+// omp's own limit: it never offers a longer prediction.
+const PREDICTION_MAX_CHARS = 500;
+
+/** Model output reduced to one plain line, under the rules omp applies before it shows a prediction. */
+function predictionText(reply: string): string | null {
+  // Several lines are omp's `composer.predictionAlternatives` list, most likely first.
+  const lines = reply.split(/\r?\n/).filter(line => line.trim());
+  for (const [index, line] of lines.entries()) {
+    let text = (lines.length > 1 ? line.replace(/^\s*(?:[-*\u2022]|\d{1,2}[.)])\s+/, '') : line)
+      // Invisible characters could hide text from the reader; the joiner builds emoji.
+      .replace(/\s+/g, ' ').replace(/(?!\u200d)[\p{Cc}\p{Cf}]/gu, '').trim();
+    text = (/^(?:"([^"]*)"|\u201c([^\u201c\u201d]*)\u201d|`([^`]*)`)$/.exec(text)?.slice(1).find(part => part !== undefined) ?? text).trim();
+    if (!text || (index === 0 && lines.length > 1 && text.endsWith(':'))) continue;
+    // `$$…$$` is omp's stand-in for a redacted secret.
+    if (text.includes('NO_PREDICTION') || text.length > PREDICTION_MAX_CHARS || /\$\$(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$/.test(text)) return null;
+    return text;
+  }
+  return null;
+}
+
+/**
+ * omp's stored `composer-prediction` for the turn `leaf` is on (default: the leaf the file ends at); null when a
+ * later message or compaction retired it, or none is stored yet. Reads backwards, no further than the last message.
+ */
+export function readPromptPrediction(file: string, leaf?: unknown): PromptPrediction | null {
+  for (const line of linesFromEnd(file)) {
+    let entry: unknown;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!isRecord(entry) || typeof entry.id !== 'string' || entry.type === 'session') continue;
+    // Usage of a side request hangs off its own branch and names the leaf it left active.
+    if (leaf === undefined) leaf = entry.activeLeafId === undefined ? entry.id : entry.activeLeafId;
+    if (entry.type === 'compaction' || entry.type === 'branch_summary' || entry.type === 'reset_boundary') return null;
+    const message = entry.type === 'message' ? entry.message : entry.type === 'custom_message' ? entry : null;
+    // Advisor notes and rows kept out of the model's context leave omp's prediction standing.
+    if (isRecord(message) && message.excludeFromContext !== true
+      && message.customType !== 'advisor' && message.customType !== 'eval-state-context') return null;
+    if (entry.id !== leaf) continue;
+    if (entry.type === 'model_usage' && entry.purpose === 'composer-prediction') {
+      const completion = isRecord(entry.completion) ? entry.completion : {};
+      const offered = entry.stopReason === 'stop' && entry.activeLeafId === undefined && completion.offered !== false;
+      return { id: entry.id, text: offered && typeof completion.reply === 'string' ? predictionText(completion.reply) : null };
+    }
+    leaf = entry.parentId;
+  }
+  return null;
 }
 
 /** One physical line of a Pi transcript; an unparsable line is skipped. */

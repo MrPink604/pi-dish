@@ -171,6 +171,7 @@ After editing `src/browser/`, run `npm run build:browser` before `npm test`;
 | Composer autocomplete query/menu ownership and session references | `test/browser-composer-autocomplete.test.js`, `test/types/browser-composer-autocomplete.ts`, `test/browser/composer-autocomplete.spec.js` |
 | Composer drafts/history, spawn migration and image batch ownership | `test/browser-composer-drafts.test.js`, `test/types/browser-composer-drafts.ts`, `test/browser/composer-drafts.spec.js` |
 | Sent-prompt sheet (newest first, owner-captured insert, phone width) and Settings → Sent prompts list/clear | `test/browser/prompt-history.spec.js` |
+| OMP predicted next prompt: stored-entry rules, stream delivery and retirement; composer row guards, insert without sending, phone width | `test/session-files.test.js`, `test/transport-frames.test.js`, `test/browser/composer-prediction.spec.js` |
 | Dictation permission/take/transcription and persistent-note lifetimes | `test/types/browser-composer-speech.ts`, `test/browser/composer-speech.spec.js`, synthetic-microphone UI smoke |
 | Header menu attempts, rename/mutation ordering, preference debounce and export lifetimes | `test/types/browser-session-controls.ts`, `test/browser/session-controls.spec.js`, existing selector/identity specs |
 | Anchored comment decoding, refresh/editor races, selection and mark lifetimes | `test/browser-anchored-comments.test.js`, `test/types/browser-anchored-comments.ts`, `test/browser/anchored-comments.spec.js` |

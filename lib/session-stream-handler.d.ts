@@ -13,6 +13,8 @@ export interface SessionStreamPorts {
     viewers: Map<string, number>;
     /** Interval for observable SSE heartbeats, also below reverse-proxy idle timeouts. */
     heartbeatMs?: number;
+    /** Interval for looking up omp's predicted next prompt after a run ends. */
+    predictionPollMs?: number;
     /** A session's review deck changes (`review_updated`); returns the unsubscribe. `full`: the stream asked for full reviews (`?modes=full`). */
     reviewUpdates?(sessionId: string, listener: (data: unknown) => void, options: {
         full: boolean;

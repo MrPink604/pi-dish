@@ -1119,6 +1119,43 @@ test('typed metadata accumulation narrows malformed known fields without promoti
     assert.equal(info.parentSession, '/parent');
     assert.equal(info.lastActivity.getTime(), 1000);
 });
+test('omp prompt predictions: only the standing one of the active leaf, as one safe line', () => {
+    const file = path.join(tmpDir, 'prediction.jsonl');
+    const user = { type: 'message', id: 'u', parentId: null, message: { role: 'user', content: 'hi' } };
+    const answer = { type: 'message', id: 'a', parentId: 'u', message: { role: 'assistant', content: [] } };
+    const predicted = (reply, fields = {}, completion = {}) => ({
+        type: 'model_usage', id: 'p', parentId: 'a', purpose: 'composer-prediction', stopReason: 'stop', completion: { reply, offered: true, ...completion }, ...fields
+    });
+    const read = (entries, leaf) => {
+        fs.writeFileSync(file, [{ type: 'session', id: 's' }, user, answer, ...entries].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+        return SF.readPromptPrediction(file, leaf);
+    };
+    const text = (reply) => read([predicted(reply)])?.text;
+    const standing = { id: 'p', text: 'run the tests' };
+    assert.equal(read([]), null);
+    assert.deepEqual(read([predicted('run the tests')]), standing);
+    // A title request that ends later hangs off another branch and leaves the leaf alone.
+    const title = { type: 'model_usage', id: 't', parentId: 'u', purpose: 'title-fork', activeLeafId: 'p' };
+    assert.deepEqual(read([predicted('run the tests'), title]), standing);
+    assert.deepEqual(read([predicted('run the tests'), { type: 'custom', id: 'c', parentId: 'p' }]), standing);
+    assert.deepEqual(read([predicted('run the tests'), { type: 'custom_message', id: 'n', parentId: 'p', customType: 'stats', excludeFromContext: true }]), standing);
+    // Retired: a later message, a compaction, or omp's leaf moved away by /tree.
+    assert.equal(read([predicted('run the tests'), { type: 'message', id: 'u2', parentId: 'p', message: { role: 'user', content: 'no' } }]), null);
+    assert.equal(read([predicted('run the tests'), { type: 'compaction', id: 'k', parentId: 'p' }]), null);
+    assert.equal(read([predicted('run the tests')], 'u'), null);
+    assert.deepEqual(read([predicted('run the tests')], 'p'), standing);
+    // Answered without an offer: the turn is settled, there is nothing to show.
+    for (const declined of [predicted('NO_PREDICTION', {}, { offered: false }), predicted('run it', { stopReason: 'aborted' }), predicted('run it', { activeLeafId: 'a' }), predicted(undefined)]) {
+        assert.equal(read([declined], 'p')?.text, null);
+    }
+    assert.equal(text('NO_PREDICTION'), null);
+    assert.equal(text('x'.repeat(500)), 'x'.repeat(500));
+    assert.equal(text('x'.repeat(501)), null);
+    assert.equal(text('use $$SEC_AB12$$ now'), null);
+    assert.equal(text('"commit  and\tpush"'), 'commit and push');
+    assert.equal(text('ok\u202e\u0007 \u{1f468}\u200d\u{1f469}'), 'ok \u{1f468}\u200d\u{1f469}');
+    assert.equal(text('Options:\n1. commit it\n2. add a test'), 'commit it');
+});
 test('a transcript read stops at the size its stats recorded: a message appended during the read is not counted', () => {
     const file = path.join(tmpDir, 'appended-during-read.jsonl');
     const line = (entry) => JSON.stringify(entry) + '\n';

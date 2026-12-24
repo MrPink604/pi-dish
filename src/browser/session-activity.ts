@@ -4,6 +4,8 @@ export function createSessionActivity(options: {
   document: Document; sessionState: SessionState; clearQueue: () => void; status: (message: string) => void;
   /** An open side chat makes Send the composer action even during a main turn. */
   sideChatActive: () => boolean;
+  /** The turn or compaction state was set, including for a newly selected session. */
+  changed?: () => void;
 }) {
 const { document, sessionState } = options;
 const lifetime = new AbortController();
@@ -108,6 +110,7 @@ function setTurnInProgress(active: boolean) {
     options.clearQueue();
     options.status('');
   }
+  options.changed?.();
 }
 
 function setCompacting(active: boolean) {
@@ -120,6 +123,7 @@ function setCompacting(active: boolean) {
   if (sessionState.currentSession && !!sessionState.currentSession.compacting !== on) {
     sessionState.patchSessionActivity(sessionState.currentSession.id, { compacting: on }, owner?.host);
   }
+  options.changed?.();
 }
 
 

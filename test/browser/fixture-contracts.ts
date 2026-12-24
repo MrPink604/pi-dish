@@ -1,6 +1,7 @@
 import type { Terminal } from '@xterm/xterm';
 import type { HostEndpoint } from '../../src/browser/api-client.js';
 import type { PushNotifications } from '../../src/browser/push-notifications.js';
+import type { ComposerPrediction, createComposerPrediction } from '../../src/browser/composer-prediction.js';
 import type { PromptHistoryController, createPromptHistory } from '../../src/browser/prompt-history.js';
 import type { VaultApprovalsController, createVaultApprovals } from '../../src/browser/vault-approvals.js';
 
@@ -52,6 +53,7 @@ export interface FixtureFactories {
   liveToolsController: typeof import('../../src/browser/live-tools.js').createLiveTools;
   messageStreamController: typeof import('../../src/browser/message-stream.js').createMessageStream;
   composerDrafts: typeof import('../../src/browser/composer-drafts.js').createComposerDrafts;
+  composerPrediction: typeof createComposerPrediction;
   promptHistory: typeof createPromptHistory;
   composerNotes: typeof import('../../src/browser/composer-notes.js').createComposerNotes;
   composerSpeech: typeof import('../../src/browser/composer-speech.js').createComposerSpeech;
@@ -128,6 +130,7 @@ export interface FixtureFeatures {
   liveToolsController: ReturnType<typeof import('../../src/browser/live-tools.js').createLiveTools>;
   messageStreamController: ReturnType<typeof import('../../src/browser/message-stream.js').createMessageStream>;
   composerDrafts: ReturnType<typeof import('../../src/browser/composer-drafts.js').createComposerDrafts>;
+  composerPrediction: ComposerPrediction;
   promptHistory: PromptHistoryController;
   composerNotes: ReturnType<typeof import('../../src/browser/composer-notes.js').createComposerNotes>;
   composerSpeech: ReturnType<typeof import('../../src/browser/composer-speech.js').createComposerSpeech>;

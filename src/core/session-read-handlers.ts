@@ -389,7 +389,7 @@ function primeSessionTree(value: unknown): piSDK.SessionTree {
 }
 
 /** Leaf-only tree read, falling back to the full tree for older bridges. */
-async function liveTreeLeafId(session: InstanceType<typeof BridgeSession>): Promise<unknown> {
+export async function liveTreeLeafId(session: InstanceType<typeof BridgeSession>): Promise<unknown> {
   if (!session.treeLeafUnsupported) {
     try {
       const result = await session.readTreeLeaf();

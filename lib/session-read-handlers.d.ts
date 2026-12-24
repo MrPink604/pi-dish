@@ -1,5 +1,6 @@
 // Generated from src/core/session-read-handlers.ts; edit that source and run npm run build:core.
 import type { RequestHandler } from 'express';
+import { BridgeSession } from './bridge-session';
 import type { CatalogRuntime } from './session-catalog-runtime';
 import type { SessionMessage } from './session-files';
 import type { SessionOwnership } from './session-ownership';
@@ -40,5 +41,7 @@ export interface SessionReadHandlers {
  *   multiple toolResults claiming the same call occurrence).
  */
 export declare function pairTaskCallsInMemory(messages: readonly SessionMessage[]): Map<string, number>;
+/** Leaf-only tree read, falling back to the full tree for older bridges. */
+export declare function liveTreeLeafId(session: InstanceType<typeof BridgeSession>): Promise<unknown>;
 export declare function createSessionReadHandlers({ ownership, catalog, findSessionSource }: SessionReadPorts): SessionReadHandlers;
 export {};
