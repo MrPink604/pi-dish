@@ -576,47 +576,55 @@ test('review findings 3-6, 9-10 and mutation guards: unhandledRejection, stale r
     }
     fs.appendFileSync(prevFile, tailOnly);
     assert.equal(await OI.readLastAssistantMessageAsync(prevSrc), null);
-    // Finding 6: torn >512B toolResult line joined to another entry must fall back to slow parse and be skipped.
+    // Finding 6: torn >512B toolResult line joined to another entry on the active branch must fall back to slow parse and be skipped.
     SF.resetCaches();
     const tornJoinFile = path.join(tmpDir, 'f6-joined.jsonl');
     const tornJoinSrc = makeSource(tornJoinFile, true);
-    const tornPrefix = `{"type":"message","id":"t1","parentId":null,"message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":"${'a'.repeat(600)}`;
+    const tornPrefix = `{"type":"message","id":"t1","parentId":"u1","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":"${'a'.repeat(600)}`;
     const joinedNext = JSON.stringify({ type: 'message', id: 't2', parentId: 't1', message: { role: 'user', content: 'glued' } });
     fs.writeFileSync(tornJoinFile, [
         jline({ type: 'session', version: 3, id: 'f6', cwd: '/tmp' }),
         jline({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: 'first' } }),
         `${tornPrefix}${joinedNext}\n`,
-        jline({ type: 'message', id: 'u2', parentId: 'u1', message: { role: 'user', content: 'second' } }),
+        jline({ type: 'message', id: 'u2', parentId: 't1', message: { role: 'user', content: 'second' } }),
     ].join(''));
     const ref6 = SF.readSessionMessages(tornJoinSrc);
     const got6 = await OI.readSessionPageAsync(tornJoinSrc, { limit: 10 });
-    assert.equal(ref6.length, 2);
-    assert.equal(got6.totalMessages, 2);
+    assert.equal(ref6.length, 1);
+    assert.equal(got6.totalMessages, 1);
     assert.deepEqual(got6.pageMessages, ref6);
-    // Finding 9: a request joining an older refresh behind entryStats.size refreshes once more.
+    // Finding 9: waiter joining a warm-index large extend behind entryStats.size refreshes once more.
     SF.resetCaches();
-    const f9 = makeSized('f9-join.jsonl', 900);
+    const f9 = makeSized('f9-join.jsonl', 20, 120);
     const src9 = makeSource(f9.file, true);
+    await OI.readSessionPageAsync(src9, { limit: 5 });
+    const initSize9 = fs.statSync(f9.file).size;
+    let bigDelta9 = '', prev9 = f9.lastId;
+    for (let i = 21; i <= 620; i++) {
+        const id = `r${i}`;
+        bigDelta9 += jline({ type: 'message', id, parentId: prev9, message: { role: 'toolResult', toolCallId: `c${i}`, toolName: 'bash', content: [{ type: 'text', text: 'q'.repeat(1200) }] } });
+        prev9 = id;
+    }
+    fs.appendFileSync(f9.file, bigDelta9);
     let pLate;
     let appended9 = false;
     fs.readSync = ((...args) => {
         const n = Reflect.apply(origRead, fs, args);
-        if (!appended9 && args[3] === 512 * 1024 && args[4] === 0) {
+        if (!appended9 && args[3] === 512 * 1024 && args[4] === initSize9) {
             const end = Date.now() + 8;
             while (Date.now() < end) { }
             appended9 = true;
-            // Append during flight #1 and immediately start waiter B (whose entryStats sees the new row).
-            fs.appendFileSync(f9.file, jline({ type: 'message', id: 'r901', parentId: f9.lastId, message: { role: 'user', content: 'joined-late' } }));
+            fs.appendFileSync(f9.file, jline({ type: 'message', id: 'r621', parentId: prev9, message: { role: 'user', content: 'joined-late' } }));
             pLate = OI.readSessionPageAsync(src9, { limit: 5 });
-            // Append 3 more after B joins so bounded catchup can still differ if entry check were removed; B must see >=901.
-            fs.appendFileSync(f9.file, jline({ type: 'message', id: 'r902', parentId: 'r901', message: { role: 'user', content: 'after-b' } }));
         }
         return n;
     });
     try {
         await OI.readSessionPageAsync(src9, { limit: 5 });
+        assert.equal(appended9, true);
         const resB = await pLate;
-        assert.ok(resB.totalMessages >= 901 && resB.pageMessages.some(m => m.id === 'r901'));
+        assert.equal(resB.totalMessages, 621);
+        assert.equal(resB.pageMessages.at(-1)?.id, 'r621');
     }
     finally {
         fs.readSync = origRead;
@@ -892,4 +900,123 @@ test('review findings 3-6, 9-10 and mutation guards: unhandledRejection, stale r
             process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMinLive;
         SF.resetCaches();
     }
+});
+test('post-await handler guards: throwing privacy checks, moved file during wait, and re-reading stored pages/reviews', async () => {
+    const { createSessionReadHandlers } = require('../lib/session-read-handlers.js');
+    const { createPublicationHandlers } = require('../lib/publication-handlers.js');
+    const { createReviewHandlers } = require('../lib/review-handlers.js');
+    const pagesMod = require('../lib/pages.js');
+    const reviewsMod = require('../lib/reviews.js');
+    const makeRes = () => {
+        let statusCode = 200, body = {};
+        const res = {
+            writableEnded: false, headersSent: false,
+            on() { }, off() { }, setHeader() { return res; },
+            status(c) { statusCode = c; return res; },
+            json(b) { body = b; res.writableEnded = true; res.headersSent = true; return res; },
+            end() { res.writableEnded = true; res.headersSent = true; return res; },
+        };
+        return { res, out: () => ({ statusCode, body }) };
+    };
+    // 1. Messages: throwing privateRefused OR moved session file during wait both fail closed with 404.
+    const fA = path.join(tmpDir, 'guard-move-a.jsonl'), fB = path.join(tmpDir, 'guard-move-b.jsonl');
+    const line1 = jline({ type: 'session', version: 3, id: 'gm1', cwd: '/tmp' }) + jline({ type: 'message', id: 'm1', parentId: null, message: { role: 'user', content: 'hi' } });
+    fs.writeFileSync(fA, line1);
+    fs.writeFileSync(fB, line1);
+    const srcA = { file: fA, profileId: 'pi-v3', profileVersion: 1, harnessId: 'pi', nativeSessionId: '2026-12-24T12-00-00-guard001', routeId: '2026-12-24T12-00-00-guard001', sessionKey: '2026-12-24T12-00-00-guard001', parentSession: null };
+    const srcB = { ...srcA, file: fB };
+    let mode = 'throw-privacy';
+    let lookups = 0;
+    const readHandlers = createSessionReadHandlers({
+        ownership: { liveSessionHistoryPending: () => false, getRegisteredSession: () => undefined, getRPCSession: () => undefined, getLiveSession: async () => null, describeRuntime: () => ({}), liveSourceObservations: () => [] },
+        catalog: { parseSessionFile: () => ({ name: 'g', model: null, cwd: '/tmp' }) },
+        findSessionSource: () => (mode === 'moved-file' && ++lookups > 1 ? srcB : srcA),
+        privateRefused: () => { if (mode === 'throw-privacy')
+            throw new Error('privacy store unreadable'); return false; },
+    });
+    const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+    SF.resetCaches();
+    try {
+        const rThrow = makeRes();
+        await readHandlers.messages({ params: { id: srcA.routeId }, query: { limit: '5', view: 'client' } }, rThrow.res, (() => { }));
+        assert.equal(rThrow.out().statusCode, 404, 'messages must refuse with 404 when privacy check throws');
+        mode = 'moved-file';
+        lookups = 0;
+        const rMove = makeRes();
+        await readHandlers.messages({ params: { id: srcA.routeId }, query: { limit: '5', view: 'client' } }, rMove.res, (() => { }));
+        assert.equal(rMove.out().statusCode, 404, 'messages must refuse with 404 when session file path changed during wait');
+    }
+    finally {
+        if (prevMin === undefined)
+            delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+        else
+            process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+        SF.resetCaches();
+    }
+    // 2. Publish (card): throwing sessionIsPrivate fails closed (private: true), and stored pages are re-read after await.
+    const cardHtml = path.join(tmpDir, 'guard-card.html');
+    fs.writeFileSync(cardHtml, '<!doctype html><p>c</p>');
+    const sid = srcA.routeId;
+    let pubThrowPrivacy = true;
+    let onCardAwait = null;
+    const pubHandlers = createPublicationHandlers({
+        ownership: { getRegisteredSession: () => undefined, getRPCSession: () => undefined },
+        catalog: { enumerateSessionCandidates: () => [srcA] },
+        findSessionSource: () => srcA,
+        reads: {}, relay: {}, resourceRoot: tmpDir,
+        deliverMessage: async () => null,
+        sessionIsPrivate: () => { if (pubThrowPrivacy)
+            throw new Error('privacy failed'); return false; },
+        privateRefused: () => false,
+        lastMessageIndex: async () => { await new Promise(r => setImmediate(r)); onCardAwait?.(); return 7; },
+        cardsChanged: () => { },
+        cardIsPrivate: () => false,
+        cardRefused: () => false,
+    });
+    const pub1 = makeRes();
+    await pubHandlers.createPage({ body: { path: cardHtml, sessionId: sid, card: true } }, pub1.res, (() => { }));
+    assert.equal(pub1.out().statusCode, 200);
+    assert.equal(pub1.out().body.card.private, true, 'publish must mark card private when sessionIsPrivate throws');
+    pagesMod.revokePage(String(pub1.out().body.token));
+    pubThrowPrivacy = false;
+    onCardAwait = () => {
+        // Concurrent private card created for the same root while createPage awaited lastMessageIndex.
+        pagesMod.createPage({ root: cardHtml, title: null, sessionId: sid, renderer: null, formRecipient: null, card: { sessionId: sid, anchor: 0, at: 1, private: true } });
+    };
+    const pub2 = makeRes();
+    await pubHandlers.createPage({ body: { path: cardHtml, sessionId: sid, card: true } }, pub2.res, (() => { }));
+    assert.equal(pub2.out().statusCode, 200);
+    assert.equal(pub2.out().body.card.private, true, 'publish must re-read stored pages after await so concurrent private card sticky flag is kept');
+    pagesMod.revokePage(String(pub2.out().body.token));
+    // 3. Review: throwing privateRefused refuses with 404, and stored reviews are re-read after await (no lost write).
+    const revSid = '2026-12-24T12-00-01-revgd001';
+    const validDeck = { title: 'Guard', wait: false, cards: [{ id: 'c1', title: 'C1', context: 'ctx', questions: [{ id: 'q1', type: 'approve', prompt: 'ok?' }] }] };
+    let revThrowPrivacy = true;
+    let onRevAwait = null;
+    const revHandlers = createReviewHandlers({
+        sessionKnown: () => true,
+        privateRefused: () => { if (revThrowPrivacy)
+            throw new Error('privacy failed'); return false; },
+        sessionCwd: () => tmpDir,
+        resolveSessionFile: async () => null,
+        pageExists: () => false,
+        lastMessageIndex: async () => { await new Promise(r => setImmediate(r)); onRevAwait?.(); return 9; },
+        deliverMessage: async () => null,
+        log: () => { },
+    });
+    const rev1 = makeRes();
+    await revHandlers.create({ params: { id: revSid }, headers: { 'x-pi-dish-client': '1' }, body: validDeck }, rev1.res, (() => { }));
+    assert.equal(rev1.out().statusCode, 404, 'review create must refuse with 404 when privateRefused throws');
+    revThrowPrivacy = false;
+    const concurrent = {
+        id: reviewsMod.newReviewId(), sessionId: revSid, createdAt: 1, anchorMessageIndex: 1,
+        spec: reviewsMod.validateReviewSpec(validDeck).spec,
+        media: [], assets: [], status: 'open', submission: null,
+    };
+    onRevAwait = () => { reviewsMod.writeReviews(revSid, [concurrent]); };
+    const rev2 = makeRes();
+    await revHandlers.create({ params: { id: revSid }, headers: { 'x-pi-dish-client': '1' }, body: validDeck }, rev2.res, (() => { }));
+    assert.equal(rev2.out().statusCode, 201);
+    assert.equal(reviewsMod.readReviews(revSid).length, 2, 'review create must re-read stored reviews after await and keep concurrent writes');
 });
