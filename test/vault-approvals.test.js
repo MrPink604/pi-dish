@@ -19,6 +19,9 @@ const os = require("node:os");
 const path = require("node:path");
 const test_types_js_1 = require("./test-types.js");
 const vault_approvals_1 = require("../lib/vault-approvals");
+const vault_attachments_1 = require("../lib/vault-attachments");
+const vault_search_1 = require("../lib/vault-search");
+const sessionKey = require("../lib/session-key");
 const originalHome = process.env.HOME;
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-vault-'));
 process.env.HOME = tmpHome;
@@ -30,9 +33,10 @@ const session = { ref: 'desktop/01a0a845', name: 'Htpc provision', host: 'deskto
 function vault(options = {}) {
     const clock = { now: T0 };
     const notified = [];
-    const stateDir = fs.mkdtempSync(path.join(tmpHome, 'case-'));
+    const stateDir = options.stateDir ?? fs.mkdtempSync(path.join(tmpHome, 'case-'));
     const policyPath = path.join(stateDir, 'vault', vault_approvals_1.VAULT_POLICY_FILE);
     const enrolledPath = path.join(stateDir, 'vault', vault_approvals_1.VAULT_ENROLLED_FILE);
+    const attachmentsPath = path.join(stateDir, 'vault', vault_approvals_1.VAULT_ATTACHMENTS_FILE);
     const auditPath = path.join(stateDir, vault_approvals_1.VAULT_AUDIT_FILE);
     const writePolicy = (data) => {
         fs.mkdirSync(path.dirname(policyPath), { recursive: true, mode: 0o700 });
@@ -47,10 +51,13 @@ function vault(options = {}) {
         now: () => clock.now,
         policyFile: () => policyPath,
         enrolledFile: () => enrolledPath,
+        attachmentsFile: () => attachmentsPath,
         auditFile: () => auditPath,
         auditMaxBytes: options.auditMaxBytes,
+        isPrivateSession: options.isPrivateSession,
+        searchItems: options.searchItems,
     });
-    return { instance, clock, notified, stateDir, policyPath, enrolledPath, auditPath, writePolicy };
+    return { instance, clock, notified, stateDir, policyPath, enrolledPath, attachmentsPath, auditPath, writePolicy };
 }
 let nextId = 0;
 function create(instance, overrides = {}) {
@@ -764,6 +771,442 @@ test('durable audit log is 0600, records every lifecycle event, omits secrets, p
     const budgeted = (0, vault_approvals_1.readVaultAudit)(rotated.auditPath, { limit: 50, maxBytes: 420 });
     assert.ok(budgeted.length >= 1 && budgeted.length < allRead.length, 'tail-read stops within byte budget');
 });
+test('attachments approve exact session, device, item and field subset without notify, and ask on every mismatch', () => {
+    const otherDevice = { name: 'framework', fingerprint: 'cd'.repeat(32) };
+    const ctx = vault();
+    assert.equal(ctx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device, otherDevice] }).ok, true);
+    const nativeA = '019f9834-aaaa-7000-8000-000000000001';
+    const siblingB = '019f9834-bbbb-7000-8000-000000000002'; // shares first 8 hex chars!
+    const ompRoute = sessionKey.encodeSessionKey('omp', nativeA);
+    const attached = ctx.instance.attach({
+        hostId: 'host-1', sessionId: ompRoute, sessionName: 'Work', device: device.fingerprint,
+        itemId: 'bw_item_1', item: 'github token', fields: ['username', 'password', 'field:api-key'], ttlSec: 3600,
+    });
+    assert.ok(attached.ok, attached.ok ? '' : attached.error);
+    assert.equal(attached.value.sessionId, ompRoute);
+    assert.equal(attached.value.nativeId, nativeA);
+    assert.equal(attached.value.expiresAt, T0 + 3600_000);
+    assert.equal(fs.statSync(ctx.attachmentsPath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(path.dirname(ctx.attachmentsPath)).mode & 0o777, 0o700);
+    // Matching field subset approves immediately without notify and increments uses.
+    const fullRef = `desktop/${nativeA}`;
+    const hit1 = created(ctx.instance, { itemId: 'bw_item_1', item: 'github token', fields: ['password'], session: { ref: fullRef, name: 'Work', host: 'desktop' } });
+    assert.equal(hit1.status, 'approved');
+    assert.equal(hit1.auto, true);
+    assert.equal(ctx.notified.length, 0);
+    const hit2 = created(ctx.instance, {
+        itemId: 'bw_item_1', item: 'github token', fields: ['password', 'field:api-key'],
+        origin: 'https://github.com', itemUris: ['https://github.com/login'],
+        session: { ref: fullRef, name: 'Work', host: 'desktop' },
+    });
+    assert.equal(hit2.status, 'approved');
+    assert.equal(ctx.notified.length, 0);
+    const [listed] = ctx.instance.overview().attachments;
+    assert.equal(listed.uses, 2);
+    assert.equal(listed.lastUsedAt, T0);
+    // Audit returns by: "attachment" and sessionRef; ordinary requests omit sessionRef on disk.
+    const auditEntries = ctx.instance.audit({ limit: 10 });
+    assert.equal(auditEntries[0].by, 'attachment');
+    assert.equal(auditEntries[0].sessionRef, fullRef);
+    // Every mismatch must ask (status: pending, notify called).
+    const cases = [
+        ['sibling sharing 8-char prefix', { itemId: 'bw_item_1', fields: ['password'], session: { ref: `desktop/${siblingB}`, host: 'desktop' } }],
+        ['short 8-char ref', { itemId: 'bw_item_1', fields: ['password'], session: { ref: 'desktop/019f9834', host: 'desktop' } }],
+        ['other device', { device: otherDevice, itemId: 'bw_item_1', fields: ['password'], session: { ref: fullRef, host: 'desktop' } }],
+        ['extra field', { itemId: 'bw_item_1', fields: ['password', 'totp'], session: { ref: fullRef, host: 'desktop' } }],
+        ['null itemId (old listener)', { itemId: undefined, item: 'github token', fields: ['password'], session: { ref: fullRef, host: 'desktop' } }],
+        ['origin mismatch', { itemId: 'bw_item_1', fields: ['password'], origin: 'https://evil.example', itemUris: ['https://github.com'], session: { ref: fullRef, host: 'desktop' } }],
+        ['create action', { action: 'create', folder: 'agent-created', itemId: 'bw_item_1', fields: ['password'], session: { ref: fullRef, host: 'desktop' } }],
+        ['no session claim', { itemId: 'bw_item_1', fields: ['password'], session: null }],
+    ];
+    for (const [label, overrides] of cases) {
+        const before = ctx.notified.length;
+        const req = created(ctx.instance, overrides);
+        assert.equal(req.status, 'pending', label);
+        assert.equal(ctx.notified.length, before + 1, `${label} must notify`);
+    }
+    const rawAuditLines = fs.readFileSync(ctx.auditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal('sessionRef' in rawAuditLines[rawAuditLines.length - 1], false, 'ordinary requests omit sessionRef on disk');
+    // Expiry takes effect immediately at the boundary.
+    ctx.clock.now = T0 + 3600_000;
+    assert.deepEqual(ctx.instance.overview().attachments, []);
+    const expiredReq = created(ctx.instance, {
+        itemId: 'bw_item_1', fields: ['password'], session: { ref: fullRef, host: 'desktop' }, expiresAt: ctx.clock.now + 60_000,
+    });
+    assert.equal(expiredReq.status, 'pending');
+    // Unlimited expiry (ttlSec: null) stays alive until explicitly removed.
+    const perm = ctx.instance.attach({
+        hostId: 'host-1', sessionId: ompRoute, device: device.fingerprint,
+        itemId: 'bw_item_1', item: 'github token', fields: ['password'], ttlSec: null,
+    });
+    assert.ok(perm.ok);
+    assert.equal(perm.value.expiresAt, null);
+    ctx.clock.now = T0 + 365 * 86400_000;
+    assert.equal(created(ctx.instance, {
+        itemId: 'bw_item_1', fields: ['password'], session: { ref: fullRef, host: 'desktop' }, expiresAt: ctx.clock.now + 60_000,
+    }).status, 'approved');
+    assert.equal(ctx.instance.removeAttachment(perm.value.id).ok, true);
+    assert.equal(ctx.instance.removeAttachment(perm.value.id).ok, false);
+    assert.equal(created(ctx.instance, {
+        itemId: 'bw_item_1', fields: ['password'], session: { ref: fullRef, host: 'desktop' }, expiresAt: ctx.clock.now + 60_000,
+    }).status, 'pending');
+});
+test('attachments enforce policy at attach and use, refuse audit failure, and reject invalid/private/unsupported sessions', () => {
+    const privateIds = new Set(['019f9834-priv-7000-8000-000000000001']);
+    const ctx = vault({
+        isPrivateSession: id => privateIds.has(id),
+        policy: {
+            devices: {
+                [restrictedDevice.fingerprint]: { name: 'cu-tight', allowFolder: 'cu-sandbox', allowedFields: ['username', 'password'], allowWindow: false },
+                [device.fingerprint]: { name: 'dev-fields', allowFolder: 'work', allowedFields: ['username', 'password'], allowWindow: true },
+            },
+        },
+    });
+    assert.equal(ctx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device, restrictedDevice] }).ok, true);
+    const validPi = '019f9834-pub1-7000-8000-000000000001';
+    const baseAttach = { hostId: 'host-1', sessionId: validPi, device: device.fingerprint, itemId: 'bw-1', item: 'gh', fields: ['password'], ttlSec: 86400 };
+    // Policy at attach: allowWindow:false, disallowed field, unknown device.
+    const noWindow = ctx.instance.attach({ ...baseAttach, device: restrictedDevice.fingerprint });
+    assert.equal(noWindow.ok, false);
+    if (!noWindow.ok)
+        assert.equal(noWindow.status, 403);
+    const badField = ctx.instance.attach({ ...baseAttach, fields: ['password', 'notes'] });
+    assert.equal(badField.ok, false);
+    if (!badField.ok)
+        assert.equal(badField.status, 403);
+    const unknownDev = ctx.instance.attach({ ...baseAttach, device: 'ee'.repeat(32) });
+    assert.equal(unknownDev.ok, false);
+    if (!unknownDev.ok)
+        assert.equal(unknownDev.status, 409);
+    // Refused sessions: private, prime, bot, malformed ~sk1_, <=8-char id, bad ttlSec, bad itemId.
+    const badSessions = [
+        ['private', { sessionId: '019f9834-priv-7000-8000-000000000001' }, 403],
+        ['prime', { sessionId: sessionKey.encodeSessionKey('prime', validPi) }, 400],
+        ['bot', { sessionId: sessionKey.encodeSessionKey('bot', validPi) }, 400],
+        ['malformed ~sk1_', { sessionId: '~sk1_not-valid-key' }, 400],
+        ['8-char id', { sessionId: '12345678' }, 400],
+        ['short id', { sessionId: 'ops' }, 400],
+        ['bad ttlSec', { ttlSec: 7200 }, 400],
+        ['missing ttlSec', { ttlSec: undefined }, 400],
+        ['bad itemId', { itemId: 'has space' }, 400],
+    ];
+    for (const [label, overrides, expectedStatus] of badSessions) {
+        const res = ctx.instance.attach({ ...baseAttach, ...overrides });
+        assert.equal(res.ok, false, label);
+        if (!res.ok)
+            assert.equal(res.status, expectedStatus, label);
+    }
+    // Encoded Pi key folds to canonical raw Pi id; agy is also accepted.
+    const encodedPi = sessionKey.encodeSessionKey('pi', validPi);
+    const okAttach = ctx.instance.attach({ ...baseAttach, sessionId: encodedPi });
+    assert.ok(okAttach.ok);
+    assert.equal(okAttach.value.sessionId, validPi);
+    const agyRoute = sessionKey.encodeSessionKey('agy', 'agy-session-123456789');
+    assert.equal(ctx.instance.attach({ ...baseAttach, sessionId: agyRoute }).ok, true);
+    // Tightening policy after attach: wrong folder refused (403); allowWindow:false asks instead of auto-approving.
+    const wrongFolder = create(ctx.instance, {
+        itemId: 'bw-1', folder: 'personal', fields: ['password'], session: { ref: `desktop/${validPi}`, host: 'desktop' },
+    });
+    assert.equal(wrongFolder.ok, false);
+    if (!wrongFolder.ok)
+        assert.equal(wrongFolder.status, 403);
+    ctx.writePolicy({
+        devices: {
+            [device.fingerprint]: { name: 'dev-tight', allowFolder: 'work', allowedFields: ['username', 'password'], allowWindow: false },
+        },
+    });
+    const nowPending = created(ctx.instance, {
+        itemId: 'bw-1', folder: 'work', fields: ['password'], session: { ref: `desktop/${validPi}`, host: 'desktop' },
+    });
+    assert.equal(nowPending.status, 'pending');
+    // Corrupt policies.json refuses new attach (403) — both for an enrolled device and a never-enrolled device.
+    fs.writeFileSync(ctx.policyPath, '{ broken');
+    const brokenPol = ctx.instance.attach({ ...baseAttach, itemId: 'bw-2' });
+    assert.equal(brokenPol.ok, false);
+    if (!brokenPol.ok)
+        assert.equal(brokenPol.status, 403);
+    const unenrolledCtx = vault({ rawPolicyText: '{ broken' });
+    assert.equal(unenrolledCtx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] }).ok, true);
+    const brokenUnenrolled = unenrolledCtx.instance.attach({ ...baseAttach, itemId: 'bw-2' });
+    assert.equal(brokenUnenrolled.ok, false);
+    if (!brokenUnenrolled.ok)
+        assert.equal(brokenUnenrolled.status, 403);
+    // Direct store match() guard also refuses nativeId <= 8 defensively even if bypassed upstream.
+    const storeDir = fs.mkdtempSync(path.join(tmpHome, 'store-short-'));
+    const rawStore = (0, vault_attachments_1.createVaultAttachments)({ file: () => path.join(storeDir, 'attachments.json'), now: () => T0 });
+    const forcedShort = rawStore.attach({
+        hostId: 'h', sessionId: 'ops', nativeId: 'ops', sessionName: null, device,
+        itemId: 'bw-short', item: 'Short', fields: ['password'], createdAt: T0, expiresAt: null,
+    });
+    assert.ok(forcedShort.ok);
+    assert.equal(rawStore.match({ fingerprint: device.fingerprint, nativeId: 'ops', itemId: 'bw-short', fields: ['password'] }), null);
+    // Restore policy and test audit failure refuses attachment auto-approval without incrementing uses.
+    ctx.writePolicy({
+        devices: { [device.fingerprint]: { name: 'dev-fields', allowFolder: 'work', allowedFields: ['username', 'password'], allowWindow: true } },
+    });
+    fs.rmSync(ctx.auditPath, { force: true });
+    fs.mkdirSync(ctx.auditPath);
+    const auditFail = create(ctx.instance, {
+        itemId: 'bw-1', folder: 'work', fields: ['password'], session: { ref: `desktop/${validPi}`, host: 'desktop' },
+    });
+    assert.equal(auditFail.ok, false);
+    if (!auditFail.ok)
+        assert.equal(auditFail.status, 500);
+    const current = ctx.instance.overview().attachments.find(a => a.id === okAttach.value.id);
+    assert.equal(current?.uses, 0, 'failed audit must not increment uses');
+});
+test('attachments persist across restart, handle malformed files, replace, 100 cap, 301-char refs, push shortening and save failures', () => {
+    const ctx = vault();
+    assert.equal(ctx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] }).ok, true);
+    // 301-char ref (100-char host + '/' + 200-char nativeId) works end-to-end; 321-char ref fails 400.
+    const longNative = 's'.repeat(200);
+    const longRef = `${'h'.repeat(100)}/${longNative}`;
+    assert.equal(longRef.length, 301);
+    const longAttach = ctx.instance.attach({
+        hostId: 'host-1', sessionId: longNative, device: device.fingerprint, itemId: 'bw-long', item: 'Long Ref Item', fields: ['password'], ttlSec: 3600,
+    });
+    assert.ok(longAttach.ok);
+    const longHit = created(ctx.instance, { itemId: 'bw-long', item: 'Long Ref Item', fields: ['password'], session: { ref: longRef, host: 'h'.repeat(100) } });
+    assert.equal(longHit.status, 'approved');
+    assert.equal(ctx.instance.audit({ limit: 1 })[0].sessionRef, longRef);
+    assert.equal(create(ctx.instance, { session: { ref: 'x'.repeat(321) } }).ok, false);
+    // Push payload shortens a full native id when session.name is absent.
+    const unnamedPush = (0, vault_approvals_1.vaultPushPayload)(created(ctx.instance, {
+        itemId: 'other', item: 'gh', fields: ['password'],
+        session: { ref: 'desktop/2026-09-05T09-07-03-291Z_01a0a845-cc06-772e-9e2c-51ae78b25cf6', name: null, host: 'desktop' },
+    }));
+    assert.equal(unnamedPush.body, 'desktop/01a0a845 on desktop wants gh (password) — install rocprofiler');
+    // Restart keeps unexpired entries and their use count, dropping expired ones.
+    const expSoon = ctx.instance.attach({
+        hostId: 'host-1', sessionId: '019f9834-soon-7000-8000-000000000001', device: device.fingerprint,
+        itemId: 'bw-soon', item: 'Soon', fields: ['password'], ttlSec: 3600,
+    });
+    assert.ok(expSoon.ok);
+    const restarted = vault({ stateDir: ctx.stateDir });
+    restarted.clock.now = T0 + 1800_000;
+    assert.equal(restarted.instance.overview().attachments.length, 2);
+    assert.equal(restarted.instance.overview().attachments.find(a => a.itemId === 'bw-long')?.uses, 1);
+    assert.equal(created(restarted.instance, {
+        itemId: 'bw-long', item: 'Long Ref Item', fields: ['password'], session: { ref: longRef }, expiresAt: restarted.clock.now + 60_000,
+    }).status, 'approved');
+    // Malformed attachments.json fails closed (logged and empty).
+    for (const bad of [
+        '{ bad json',
+        JSON.stringify({ version: 2, attachments: [] }),
+        JSON.stringify({ version: 1, attachments: [{ id: '1', hostId: 'h', sessionId: 'short', nativeId: 'short', sessionName: null, device, itemId: 'x', item: 'x', fields: ['password'], createdAt: T0, expiresAt: null, uses: 0, lastUsedAt: null }] }),
+    ]) {
+        const malDir = fs.mkdtempSync(path.join(tmpHome, 'mal-'));
+        const malFile = path.join(malDir, 'vault', vault_approvals_1.VAULT_ATTACHMENTS_FILE);
+        fs.mkdirSync(path.dirname(malFile), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(malFile, bad);
+        const logged = [];
+        const origErr = console.error;
+        console.error = (...args) => { logged.push(args.map(String).join(' ')); };
+        try {
+            const m = vault({ stateDir: malDir });
+            assert.deepEqual(m.instance.overview().attachments, [], bad);
+        }
+        finally {
+            console.error = origErr;
+        }
+        assert.ok(logged.some(line => line.includes('malformed attachments file')), bad);
+    }
+    // 100-entry cap and replace semantics (replace succeeds even at cap).
+    const cap = vault();
+    assert.equal(cap.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] }).ok, true);
+    for (let i = 0; i < 100; i += 1) {
+        const res = cap.instance.attach({
+            hostId: 'h', sessionId: `session-cap-${String(i).padStart(4, '0')}`, device: device.fingerprint,
+            itemId: `item-${i}`, item: `Item ${i}`, fields: ['password'], ttlSec: null,
+        });
+        assert.ok(res.ok, `attach ${i}`);
+    }
+    const over = cap.instance.attach({
+        hostId: 'h', sessionId: 'session-cap-extra', device: device.fingerprint,
+        itemId: 'item-100', item: 'Over', fields: ['password'], ttlSec: null,
+    });
+    assert.equal(over.ok, false);
+    if (!over.ok)
+        assert.equal(over.status, 409);
+    // Replacing an existing (nativeId, fingerprint, itemId) works even at 100 entries.
+    const replaced = cap.instance.attach({
+        hostId: 'h', sessionId: 'session-cap-0000', device: device.fingerprint,
+        itemId: 'item-0', item: 'Item 0 Updated', fields: ['username', 'password'], ttlSec: 3600,
+    });
+    assert.ok(replaced.ok);
+    assert.equal(cap.instance.overview().attachments.length, 100);
+    assert.equal(replaced.value.item, 'Item 0 Updated');
+    assert.deepEqual(replaced.value.fields, ['username', 'password']);
+    // Save failure on attach leaves memory unchanged and returns 500.
+    // Save failure on remove takes effect in memory immediately and stays removed on next poll & request.
+    const sf = vault();
+    assert.equal(sf.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] }).ok, true);
+    const kept = sf.instance.attach({
+        hostId: 'h', sessionId: '019f9834-save-7000-8000-000000000001', device: device.fingerprint,
+        itemId: 'bw-keep', item: 'Keep', fields: ['password'], ttlSec: null,
+    });
+    assert.ok(kept.ok);
+    const vaultDir = path.dirname(sf.attachmentsPath);
+    fs.chmodSync(vaultDir, 0o500);
+    try {
+        const failedAttach = sf.instance.attach({
+            hostId: 'h', sessionId: '019f9834-fail-7000-8000-000000000002', device: device.fingerprint,
+            itemId: 'bw-fail', item: 'Fail', fields: ['password'], ttlSec: null,
+        });
+        assert.equal(failedAttach.ok, false);
+        if (!failedAttach.ok)
+            assert.equal(failedAttach.status, 500);
+        assert.equal(sf.instance.overview().attachments.length, 1, 'failed attach leaves memory unchanged');
+        // Best-effort recordUse never blocks release even when attachments dir is read-only.
+        const usedWhileRo = created(sf.instance, {
+            itemId: 'bw-keep', item: 'Keep', fields: ['password'], session: { ref: 'desktop/019f9834-save-7000-8000-000000000001' },
+        });
+        assert.equal(usedWhileRo.status, 'approved');
+        // Removal whose save fails returns 500 AND stays removed in memory on next poll and request.
+        const failedRemove = sf.instance.removeAttachment(kept.value.id);
+        assert.equal(failedRemove.ok, false);
+        if (!failedRemove.ok) {
+            assert.equal(failedRemove.status, 500);
+            assert.match(failedRemove.error, /restart/);
+        }
+        assert.deepEqual(sf.instance.overview().attachments, [], 'removed entry must not resurrect on next poll');
+        assert.equal(created(sf.instance, {
+            itemId: 'bw-keep', item: 'Keep', fields: ['password'], session: { ref: 'desktop/019f9834-save-7000-8000-000000000001' },
+        }).status, 'pending', 'removed entry must not match even if disk save failed');
+    }
+    finally {
+        fs.chmodSync(vaultDir, 0o700);
+    }
+});
+test('vault search validates listener state, text bounds, concurrency, timeout, bad JSON, dash-prefixed text and never leaks search text', async () => {
+    const dir = fs.mkdtempSync(path.join(tmpHome, 'search-'));
+    const stubScript = path.join(dir, 'fake-vault-cli.js');
+    const seenArgsFile = path.join(dir, 'seen.json');
+    fs.writeFileSync(stubScript, `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.writeFileSync(${JSON.stringify(seenArgsFile)}, JSON.stringify({ args, envKeys: Object.keys(process.env) }));
+const mode = process.env.STUB_MODE || 'ok';
+if (mode === 'slow') { setTimeout(() => process.stdout.write(JSON.stringify({ results: [], truncated: false })), 250); return; }
+if (mode === 'badjson') { process.stdout.write('not-json'); return; }
+if (mode === 'fail-silent') { process.exit(1); }
+if (mode === 'fail-stderr') { process.stderr.write('line 1\\nlast stderr reason\\n'); process.exit(1); }
+process.stdout.write(JSON.stringify({
+  results: [{ id: 'bw_1', name: 'github', kind: 'login', uris: ['https://github.com'], fields: ['password', 'field:token'], secretExtra: 'DROP_ME' }],
+  truncated: false,
+}));
+`);
+    const search = (0, vault_search_1.createVaultSearch)(dir, {
+        scriptPath: stubScript,
+        timeoutMs: 350,
+        env: () => ({ PATH: process.env.PATH || '', HOME: tmpHome, PI_DISH_TOKEN: 'NEVER_PASS_TOKEN' }),
+    });
+    const modeFile = path.join(dir, 'mode.txt');
+    fs.writeFileSync(modeFile, 'ok');
+    fs.writeFileSync(stubScript, `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.writeFileSync(${JSON.stringify(seenArgsFile)}, JSON.stringify({ args, envKeys: Object.keys(process.env) }));
+const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+if (mode === 'slow') { setTimeout(() => process.stdout.write(JSON.stringify({ results: [], truncated: false })), 1200); return; }
+if (mode === 'medium') { setTimeout(() => process.stdout.write(JSON.stringify({ results: [], truncated: false })), 100); return; }
+if (mode === 'badjson') { process.stdout.write('not-json'); return; }
+if (mode === 'fail-silent') { process.exit(1); }
+if (mode === 'fail-stderr') { process.stderr.write('first\\nlast stderr reason\\n'); process.exit(1); }
+process.stdout.write(JSON.stringify({
+  results: [{ id: 'bw_1', name: 'github', kind: 'login', uris: ['https://github.com'], fields: ['password', 'field:token'], secretExtra: 'DROP_ME' }],
+  truncated: true,
+}));
+`);
+    const ctx = vault({ searchItems: search });
+    // Invalid text -> 400 before checking listener.
+    for (const bad of [{}, { text: 42 }, { text: 'a'.repeat(201) }, { text: 'a\nb' }]) {
+        const res = await ctx.instance.searchItems(bad);
+        assert.equal(res.ok, false);
+        if (!res.ok)
+            assert.equal(res.status, 400);
+    }
+    // Offline (no status) -> 503.
+    const offline = await ctx.instance.searchItems({ text: '' });
+    assert.equal(offline.ok, false);
+    if (!offline.ok)
+        assert.equal(offline.status, 503);
+    // Locked -> 409.
+    ctx.instance.reportStatus({ state: 'locked', devices: [device] });
+    const locked = await ctx.instance.searchItems({ text: '' });
+    assert.equal(locked.ok, false);
+    if (!locked.ok)
+        assert.equal(locked.status, 409);
+    // Ready -> 200 for empty text and dash-prefixed text (leading space prevents flag interpretation).
+    ctx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] });
+    const emptyOk = await ctx.instance.searchItems({ text: '' });
+    assert.ok(emptyOk.ok);
+    assert.deepEqual(emptyOk.value, {
+        results: [{ id: 'bw_1', name: 'github', kind: 'login', uris: ['https://github.com'], fields: ['password', 'field:token'] }],
+        truncated: true,
+    });
+    const dashOk = await ctx.instance.searchItems({ text: '--help' });
+    assert.ok(dashOk.ok);
+    const seen = JSON.parse(fs.readFileSync(seenArgsFile, 'utf8'));
+    assert.deepEqual(seen.args, ['search', '--json', ' --help']);
+    assert.equal(seen.envKeys.includes('PI_DISH_TOKEN'), false, 'auth token must never reach search child');
+    // Stale listener -> 503.
+    ctx.clock.now = T0 + vault_approvals_1.LISTENER_STALE_MS + 1;
+    const stale = await ctx.instance.searchItems({ text: '' });
+    assert.equal(stale.ok, false);
+    if (!stale.ok)
+        assert.equal(stale.status, 503);
+    ctx.clock.now = T0;
+    ctx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] });
+    // Busy (429) while another search is in flight.
+    fs.writeFileSync(modeFile, 'medium');
+    const firstP = ctx.instance.searchItems({ text: 'one' });
+    const second = await ctx.instance.searchItems({ text: 'two' });
+    assert.equal(second.ok, false);
+    if (!second.ok)
+        assert.equal(second.status, 429);
+    assert.equal((await firstP).ok, true);
+    // Timeout -> 502 "search timed out", never leaking query text.
+    const secretQuery = 'SENSITIVE_QUERY_MARKER_42';
+    const logs = [];
+    const origErr = console.error;
+    console.error = (...args) => { logs.push(args.map(String).join(' ')); };
+    try {
+        fs.writeFileSync(modeFile, 'slow');
+        const timedOut = await ctx.instance.searchItems({ text: secretQuery });
+        assert.equal(timedOut.ok, false);
+        if (!timedOut.ok) {
+            assert.equal(timedOut.status, 502);
+            assert.equal(timedOut.error, 'search timed out');
+        }
+        // Bad JSON -> 502.
+        fs.writeFileSync(modeFile, 'badjson');
+        const badJson = await ctx.instance.searchItems({ text: secretQuery });
+        assert.equal(badJson.ok, false);
+        if (!badJson.ok)
+            assert.equal(badJson.status, 502);
+        // Failing CLI with stderr returns last stderr line.
+        fs.writeFileSync(modeFile, 'fail-stderr');
+        const failStderr = await ctx.instance.searchItems({ text: secretQuery });
+        assert.equal(failStderr.ok, false);
+        if (!failStderr.ok) {
+            assert.equal(failStderr.status, 502);
+            assert.equal(failStderr.error, 'last stderr reason');
+        }
+        // Failing CLI with NO stderr leaks NO search text to reply or log!
+        fs.writeFileSync(modeFile, 'fail-silent');
+        const failSilent = await ctx.instance.searchItems({ text: secretQuery });
+        assert.equal(failSilent.ok, false);
+        if (!failSilent.ok) {
+            assert.equal(failSilent.status, 502);
+            assert.equal(failSilent.error.includes(secretQuery), false);
+        }
+    }
+    finally {
+        console.error = origErr;
+    }
+    assert.equal(logs.join('\n').includes(secretQuery), false, 'search text must never be logged');
+});
 test.describe('server routes', () => {
     const server = require('../server.js');
     let base = '';
@@ -904,5 +1347,114 @@ test.describe('server routes', () => {
         ]);
         assert.equal((await call('GET', '/api/vault/audit?limit=abc')).status, 400);
         assert.equal((await call('GET', '/api/vault/audit?device=bad-fp')).status, 400);
+    });
+    test('attachments routes, private-session 403, mid-request removal, search route, capability and secret-leak check work end-to-end', async () => {
+        // Host advertises vaultAttachmentsV1 capability.
+        const hostRes = await call('GET', '/api/host');
+        assert.equal(hostRes.status, 200);
+        const hostBody = (0, test_types_js_1.record)(hostRes.body);
+        assert.equal((0, test_types_js_1.record)(hostBody.capabilities).vaultAttachmentsV1, true);
+        const hostId = String(hostBody.hostId);
+        // Prepare stub aac that returns a listing (sneaking a secret marker into an extra property) and handles search.
+        const MARKER = 'MARKER_SECRET_VALUE_98765';
+        const fakeAac = path.join(tmpHome, 'fake-aac-search');
+        fs.writeFileSync(fakeAac, `#!${process.execPath}
+const listing = { results: [{ id: 'bw_live_1', name: 'staging key', kind: 'login', uris: ['https://staging.lan'], fields: ['password'], password: ${JSON.stringify(MARKER)} }], truncated: false };
+process.stdout.write(JSON.stringify({ success: true, credential: { notes: JSON.stringify(listing) } }));
+`, { mode: 0o755 });
+        const prevAac = process.env.AAC_BIN;
+        process.env.AAC_BIN = fakeAac;
+        const logs = [];
+        const origErr = console.error;
+        console.error = (...args) => { logs.push(args.map(String).join(' ')); };
+        try {
+            // Clear restrictedDevice policy from previous test so desktop is clean and listener is ready.
+            assert.equal((await call('POST', '/api/vault/bridge/status', { state: 'ready', account: 'me@example.com', devices: [device] }, token)).status, 204);
+            const searchRes = await call('POST', '/api/vault/items/search', { text: '--staging' });
+            assert.equal(searchRes.status, 200);
+            assert.equal(searchRes.headers.get('cache-control'), 'private, no-store');
+            assert.deepEqual(searchRes.body, {
+                results: [{ id: 'bw_live_1', name: 'staging key', kind: 'login', uris: ['https://staging.lan'], fields: ['password'] }],
+                truncated: false,
+            });
+            // Private session on the hub is refused with 403.
+            const privateId = '019f9834-priv-7000-8000-000000009999';
+            const privDir = path.join(tmpHome, '.local', 'state', 'pi-dish', 'private-sessions', 'pi');
+            fs.mkdirSync(privDir, { recursive: true, mode: 0o700 });
+            fs.writeFileSync(path.join(privDir, `${privateId}.jsonl`), `${JSON.stringify({ type: 'session', version: 3, id: privateId, cwd: '/tmp' })}\n`);
+            const privRes = await call('POST', '/api/vault/attachments', {
+                hostId, sessionId: privateId, device: device.fingerprint, itemId: 'bw_live_1', item: 'staging key', fields: ['password'], ttlSec: 3600,
+            });
+            assert.equal(privRes.status, 403);
+            // Attach to a public session, verify overview and auto-approval + audit.
+            const pubId = '019f9834-pub2-7000-8000-000000008888';
+            const attachRes = await call('POST', '/api/vault/attachments', {
+                hostId, sessionId: pubId, sessionName: 'Deploy', device: device.fingerprint,
+                itemId: 'bw_live_1', item: 'staging key', fields: ['password'], ttlSec: 3600,
+            });
+            assert.equal(attachRes.status, 201);
+            const attachmentId = String((0, test_types_js_1.record)((0, test_types_js_1.record)(attachRes.body).attachment).id);
+            const overview1 = await call('GET', '/api/vault');
+            assert.equal((0, test_types_js_1.records)((0, test_types_js_1.record)(overview1.body).attachments).some(a => a.id === attachmentId), true);
+            const autoReq = await call('POST', '/api/vault/bridge/requests', {
+                id: 'bridge-attach-hit-1', device, itemId: 'bw_live_1', item: 'staging key', fields: ['password'],
+                session: { ref: `desktop/${pubId}`, name: 'Deploy', host: 'desktop' }, expiresAt: Date.now() + 60_000,
+            }, token);
+            assert.deepEqual({ status: autoReq.status, body: autoReq.body }, { status: 201, body: { status: 'approved' } });
+            // Simulate the stub listener + aac releasing MARKER into one child command after an approved bridge reply.
+            const releaseStub = path.join(tmpHome, 'fake-aac-release');
+            fs.writeFileSync(releaseStub, `#!${process.execPath}
+const argv = process.argv.slice(2);
+const cmd = argv.slice(argv.indexOf('--') + 1);
+const child = require('node:child_process').spawnSync(cmd[0], cmd.slice(1), {
+  env: { ...process.env, SECRET_VAR: ${JSON.stringify(MARKER)} }, stdio: 'inherit',
+});
+process.exit(child.status ?? 1);
+`, { mode: 0o755 });
+            const cliPath = path.join(__dirname, '..', 'skills', 'pi-dish-vault', 'scripts', 'pi-dish-vault.js');
+            const released = require('node:child_process').spawnSync(process.execPath, [
+                cliPath, 'run', '--item', 'bw_live_1', '--env', 'SECRET_VAR=password', '--',
+                process.execPath, '-e', `process.exit(process.env.SECRET_VAR === ${JSON.stringify(MARKER)} ? 0 : 2)`,
+            ], { env: { ...process.env, HOME: tmpHome, AAC_BIN: releaseStub, PI_DISH_URL: base, PI_DISH_SESSION_ID: '' }, encoding: 'utf8' });
+            assert.equal(released.status, 0, released.stderr);
+            const auditRes = await call('GET', '/api/vault/audit?limit=5');
+            const hitAudit = (0, test_types_js_1.records)((0, test_types_js_1.record)(auditRes.body).entries).find(e => e.requestId === 'bridge-attach-hit-1');
+            assert.equal(hitAudit?.by, 'attachment');
+            assert.equal(hitAudit?.sessionRef, `desktop/${pubId}`);
+            // Removal mid-request: simulate an in-flight listener pausing before POSTing the bridge request while DELETE completes.
+            let releaseBridgePost;
+            const inFlight = new Promise(resolve => { releaseBridgePost = resolve; }).then(() => call('POST', '/api/vault/bridge/requests', {
+                id: 'bridge-attach-midremove-2', device, itemId: 'bw_live_1', item: 'staging key', fields: ['password'],
+                session: { ref: `desktop/${pubId}`, name: 'Deploy', host: 'desktop' }, expiresAt: Date.now() + 60_000,
+            }, token));
+            const delRes = await call('DELETE', `/api/vault/attachments/${attachmentId}`);
+            assert.equal(delRes.status, 204);
+            releaseBridgePost();
+            const afterRemove = await inFlight;
+            assert.deepEqual({ status: afterRemove.status, body: afterRemove.body }, { status: 201, body: { status: 'pending' } });
+            assert.equal((await call('DELETE', `/api/vault/attachments/${attachmentId}`)).status, 404);
+            // Leak check: marker value must never appear in attachments file, audit, logs, or any API reply.
+            const attachFile = path.join(tmpHome, '.pi', 'dish', 'vault', vault_approvals_1.VAULT_ATTACHMENTS_FILE);
+            const auditFile = path.join(tmpHome, '.pi', 'dish', vault_approvals_1.VAULT_AUDIT_FILE);
+            for (const blob of [
+                fs.readFileSync(attachFile, 'utf8'),
+                fs.readFileSync(auditFile, 'utf8'),
+                logs.join('\n'),
+                JSON.stringify(searchRes.body),
+                JSON.stringify(attachRes.body),
+                JSON.stringify(overview1.body),
+                JSON.stringify(autoReq.body),
+                JSON.stringify(auditRes.body),
+            ]) {
+                assert.equal(blob.includes(MARKER), false, 'secret marker must never leak');
+            }
+        }
+        finally {
+            console.error = origErr;
+            if (prevAac === undefined)
+                delete process.env.AAC_BIN;
+            else
+                process.env.AAC_BIN = prevAac;
+        }
     });
 });

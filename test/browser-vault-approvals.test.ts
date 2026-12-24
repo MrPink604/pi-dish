@@ -1,7 +1,7 @@
 import { loadBrowser } from './browser-vm.js';
 import test = require('node:test');
 import assert = require('node:assert/strict');
-const { decodeVaultOverview, vaultCardsHtml, vaultPanelHtml, vaultListenerText, vaultRequestSession } = loadBrowser();
+const { decodeVaultOverview, vaultCardsHtml, vaultPanelHtml, vaultListenerText, vaultRequestSession } = loadBrowser({ atob });
 
 const NOW = Date.parse('2026-10-19T00:00:00Z');
 const wire = {
@@ -27,14 +27,20 @@ test('the overview keeps usable requests and grants and drops malformed rows', (
 
 test('a request resolves to its session only on the host its ref names', () => {
   const [request] = decodeVaultOverview(wire).pending;
+  const ompRoute = '~sk1_' + Buffer.from(JSON.stringify(['omp', '2026-09-05T09-07-03-291Z_01a0a846-cc06-772e-9e2c-51ae78b25cf6'])).toString('base64url');
   const sessions = [
     { id: '01a0a845-cc06-772e-9e2c-51ae78b25cf6', host: 'h-framework', hostLabel: 'framework' },
     { id: '01a0a845-cc06-772e-9e2c-51ae78b25cf6', host: 'h-desktop', hostLabel: 'desktop' },
     { id: '01a0a999-0000-0000-0000-000000000000', host: 'h-desktop', hostLabel: 'desktop' },
+    { id: ompRoute, host: 'h-desktop', hostLabel: 'desktop' },
   ];
   assert.equal(vaultRequestSession(request, sessions)?.host, 'h-desktop');
   assert.equal(vaultRequestSession(request, sessions.slice(0, 1)), null);
   assert.equal(vaultRequestSession({ ...request, sessionRef: '' }, sessions), null);
+  // Mixed versions: old/current browser ignores overview.attachments and resolves full native-id refs from a new CLI.
+  assert.equal(decodeVaultOverview({ ...wire, attachments: [{ id: 'a1' }] }).pending.length, 1);
+  assert.equal(vaultRequestSession({ sessionRef: 'desktop/01a0a845-cc06-772e-9e2c-51ae78b25cf6', sessionHost: 'desktop' }, sessions)?.host, 'h-desktop');
+  assert.equal(vaultRequestSession({ sessionRef: 'desktop/2026-09-05T09-07-03-291Z_01a0a846-cc06-772e-9e2c-51ae78b25cf6', sessionHost: 'desktop' }, sessions)?.id, ompRoute);
 });
 
 test('in-session cards omit the session line; panel cards link to it; claims render inert', () => {

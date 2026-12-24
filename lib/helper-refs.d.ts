@@ -87,7 +87,24 @@ export declare function sessionRefField(value: unknown): string;
 export declare function formatSessionRefContext(entries?: readonly RefContextEntry[] | null): string;
 /** Unresolvable tokens contribute nothing. */
 export declare function appendSessionRefContext(text: unknown, entries?: readonly RefContextEntry[] | null): string;
-/** Inverse of appendSessionRefContext. */
+export declare const VAULT_FIELDS: readonly ['username', 'password', 'totp', 'uri', 'notes'];
+/** A built-in field, or `field:<name>` for a custom (text or hidden) field of the item. */
+export type VaultField = typeof VAULT_FIELDS[number] | `field:${string}`;
+export declare const VAULT_CUSTOM_FIELD_RE: RegExp;
+export declare const VAULT_ITEM_ID_RE: RegExp;
+export interface VaultAttachmentHint {
+    readonly item: string;
+    readonly name: string;
+    readonly fields: readonly VaultField[];
+    readonly until?: string;
+}
+export declare function decodeVaultFieldList(value: readonly unknown[]): VaultField[] | null;
+export declare function decodeVaultFields(value: unknown): VaultField[] | null;
+export declare const VAULT_ATTACHMENTS_BLOCK_RE: RegExp;
+export declare const VAULT_ATTACHMENTS_PREAMBLE: string;
+/** Appends a `<vault-attachments>` block when valid hints are present; invalid rows are dropped. */
+export declare function appendVaultAttachmentsContext(text: unknown, entries?: unknown): string;
+/** Inverse of appendSessionRefContext and appendVaultAttachmentsContext. */
 export declare function splitSessionRefContext(text: unknown): {
     text: string;
     refs: {
@@ -97,6 +114,7 @@ export declare function splitSessionRefContext(text: unknown): {
         cwd: string;
         isActive: boolean;
     }[];
+    vault?: VaultAttachmentHint[];
 };
 /**
  * Fuzzy name match, then cwd, then id/alias prefix. Live sessions outrank

@@ -65,6 +65,7 @@ export interface RegistryEntry {
   sessionId: unknown;
   nativeSessionId?: unknown;
   harnessId?: unknown;
+  sessionFile?: unknown;
   socketPath?: unknown;
   cwd?: unknown;
   name?: unknown;
@@ -189,14 +190,20 @@ function parentPid(pid: number): number | null {
   }
 }
 
-function ancestorPids() {
-  const result = new Set<number>();
+function ancestorPidDepths() {
+  const result = new Map<number, number>();
   let pid: number | null = process.pid;
+  let depth = 0;
   while (pid && !result.has(pid)) {
-    result.add(pid);
+    result.set(pid, depth++);
     pid = parentPid(pid);
   }
   return result;
+}
+
+function isNestedSessionFile(entry: RegistryEntry): boolean {
+  return typeof entry.sessionFile === 'string' && !!entry.sessionFile && !entry.sessionFile.includes('\0')
+    && fs.existsSync(`${path.dirname(entry.sessionFile)}.jsonl`);
 }
 
 function pidAlive(pid: number) {
@@ -283,10 +290,12 @@ function discoverSessionWithSource(explicit?: string, options: { noneMessage?: s
   if (explicit) return { id: explicit, source: 'explicit' };
   if (process.env.PI_DISH_SESSION_ID) return { id: process.env.PI_DISH_SESSION_ID, source: 'env' };
   const entries = registryEntries();
-  const ancestors = ancestorPids();
+  const ancestors = ancestorPidDepths();
   const byPid = entries.filter((entry) => typeof entry.pid === 'number' && Number.isInteger(entry.pid) && ancestors.has(entry.pid));
   if (byPid.length) {
-    byPid.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    byPid.sort((a, b) => (ancestors.get(a.pid as number)! - ancestors.get(b.pid as number)!)
+      || (Number(isNestedSessionFile(a)) - Number(isNestedSessionFile(b)))
+      || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     return { id: registryRouteId(byPid[0]), source: 'pid' };
   }
   const cwd = path.resolve(process.cwd());

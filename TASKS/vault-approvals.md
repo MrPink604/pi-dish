@@ -123,13 +123,30 @@ reads it.
 
 | Method | Path | Body / result |
 | --- | --- | --- |
-| `GET` | `/api/vault` | `{ listener: { state, account, devices, updatedAt, stale } \| null, pending: Request[], recent: Request[] (last 20 decided), grants: Grant[] }` |
+| `GET` | `/api/vault` | `{ listener: { state, account, devices, updatedAt, stale } \| null, pending: Request[], recent: Request[] (last 20 decided), grants: Grant[], attachments: Attachment[] }` |
+| `POST` | `/api/vault/items/search` | `{ text }` (0–200 chars, no control chars) → `{ results: [{ id, name, kind, uris, fields }], truncated }` (hub's own `pi-dish-vault search --json`; 409 locked, 503 offline, 429 busy, 502 CLI failure). |
+| `POST` | `/api/vault/attachments` | `{ hostId, sessionId, sessionName?, device: "<fingerprint>", itemId, item, fields, ttlSec: 3600 \| 86400 \| null }` → `201 { attachment }` (400 invalid/unsupported harness/short id, 403 policy or private, 409 full or unknown device, 500 save failure). |
+| `DELETE` | `/api/vault/attachments/:id` | Remove a session attachment in memory first, then persist → 204 (404 unknown, 500 save failure after memory removal). |
 | `POST` | `/api/vault/requests/:id/decision` | `{ decision: "approve"\|"approve-window"\|"deny" }` → `{ request }`; `409` when no longer pending. |
 | `DELETE` | `/api/vault/grants/:id` | Revoke a window → 204. |
 
 `approve-window` approves and creates a 15-minute grant keyed by device fingerprint +
 item + field set (+ session ref when present). Grants live in memory only. A create
 cannot be approved with a window (`400`), and no grant ever covers one.
+
+Session attachments (`~/.pi/dish/vault/attachments.json`, 0600, durable atomic write,
+at most 100 entries) store pre-approvals (never secrets) for one paired device
+fingerprint, one session's full native id (>8 characters; `pi`, `omp` or `agy`,
+never private), one Bitwarden `itemId`, chosen fields, and an optional expiry.
+`pi-dish-vault run` sends the full native id in `session.ref` only when session
+discovery matched by process ancestry (`pid`, nearest non-nested ancestor); `explicit`,
+`env`, and `cwd` sources send an 8-character short ref that never matches an
+attachment. On a matching release (non-`create`, `allowWindow` true, non-mismatch
+origin, requested fields a subset of attached fields), the hub writes a strict audit
+line (`by: "attachment"`, `sessionRef`) before answering `approved` immediately and
+incrementing `uses`. Send routes (`/prompt`, `/steer`, `/follow-up`) accept optional
+`vault` hints and append a `<vault-attachments>` block stripped by
+`splitSessionRefContext`. Hosts advertise capability `vaultAttachmentsV1`.
 
 ### Push
 

@@ -4,6 +4,7 @@ import type { LiveSession, liveSessionSupports } from './session-ownership';
 import { messageHoldWindowMs, peerSender, type MessageHold } from './message-hold';
 import { errorMessage, errorStatus, httpError } from './http-boundary';
 import { CuBrokerUnavailableError, CuSeatBusyError, cuBrokerUnavailableResponseFields } from './cu-agent-leases';
+import { appendVaultAttachmentsContext } from './helper-refs';
 import { asRecord } from './wire-protocol';
 
 type CommandHandler = RequestHandler<Record<string, string>, unknown, unknown, ParsedQs, Record<string, unknown>>;
@@ -28,6 +29,7 @@ interface CommandBody {
   deliverAs?: unknown;
   images?: unknown;
   refs?: unknown;
+  vault?: unknown;
   sender?: unknown;
 }
 
@@ -97,7 +99,7 @@ export function createSessionCommandHandlers(ports: SessionCommandPorts): {
         });
       }
       if (hold) {
-        const text = ports.expandRefs(message, body.refs);
+        const text = appendVaultAttachmentsContext(ports.expandRefs(message, body.refs), body.vault);
         const delivery = operation === 'followUp' || deliverAs === 'followUp' ? 'followUp' : 'prompt';
         const held = ports.hold.enqueue(req.params.id, delivery, text, sender);
         ports.accepted?.(req.params.id, message);
@@ -106,7 +108,7 @@ export function createSessionCommandHandlers(ports: SessionCommandPorts): {
       if (!session) return res.status(404).json({ error: 'Session not active' });
       const opts: NonNullable<Parameters<LiveSession['prompt']>[1]> = deliverAs ? { deliverAs } : {};
       if (images.length) opts.images = images;
-      const text = ports.expandRefs(message, body.refs);
+      const text = appendVaultAttachmentsContext(ports.expandRefs(message, body.refs), body.vault);
       // Explicit steer is not prompt(deliverAs: steer), even when admission matches.
       const result = operation === 'steer' ? await session.steer(text, opts) : await session.prompt(text, opts);
       ports.accepted?.(req.params.id, message);

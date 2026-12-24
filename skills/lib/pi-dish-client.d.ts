@@ -57,6 +57,7 @@ export interface RegistryEntry {
     sessionId: unknown;
     nativeSessionId?: unknown;
     harnessId?: unknown;
+    sessionFile?: unknown;
     socketPath?: unknown;
     cwd?: unknown;
     name?: unknown;

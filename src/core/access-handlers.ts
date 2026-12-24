@@ -17,6 +17,7 @@ import { REVIEW_CLIENT_HEADER, REVIEW_INBOX_CAPABILITY, REVIEWS_CAPABILITY, REVI
 import { PAGE_CARDS_CAPABILITY } from './page-cards';
 import { COMPOSER_DRAFTS_CAPABILITY } from './composer-drafts';
 import { SPAWN_WORKTREE_CAPABILITY } from './session-worktree';
+import { VAULT_ATTACHMENTS_CAPABILITY } from './vault-attachments';
 import { record as isRecord } from './helper-values';
 
 export type TransportRequest = express.Request<Record<string, string>, unknown, unknown, ParsedQs, Record<string, unknown>>;
@@ -257,6 +258,7 @@ export function createAccessHandlers(ports: AccessPorts): AccessHandlers {
       [PAGE_CARDS_CAPABILITY]: true,
       // Server-held composer drafts under /api/sessions/:id/draft (src/core/composer-drafts.ts).
       [COMPOSER_DRAFTS_CAPABILITY]: true,
+      [VAULT_ATTACHMENTS_CAPABILITY]: true,
     };
     if (isPlanLimitsHub(remoteHosts.listRemotes().length, settings)) {
       capabilities.planLimitsHub = true;

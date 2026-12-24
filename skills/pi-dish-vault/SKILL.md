@@ -10,6 +10,9 @@ approval, Bitwarden Agent Access (`aac`) injects the requested fields into
 **one** command's environment. The value never appears in your output, the
 transcript, or the model context — keep it that way.
 
+The operator may have attached items to this session (`<vault-attachments>`).
+Use them with `run`; no card appears. An item that is not attached still asks.
+
 Find the item first (names, ids, URIs and the fields it has; never values, no
 approval needed), then request it by id:
 

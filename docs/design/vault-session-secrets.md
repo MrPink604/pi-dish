@@ -341,12 +341,14 @@ Not in either landing until the user decides. It lands after landing 2, which su
 - **API:** `POST /api/vault/requests/:id/decision` with `{ decision: "approve-session", hostId, sessionId, sessionName? }`. The browser supplies the session because
   the hub has only a label and a native id. The hub refuses unless `resolveSessionRoute(sessionId).nativeSessionId` equals the claimed id, repeats the full
   policy check as `approve-window` does, and applies the attach checks. Device, item and fields come from the stored request, not the body.
-- **Order:** save the attachment, write the audit line (`decision: "approved-session"`, `by: "operator"`), then approve. If the audit fails, remove the attachment,
-  answer 500 and leave the request waiting.
+- **Order:** do the in-memory checks, write the strict audit line (`decision: "approved-session"`, `by: "operator"`), then save the attachment
+  (adding to an existing attachment's fields and keeping its later or unlimited expiry), then settle. If the save fails, leave memory unchanged
+  and return 500. No rollback.
 - **Lines:** server decision branch 24, card button 6, browser eligibility and body 12. **Total 42.** The review guessed about 15; the difference is mapping the
-  claim to a session and the rollback.
-- **Tests:** attaches exactly the requested fields; short ref, mismatched `sessionId`, private session, `create` and `allowWindow: false` are refused; audit
-  failure leaves nothing attached; four buttons fit at 390 px.
+  claim to a session and merging into an existing attachment.
+- **Tests:** attaches exactly the requested fields (and merges fields while keeping later or unlimited expiry when already attached); short ref,
+  mismatched `sessionId`, private session, `create` and `allowWindow: false` are refused; audit or save failure leaves memory unchanged and the
+  request waiting; four buttons fit at 390 px.
 
 ### Version skew
 

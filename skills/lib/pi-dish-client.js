@@ -295,14 +295,18 @@ function parentPid(pid) {
     }
   }
 }
-function ancestorPids() {
-  const result = /* @__PURE__ */ new Set();
+function ancestorPidDepths() {
+  const result = /* @__PURE__ */ new Map();
   let pid = process.pid;
+  let depth = 0;
   while (pid && !result.has(pid)) {
-    result.add(pid);
+    result.set(pid, depth++);
     pid = parentPid(pid);
   }
   return result;
+}
+function isNestedSessionFile(entry) {
+  return typeof entry.sessionFile === "string" && !!entry.sessionFile && !entry.sessionFile.includes("\0") && fs.existsSync(`${path.dirname(entry.sessionFile)}.jsonl`);
 }
 function pidAlive(pid) {
   try {
@@ -365,10 +369,10 @@ function discoverSessionWithSource(explicit, options = {}) {
   if (explicit) return { id: explicit, source: "explicit" };
   if (process.env.PI_DISH_SESSION_ID) return { id: process.env.PI_DISH_SESSION_ID, source: "env" };
   const entries = registryEntries();
-  const ancestors = ancestorPids();
+  const ancestors = ancestorPidDepths();
   const byPid = entries.filter((entry) => typeof entry.pid === "number" && Number.isInteger(entry.pid) && ancestors.has(entry.pid));
   if (byPid.length) {
-    byPid.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+    byPid.sort((a, b) => ancestors.get(a.pid) - ancestors.get(b.pid) || Number(isNestedSessionFile(a)) - Number(isNestedSessionFile(b)) || String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
     return { id: registryRouteId(byPid[0]), source: "pid" };
   }
   const cwd = path.resolve(process.cwd());

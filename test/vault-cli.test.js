@@ -49,16 +49,106 @@ test('run hands aac an envelope naming the item, fields, reason and calling sess
     const { home, aac, argvLog } = setup(t, true);
     const url = await hostServer(t);
     const env = { ...process.env, HOME: home, AAC_BIN: aac, PI_DISH_URL: url, PI_DISH_SESSION_ID: '', PI_DISH_VAULT_RELAY_URL: 'ws://relay.test' };
-    const result = await run(process.execPath, [cli, 'run', '--item', 'fleet-sudo-desktop', '--env', 'PW=password', '--env', 'USER_NAME=username',
-        '--reason', 'install rocprofiler', '--timeout', '120', '--', 'sh', '-c', 'echo hi'], { env }).then(() => 0, (error) => error.code);
-    assert.equal(result, 7);
+    const { stderr } = await run(process.execPath, [cli, 'run', '--item', 'fleet-sudo-desktop', '--env', 'PW=password', '--env', 'USER_NAME=username',
+        '--reason', 'install rocprofiler', '--timeout', '120', '--', 'sh', '-c', 'echo hi'], { env }).then(() => ({ stderr: '' }), (error) => {
+        assert.equal(error.code, 7);
+        return { stderr: error.stderr ?? '' };
+    });
+    assert.match(stderr, /pi-dish-vault: requesting fleet-sudo-desktop; approve it in pi-dish if asked/);
     const argv = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
     assert.deepEqual(argv.slice(0, 6), ['--relay-url', 'ws://relay.test', '--output', 'json', 'run', '--domain']);
     assert.deepEqual(argv.slice(7), ['--timeout', '120', '--env', 'PW=password', '--env', 'USER_NAME=username', '--', 'sh', '-c', 'echo hi']);
     assert.deepEqual(decode(argv[6]), {
         item: 'fleet-sudo-desktop', fields: ['password', 'username'], timeoutSec: 120, reason: 'install rocprofiler',
-        session: { ref: 'desktop/01a0a845', name: 'Htpc provision', host: 'desktop' },
+        session: { ref: 'desktop/01a0a845-cc06-772e-9e2c-51ae78b25cf6', name: 'Htpc provision', host: 'desktop' },
     });
+});
+test('explicit, env and cwd session sources send at most an 8-char ref, never the full native id', async (t) => {
+    const { home, aac, argvLog } = setup(t, false);
+    const url = await hostServer(t);
+    const workDir = fs.mkdtempSync(path.join(home, 'work-'));
+    const registry = path.join(home, '.pi', 'dish', 'sessions');
+    fs.mkdirSync(registry, { recursive: true });
+    // Unrelated live session (not in process ancestry) sharing our cwd.
+    fs.writeFileSync(path.join(registry, 'cwd.json'), JSON.stringify({
+        sessionId: '2026-09-05T09-07-03-291Z_019f9834-cc06-772e-9e2c-51ae78b25cf6',
+        harnessId: 'omp',
+        cwd: workDir,
+        name: 'Other terminal',
+        updatedAt: new Date().toISOString(),
+    }));
+    const runClaim = async (extraArgs, extraEnv = {}) => {
+        const env = { ...process.env, HOME: home, AAC_BIN: aac, PI_DISH_URL: url, PI_DISH_SESSION_ID: '', ...extraEnv };
+        delete env.PI_DISH_VAULT_RELAY_URL;
+        await run(process.execPath, [cli, 'run', '--item', 'gh', '--env', 'T=password', ...extraArgs, '--', 'true'], { env, cwd: workDir }).catch(() => { });
+        const argv = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
+        return (0, test_types_js_1.record)(decode(argv[argv.indexOf('--domain') + 1]).session ?? {});
+    };
+    // cwd fallback sends 8-char ref, never full native id.
+    assert.equal((await runClaim([])).ref, 'desktop/019f9834');
+    // --session (explicit) with UUID and with an unshortenable long id and a short name.
+    assert.equal((await runClaim(['--session', '01a0a845-cc06-772e-9e2c-51ae78b25cf6'])).ref, 'desktop/01a0a845');
+    assert.equal((await runClaim(['--session', 'my-custom-long-session-name'])).ref, 'desktop/my-custo');
+    assert.equal((await runClaim(['--session', 'ops'])).ref, 'desktop/ops');
+    // PI_DISH_SESSION_ID (env) with UUID and unshortenable long id.
+    assert.equal((await runClaim([], { PI_DISH_SESSION_ID: '01a0a845-cc06-772e-9e2c-51ae78b25cf6' })).ref, 'desktop/01a0a845');
+    assert.equal((await runClaim([], { PI_DISH_SESSION_ID: 'unshortenable-session-id' })).ref, 'desktop/unshorte');
+});
+test('pid ancestry prefers nearest ancestor and non-nested parent over newer nested omp or pi claims', async (t) => {
+    const { home, aac, argvLog } = setup(t, false);
+    const url = await hostServer(t);
+    const registry = path.join(home, '.pi', 'dish', 'sessions');
+    const sessionsRoot = path.join(home, 'sessions');
+    const parentFile = path.join(sessionsRoot, '2026-09-05_parent-11111111.jsonl');
+    const nestedDir = path.join(sessionsRoot, '2026-09-05_parent-11111111');
+    const nestedFile = path.join(nestedDir, 'worker.jsonl');
+    fs.mkdirSync(registry, { recursive: true });
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(parentFile, '');
+    fs.writeFileSync(nestedFile, '');
+    // 1. Nested agent processes: grandparent (this test process) has a NEWER updatedAt than parent (intermediate node child).
+    const grandparentId = '019f9834-0000-7000-8000-grandparent01';
+    const parentId = '019f9834-0000-7000-8000-innerparent1';
+    const helper = path.join(home, 'spawn-inner.js');
+    fs.writeFileSync(helper, `
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const reg = ${JSON.stringify(registry)};
+fs.writeFileSync(path.join(reg, 'outer.json'), JSON.stringify({
+  sessionId: ${JSON.stringify(grandparentId)}, pid: process.ppid, cwd: '/nowhere', name: 'Outer', updatedAt: '2026-12-24T12:00:00.000Z',
+}));
+fs.writeFileSync(path.join(reg, 'inner.json'), JSON.stringify({
+  sessionId: ${JSON.stringify(parentId)}, harnessId: 'omp', pid: process.pid, cwd: '/nowhere', name: 'Inner', updatedAt: '2026-12-24T10:00:00.000Z',
+}));
+const res = spawnSync(process.execPath, [${JSON.stringify(cli)}, 'run', '--item', 'gh', '--env', 'T=password', '--', 'true'], { stdio: 'inherit', env: process.env });
+process.exit(res.status ?? 1);
+`);
+    const env = { ...process.env, HOME: home, AAC_BIN: aac, PI_DISH_URL: url, PI_DISH_SESSION_ID: '' };
+    delete env.PI_DISH_VAULT_RELAY_URL;
+    await run(process.execPath, [helper], { env }).catch(() => { });
+    const nestedArgv = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
+    assert.deepEqual(decode(nestedArgv[nestedArgv.indexOf('--domain') + 1]).session, {
+        ref: `desktop/${parentId}`, name: 'Inner', host: 'desktop',
+    });
+    // 2. Same-pid nested subagent claim (both omp and pi harnessId) with newer updatedAt must lose to parent.
+    for (const nestedHarness of ['omp', 'pi']) {
+        for (const f of fs.readdirSync(registry))
+            fs.unlinkSync(path.join(registry, f));
+        fs.writeFileSync(path.join(registry, 'parent.json'), JSON.stringify({
+            sessionId: '2026-09-05_parent-11111111', harnessId: 'omp', sessionFile: parentFile,
+            pid: process.pid, cwd: '/nowhere', name: 'Parent session', updatedAt: '2026-12-24T10:00:00.000Z',
+        }));
+        fs.writeFileSync(path.join(registry, 'subagent.json'), JSON.stringify({
+            sessionId: '2026-09-05_subagent-222222', harnessId: nestedHarness, sessionFile: nestedFile,
+            pid: process.pid, cwd: '/nowhere', name: 'Nested worker', updatedAt: '2026-12-24T12:00:00.000Z',
+        }));
+        await run(process.execPath, [cli, 'run', '--item', 'gh', '--env', 'T=password', '--', 'true'], { env }).catch(() => { });
+        const argv = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
+        assert.deepEqual(decode(argv[argv.indexOf('--domain') + 1]).session, {
+            ref: 'desktop/2026-09-05_parent-11111111', name: 'Parent session', host: 'desktop',
+        }, `parent must win over newer nested ${nestedHarness} claim`);
+    }
 });
 test('a refused run asks the listener why and prints the reason, keeping aac exit 4', async (t) => {
     const { home } = setup(t, false);

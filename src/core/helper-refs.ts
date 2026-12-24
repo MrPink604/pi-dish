@@ -238,11 +238,79 @@ export function appendSessionRefContext(text: unknown, entries?: readonly RefCon
   return body ? `${body}\n\n${block}` : block;
 }
 
-/** Inverse of appendSessionRefContext. */
-export function splitSessionRefContext(text: unknown) {
+export const VAULT_FIELDS = ['username', 'password', 'totp', 'uri', 'notes'] as const;
+/** A built-in field, or `field:<name>` for a custom (text or hidden) field of the item. */
+export type VaultField = typeof VAULT_FIELDS[number] | `field:${string}`;
+export const VAULT_CUSTOM_FIELD_RE = /^field:[^\u0000-\u001f\u007f]{1,128}$/;
+export const VAULT_ITEM_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+export interface VaultAttachmentHint { readonly item: string; readonly name: string; readonly fields: readonly VaultField[]; readonly until?: string }
+
+export function decodeVaultFieldList(value: readonly unknown[]): VaultField[] | null {
+  const wanted = new Set<unknown>(value);
+  if (wanted.size !== value.length) return null;
+  const custom: VaultField[] = [];
+  for (const field of wanted) {
+    if (VAULT_FIELDS.includes(field as typeof VAULT_FIELDS[number])) continue;
+    if (typeof field !== 'string' || !VAULT_CUSTOM_FIELD_RE.test(field)) return null;
+    custom.push(field as `field:${string}`);
+  }
+  return [...VAULT_FIELDS.filter(field => wanted.has(field)), ...custom];
+}
+export function decodeVaultFields(value: unknown): VaultField[] | null {
+  return Array.isArray(value) && value.length ? decodeVaultFieldList(value) : null;
+}
+
+const VAULT_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+function decodeVaultHint(raw: unknown): VaultAttachmentHint | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const name = typeof row.name === 'string' ? row.name.trim() : '';
+  const fields = decodeVaultFields(row.fields);
+  if (typeof row.item !== 'string' || !VAULT_ITEM_ID_RE.test(row.item) || !name || name.length > 256 || !fields) return null;
+  if (row.until === undefined || row.until === null) return { item: row.item, name, fields };
+  if (typeof row.until !== 'string' || !VAULT_ISO_DATE_RE.test(row.until) || !Number.isFinite(Date.parse(row.until))) return null;
+  return { item: row.item, name, fields, until: row.until };
+}
+
+export const VAULT_ATTACHMENTS_BLOCK_RE = /\n*<vault-attachments>\n((?:(?!<\/vault-attachments>)[\s\S])*)\n<\/vault-attachments>[ \t]*$/;
+export const VAULT_ATTACHMENTS_PREAMBLE =
+  'The operator pre-approved these Bitwarden items for this session. When a command needs one, use the pi-dish-vault\n'
+  + 'skill: run --item <item> --env VAR=<field> -- <command>. It runs without an approval card. Never print or store a value.';
+
+/** Appends a `<vault-attachments>` block when valid hints are present; invalid rows are dropped. */
+export function appendVaultAttachmentsContext(text: unknown, entries?: unknown): string {
   const body = String(text == null ? '' : text);
+  if (!Array.isArray(entries) || !entries.length) return body;
+  const rows: string[] = [];
+  for (const raw of entries) {
+    const entry = decodeVaultHint(raw);
+    if (!entry) continue;
+    rows.push('- ' + JSON.stringify(entry).replace(/</g, '\\u003c').replace(/>/g, '\\u003e'));
+    if (rows.length >= 20) break;
+  }
+  if (!rows.length) return body;
+  const block = `<vault-attachments>\n${VAULT_ATTACHMENTS_PREAMBLE}\n${rows.join('\n')}\n</vault-attachments>`;
+  return body ? `${body}\n\n${block}` : block;
+}
+
+/** Inverse of appendSessionRefContext and appendVaultAttachmentsContext. */
+export function splitSessionRefContext(text: unknown): {
+  text: string; refs: { ref: string; name: string; host: string; cwd: string; isActive: boolean }[]; vault?: VaultAttachmentHint[];
+} {
+  let body = String(text == null ? '' : text);
+  let vault: VaultAttachmentHint[] | undefined;
+  const vaultMatch = body.match(VAULT_ATTACHMENTS_BLOCK_RE);
+  if (vaultMatch) {
+    const parsed: VaultAttachmentHint[] = [];
+    for (const line of vaultMatch[1].split('\n')) {
+      if (!line.startsWith('- ')) continue;
+      try { const entry = decodeVaultHint(JSON.parse(line.slice(2))); if (entry) parsed.push(entry); } catch {}
+    }
+    body = body.slice(0, vaultMatch.index).replace(/\s+$/, '');
+    if (parsed.length) vault = parsed;
+  }
   const match = body.match(SESSION_REF_BLOCK_RE);
-  if (!match) return { text: body, refs: [] };
+  if (!match) return vault ? { text: body, refs: [], vault } : { text: body, refs: [] };
   const refs = [];
   for (const line of match[1].split('\n')) {
     if (!line.startsWith('- ref=')) continue;
@@ -260,7 +328,8 @@ export function splitSessionRefContext(text: unknown) {
       isActive: entry.active === 'yes',
     });
   }
-  return { text: body.slice(0, match.index).replace(/\s+$/, ''), refs };
+  const stripped = body.slice(0, match.index).replace(/\s+$/, '');
+  return vault ? { text: stripped, refs, vault } : { text: stripped, refs };
 }
 
 /**

@@ -12,14 +12,17 @@ import crypto = require('crypto');
 import fs = require('fs');
 import path = require('path');
 import dishStore = require('./dish-store');
+import {
+  VAULT_CUSTOM_FIELD_RE, VAULT_FIELDS, decodeVaultFieldList, decodeVaultFields, shortSessionRef, type VaultField,
+} from './helper-refs';
+import { VAULT_ATTACHMENTS_FILE, createVaultAttachments, decodeAttachRequest, type VaultAttachment } from './vault-attachments';
+import type { VaultSearchReply, VaultSearchResult } from './vault-search';
 import { asRecord } from './wire-protocol';
 import type { NextFunction, Request, Response } from 'express';
 import type { PushPayload } from './push-notifications';
 
-export const VAULT_FIELDS = ['username', 'password', 'totp', 'uri', 'notes'] as const;
-/** A built-in field, or `field:<name>` for a custom (text or hidden) field of the item. */
-export type VaultField = typeof VAULT_FIELDS[number] | `field:${string}`;
-const CUSTOM_FIELD_RE = /^field:[^\u0000-\u001f\u007f]{1,128}$/;
+export { VAULT_FIELDS, VAULT_ATTACHMENTS_FILE, decodeVaultFields as decodeFields, type VaultField, type VaultAttachment };
+const CUSTOM_FIELD_RE = VAULT_CUSTOM_FIELD_RE;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 export const BRIDGE_HEADER = 'x-pi-dish-vault-bridge';
 export const GRANT_WINDOW_MS = 15 * 60 * 1000;
@@ -38,6 +41,7 @@ const AUDIT_MAX_FIELDS = 64;
 const MAX_ITEM_URIS = 64;
 const MAX_URI_CHARS = 2048;
 const MAX_ORIGIN_CHARS = 512;
+const MAX_SESSION_REF_CHARS = 320;
 const PUSH_BODY_CHARS = 180;
 const ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 const FINGERPRINT_RE = /^[0-9a-fA-F]{8,128}$/;
@@ -52,7 +56,7 @@ export type VaultDecision = 'approve' | 'approve-window' | 'deny';
 export type VaultAction = 'release' | 'create';
 export type VaultOriginMatch = 'match' | 'mismatch' | 'no-origin';
 export type VaultAuditEvent = 'request' | 'decision';
-export type VaultAuditActor = 'listener' | 'policy' | 'grant' | 'operator' | 'timeout';
+export type VaultAuditActor = 'listener' | 'policy' | 'grant' | 'attachment' | 'operator' | 'timeout';
 
 export interface VaultDevicePolicy {
   readonly name?: string;
@@ -82,6 +86,7 @@ export interface VaultAuditEntry {
   readonly by: VaultAuditActor;
   readonly policyResult: string;
   readonly policyName: string | null;
+  readonly sessionRef?: string;
 }
 
 export interface VaultAuditQuery {
@@ -154,9 +159,10 @@ export interface VaultOverview {
   readonly pending: readonly VaultRequest[];
   readonly recent: readonly VaultRequest[];
   readonly grants: readonly VaultGrant[];
+  readonly attachments: readonly VaultAttachment[];
 }
 
-type Failure = { readonly ok: false; readonly status: 400 | 403 | 404 | 409 | 500; readonly error: string };
+type Failure = { readonly ok: false; readonly status: 400 | 403 | 404 | 409 | 429 | 500 | 502 | 503; readonly error: string };
 type Result<T> = { readonly ok: true; readonly value: T } | Failure;
 
 export interface VaultApprovalPorts {
@@ -167,6 +173,9 @@ export interface VaultApprovalPorts {
   enrolledFile?(): string;
   auditFile?(): string;
   auditMaxBytes?: number;
+  attachmentsFile?(): string;
+  isPrivateSession?(sessionId: string): boolean;
+  searchItems?(text: string): Promise<VaultSearchResult>;
 }
 
 export interface VaultApprovals {
@@ -177,6 +186,9 @@ export interface VaultApprovals {
   abandon(id: string): Result<VaultRequest>;
   decide(id: string, decision: unknown): Result<VaultRequest>;
   revokeGrant(id: string): Result<VaultGrant>;
+  attach(body: unknown): Result<VaultAttachment>;
+  removeAttachment(id: string): Result<VaultAttachment>;
+  searchItems(body: unknown): Promise<Result<VaultSearchReply>>;
   audit(query?: VaultAuditQuery): readonly VaultAuditEntry[];
 }
 
@@ -238,24 +250,6 @@ function decodeDevice(value: unknown): VaultDevice | null {
   return name && fingerprint ? { name, fingerprint } : null;
 }
 
-/** Unique field names: built-ins in canonical order, then custom fields as requested; null when empty or invalid. */
-export function decodeFields(value: unknown): VaultField[] | null {
-  if (!Array.isArray(value) || !value.length) return null;
-  return decodeFieldList(value);
-}
-
-function decodeFieldList(value: readonly unknown[]): VaultField[] | null {
-  const wanted = new Set<unknown>(value);
-  if (wanted.size !== value.length) return null;
-  const custom: VaultField[] = [];
-  for (const field of wanted) {
-    if (VAULT_FIELDS.includes(field as typeof VAULT_FIELDS[number])) continue;
-    if (typeof field !== 'string' || !CUSTOM_FIELD_RE.test(field)) return null;
-    custom.push(field as `field:${string}`);
-  }
-  return [...VAULT_FIELDS.filter(field => wanted.has(field)), ...custom];
-}
-
 function sameFieldList(a: readonly VaultField[], b: readonly VaultField[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
@@ -267,7 +261,7 @@ function sameFieldList(a: readonly VaultField[], b: readonly VaultField[]): bool
 function decodeSession(value: unknown): VaultSessionClaim | null | undefined {
   if (value === undefined || value === null) return null;
   const session = asRecord(value);
-  const ref = boundedString(session.ref, 200);
+  const ref = boundedString(session.ref, MAX_SESSION_REF_CHARS);
   const name = optionalString(session.name, 200);
   const host = optionalString(session.host, 100);
   if (!ref || name === undefined || host === undefined) return undefined;
@@ -455,7 +449,7 @@ export function loadVaultPolicies(
     let allowedFields: readonly VaultField[] | undefined;
     if (rawEntry.allowedFields !== undefined) {
       if (!Array.isArray(rawEntry.allowedFields)) return { ok: false, error: `Invalid "allowedFields" in policy for ${fingerprint}` };
-      const fields = decodeFieldList(rawEntry.allowedFields);
+      const fields = decodeVaultFieldList(rawEntry.allowedFields);
       if (!fields) return { ok: false, error: `Invalid field entry in "allowedFields" for ${fingerprint}` };
       allowedFields = fields;
     }
@@ -679,10 +673,11 @@ function projectAuditEntry(entry: VaultAuditEntry): VaultAuditEntry {
     by: entry.by,
     policyResult: truncateString(entry.policyResult, 128),
     policyName: truncateOptionalString(entry.policyName, 64),
+    ...(entry.sessionRef ? { sessionRef: truncateString(entry.sessionRef, MAX_SESSION_REF_CHARS) } : {}),
   };
 }
 
-const VALID_AUDIT_ACTORS = new Set<VaultAuditActor>(['listener', 'policy', 'grant', 'operator', 'timeout']);
+const VALID_AUDIT_ACTORS = new Set<VaultAuditActor>(['listener', 'policy', 'grant', 'attachment', 'operator', 'timeout']);
 
 /** Projects a parsed JSON record from disk through the exact same allowlist and bounds used on write. */
 function projectAuditEntryFromUnknown(raw: unknown): VaultAuditEntry | null {
@@ -722,6 +717,7 @@ function projectAuditEntryFromUnknown(raw: unknown): VaultAuditEntry | null {
     by: raw.by as VaultAuditActor,
     policyResult: raw.policyResult,
     policyName: typeof raw.policyName === 'string' ? raw.policyName : null,
+    ...(typeof raw.sessionRef === 'string' && raw.sessionRef ? { sessionRef: raw.sessionRef } : {}),
   });
 }
 
@@ -837,9 +833,16 @@ export function readVaultAudit(file: string = defaultAuditFile(), query: VaultAu
   return entries;
 }
 
+function shortRefDisplay(ref: string): string {
+  const slash = ref.lastIndexOf('/');
+  const id = slash > 0 ? ref.slice(slash + 1) : ref;
+  const short = shortSessionRef(id);
+  return slash > 0 ? `${ref.slice(0, slash)}/${short}` : short;
+}
+
 /** Notification for a pending request; the reason is the agent's claim, so it follows the facts. */
 export function vaultPushPayload(request: VaultRequest): Omit<PushPayload, 'hostId'> {
-  const who = request.session?.name || request.session?.ref;
+  const who = request.session?.name || (request.session?.ref ? shortRefDisplay(request.session.ref) : undefined);
   const lead = who ? `${who} on ${request.device.name}` : request.device.name;
   let body = request.action === 'create'
     ? `${lead} wants to create ${request.item} in ${request.folder} (${request.fields.join(', ')})`
@@ -860,6 +863,10 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
   const enrolledFile = ports.enrolledFile || (() => defaultEnrolledFile(policyFile()));
   const auditFile = ports.auditFile || defaultAuditFile;
   const auditMaxBytes = ports.auditMaxBytes ?? VAULT_AUDIT_MAX_BYTES;
+  const attachments = createVaultAttachments({
+    file: ports.attachmentsFile || (() => path.join(path.dirname(policyFile()), VAULT_ATTACHMENTS_FILE)),
+    now,
+  });
   const requests = new Map<string, VaultRequest>();
   const requestMeta = new Map<string, PolicyEvaluationInput>();
   const grants = new Map<string, VaultGrant>();
@@ -951,6 +958,7 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
         pending: all.filter(request => request.status === 'pending').sort((a, b) => a.createdAt - b.createdAt).map(projectPending),
         recent: all.filter(request => request.status !== 'pending').sort((a, b) => (b.decidedAt ?? 0) - (a.decidedAt ?? 0)),
         grants: [...grants.values()].sort((a, b) => a.expiresAt - b.expiresAt),
+        attachments: attachments.list(),
       };
     },
 
@@ -989,7 +997,7 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
         : optionalExactCleanString(input.folder, 256);
       if (action === 'create' && !folder) return fail(400, 'a create names its folder');
       if (folder === undefined) return fail(400, 'folder must be a short single-line string');
-      const fields = decodeFields(input.fields);
+      const fields = decodeVaultFields(input.fields);
       if (!fields) return fail(400, `fields must be distinct values from: ${VAULT_FIELDS.join(', ')}, field:<name>`);
       const rawOrigin = optionalCleanString(input.origin, MAX_ORIGIN_CHARS);
       if (rawOrigin === undefined) return fail(400, 'origin must be a bare http(s) origin (scheme://host[:port])');
@@ -1084,22 +1092,31 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
         auto: false,
         grantId: null,
       };
-      // A grant covers the same device, item (by itemId when carried), field array,
-      // claimed session and origin; creates and allowWindow:false devices bypass grants.
-      const grant = request.allowWindow ? [...grants.values()].find(candidate => candidate.device.fingerprint === device.fingerprint
+      // Attachments match first (device + full native id > 8 chars + itemId + field subset,
+      // never on origin mismatch); grants cover exact session/item/fields/origin.
+      const claimed = session ? session.ref.slice(session.ref.lastIndexOf('/') + 1) : null;
+      const attachment = request.allowWindow && itemId !== null && claimed && claimed.length > 8 && originMatch !== 'mismatch'
+        ? attachments.match({ fingerprint: device.fingerprint, nativeId: claimed, itemId, fields }) : null;
+      const grant = !attachment && request.allowWindow ? [...grants.values()].find(candidate => candidate.device.fingerprint === device.fingerprint
         && (itemId !== null ? candidate.itemId === itemId : (candidate.itemId === null && candidate.item === item))
         && sameFieldList(candidate.fields, fields)
         && candidate.sessionRef === (session?.ref ?? null)
         && candidate.origin === origin) : undefined;
-      if (grant) {
-        // Audit MUST be written before publishing a grant auto-approval.
-        const written = recordAuditStrict({ ...requestAuditBase(request), event: 'request', decision: 'approved', by: 'grant' }, at);
-        if (!written.ok) return fail(500, 'Could not write vault audit record; refusing grant auto-approval');
+      const matched = attachment ?? grant;
+      if (matched) {
+        // Audit MUST be written before publishing an auto-approval.
+        const written = recordAuditStrict({
+          ...requestAuditBase(request), event: 'request', decision: 'approved',
+          by: attachment ? 'attachment' : 'grant',
+          ...(attachment && session ? { sessionRef: session.ref } : {}),
+        }, at);
+        if (!written.ok) return fail(500, 'Could not write vault audit record; refusing auto-approval');
         settle(request, 'approved', at);
         request.auto = true;
-        request.grantId = grant.id;
+        request.grantId = matched.id;
         requests.set(id, request);
         requestMeta.set(id, evalMeta);
+        if (attachment) attachments.recordUse(attachment.id, at);
       } else {
         requests.set(id, request);
         requestMeta.set(id, evalMeta);
@@ -1223,6 +1240,46 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
       return { ok: true, value: grant };
     },
 
+    attach(body) {
+      const parsed = decodeAttachRequest(body);
+      if (!parsed.ok) return parsed;
+      const { hostId, sessionId, nativeId, sessionName, fingerprint, itemId, item, fields, ttlSec } = parsed.value;
+      if (ports.isPrivateSession?.(sessionId)) return fail(403, 'Private sessions cannot hold vault attachments');
+      const resolved = resolveDevicePolicy(fingerprint, policyFile(), enrolledFile(), false);
+      if (resolved.state === 'refused') return fail(403, resolved.error);
+      if (resolved.state === 'legacy' && (!loadVaultPolicies(policyFile(), null).ok || loadEnrolledFingerprints(enrolledFile()).state === 'error')) {
+        return fail(403, 'Vault policy configuration is invalid; refusing attachment');
+      }
+      if (resolved.state === 'policy') {
+        if (resolved.policy.allowWindow === false) return fail(403, 'Policy disables standing approvals for this device');
+        if (resolved.policy.allowedFields !== undefined) {
+          const allowed = new Set<VaultField>(resolved.policy.allowedFields);
+          const disallowed = fields.filter(field => !allowed.has(field));
+          if (disallowed.length) return fail(403, `Policy refuses field(s): ${disallowed.join(', ')}`);
+        }
+      }
+      const pinned = listener?.devices.find(candidate => candidate.fingerprint === fingerprint);
+      if (!pinned) return fail(409, 'Unknown paired device');
+      const at = now();
+      return attachments.attach({
+        hostId, sessionId, nativeId, sessionName, device: pinned, itemId, item, fields,
+        createdAt: at, expiresAt: ttlSec === null ? null : at + ttlSec * 1000,
+      });
+    },
+
+    removeAttachment(id) { return attachments.remove(id); },
+
+    async searchItems(body) {
+      const input = asRecord(body);
+      if (typeof input.text !== 'string' || input.text.length > 200 || CONTROL_CHAR_RE.test(input.text)) {
+        return fail(400, 'text must be a string of 0-200 characters without control characters');
+      }
+      if (!listener || now() - listener.updatedAt > LISTENER_STALE_MS) return fail(503, 'Vault listener is offline');
+      if (listener.state === 'locked') return fail(409, 'Vault is locked');
+      if (!ports.searchItems) return fail(503, 'Vault search is unavailable');
+      return ports.searchItems(input.text);
+    },
+
     audit(query) {
       return readVaultAudit(auditFile(), query);
     },
@@ -1254,6 +1311,9 @@ export interface VaultHandlers {
   bridgeAbandon: VaultHandler;
   overview: VaultHandler;
   audit: VaultHandler;
+  searchItems: VaultHandler;
+  attach: VaultHandler;
+  removeAttachment: VaultHandler;
   decide: VaultHandler;
   revokeGrant: VaultHandler;
 }
@@ -1317,5 +1377,14 @@ export function createVaultHandlers(vault: VaultApprovals, token: () => string =
     },
     decide: (req, res) => reply(res, vault.decide(req.params.id, asRecord(req.body).decision), request => res.json({ request })),
     revokeGrant: (req, res) => reply(res, vault.revokeGrant(req.params.id), () => res.status(204).end()),
+    searchItems(req, res) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      void vault.searchItems(req.body).then(
+        result => reply(res, result, value => res.json(value)),
+        () => res.status(502).json({ error: 'Vault search failed' }),
+      );
+    },
+    attach: (req, res) => reply(res, vault.attach(req.body), attachment => res.status(201).json({ attachment })),
+    removeAttachment: (req, res) => reply(res, vault.removeAttachment(req.params.id), () => res.status(204).end()),
   };
 }

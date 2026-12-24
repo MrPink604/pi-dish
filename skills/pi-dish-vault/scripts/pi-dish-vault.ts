@@ -274,19 +274,26 @@ export function decodeCreateReply(stdout: string): { id: string; name: string; f
 
 /** This session as the approval card should show it; null when the CLI runs outside a pi-dish session. */
 async function sessionClaim(explicit: string | undefined): Promise<SessionClaim | null> {
-  const routeId = core.discoverSessionQuietly(explicit);
-  if (!routeId) return null;
-  const nativeId = core.nativeSessionId(routeId) || String(routeId);
-  const entry = core.registryEntries().find(candidate => core.registryRouteId(candidate) === routeId);
+  let found: PiDishClient.DiscoveredSession;
+  try { found = core.discoverSessionWithSource(explicit); } catch { return null; }
+  if (!found.id) return null;
+  const nativeId = core.nativeSessionId(found.id) || String(found.id);
+  const entry = core.registryEntries().find(candidate => core.registryRouteId(candidate) === found.id);
   let host: string | null = null;
   try {
     const { data } = await core.request(core.defaultBase(), '/api/host');
     const label = core.record(data ?? {}).label;
     host = typeof label === 'string' && label ? label : null;
   } catch {}
-  const short = core.stableSessionRef(nativeId);
+  let idPart: string;
+  if (found.source === 'pid') {
+    idPart = nativeId;
+  } else {
+    const short = core.stableSessionRef(nativeId);
+    idPart = short.length > 8 ? short.slice(0, 8) : short;
+  }
   return {
-    ref: host ? `${host}/${short}` : short,
+    ref: host ? `${host}/${idPart}` : idPart,
     name: typeof entry?.name === 'string' && entry.name ? entry.name : null,
     host,
   };
@@ -335,7 +342,7 @@ async function run(argv: readonly string[], globalIdentity: string | null): Prom
   // aac logs its INFO status lines to stdout, mixed into the command's output; JSON mode logs only warnings.
   const aacArgs = aacArgv(['--output', 'json', 'run', '--domain', envelope, '--timeout', String(args.timeout),
     ...invocation.env.flatMap(mapping => ['--env', mapping]), '--', ...invocation.command]);
-  process.stderr.write(`pi-dish-vault: waiting for approval of ${args.item} in pi-dish (up to ${args.timeout}s)…\n`);
+  process.stderr.write(`pi-dish-vault: requesting ${args.item}; approve it in pi-dish if asked\n`);
   const started = Date.now();
   const child = spawn(aacBin(), aacArgs, { stdio: 'inherit', env });
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => child.kill(signal));

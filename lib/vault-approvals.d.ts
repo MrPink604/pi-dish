@@ -1,9 +1,10 @@
 // Generated from src/core/vault-approvals.ts; edit that source and run npm run build:core.
+import { VAULT_FIELDS, decodeVaultFields, type VaultField } from './helper-refs';
+import { VAULT_ATTACHMENTS_FILE, type VaultAttachment } from './vault-attachments';
+import type { VaultSearchReply, VaultSearchResult } from './vault-search';
 import type { NextFunction, Request, Response } from 'express';
 import type { PushPayload } from './push-notifications';
-export declare const VAULT_FIELDS: readonly ['username', 'password', 'totp', 'uri', 'notes'];
-/** A built-in field, or `field:<name>` for a custom (text or hidden) field of the item. */
-export type VaultField = typeof VAULT_FIELDS[number] | `field:${string}`;
+export { VAULT_FIELDS, VAULT_ATTACHMENTS_FILE, decodeVaultFields as decodeFields, type VaultField, type VaultAttachment };
 export declare const BRIDGE_HEADER = "x-pi-dish-vault-bridge";
 export declare const GRANT_WINDOW_MS: number;
 export declare const LISTENER_STALE_MS: number;
@@ -29,7 +30,7 @@ export type VaultDecision = 'approve' | 'approve-window' | 'deny';
 export type VaultAction = 'release' | 'create';
 export type VaultOriginMatch = 'match' | 'mismatch' | 'no-origin';
 export type VaultAuditEvent = 'request' | 'decision';
-export type VaultAuditActor = 'listener' | 'policy' | 'grant' | 'operator' | 'timeout';
+export type VaultAuditActor = 'listener' | 'policy' | 'grant' | 'attachment' | 'operator' | 'timeout';
 export interface VaultDevicePolicy {
     readonly name?: string;
     readonly allowFolder?: string;
@@ -57,6 +58,7 @@ export interface VaultAuditEntry {
     readonly by: VaultAuditActor;
     readonly policyResult: string;
     readonly policyName: string | null;
+    readonly sessionRef?: string;
 }
 export interface VaultAuditQuery {
     readonly limit?: number;
@@ -126,10 +128,11 @@ export interface VaultOverview {
     readonly pending: readonly VaultRequest[];
     readonly recent: readonly VaultRequest[];
     readonly grants: readonly VaultGrant[];
+    readonly attachments: readonly VaultAttachment[];
 }
 type Failure = {
     readonly ok: false;
-    readonly status: 400 | 403 | 404 | 409 | 500;
+    readonly status: 400 | 403 | 404 | 409 | 429 | 500 | 502 | 503;
     readonly error: string;
 };
 type Result<T> = {
@@ -144,6 +147,9 @@ export interface VaultApprovalPorts {
     enrolledFile?(): string;
     auditFile?(): string;
     auditMaxBytes?: number;
+    attachmentsFile?(): string;
+    isPrivateSession?(sessionId: string): boolean;
+    searchItems?(text: string): Promise<VaultSearchResult>;
 }
 export interface VaultApprovals {
     overview(): VaultOverview;
@@ -153,10 +159,11 @@ export interface VaultApprovals {
     abandon(id: string): Result<VaultRequest>;
     decide(id: string, decision: unknown): Result<VaultRequest>;
     revokeGrant(id: string): Result<VaultGrant>;
+    attach(body: unknown): Result<VaultAttachment>;
+    removeAttachment(id: string): Result<VaultAttachment>;
+    searchItems(body: unknown): Promise<Result<VaultSearchReply>>;
     audit(query?: VaultAuditQuery): readonly VaultAuditEntry[];
 }
-/** Unique field names: built-ins in canonical order, then custom fields as requested; null when empty or invalid. */
-export declare function decodeFields(value: unknown): VaultField[] | null;
 /** Parses a bare `http(s)://host[:port]` origin (no path, query, hash, userinfo, or wildcard authority). */
 export declare function parseOrigin(raw: string): {
     readonly origin: string;
@@ -230,8 +237,10 @@ export interface VaultHandlers {
     bridgeAbandon: VaultHandler;
     overview: VaultHandler;
     audit: VaultHandler;
+    searchItems: VaultHandler;
+    attach: VaultHandler;
+    removeAttachment: VaultHandler;
     decide: VaultHandler;
     revokeGrant: VaultHandler;
 }
 export declare function createVaultHandlers(vault: VaultApprovals, token?: () => string): VaultHandlers;
-export {};

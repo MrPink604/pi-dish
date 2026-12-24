@@ -204,3 +204,30 @@ test('a held peer message leaves waking to delivery time', async () => {
     assert.equal(res.body.held, true);
     assert.deepEqual(h.wakes, []);
 });
+test('send routes append valid vault attachment hints, drop invalid rows, and preserve them on held peer and image-only messages', async () => {
+    const { splitSessionRefContext } = require('../lib/helper-refs.js');
+    const vault = [
+        { item: 'gh_1', name: 'github token', fields: ['password'], until: '2026-12-25T14:00:00Z' },
+        { item: 'bad id', name: 'dropped', fields: ['password'] },
+    ];
+    const h = harness();
+    const heldRes = await post(h.app, '/api/sessions/sess-1/prompt', { message: 'hello', refs: ['#x'], vault, sender: PEER });
+    assert.equal(heldRes.status, 200);
+    assert.equal(heldRes.body.held, true);
+    assert.match(h.held[0].message, /^hello <refs>\n\n<vault-attachments>\n/);
+    assert.deepEqual(splitSessionRefContext(h.held[0].message).vault, [{ item: 'gh_1', name: 'github token', fields: ['password'], until: '2026-12-25T14:00:00Z' }]);
+    const direct = harness({ windowMs: 0 });
+    const okPrompt = await post(direct.app, '/api/sessions/sess-1/prompt', { message: 'deploy', vault });
+    assert.equal(okPrompt.status, 200);
+    assert.equal(splitSessionRefContext(direct.prompts[0].text).text, 'deploy');
+    assert.equal(splitSessionRefContext(direct.prompts[0].text).vault?.length, 1);
+    const imgOnly = await post(direct.app, '/api/sessions/sess-1/prompt', {
+        message: '', images: [{ data: 'AAAA', mimeType: 'image/png' }], vault,
+    });
+    assert.equal(imgOnly.status, 200);
+    assert.equal(splitSessionRefContext(direct.prompts[1].text).text, '');
+    assert.equal(splitSessionRefContext(direct.prompts[1].text).vault?.length, 1);
+    const badOnly = await post(direct.app, '/api/sessions/sess-1/follow-up', { message: 'still sent', vault: [{ item: 'bad id', name: 'x', fields: ['password'] }] });
+    assert.equal(badOnly.status, 200);
+    assert.equal(direct.prompts[2].text, 'still sent');
+});

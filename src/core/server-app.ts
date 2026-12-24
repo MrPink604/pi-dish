@@ -54,6 +54,7 @@ import { createSessionCreateHandlers } from './session-create-handler';
 import { createAgentDocHandlers, themesHandler } from './content-handlers';
 import { observeServerStartup, startListeners } from './server-startup';
 import { createVaultApprovals, createVaultHandlers, vaultPushPayload } from './vault-approvals';
+import { createVaultSearch } from './vault-search';
 import { createRoutineRunner, type RoutineBots, type RoutineRunner } from './routine-runner';
 import { createRoutineHandlers, composeRoutinePrompt } from './routine-handlers';
 import { createRecoveryRuntime, createTmuxLossLimiter, recoveryMode, watchTmuxServer } from './recovery-runner';
@@ -190,6 +191,8 @@ export function startServer(rootDirectory: string): Server {
       pushNotifier.notify(vaultPushPayload(request))
         .catch(error => console.error(`[vault] push failed: ${errorMessage(error)}`));
     },
+    isPrivateSession: sessionId => isPrivateSession(sessionId),
+    searchItems: createVaultSearch(rootDirectory),
   }));
   app.use('/api/vault/bridge', vaultHandlers.bridgeGate);
   app.post('/api/vault/bridge/status', vaultHandlers.bridgeStatus);
@@ -209,6 +212,9 @@ export function startServer(rootDirectory: string): Server {
   app.post('/api/auth/ticket', accessHandlers.ticket);
   app.get('/api/vault', vaultHandlers.overview);
   app.get('/api/vault/audit', vaultHandlers.audit);
+  app.post('/api/vault/items/search', vaultHandlers.searchItems);
+  app.post('/api/vault/attachments', vaultHandlers.attach);
+  app.delete('/api/vault/attachments/:id', vaultHandlers.removeAttachment);
   app.post('/api/vault/requests/:id/decision', vaultHandlers.decide);
   app.delete('/api/vault/grants/:id', vaultHandlers.revokeGrant);
 
