@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chat text on phones</title>
+<!-- A tuner for real CSS values. To tune something else, change SCOPE and CONTROLS below and what #preview holds. -->
+<style>
+  :root { color-scheme: dark; --bg: #002b36; --deep: #00212b; --line: #11475a; --text: #b0c4c8; --bright: #dbe5e6; --muted: #8aa3aa; --accent: #268bd2; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
+  /* A fixed height, so the sliders stay under the finger while the text grows. */
+  #preview { height: 250px; overflow-y: auto; padding: 12px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+  #controls { display: grid; grid-template-columns: auto 1fr 3.4em; align-items: center; gap: 0 10px; margin: 8px 0; }
+  #controls label { display: contents; }
+  #controls input { width: 100%; min-width: 0; height: 34px; margin: 0; accent-color: var(--accent); }
+  #controls output { text-align: right; font-variant-numeric: tabular-nums; }
+  #controls .changed { color: var(--bright); font-weight: 600; }
+  #actions { display: flex; gap: 8px; }
+  button { min-height: 40px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--deep); color: var(--text); font: inherit; cursor: pointer; }
+  button[aria-pressed=true] { border-color: var(--accent); color: var(--bright); }
+  #propose { flex: 1; border-color: #1c6ba3; background: #1c6ba3; color: #fff; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+</style>
+<!-- What the preview needs of the real stylesheet, apart from the values being tuned. -->
+<style>
+  .message.user .message-content { width: fit-content; max-width: 100%; padding: 8px 14px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--bright); }
+  .markdown-body p { margin: 0; }
+  .markdown-body pre { margin: 8px 0; padding: 10px; overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--deep); font-family: ui-monospace, Menlo, Consolas, monospace; }
+</style>
+<style id="tuned"></style>
+
+<div id="preview" tabindex="0" aria-label="Preview">
+  <div class="message user"><div class="message-content markdown-body"><p>Why did the nightly backup fail?</p></div></div>
+  <div class="message"><div class="message-content markdown-body">
+    <p>The disk filled up at 02:14. Old snapshots were never removed, because the cleanup job has been failing since Friday.</p>
+    <p>I freed 38 GB and ran the backup again. It finished in six minutes.</p>
+    <pre>$ df -h /backup
+/dev/sdb1  200G  151G  49G  76%</pre>
+    <p>Next, I would alert when the disk passes 85%.</p>
+  </div></div>
+  <div class="message user"><div class="message-content markdown-body"><p>Yes, do that.</p></div></div>
+</div>
+<div id="controls"></div>
+<div id="actions">
+  <button id="compare" type="button" aria-pressed="false">Show current</button>
+  <button id="reset" type="button">Reset</button>
+  <button id="propose" type="button">Propose</button>
+</div>
+
+<script>
+  // `now` is the value in the code today.
+  const SCOPE = '@media (max-width: 768px)';
+  const CONTROLS = [
+    { label: 'Text size', selector: '.message-content', property: 'font-size', unit: 'px', min: 12, max: 19, step: 0.5, now: 14 },
+    { label: 'Line height', selector: '.message-content', property: 'line-height', unit: '', min: 1.2, max: 2, step: 0.05, now: 1.6 },
+    { label: 'Paragraphs', selector: '.markdown-body p:not(:last-child)', property: 'margin-bottom', unit: 'px', min: 0, max: 20, step: 1, now: 8 },
+    { label: 'Messages', selector: '.message', property: 'margin-bottom', unit: 'px', min: 0, max: 32, step: 1, now: 12 },
+    { label: 'Code size', selector: '.message-content pre', property: 'font-size', unit: 'px', min: 10, max: 17, step: 0.5, now: 12 },
+  ];
+
+  const $ = (id) => document.getElementById(id);
+  const css = (control, value) => `${value}${control.unit}`;
+  for (const control of CONTROLS) {
+    const row = document.createElement('label'), name = document.createElement('span');
+    control.input = document.createElement('input');
+    control.output = document.createElement('output');
+    name.textContent = control.label;
+    Object.assign(control.input, { type: 'range', min: control.min, max: control.max, step: control.step, value: control.now });
+    row.append(name, control.input, control.output);
+    $('controls').append(row);
+  }
+  const changed = () => CONTROLS.filter((control) => Number(control.input.value) !== control.now);
+
+  function draw(current = false) {
+    $('tuned').textContent = CONTROLS.map((control) =>
+      `#preview ${control.selector} { ${control.property}: ${css(control, current ? control.now : control.input.value)}; }`).join('\n');
+    for (const control of CONTROLS) {
+      control.output.textContent = css(control, current ? control.now : Number(control.input.value));
+      control.output.className = !current && Number(control.input.value) !== control.now ? 'changed' : '';
+    }
+    $('compare').setAttribute('aria-pressed', current);
+    $('compare').disabled = $('reset').disabled = $('propose').disabled = !changed().length;
+    // The plain page link has no `pi`: there it is only a preview.
+    $('propose').hidden = !window.pi;
+  }
+  $('controls').addEventListener('input', () => draw());
+  $('compare').addEventListener('click', () => draw($('compare').getAttribute('aria-pressed') !== 'true'));
+  $('reset').addEventListener('click', () => { for (const control of CONTROLS) control.input.value = control.now; draw(); });
+  $('propose').addEventListener('click', () => window.pi.send({
+    scope: SCOPE,
+    changes: changed().map((control) => ({
+      selector: control.selector, property: control.property, from: css(control, control.now), to: css(control, Number(control.input.value)),
+    })),
+  }));
+  draw();
+</script>
+</html>
