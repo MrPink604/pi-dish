@@ -4,6 +4,12 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const fixtures_js_1 = require("./fixtures.js");
 const OFFLINE = "Server unreachable. Reload";
 const SIGN_IN = 'Sign-in expired. Sign in again';
+// Both reachability elements hold their static text in index.html while hidden,
+// so toHaveText alone resolves before the failure settles and clears inflight.
+async function expectShown(locator, text) {
+    await (0, fixtures_js_1.expect)(locator).toBeVisible();
+    await (0, fixtures_js_1.expect)(locator).toHaveText(text);
+}
 fixtures_js_1.test.use({ instrumentApp: false });
 (0, fixtures_js_1.test)('an initial auth redirect blocks the app until the origin recovers', async ({ page, fleet }) => {
     const sessions = `${fleet.self.base}/api/sessions?*`;
@@ -18,8 +24,7 @@ fixtures_js_1.test.use({ instrumentApp: false });
     await page.route(sessions, route => route.fulfill({ status: 302, headers: { location: login } }));
     await page.clock.install();
     await page.reload();
-    await (0, fixtures_js_1.expect)(overlay).toBeVisible();
-    await (0, fixtures_js_1.expect)(overlay).toHaveText(SIGN_IN);
+    await expectShown(overlay, SIGN_IN);
     await (0, fixtures_js_1.expect)(overlay).toBeInViewport({ ratio: 1 });
     await page.keyboard.press('Escape');
     await (0, fixtures_js_1.expect)(overlay).toBeVisible();
@@ -45,7 +50,7 @@ for (const kind of ['abort', 'html502']) {
             : route.fulfill({ status: 502, contentType: 'text/html; charset=utf-8', body: '<html><body>502 Bad Gateway</body></html>' }));
         await page.clock.install();
         await page.reload();
-        await (0, fixtures_js_1.expect)(banner).toHaveText(OFFLINE);
+        await expectShown(banner, OFFLINE);
         await (0, fixtures_js_1.expect)(overlay).toBeHidden();
         await page.unroute(sessions);
         await page.clock.runFor(11_000);
@@ -59,7 +64,7 @@ for (const kind of ['abort', 'html502']) {
     const url = `${fleet.self.base}/?source=pwa#retained`;
     await page.route(sessions, route => route.fulfill({ status: 401, json: { error: 'Signed out' } }));
     await page.goto(url);
-    await (0, fixtures_js_1.expect)(page.locator('#reachabilitySignIn')).toHaveText(SIGN_IN);
+    await expectShown(page.locator('#reachabilitySignIn'), SIGN_IN);
     await page.unroute(sessions);
     await Promise.all([
         page.waitForRequest(request => request.isNavigationRequest() && new URL(request.url()).search === '?source=pwa'),
@@ -72,10 +77,11 @@ for (const kind of ['abort', 'html502']) {
     const sessions = `${fleet.self.base}/api/sessions?*`;
     const banner = page.locator('#reachabilityBanner');
     await page.clock.install();
-    await Promise.all([
+    const [boot] = await Promise.all([
         page.waitForResponse(response => response.url().startsWith(`${fleet.self.base}/api/sessions?`) && response.ok()),
         page.reload(),
     ]);
+    await boot.finished();
     await (0, fixtures_js_1.expect)(page.locator('#sessionList .empty-session')).toContainText('No active sessions');
     let calls = 0;
     await page.route(sessions, route => {
@@ -85,10 +91,14 @@ for (const kind of ['abort', 'html502']) {
     await page.clock.fastForward(11_000);
     await (0, fixtures_js_1.expect)(page.locator('#sessionList .empty-session')).toHaveText('Couldn’t load sessions. Retrying…');
     await (0, fixtures_js_1.expect)(banner).toBeHidden();
+    (0, fixtures_js_1.expect)(calls).toBe(1);
     await page.clock.fastForward(11_000);
-    await (0, fixtures_js_1.expect)(banner).toHaveText(OFFLINE);
+    await expectShown(banner, OFFLINE);
+    (0, fixtures_js_1.expect)(calls).toBe(2);
+    const thirdFailed = page.waitForEvent('console', message => message.type() === 'error' && message.text().includes('Failed to load sessions:'));
     await page.clock.fastForward(11_000);
-    await fixtures_js_1.expect.poll(() => calls).toBe(3);
+    await thirdFailed;
+    (0, fixtures_js_1.expect)(calls).toBe(3);
     await page.clock.fastForward(11_000);
     (0, fixtures_js_1.expect)(calls).toBe(3);
     await page.unroute(sessions);
@@ -111,7 +121,7 @@ for (const kind of ['abort', 'html502']) {
     const request = await pending.received;
     await page.locator('#btnFleet').click();
     await request.abort('failed');
-    await (0, fixtures_js_1.expect)(banner).toHaveText(OFFLINE);
+    await expectShown(banner, OFFLINE);
     await (0, fixtures_js_1.expect)(overlay).toBeHidden();
     await (0, fixtures_js_1.expect)(self).toContainText("Can't reach host. Reload to try again.");
     await (0, fixtures_js_1.expect)(self).not.toContainText('Update pi-dish');
@@ -127,7 +137,7 @@ for (const kind of ['abort', 'html502']) {
     await page.clock.install();
     await page.route(messages, route => route.fulfill({ status: 302, headers: { location: `${fleet.peer.base}/access-login` } }));
     await fleet.select(fleet.self);
-    await (0, fixtures_js_1.expect)(overlay).toHaveText(SIGN_IN);
+    await expectShown(overlay, SIGN_IN);
     await (0, fixtures_js_1.expect)(page.locator('#messages')).toContainText('Couldn’t load messages. Retrying…');
     await page.unroute(messages);
     await page.clock.runFor(3100);
@@ -154,7 +164,7 @@ fixtures_js_1.test.describe('live sessions', () => {
         // When /api/host actually redirects to sign-in, the next stream failure surfaces the modal.
         await page.route(descriptor, route => route.fulfill({ status: 302, headers: { location: `${fleet.peer.base}/access-login` } }));
         await page.clock.runFor(6100);
-        await (0, fixtures_js_1.expect)(overlay).toHaveText(SIGN_IN);
+        await expectShown(overlay, SIGN_IN);
         await page.unroute(descriptor);
         await page.unroute(stream);
         await page.clock.runFor(12_100);
@@ -187,7 +197,7 @@ fixtures_js_1.test.describe('live sessions', () => {
         // 3rd close with /api/host redirecting to login opens the sign-in modal.
         authLost = true;
         await page.clock.runFor(2100);
-        await (0, fixtures_js_1.expect)(overlay).toHaveText(SIGN_IN);
+        await expectShown(overlay, SIGN_IN);
         // Recovery clears it.
         authLost = false;
         await page.clock.runFor(4100);
