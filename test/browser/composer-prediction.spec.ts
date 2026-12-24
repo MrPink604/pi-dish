@@ -15,22 +15,79 @@ const sends = (host: BrowserHost) => host.commands.filter(({ command }) => ['pro
 test('a tap or → puts the prediction in the composer as plain text and never sends it', async ({ page, fleet }) => {
   await fleet.select(fleet.self);
   const row = page.locator('#composerPrediction'), input = page.locator('#promptInput');
-  await expect(row).toBeHidden();
-  const text = 'Run the <img src=x onerror=alert(1)> tests';
+  await predict(page, 'p0', 'x'.repeat(501)); await expect(row).toBeHidden();
+  const text = 'Run the <img src=x onerror=alert(1)> tests', status = page.locator('#composerPredictionStatus');
+  await expect(status).toHaveText('');
   await predict(page, 'p1', text);
+  await expect(status).toContainText('Press Right Arrow');
   await expect(row.locator('.composer-prediction-text')).toHaveText(text);
   await expect(row.locator('img')).toHaveCount(0);
   await row.click();
   await expect(input).toHaveValue(text); await expect(input).toBeFocused(); await expect(row).toBeHidden();
   await expect.poll(() => page.evaluate(() => localStorage.getItem(fixtureApp.features.composerDrafts.draftKey(fixtureElement(fixtureApp.features.composerDrafts.key, 'composer key'))))).toBe(text);
 
-  await input.fill(''); await expect(row).toBeVisible();
+  await input.fill(''); await expect(row).toBeVisible(); await expect(status).toHaveText('');
   await input.press('Tab'); await expect(input).not.toBeFocused(); await expect(input).toHaveValue('');
   await input.press('ArrowRight'); await expect(input).toHaveValue(text);
   // The user's own Enter is the only send; an earlier one would have arrived before it.
   await input.press('Enter'); await expect(input).toHaveValue('');
   await expect.poll(() => sends(fleet.self).length).toBeGreaterThan(0);
   expect(sends(fleet.self)).toHaveLength(1);
+});
+
+test('Enter held on the suggestion accepts it once; only a fresh Enter sends', async ({ page, fleet }) => {
+  await fleet.select(fleet.self);
+  const row = page.locator('#composerPrediction'), input = page.locator('#promptInput');
+  await predict(page, 'p1', 'Run the tests');
+  await row.focus();
+  await page.keyboard.down('Enter');
+  await expect(input).toBeFocused();
+  for (let repeat = 0; repeat < 3; repeat++) await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await expect(input).toHaveValue('Run the tests');
+  // Shift+Enter still writes newlines, held or not.
+  await page.keyboard.down('Shift'); await page.keyboard.down('Enter'); await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter'); await page.keyboard.up('Shift');
+  await expect(input).toHaveValue('Run the tests\n\n');
+  expect(sends(fleet.self)).toEqual([]);
+  await input.press('Enter'); await expect(input).toHaveValue('');
+  await expect.poll(() => sends(fleet.self).length).toBeGreaterThan(0);
+  expect(sends(fleet.self)).toHaveLength(1);
+});
+
+test('a lost or ended stream withdraws the prediction until the next one replays it', async ({ page, fleet }) => {
+  await fleet.select(fleet.self);
+  const row = page.locator('#composerPrediction'), status = page.locator('#composerPredictionStatus');
+  await predict(page, 'p1', 'Run the tests'); await expect(row).toBeVisible();
+  const lost = await page.evaluateHandle(() => fixtureApp.features.messageStreamController.source);
+  expect(await fleet.self.killStreams()).toBe(1);
+  await expect(row).toBeHidden();
+  // The whole next turn is missed, and it left no prediction to replay.
+  fleet.self.emit('turn_start', {}); fleet.self.emit('agent_end', {});
+  await page.waitForFunction(lost => {
+    const source = fixtureApp.features.messageStreamController.source;
+    return source !== lost && source?.readyState === EventSource.OPEN;
+  }, lost);
+  await expect(row).toBeHidden();
+  expect(await page.evaluate(() => fixtureApp.features.composerPrediction.accept())).toBe(false);
+
+  await predict(page, 'p1', 'Run the tests'); await expect(row).toBeVisible(); // a plain reconnect's replay
+  await expect(status).toHaveText('');
+  for (const event of ['session_ended', 'stream_error']) {
+    await page.evaluate(event => {
+      fixtureElement(fixtureApp.features.messageStreamController.source, 'session stream').dispatchEvent(new MessageEvent(event, { data: '{}' }));
+    }, event);
+    await expect(row).toBeHidden();
+    expect(await page.evaluate(() => fixtureApp.features.composerPrediction.accept())).toBe(false);
+    await page.evaluate(() => { void fixtureApp.features.messageStreamController.start(); });
+    await predict(page, 'p1', 'Run the tests'); await expect(row).toBeVisible();
+  }
+  // Something sent while disconnected spends it all the same.
+  await page.evaluate(() => {
+    fixtureApp.features.messageStreamController.stop(); fixtureApp.features.composerPrediction.sent();
+    void fixtureApp.features.messageStreamController.start();
+  });
+  await predict(page, 'p1', 'Run the tests'); await expect(row).toBeHidden();
 });
 
 test('typed text, a draft or an attachment is never replaced', async ({ page, fleet }) => {
@@ -81,6 +138,7 @@ test('a long prediction stays inside a phone-width composer', async ({ page, fle
   if (!box) throw new Error('Missing prediction row');
   expect(box.x).toBeGreaterThanOrEqual(0); expect(box.x + box.width).toBeLessThanOrEqual(390);
   expect(box.height).toBeGreaterThanOrEqual(44); expect(box.height).toBeLessThan(70);
+  await expect(page.locator('#composerPrediction')).toHaveCSS('font-size', '14px');
 });
 
 export {};

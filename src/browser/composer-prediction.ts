@@ -6,6 +6,8 @@ export interface ComposerPrediction {
   offer(value: unknown, owner: SelectionOwner): void;
   /** Puts the shown prediction in the composer for editing; false when none is shown. */
   accept(): boolean;
+  /** The stream that could retract the prediction is gone; the next one replays it if it still stands. */
+  reset(): void;
   /** The user sent something: this turn's prediction is spent, also when a reconnect replays it. */
   sent(): void;
   /** Matches the row to the composer and selection as they are now; true while the prediction is on offer. */
@@ -25,7 +27,7 @@ export function createComposerPrediction(options: {
   pinned: (container: HTMLElement) => boolean; scroll: (container: HTMLElement) => void;
 }): ComposerPrediction {
   const { document, sessionState } = options;
-  let current: { owner: SelectionOwner; id: string; text: string } | null = null, sentId = '';
+  let current: { owner: SelectionOwner; id: string; text: string } | null = null, lastId = '', sentId = '', announcedId = '';
   document.getElementById('composerPrediction')?.addEventListener('click', () => { accept(); });
 
   function sync() {
@@ -42,6 +44,9 @@ export function createComposerPrediction(options: {
       body.className = 'composer-prediction-text'; body.textContent = text;
       row.replaceChildren(label, body);
       row.style.display = text ? '' : 'none';
+      const status = document.getElementById('composerPredictionStatus');
+      if (status) status.textContent = text && lastId !== announcedId ? 'Suggested prompt available. Press Right Arrow in the empty message box to insert it.' : '';
+      if (text) announcedId = lastId;
       if (messages && pinned) options.scroll(messages);
     }
     return !!text;
@@ -51,6 +56,7 @@ export function createComposerPrediction(options: {
     // The transcript still ends with a prediction just answered until the next turn starts.
     if (!value.text || value.text.length > 500 || value.id === sentId || options.busy() || !sessionState.ownsSelection(owner)) return;
     current = { owner, id: value.id, text: value.text };
+    lastId = value.id;
     sync();
   }
   function accept() {
@@ -63,6 +69,7 @@ export function createComposerPrediction(options: {
     input.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
   }
-  function sent() { if (current) sentId = current.id; current = null; sync(); }
-  return { offer, accept, sent, sync };
+  function reset() { current = null; sync(); }
+  function sent() { sentId = lastId; reset(); }
+  return { offer, accept, reset, sent, sync };
 }

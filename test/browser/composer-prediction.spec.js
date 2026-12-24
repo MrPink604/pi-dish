@@ -14,9 +14,12 @@ const sends = (host) => host.commands.filter(({ command }) => ['prompt', 'steer'
 (0, fixtures_js_1.test)('a tap or → puts the prediction in the composer as plain text and never sends it', async ({ page, fleet }) => {
     await fleet.select(fleet.self);
     const row = page.locator('#composerPrediction'), input = page.locator('#promptInput');
+    await predict(page, 'p0', 'x'.repeat(501));
     await (0, fixtures_js_1.expect)(row).toBeHidden();
-    const text = 'Run the <img src=x onerror=alert(1)> tests';
+    const text = 'Run the <img src=x onerror=alert(1)> tests', status = page.locator('#composerPredictionStatus');
+    await (0, fixtures_js_1.expect)(status).toHaveText('');
     await predict(page, 'p1', text);
+    await (0, fixtures_js_1.expect)(status).toContainText('Press Right Arrow');
     await (0, fixtures_js_1.expect)(row.locator('.composer-prediction-text')).toHaveText(text);
     await (0, fixtures_js_1.expect)(row.locator('img')).toHaveCount(0);
     await row.click();
@@ -26,6 +29,7 @@ const sends = (host) => host.commands.filter(({ command }) => ['prompt', 'steer'
     await fixtures_js_1.expect.poll(() => page.evaluate(() => localStorage.getItem(fixtureApp.features.composerDrafts.draftKey(fixtureElement(fixtureApp.features.composerDrafts.key, 'composer key'))))).toBe(text);
     await input.fill('');
     await (0, fixtures_js_1.expect)(row).toBeVisible();
+    await (0, fixtures_js_1.expect)(status).toHaveText('');
     await input.press('Tab');
     await (0, fixtures_js_1.expect)(input).not.toBeFocused();
     await (0, fixtures_js_1.expect)(input).toHaveValue('');
@@ -36,6 +40,69 @@ const sends = (host) => host.commands.filter(({ command }) => ['prompt', 'steer'
     await (0, fixtures_js_1.expect)(input).toHaveValue('');
     await fixtures_js_1.expect.poll(() => sends(fleet.self).length).toBeGreaterThan(0);
     (0, fixtures_js_1.expect)(sends(fleet.self)).toHaveLength(1);
+});
+(0, fixtures_js_1.test)('Enter held on the suggestion accepts it once; only a fresh Enter sends', async ({ page, fleet }) => {
+    await fleet.select(fleet.self);
+    const row = page.locator('#composerPrediction'), input = page.locator('#promptInput');
+    await predict(page, 'p1', 'Run the tests');
+    await row.focus();
+    await page.keyboard.down('Enter');
+    await (0, fixtures_js_1.expect)(input).toBeFocused();
+    for (let repeat = 0; repeat < 3; repeat++)
+        await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    await (0, fixtures_js_1.expect)(input).toHaveValue('Run the tests');
+    // Shift+Enter still writes newlines, held or not.
+    await page.keyboard.down('Shift');
+    await page.keyboard.down('Enter');
+    await page.keyboard.down('Enter');
+    await page.keyboard.up('Enter');
+    await page.keyboard.up('Shift');
+    await (0, fixtures_js_1.expect)(input).toHaveValue('Run the tests\n\n');
+    (0, fixtures_js_1.expect)(sends(fleet.self)).toEqual([]);
+    await input.press('Enter');
+    await (0, fixtures_js_1.expect)(input).toHaveValue('');
+    await fixtures_js_1.expect.poll(() => sends(fleet.self).length).toBeGreaterThan(0);
+    (0, fixtures_js_1.expect)(sends(fleet.self)).toHaveLength(1);
+});
+(0, fixtures_js_1.test)('a lost or ended stream withdraws the prediction until the next one replays it', async ({ page, fleet }) => {
+    await fleet.select(fleet.self);
+    const row = page.locator('#composerPrediction'), status = page.locator('#composerPredictionStatus');
+    await predict(page, 'p1', 'Run the tests');
+    await (0, fixtures_js_1.expect)(row).toBeVisible();
+    const lost = await page.evaluateHandle(() => fixtureApp.features.messageStreamController.source);
+    (0, fixtures_js_1.expect)(await fleet.self.killStreams()).toBe(1);
+    await (0, fixtures_js_1.expect)(row).toBeHidden();
+    // The whole next turn is missed, and it left no prediction to replay.
+    fleet.self.emit('turn_start', {});
+    fleet.self.emit('agent_end', {});
+    await page.waitForFunction(lost => {
+        const source = fixtureApp.features.messageStreamController.source;
+        return source !== lost && source?.readyState === EventSource.OPEN;
+    }, lost);
+    await (0, fixtures_js_1.expect)(row).toBeHidden();
+    (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureApp.features.composerPrediction.accept())).toBe(false);
+    await predict(page, 'p1', 'Run the tests');
+    await (0, fixtures_js_1.expect)(row).toBeVisible(); // a plain reconnect's replay
+    await (0, fixtures_js_1.expect)(status).toHaveText('');
+    for (const event of ['session_ended', 'stream_error']) {
+        await page.evaluate(event => {
+            fixtureElement(fixtureApp.features.messageStreamController.source, 'session stream').dispatchEvent(new MessageEvent(event, { data: '{}' }));
+        }, event);
+        await (0, fixtures_js_1.expect)(row).toBeHidden();
+        (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureApp.features.composerPrediction.accept())).toBe(false);
+        await page.evaluate(() => { void fixtureApp.features.messageStreamController.start(); });
+        await predict(page, 'p1', 'Run the tests');
+        await (0, fixtures_js_1.expect)(row).toBeVisible();
+    }
+    // Something sent while disconnected spends it all the same.
+    await page.evaluate(() => {
+        fixtureApp.features.messageStreamController.stop();
+        fixtureApp.features.composerPrediction.sent();
+        void fixtureApp.features.messageStreamController.start();
+    });
+    await predict(page, 'p1', 'Run the tests');
+    await (0, fixtures_js_1.expect)(row).toBeHidden();
 });
 (0, fixtures_js_1.test)('typed text, a draft or an attachment is never replaced', async ({ page, fleet }) => {
     await fleet.select(fleet.self);
@@ -99,4 +166,5 @@ const sends = (host) => host.commands.filter(({ command }) => ['prompt', 'steer'
     (0, fixtures_js_1.expect)(box.x + box.width).toBeLessThanOrEqual(390);
     (0, fixtures_js_1.expect)(box.height).toBeGreaterThanOrEqual(44);
     (0, fixtures_js_1.expect)(box.height).toBeLessThan(70);
+    await (0, fixtures_js_1.expect)(page.locator('#composerPrediction')).toHaveCSS('font-size', '14px');
 });

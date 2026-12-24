@@ -3206,9 +3206,11 @@ and outside-click policy remain with the shell.
   `agent_end` and once more on every connect, then sends `prompt_prediction
   {id, text}`; pi-dish makes no model call and needs no bridge change. The row
   shows only over an empty composer with no attachment, side chat, turn or
-  compaction, and is dropped when a turn starts, something is sent, or the
-  selection moves. A tap or → inserts the text through the `input` event;
-  nothing sends it. Tab stays focus navigation. agy's equivalent
+  compaction, and is dropped when a turn starts, something is sent, the
+  selection moves, or the stream closes (it may miss the turn that retires it;
+  the next connect replays one that still stands). A tap or → inserts the text
+  through the `input` event; nothing sends it, and the composer ignores a held
+  Enter's repeats. Tab stays focus navigation. agy's equivalent
   (`GetSuggestedUserInput`) is absent from ACP and calls the model on request.
 - **Queue strip**: `renderQueueStatus(data)` renders `queue_update` into
   `#queuePanel` as an always-visible-when-non-empty strip above the composer —

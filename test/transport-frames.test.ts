@@ -264,10 +264,10 @@ test('session stream sends omp\'s stored prediction once per finished turn and o
   append({ type: 'session', id: 's' }, message('u1', null, 'user'), message('a1', 'u1', 'assistant'));
   const id = 'predicting';
   assert.ok(validSessionId(id));
-  let leaf = 'a1';
+  let leaf = 'a1', gate = Promise.resolve();
   const bridge = (harnessId: string) => {
     const live = new BridgeSession({ sessionId: id, socketPath: path.join(tmp, 'none.sock'), pid: process.pid, harnessId, sessionFile: file });
-    live.readTreeLeaf = async () => ({ leafId: leaf });
+    live.readTreeLeaf = async () => { const leafId = leaf; await gate; return { leafId }; };
     return live;
   };
   const open = async (live: InstanceType<typeof BridgeSession>) => {
@@ -311,6 +311,30 @@ test('session stream sends omp\'s stored prediction once per finished turn and o
   await settle();
   assert.deepEqual(late(), [], 'a new turn retires the lookup');
   assert.equal(predictions().length, 1);
+
+  // A lookup still waiting for the leaf when the next turn runs, whose messages are not in the file yet.
+  omp.turnInProgress = false;
+  const standing = await open(omp);
+  await settle();
+  assert.deepEqual(standing(), [{ id: 'p2', text: 'too late' }]);
+  for (const ends of [['turn_end'], ['turn_end', 'agent_end']]) {
+    leaf = 'p2';
+    let resolve = () => {};
+    gate = new Promise<void>(done => { resolve = done; });
+    const raced = await open(omp);
+    await settle();
+    leaf = 'a3'; gate = Promise.resolve();
+    omp.turnInProgress = true; omp.emit('turn_start', {});
+    omp.turnInProgress = false; for (const event of ends) omp.emit(event, {});
+    resolve();
+    await settle();
+    assert.deepEqual(raced(), [], `the old lookup is void after ${ends.join(', ')}`);
+  }
+
+  append(message('u3', 'p2', 'user'), message('a3', 'u3', 'assistant'), predicted('p3', 'a3', 'NO_PREDICTION')); leaf = 'p3';
+  const declined = await open(omp);
+  await settle();
+  assert.deepEqual(declined(), [], 'a turn missed while disconnected, answered with no prediction, replays none');
 });
 
 test('session stream handler sends byte-identical full frames to old clients without delta=1', async () => {

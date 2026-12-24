@@ -4965,8 +4965,6 @@ body.sidebar-open .edge-handle:not(.edge-handle-preview) {
     backdrop-filter: blur(10px);
   }
 
-  .composer-prediction { min-height: 44px; font-size: 14px; }
-
   .input-area textarea {
     min-height: 40px; /* one line; the control row is its own strip below */
     max-height: 132px;
@@ -6568,8 +6566,14 @@ button.badge-context {
   overflow-wrap: anywhere;
 }
 
+.composer-prediction-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
 @media (hover: hover) {
   .composer-prediction::after { content: '→'; flex: none; }
+}
+
+@media (max-width: 768px) {
+  .composer-prediction { min-height: 44px; font-size: 14px; }
 }
 
 /* Sent-prompt sheet: anchored above the composer like the control panel.

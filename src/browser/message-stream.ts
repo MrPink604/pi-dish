@@ -63,6 +63,8 @@ export function createMessageStream(options: {
   cards?: (owner: SelectionOwner) => unknown;
   /** The harness's predicted next prompt for the turn that just finished (`prompt_prediction`). */
   prediction?: (value: unknown, owner: SelectionOwner) => void;
+  /** The stream closed or was lost: events it would have carried are missed until the next one connects. */
+  disconnected?: () => void;
   status: (message: string, type?: string) => void; catchup: (owner: SelectionOwner, preserveLive?: boolean) => unknown; refresh: () => unknown; artifacts: (owner: SelectionOwner) => unknown;
   pinned: (container: HTMLElement) => boolean; follow: () => boolean; scroll: (container: HTMLElement) => void; jump: (container: HTMLElement) => void; highlight: (root: Element) => void;
   select: (id: string, options: { forceTranscriptReload: boolean; host: string | null }) => unknown;
@@ -95,7 +97,7 @@ export function createMessageStream(options: {
     }
     options.status('');
   }
-  function disconnect() { connectionGeneration++; clearTimeout(reconnect ?? undefined); reconnect = null; source?.close(); source = null; }
+  function disconnect() { connectionGeneration++; clearTimeout(reconnect ?? undefined); reconnect = null; source?.close(); source = null; options.disconnected?.(); }
   function stop() {
     disconnect();
     if (current?.base === '') options.originFailure?.(null);
@@ -132,6 +134,7 @@ export function createMessageStream(options: {
     if (!ownsConnection(owner, target, generation)) return;
     source?.close();
     source = null;
+    options.disconnected?.();
     lastActivityAt = -Infinity;
     resyncOnInit ||= opened;
     // Park without a timer while hidden; lifecycle signals drive recovery.

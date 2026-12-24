@@ -395,6 +395,8 @@ async function startApp(): Promise<void> {
 
   promptInput?.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
+    // A held Enter acts once: the press that accepted a suggestion on its button must not go on to send it here.
+    if (e.key === 'Enter' && e.repeat && !e.shiftKey) { e.preventDefault(); return; }
     if (composerAutocomplete.visible) {
       if (e.key === 'ArrowDown') { e.preventDefault(); composerAutocomplete.move(1); return; }
       if (e.key === 'ArrowUp') { e.preventDefault(); composerAutocomplete.move(-1); return; }
@@ -1145,7 +1147,7 @@ const messageStreamController: ReturnType<typeof createMessageStream> = createMe
   probeOrigin: () => probeOriginFailure(requestOrigin),
   get activity() { return sessionActivity; }, renderer: messageRenderer, get streaming() { return streamingRenderer; }, tools: liveToolsController, get delivery() { return promptDelivery; }, get extensionUI() { return extensionUI; }, get sideChat() { return sideChat; },
   reviewUpdate: (payload, session) => { reviewDecks.applyUpdate(payload, session); reviewView.applyUpdate(payload, session); void reviewInbox.refresh(); },
-  reviews: owner => reviewDecks.load(owner), cards: owner => pageCards.load(owner), prediction: (value, owner) => composerPrediction.offer(value, owner),
+  reviews: owner => reviewDecks.load(owner), cards: owner => pageCards.load(owner), prediction: (value, owner) => composerPrediction.offer(value, owner), disconnected: () => composerPrediction.reset(),
   status: setStatus, catchup: (owner, preserveLive) => transcriptController.catchup(owner, preserveLive), refresh: refreshSessions, artifacts: owner => sessionInfo.refreshArtifacts(owner),
   ...chromeScroll, follow: () => appChrome.following, highlight: root => richText.highlight(root),
   select: selectSession, deleteCached: key => transcriptController.deleteCached(key), loadSessions: (query, options) => sidebarLists.load(query, options),
