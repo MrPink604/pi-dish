@@ -158,6 +158,11 @@ export declare function readSessionSearchText(filePath: string | SessionFileSour
     readonly texts: readonly string[];
 };
 export declare const SEARCH_TEXT_SESSION_CAP = 4000000;
+/** Streaming search-text accumulator shared by sync, delta, and chunked full indexing. */
+export declare function createSearchIndexBuilder(trackTree?: boolean): {
+    add(raw: unknown): void;
+    finish(): SessionSearchProjection;
+};
 export declare function buildSearchTextFromContent(content: string): string;
 export declare function buildSearchIndexFromEntries(entries: SessionEntries): SessionSearchProjection;
 export declare function extendSearchIndexFromEntries(entries: SessionEntries, tree: boolean, leafId: string | null): SessionSearchProjection | null;

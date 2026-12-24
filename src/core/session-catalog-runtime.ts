@@ -439,6 +439,8 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
           }
         }
       }
+      if (!indexing && (active.some(o => o.source && sessionIndex.isReindexing(o.source.file))
+          || history.some(h => sessionIndex.isReindexing(h.source.file)))) indexing = true;
     } else {
       try {
         const discovery = discoverHarnessSessions(undefined, { mayBePrivate });
@@ -458,8 +460,8 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
           const liveChild = liveIds.has(source.routeId);
           const info = scan.infos.get(source.file);
           if (!info) {
-            if (liveChild) {
-              history.push({ source, info: lightweightSessionInfo(source), liveChild: true, advice: historicalAdvice(source, true) });
+            if (liveChild || sessionIndex.isReindexing(source.file)) {
+              history.push({ source, info: lightweightSessionInfo(source), liveChild, advice: historicalAdvice(source, liveChild) });
             } else {
               deferred.push(source);
             }

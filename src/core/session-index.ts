@@ -19,9 +19,13 @@ import type { IndexedUsage, SkillActivation, SkillState } from './session-index-
 import { encodeSessionKey, canonicalSessionId, resolveSessionRoute } from './session-key';
 
 import {
-  parseSessionEntries, readSessionFileEntries, buildSearchIndexFromEntries, extendSearchIndexFromEntries,
-  buildIndexedUsageFromEntries, extendIndexedUsageFromEntries, SEARCH_TEXT_SESSION_CAP,
+  parseSessionEntries, parseSessionEntry, readSessionFileEntries, buildSearchIndexFromEntries,
+  extendSearchIndexFromEntries, createSearchIndexBuilder, buildIndexedUsageFromEntries,
+  extendIndexedUsageFromEntries, anchoredDigest, sameFile, sameInodeUnchangedOrGrown, SEARCH_TEXT_SESSION_CAP,
 } from './session-files.js';
+import { readSessionHeader } from './session-discovery.js';
+import { pathMayBePrivate } from './private-sessions.js';
+import { listHarnesses } from './harnesses.js';
 import { AGY_BRAIN_PROFILE_ID, readAgyBrainCacheProbeEntries } from './agy-brain.js';
 import { mineSkillsFromEntries } from './skill-mining.js';
 import { createUsageCostEstimator, pricingRevision } from './harness-pricing.js';
@@ -71,10 +75,14 @@ interface MetaEntry extends CacheStamp {
 interface TextEntry extends CacheStamp { text: string | TextRange; endsNl: boolean; tree: boolean; leafId: string | null }
 interface SkillsEntry extends CacheStamp { records: SkillActivation[]; state: SkillState | null }
 type IndexEntry = MetaEntry | TextEntry | SkillsEntry;
+interface ReindexFailure { until: number; count: number; mtimeMs: number; size: number }
 interface IndexState {
+  dir: string;
   metaLog: NdjsonLog; textLog: NdjsonLog; skillsLog: NdjsonLog;
   meta: Map<string, MetaEntry>; text: Map<string, TextEntry>; skills: Map<string, SkillsEntry>;
   backlog: Map<string, SessionSource>;
+  reindexing: Map<string, Promise<void>>; reindexQueue: Map<string, { candidate: SessionSource; done: () => void }>;
+  reindexRunning: number; reindexFailed: Map<string, ReindexFailure>;
   flushTimer: NodeJS.Timeout | null;
   building: boolean;
 }
@@ -86,6 +94,9 @@ function persistedFlag(value: unknown): boolean {
 
 const SYNC_BUDGET_DEFAULT = 20;
 const EXTEND_PERSIST_DEFAULT = 8 * 1024 * 1024;
+// Measured ~50 ms sync indexFile stall at 8 MiB on real-shape transcripts (~102 ms dense).
+const ASYNC_INDEX_DEFAULT = 8 * 1024 * 1024;
+const REINDEX_CHUNK_BYTES = 512 * 1024, REINDEX_YIELD_MS = 6, REINDEX_CONCURRENCY = 2, REINDEX_RETRY_BASE_MS = 5_000;
 const FLUSH_MS = 500;
 const FLUSH_BYTES = 1024 * 1024;
 const SEARCH_IDLE_MS = 15 * 60_000;
@@ -353,6 +364,7 @@ function getState(): IndexState {
   let st = states.get(dir);
   if (!st) {
     st = {
+      dir,
       metaLog: new NdjsonLog(path.join(dir, 'meta.ndjson')),
       textLog: new NdjsonLog(path.join(dir, 'text.ndjson')),
       skillsLog: new NdjsonLog(path.join(dir, 'skills.ndjson')),
@@ -360,6 +372,7 @@ function getState(): IndexState {
       text: new Map(),
       skills: new Map(),
       backlog: new Map(), // file -> candidate pending background indexing
+      reindexing: new Map(), reindexQueue: new Map(), reindexRunning: 0, reindexFailed: new Map(),
       flushTimer: null,
       building: false,
     };
@@ -470,38 +483,39 @@ function decodeIndexedInfo(value: unknown): IndexedSessionInfo | null {
   } catch { return null; }
 }
 
+function commitFullIndex(st: IndexState, candidate: SessionSource, stats: fs.Stats, ctx: ScanContext,
+  baseInfo: SessionInfo, usage: IndexedUsage, search: { text: string; tree: boolean; leafId: string | null },
+  mined: { records: SkillActivation[]; state: SkillState | null }, endsNl: boolean,
+  cacheEntries: readonly unknown[] | null, rateSamples: ReturnType<typeof extractRateLimitSamples>, flushNow = false): IndexedSessionInfo {
+  const agyBrainProbes = candidate.harnessId === 'agy' && candidate.profileId !== AGY_BRAIN_PROFILE_ID
+    ? readAgyBrainCacheProbeEntries(candidate.nativeSessionId) : null;
+  if (agyBrainProbes) observeCacheLifetimeFromEntries(agyBrainProbes.entries, agyBrainProbes.file, AGY_BRAIN_PROFILE_ID);
+  else if (cacheEntries) observeCacheLifetimeFromEntries(cacheEntries, candidate.file, candidate.profileId);
+  if (rateSamples.length) recordPlanLimitSamples(rateSamples);
+  const info: IndexedSessionInfo = {
+    ...baseInfo, sessionKey: candidate.sessionKey, harnessId: candidate.harnessId, nativeSessionId: candidate.nativeSessionId,
+    profileId: candidate.profileId, profileVersion: candidate.profileVersion, usage,
+  };
+  persistEntries(st, candidate.file,
+    { mtimeMs: stats.mtimeMs, size: stats.size, persistedSize: stats.size, ctimeMs: stats.ctimeMs, dev: stats.dev, ino: stats.ino, version: META_SCHEMA_VERSION, profileId: candidate.profileId, profileVersion: candidate.profileVersion, pricingRevision: ctx.harnessRevision(candidate.harnessId), cacheRetentionRevision: ctx.cacheConfig.revision, info },
+    { mtimeMs: stats.mtimeMs, size: stats.size, version: TEXT_SCHEMA_VERSION, text: search.text, tree: search.tree, leafId: search.leafId, endsNl },
+    { mtimeMs: stats.mtimeMs, size: stats.size, version: SKILLS_SCHEMA_VERSION, records: mined.records, state: mined.state },
+    flushNow);
+  return info;
+}
+
 /** Parse one file once and update all index tables + their logs. */
 function indexFile(st: IndexState, candidate: SessionSource, stats: fs.Stats,
   ctx: ScanContext): IndexedSessionInfo {
-  const file = candidate.file;
-  // Reuse the last raw parse if another reader just opened this file.
-  const { entries, endsNl } = readSessionFileEntries(file, stats, candidate.profileId);
-  const agyBrainProbes = candidate.harnessId === 'agy' && candidate.profileId !== AGY_BRAIN_PROFILE_ID
-    ? readAgyBrainCacheProbeEntries(candidate.nativeSessionId)
-    : null;
-  if (agyBrainProbes) observeCacheLifetimeFromEntries(agyBrainProbes.entries, agyBrainProbes.file, AGY_BRAIN_PROFILE_ID);
-  else observeCacheLifetimeFromEntries(entries, file, candidate.profileId);
-  const rateSamples = extractRateLimitSamples(entries);
-  if (rateSamples.length) recordPlanLimitSamples(rateSamples);
-  const { nativeSessionId, sessionKey } = candidate;
-  const info: IndexedSessionInfo = {
-    ...sessionInfoFromEntries(entries, stats.mtime, candidate, ctx.cacheConfig),
-    sessionKey, harnessId: candidate.harnessId, nativeSessionId,
-    profileId: candidate.profileId, profileVersion: candidate.profileVersion,
-    usage: buildIndexedUsageFromEntries(entries, candidate, ctx.estimateCost(candidate.harnessId)),
-  };
+  const { entries, endsNl } = readSessionFileEntries(candidate.file, stats, candidate.profileId);
   const search = buildSearchIndexFromEntries(entries);
   checkSearchLeaf(search);
-  const mined = mineSkillsFromEntries(entries, {
+  return commitFullIndex(st, candidate, stats, ctx,
+    sessionInfoFromEntries(entries, stats.mtime, candidate, ctx.cacheConfig),
+    buildIndexedUsageFromEntries(entries, candidate, ctx.estimateCost(candidate.harnessId)), search,
     // Public Pi routes stay raw ids; alternate harnesses need the encoded tuple to avoid cross-corpus clashes.
-    sessionId: candidate.harnessId === 'pi' ? nativeSessionId : sessionKey,
-    skillCtx,
-  });
-  persistEntries(st, file,
-    { mtimeMs: stats.mtimeMs, size: stats.size, persistedSize: stats.size, ctimeMs: stats.ctimeMs, dev: stats.dev, ino: stats.ino, version: META_SCHEMA_VERSION, profileId: candidate.profileId, profileVersion: candidate.profileVersion, pricingRevision: ctx.harnessRevision(candidate.harnessId), cacheRetentionRevision: ctx.cacheConfig.revision, info },
-    { mtimeMs: stats.mtimeMs, size: stats.size, version: TEXT_SCHEMA_VERSION, text: search.text, tree: search.tree, leafId: search.leafId, endsNl },
-    { mtimeMs: stats.mtimeMs, size: stats.size, version: SKILLS_SCHEMA_VERSION, records: mined.records, state: mined.state });
-  return info;
+    mineSkillsFromEntries(entries, { sessionId: candidate.harnessId === 'pi' ? candidate.nativeSessionId : candidate.sessionKey, skillCtx }),
+    endsNl, entries, extractRateLimitSamples(entries));
 }
 
 function isEntryFresh(st: IndexState, file: string, candidate: SessionSource, stats: fs.Stats,
@@ -676,17 +690,204 @@ function dropEntry(st: IndexState, file: string): void {
   }
   scheduleFlush(st);
   st.backlog.delete(file);
+  st.reindexFailed.delete(file);
   forgetCacheLifetimeFile(file);
 }
 
-function syncBudget() {
-  const n = parseInt(process.env.PI_DISH_INDEX_SYNC_BUDGET || '', 10);
-  return Number.isFinite(n) ? n : SYNC_BUDGET_DEFAULT;
+function envInt(name: string, fallback: number, nonNeg = true): number {
+  const n = parseInt(process.env[name] || '', 10);
+  return Number.isFinite(n) && (!nonNeg || n >= 0) ? n : fallback;
+}
+const syncBudget = () => envInt('PI_DISH_INDEX_SYNC_BUDGET', SYNC_BUDGET_DEFAULT, false);
+const extendPersistBytes = () => envInt('PI_DISH_INDEX_PERSIST_BYTES', EXTEND_PERSIST_DEFAULT);
+const asyncIndexBytes = () => envInt('PI_DISH_INDEX_ASYNC_BYTES', ASYNC_INDEX_DEFAULT);
+const reindexRetryBaseMs = () => envInt('PI_DISH_INDEX_RETRY_BASE_MS', REINDEX_RETRY_BASE_MS);
+
+const checkPrivateState = (file: string): boolean | null => { try { return pathMayBePrivate(file, listHarnesses()); } catch { return null; } };
+const isLargeIndexCandidate = (c: SessionSource, stats: fs.Stats) => { const t = asyncIndexBytes(); return t > 0 && stats.size >= t && c.profileId !== AGY_BRAIN_PROFILE_ID; };
+const publicSessionInfo = ({ usage: _u, sessionKey: _k, harnessId: _h, nativeSessionId: _n, profileId: _p, profileVersion: _v, ...pub }: IndexedSessionInfo): SessionInfo => pub;
+
+/** Last saved current-schema info for the SAME inode (never serve a replaced file's old metadata). */
+function savedSameInodeMeta(st: IndexState, c: SessionSource, stats: fs.Stats): MetaEntry | null {
+  const s = st.meta.get(c.file);
+  return s && s.version === META_SCHEMA_VERSION && s.info.sessionKey === c.sessionKey &&
+    s.info.nativeSessionId === c.nativeSessionId && s.dev === stats.dev && s.ino === stats.ino ? s : null;
 }
 
-function extendPersistBytes(): number {
-  const n = parseInt(process.env.PI_DISH_INDEX_PERSIST_BYTES || '', 10);
-  return Number.isFinite(n) && n >= 0 ? n : EXTEND_PERSIST_DEFAULT;
+function fallbackSessionInfo(c: SessionSource, stats: fs.Stats): SessionInfo {
+  const h = readSessionHeader(c.file, c.profileId);
+  return { model: 'unknown', name: null, messageCount: 0, contextTokens: 0, lastActivity: stats.mtime, cwd: h?.cwd || null, sessionId: h?.id || c.nativeSessionId, parentSession: c.parentSession || h?.parentSession || null, cacheExpiry: null };
+}
+
+function collectCacheEntry(out: unknown[], raw: unknown, profileId: string, modelRef: { cur: string | null }): void {
+  if (!isRecord(raw)) return;
+  if (raw.type === 'compaction' || (raw.type === 'custom_message' && raw.customType === 'bot-context-window')) {
+    out.push({ type: raw.type, customType: raw.customType });
+  } else if (raw.type === 'model_change') {
+    const m = profileId === 'omp-v1' ? raw.model : raw.modelId;
+    if (typeof m === 'string' && m) modelRef.cur = m;
+  } else if (raw.type === 'message' && isRecord(raw.message) && raw.message.role === 'assistant' && isRecord(raw.message.usage)) {
+    const m = raw.message;
+    out.push({ type: 'message', timestamp: raw.timestamp, message: { role: 'assistant', timestamp: m.timestamp, model: m.model ?? modelRef.cur ?? undefined, provider: m.provider, api: m.api, usage: m.usage } });
+  }
+}
+
+async function forEachChunkedEntries(fd: number, endPos: number,
+  onChunk: (chunk: unknown[] & { firstEntryOnFirstLine?: boolean }) => void): Promise<boolean> {
+  const buf = Buffer.allocUnsafe(REINDEX_CHUNK_BYTES);
+  let pos = 0, lineIndex = 0, lastByte = -1, deadline = performance.now() + REINDEX_YIELD_MS, partial: Buffer[] = [];
+  const pushLine = (chunk: unknown[] & { firstEntryOnFirstLine?: boolean }, line: string) => {
+    const idx = lineIndex++;
+    try { chunk.push(parseSessionEntry(line)); if (idx === 0) chunk.firstEntryOnFirstLine = true; } catch {}
+  };
+  while (pos < endPos) {
+    const n = fs.readSync(fd, buf, 0, Math.min(REINDEX_CHUNK_BYTES, endPos - pos), pos);
+    if (!n) throw new Error('Short index read');
+    lastByte = buf[n - 1]!; pos += n;
+    const chunk: unknown[] & { firstEntryOnFirstLine?: boolean } = [];
+    let start = 0;
+    for (let nl = buf.indexOf(10, 0); nl >= 0 && nl < n; nl = buf.indexOf(10, start)) {
+      const line = partial.length ? Buffer.concat([...partial, buf.subarray(start, nl)]).toString('utf8') : buf.toString('utf8', start, nl);
+      partial = []; pushLine(chunk, line); start = nl + 1;
+    }
+    if (start < n) partial.push(Buffer.from(buf.subarray(start, n)));
+    if (chunk.length) onChunk(chunk);
+    if (pos < endPos && performance.now() >= deadline) {
+      await new Promise<void>(r => setImmediate(r));
+      deadline = performance.now() + REINDEX_YIELD_MS;
+    }
+  }
+  if (partial.length) {
+    const tail: unknown[] & { firstEntryOnFirstLine?: boolean } = [];
+    pushLine(tail, Buffer.concat(partial).toString('utf8'));
+    if (tail.length) onChunk(tail);
+  }
+  return lastByte === 10;
+}
+
+/** Chunked non-blocking full re-index over one consistent snapshot, then at most one follow-up catch-up pass. */
+async function runAsyncReindex(st: IndexState, candidate: SessionSource): Promise<void> {
+  const file = candidate.file;
+  const skillSessionId = candidate.harnessId === 'pi' ? candidate.nativeSessionId : candidate.sessionKey;
+  const wasPrivate = checkPrivateState(file);
+  if (wasPrivate === null) { dropEntry(st, file); return; }
+  for (let pass = 0; pass < 2; pass++) {
+    if (states.get(st.dir) !== st) return;
+    let fd: number | undefined, stats: fs.Stats | undefined;
+    try {
+      const ctx = scanContext();
+      try { fd = fs.openSync(file, 'r'); } catch (e) {
+        if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') { dropEntry(st, file); return; }
+        throw e;
+      }
+      stats = fs.fstatSync(fd);
+      if (isEntryFresh(st, file, candidate, stats, ctx)) { st.reindexFailed.delete(file); return; }
+      const preDigest = anchoredDigest(fd, stats.size), est = ctx.estimateCost(candidate.harnessId);
+      const usage = buildIndexedUsageFromEntries([], candidate, est), searchBuilder = createSearchIndexBuilder();
+      let builtInfo: SessionInfo | null = null, skillState: SkillState | null = null;
+      const records: SkillActivation[] = [], rateSamples: ReturnType<typeof extractRateLimitSamples> = [], cacheEntries: unknown[] = [];
+      const cacheModel = { cur: null as string | null };
+      const endsNl = await forEachChunkedEntries(fd, stats.size, chunk => {
+        builtInfo = builtInfo
+          ? extendSessionInfoFromEntries(builtInfo, chunk, stats!.mtime, candidate, ctx.cacheConfig)
+          : sessionInfoFromEntries(chunk, stats!.mtime, candidate, ctx.cacheConfig);
+        extendIndexedUsageFromEntries(usage, chunk, candidate, est);
+        const mined = mineSkillsFromEntries(chunk, { sessionId: skillSessionId, skillCtx, initialState: skillState });
+        if (mined.records.length) records.push(...mined.records);
+        skillState = mined.state;
+        rateSamples.push(...extractRateLimitSamples(chunk));
+        for (const raw of chunk) { collectCacheEntry(cacheEntries, raw, candidate.profileId, cacheModel); searchBuilder.add(raw); }
+      });
+      const search = searchBuilder.finish();
+      checkSearchLeaf(search);
+      await new Promise<void>(r => setImmediate(r));
+      // Validate path, inode, prefix digest, and privacy AFTER the last await before commit (pins inode).
+      let after: fs.Stats | null = null;
+      try { after = fs.statSync(file); } catch {}
+      const postDigest = anchoredDigest(fd, stats.size);
+      const prefixIntact = !!preDigest && !!postDigest && preDigest.equals(postDigest);
+      fs.closeSync(fd); fd = undefined;
+      if (states.get(st.dir) !== st) return;
+      const nowPrivate = checkPrivateState(file);
+      if (!after || nowPrivate === null || (!wasPrivate && nowPrivate)) { dropEntry(st, file); return; }
+      if (!prefixIntact || !sameInodeUnchangedOrGrown(stats, after) || (after.size === stats.size && !sameFile(stats, after))) {
+        dropEntry(st, file); continue;
+      }
+      commitFullIndex(st, candidate, stats, ctx,
+        builtInfo || sessionInfoFromEntries([], stats.mtime, candidate, ctx.cacheConfig), usage, search,
+        { records, state: skillState || mineSkillsFromEntries([], { sessionId: skillSessionId, skillCtx }).state },
+        endsNl, candidate.harnessId === 'agy' ? cacheEntries : null, rateSamples, true);
+      st.reindexFailed.delete(file);
+      if (candidate.harnessId !== 'agy') {
+        let dl = performance.now() + REINDEX_YIELD_MS;
+        for (let i = 0; i < cacheEntries.length || i === 0; i += 256) {
+          const sl = cacheEntries.slice(i, i + 256);
+          if (i === 0) observeCacheLifetimeFromEntries(sl, file, candidate.profileId);
+          else extendCacheLifetimeFromEntries(sl, file, candidate.profileId);
+          if (i + 256 < cacheEntries.length && performance.now() >= dl) {
+            await new Promise<void>(r => setImmediate(r));
+            if (states.get(st.dir) !== st || st.meta.get(file)?.ino !== stats.ino) return;
+            dl = performance.now() + REINDEX_YIELD_MS;
+          }
+        }
+      }
+      flushCacheLifetime(); flushPlanLimits();
+      if (after.size === stats.size ||
+          (after.size - stats.size < asyncIndexBytes() && tryExtendIndexEntry(st, candidate, after, scanContext()))) return;
+    } catch (error) {
+      const count = (st.reindexFailed.get(file)?.count || 0) + 1;
+      let curStats = stats; if (!curStats) try { curStats = fs.statSync(file); } catch {}
+      st.reindexFailed.set(file, {
+        until: Date.now() + reindexRetryBaseMs() * (2 ** Math.min(count - 1, 5)), count,
+        mtimeMs: curStats?.mtimeMs ?? -1, size: curStats?.size ?? -1,
+      });
+      console.error(`session-index: async re-index of ${file} failed:`, errorMessage(error));
+      return;
+    } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+function drainReindexQueue(st: IndexState): void {
+  while (st.reindexRunning < REINDEX_CONCURRENCY && st.reindexQueue.size > 0) {
+    const [file, job] = st.reindexQueue.entries().next().value!;
+    st.reindexQueue.delete(file); st.reindexRunning++;
+    const flight = st.reindexing.get(file);
+    runAsyncReindex(st, job.candidate).finally(() => {
+      st.reindexRunning--;
+      if (st.reindexing.get(file) === flight) st.reindexing.delete(file);
+      job.done(); drainReindexQueue(st);
+    }).catch(() => {});
+  }
+}
+
+function isReindexBackedOff(st: IndexState, file: string, stats: fs.Stats): boolean {
+  const fail = st.reindexFailed.get(file);
+  return !!(fail && fail.mtimeMs === stats.mtimeMs && fail.size === stats.size && Date.now() < fail.until);
+}
+
+function enqueueAsyncReindex(st: IndexState, candidate: SessionSource, stats: fs.Stats): void {
+  const file = candidate.file;
+  if (st.reindexing.has(file)) { const q = st.reindexQueue.get(file); if (q) q.candidate = candidate; return; }
+  if (isReindexBackedOff(st, file, stats)) return;
+  st.backlog.delete(file);
+  let done!: () => void;
+  const flight = new Promise<void>(r => { done = r; });
+  flight.catch(() => {});
+  st.reindexing.set(file, flight); st.reindexQueue.set(file, { candidate, done });
+  drainReindexQueue(st);
+}
+
+/** Resolve via fresh entry, O(delta) extend, or non-blocking large-file async re-index; null means small-file sync build. */
+function resolveOrQueueLarge(st: IndexState, candidate: SessionSource, stats: fs.Stats, ctx: ScanContext): { info: IndexedSessionInfo | null } | null {
+  const file = candidate.file;
+  if (isEntryFresh(st, file, candidate, stats, ctx)) return { info: st.meta.get(file)!.info };
+  if (!st.reindexing.has(file) && !isReindexBackedOff(st, file, stats)) {
+    const extended = tryExtendIndexEntry(st, candidate, stats, ctx);
+    if (extended) return { info: extended };
+    if (!isLargeIndexCandidate(candidate, stats)) return null;
+  }
+  enqueueAsyncReindex(st, candidate, stats);
+  return { info: savedSameInodeMeta(st, candidate, stats)?.info ?? null };
 }
 
 /** Drain the backlog one file per tick so requests interleave freely. */
@@ -701,8 +902,7 @@ function kickBuilder(st: IndexState) {
     try {
       const stats = fs.statSync(file);
       const ctx = scanContext();
-      if (!isEntryFresh(st, file, candidate, stats, ctx) &&
-          !tryExtendIndexEntry(st, candidate, stats, ctx)) indexFile(st, candidate, stats, ctx);
+      if (!resolveOrQueueLarge(st, candidate, stats, ctx)) indexFile(st, candidate, stats, ctx);
     } catch {} // vanished/unreadable: skip
     setImmediate(step);
   };
@@ -726,16 +926,10 @@ export function scanSessions(files: readonly SessionSource[], { prune = true } =
     seen?.add(file);
     let stats;
     try { stats = fs.statSync(file); } catch { dropEntry(st, file); continue; }
-    if (isEntryFresh(st, file, candidate, stats, ctx)) {
-      st.backlog.delete(file); // a stale queue entry for a file we just served
-      infos.set(file, st.meta.get(file)!.info);
-      continue;
-    }
-    // An append-only growth extends in O(delta) instead of consuming sync budget.
-    const extended = tryExtendIndexEntry(st, candidate, stats, ctx);
-    if (extended) {
+    const hit = resolveOrQueueLarge(st, candidate, stats, ctx);
+    if (hit) {
       st.backlog.delete(file);
-      infos.set(file, extended);
+      if (hit.info) infos.set(file, hit.info);
       continue;
     }
     if (budget > 0) {
@@ -755,10 +949,10 @@ export function scanSessions(files: readonly SessionSource[], { prune = true } =
   kickBuilder(st);
   flushCacheLifetime();
   flushPlanLimits();
-  return { infos, indexing: st.backlog.size > 0 };
+  return { infos, indexing: st.backlog.size > 0 || st.reindexing.size > 0 };
 }
 
-/** '' when the file is unreadable. */
+/** '' when the file is unreadable or a large file is awaiting its initial async re-index. */
 export function getSearchText(input: SessionSource): string {
   const candidate = normalize(input);
   const file = candidate.file;
@@ -768,39 +962,42 @@ export function getSearchText(input: SessionSource): string {
   let stats;
   st.backlog.delete(file); // this demand read owns the refresh
   try { stats = fs.statSync(file); } catch { return ''; }
+  const sameInodeText = () => { try { return cached && savedSameInodeMeta(st, candidate, stats) ? searchText(file, cached) : ''; } catch { return ''; } };
   if (cached && cached.version === TEXT_SCHEMA_VERSION && meta &&
       meta.info.sessionKey === candidate.sessionKey && meta.info.nativeSessionId === candidate.nativeSessionId &&
       meta.profileId === candidate.profileId && meta.profileVersion === candidate.profileVersion &&
       meta.ctimeMs === stats.ctimeMs && meta.dev === stats.dev && meta.ino === stats.ino &&
       cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
-    try { return searchText(file, cached); } catch { /* Log removed or replaced: rebuild from JSONL. */ }
+    try { return searchText(file, cached); } catch { st.text.delete(file); /* Log removed/replaced: rebuild. */ }
   }
+  if (st.reindexing.has(file) || isReindexBackedOff(st, file, stats)) return sameInodeText();
   // Freshness inputs are loaded only by the rebuild paths below: a fresh entry
   // would otherwise stat settings.json and re-hash the pricing catalog.
   const ctx = scanContext();
   try {
-    if (!tryExtendIndexEntry(st, candidate, stats, ctx)) indexFile(st, candidate, stats, ctx);
+    if (tryExtendIndexEntry(st, candidate, stats, ctx)) return searchText(file, st.text.get(file)!);
+    if (isLargeIndexCandidate(candidate, stats)) {
+      enqueueAsyncReindex(st, candidate, stats);
+      return sameInodeText();
+    }
+    indexFile(st, candidate, stats, ctx);
     return searchText(file, st.text.get(file)!);
   } catch { return ''; }
 }
 
-/** Throws when the file is unreadable. */
+/** Throws when the file is unreadable. Large stale files queue an async re-index and return saved/header info. */
 export function getSessionInfo(input: SessionSource): SessionInfo {
   const candidate = normalize(input);
-  const st = getState();
-  const ctx = scanContext();
-  const stats = fs.statSync(candidate.file);
-  let info;
-  if (isEntryFresh(st, candidate.file, candidate, stats, ctx)) {
-    info = st.meta.get(candidate.file)!.info;
-  } else {
-    info = tryExtendIndexEntry(st, candidate, stats, ctx) || indexFile(st, candidate, stats, ctx);
-  }
-  st.backlog.delete(candidate.file); // just indexed/served; a queued rebuild is stale
-  // Strip index-internal fields so callers see the plain session-files shape.
-  const { usage, sessionKey, harnessId, nativeSessionId, profileId, profileVersion, ...pub } = info;
-  return pub;
+  const st = getState(), ctx = scanContext(), stats = fs.statSync(candidate.file);
+  const hit = resolveOrQueueLarge(st, candidate, stats, ctx);
+  st.backlog.delete(candidate.file);
+  if (hit) return hit.info ? publicSessionInfo(hit.info) : fallbackSessionInfo(candidate, stats);
+  return publicSessionInfo(indexFile(st, candidate, stats, ctx));
 }
+
+export const isReindexing = (file?: string): boolean => file ? getState().reindexing.has(file) : getState().reindexing.size > 0;
+export const waitForReindex = (file?: string): Promise<void> =>
+  file ? (getState().reindexing.get(file) ?? Promise.resolve()) : Promise.all(getState().reindexing.values()).then(() => {});
 
 function readByteRange(file: string, start: number, end: number, generation?: LogFile): string {
   const fd = fs.openSync(file, 'r');
@@ -853,6 +1050,10 @@ export function resetForTests(): void {
   clearHotText();
   for (const st of states.values()) {
     st.backlog.clear();
+    for (const job of st.reindexQueue.values()) job.done();
+    st.reindexQueue.clear();
+    st.reindexing.clear();
+    st.reindexFailed.clear();
     flushLogs(st);
   }
   states.clear();

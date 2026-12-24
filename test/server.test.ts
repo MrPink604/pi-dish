@@ -7430,4 +7430,70 @@ test('blockers 1 & 2: privacy recheck after await (locked, made-private, deleted
   }
 });
 
+test('large unindexed or branched session stays listed in /api/sessions with indexing:true while /messages opens immediately', async () => {
+  const SI: typeof import('../lib/session-index.js') = require('../lib/session-index.js');
+  const prevAsync = process.env.PI_DISH_INDEX_ASYNC_BYTES;
+  const sessionDir = path.join(tmpHome, '.pi', 'agent', 'sessions', '--home-user-proj--');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const id = '2026-12-24T14-00-00-large2b';
+  const file = path.join(sessionDir, `${id}.jsonl`);
+  try {
+    const lines = [
+      JSON.stringify({ type: 'session', version: 3, id, cwd: realCwd, timestamp: '2026-12-24T14:00:00.000Z' }),
+      JSON.stringify({ type: 'message', id: 'l1', parentId: null, timestamp: '2026-12-24T14:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'first large turn ' + 'x'.repeat(300_000) }] } }),
+      JSON.stringify({ type: 'message', id: 'l2', parentId: 'l1', timestamp: '2026-12-24T14:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'reply ' + 'y'.repeat(300_000) }] } }),
+    ];
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+    SI.resetForTests();
+    process.env.PI_DISH_INDEX_ASYNC_BYTES = '1024';
+
+    // First scan enqueues async re-index and still lists the session immediately while /messages opens without waiting.
+    const list1 = await get('/api/sessions');
+    assert.equal(list1.status, 200);
+    const prevRows1 = records(list1.body.previous);
+    const listed1 = prevRows1.find(r => r.id === id);
+    assert.ok(listed1, 'large session with missing saved index is still listed immediately, never silently missing');
+    const msgRes = await get(`/api/sessions/${id}/messages?limit=10&view=client`);
+    assert.equal(msgRes.status, 200);
+    assert.equal(msgRes.body.totalMessages, 2);
+
+    await SI.waitForReindex();
+    const list2 = await get('/api/sessions');
+    assert.equal(list2.status, 200);
+    assert.equal(list2.body.indexing, false, 'indexing clears once chunked re-index finishes');
+    const listed2 = records(list2.body.previous).find(r => r.id === id);
+    assert.equal(present(listed2).messageCount, 1);
+
+    // Trigger a branch on the indexed large file: /api/sessions keeps saved info + indexing:true, then refreshes.
+    fs.appendFileSync(file, JSON.stringify({
+      type: 'message', id: 'l3', parentId: 'l1', timestamp: '2026-12-24T14:00:05.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: 'branched http prompt' }] },
+    }) + '\n');
+    const origNow = performance.now.bind(performance);
+    let fakeNow = origNow();
+    performance.now = () => (fakeNow += 10);
+    try {
+      const listBranch = await get('/api/sessions');
+      assert.equal(listBranch.status, 200);
+      assert.equal(listBranch.body.indexing, true, 'branched large file sets indexing:true so sidebar refreshes automatically');
+      const listedBranch = records(listBranch.body.previous).find(r => r.id === id);
+      assert.ok(listedBranch, 'branched large session remains listed with saved info');
+      const msgDuring = await get(`/api/sessions/${id}/messages?limit=10&view=client`);
+      assert.equal(msgDuring.status, 200, '/messages stays fast and readable during re-index');
+    } finally {
+      performance.now = origNow;
+    }
+    await SI.waitForReindex();
+    const listDone = await get('/api/sessions');
+    assert.equal(listDone.body.indexing, false);
+    assert.equal(present(records(listDone.body.previous).find(r => r.id === id)).messageCount, 2);
+  } finally {
+    if (prevAsync === undefined) delete process.env.PI_DISH_INDEX_ASYNC_BYTES;
+    else process.env.PI_DISH_INDEX_ASYNC_BYTES = prevAsync;
+    fs.rmSync(file, { force: true });
+    SI.resetForTests();
+    await get('/api/sessions');
+  }
+});
+
 export {};

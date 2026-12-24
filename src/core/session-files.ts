@@ -948,6 +948,9 @@ const TOOL_ARG_PRIORITY = new Set([
   'url', 'pattern', 'query',
 ]);
 
+// Copy slices shorter than the parent so V8 SlicedStrings don't pin giant tool outputs.
+const unpinSlice = (s: string, cap: number): string => (s.length > cap ? Buffer.from(s.slice(0, cap)).toString() : s);
+
 function toolCallSearchText(block: Record<string, unknown>): string {
   const first: unknown[] = [block.name || ''];
   const rest: string[] = [];
@@ -957,54 +960,93 @@ function toolCallSearchText(block: Record<string, unknown>): string {
       (TOOL_ARG_PRIORITY.has(key) ? first : rest).push(value);
     }
   }
-  return first.concat(rest).join(' ').substring(0, SEARCH_TEXT_TOOL_CALL_CAP);
+  return unpinSlice(first.concat(rest).join(' '), SEARCH_TEXT_TOOL_CALL_CAP);
 }
 
-/** Persisted by the index for server-side list search. */
-function searchTextFromEntries(entries: SessionEntries, active: Set<unknown> | null): string {
-  const parts: string[] = [];
-  let total = 0;
-  let head = 0; // parts before head were evicted by the session cap
-  const push = (part: string) => {
-    if (!part) return;
-    parts.push(part);
-    total += part.length + 1;
-    while (total > SEARCH_TEXT_SESSION_CAP && head < parts.length - 1) {
-      total -= parts[head].length + 1;
-      head++;
-    }
-  };
-  for (const raw of entries) {
-    try {
-      const entry = fields(raw);
-      if (active && entry.id && !active.has(entry.id)) continue;
-      const message = entry.message ? fields(entry.message) : null;
-      if (entry.type === 'message' && message &&
-          !(message.role === 'custom' && message.display === false)) {
-        const m = message;
-        const cap = m.role === 'toolResult' ? SEARCH_TEXT_TOOL_RESULT_CAP : SEARCH_TEXT_PROSE_CAP;
-        const text = extractTextContent(m.content);
-        if (text) push(text.substring(0, cap));
-        // Tool calls hold the best recall keys (paths, commands), which never
-        // reach a text block.
-        if (Array.isArray(m.content)) {
-          for (const rawBlock of m.content) {
-            const block = rawBlock ? fields(rawBlock) : null;
-            if (block && block.type === 'toolCall') push(toolCallSearchText(block));
+/** Searchable text fragments for one parsed entry, independent of branch filtering. */
+function searchTextPartsForEntry(raw: unknown): string[] {
+  const out: string[] = [];
+  try {
+    const entry = fields(raw);
+    const message = entry.message ? fields(entry.message) : null;
+    if (entry.type === 'message' && message &&
+        !(message.role === 'custom' && message.display === false)) {
+      const m = message;
+      const cap = m.role === 'toolResult' ? SEARCH_TEXT_TOOL_RESULT_CAP : SEARCH_TEXT_PROSE_CAP;
+      const text = extractTextContent(m.content);
+      if (text) out.push(unpinSlice(text, cap));
+      // Tool calls hold the best recall keys (paths, commands), which never
+      // reach a text block.
+      if (Array.isArray(m.content)) {
+        for (const rawBlock of m.content) {
+          const block = rawBlock ? fields(rawBlock) : null;
+          if (block && block.type === 'toolCall') {
+            const part = toolCallSearchText(block);
+            if (part) out.push(part);
           }
         }
       }
-      if (entry.type === 'custom_message' && entry.content &&
-          (entry.customType === 'session-message' ||
-           (entry.customType !== 'interrupted-thinking' && entry.display !== false))) {
-        push(extractTextContent(entry.content).substring(0, SEARCH_TEXT_PROSE_CAP));
+    }
+    if (entry.type === 'custom_message' && entry.content &&
+        (entry.customType === 'session-message' ||
+         (entry.customType !== 'interrupted-thinking' && entry.display !== false))) {
+      const part = unpinSlice(extractTextContent(entry.content), SEARCH_TEXT_PROSE_CAP);
+      if (part) out.push(part);
+    }
+    if (entry.type === 'branch_summary' && typeof entry.summary === 'string' && entry.summary) {
+      out.push(unpinSlice(entry.summary, SEARCH_TEXT_PROSE_CAP));
+    }
+  } catch (e) {}
+  return out;
+}
+
+/** Streaming search-text accumulator shared by sync, delta, and chunked full indexing. */
+export function createSearchIndexBuilder(trackTree = true) {
+  let isTree = trackTree, inOrder = trackTree, tipLeafId: unknown = null;
+  const byId = new Map<unknown, { p: unknown; t: string | string[] | null }>();
+  const rows: { id: unknown; t: string | string[] }[] = [];
+  return {
+    add(raw: unknown): void {
+      const parts = searchTextPartsForEntry(raw);
+      const t = parts.length === 0 ? null : parts.length === 1 ? parts[0]! : parts;
+      let id: unknown = null;
+      if (trackTree) {
+        const entry = fields(raw);
+        id = entry.id || null;
+        if (entry.type !== 'session' && entry.id) {
+          if (entry.parentId === undefined) isTree = false;
+          else if (isTree) {
+            if (byId.has(entry.id) || (entry.parentId !== null && !byId.has(entry.parentId))) inOrder = false;
+            byId.set(entry.id, { p: entry.parentId, t }); tipLeafId = entry.id;
+          }
+        } else if (t) inOrder = false;
       }
-      if (entry.type === 'branch_summary' && typeof entry.summary === 'string' && entry.summary) {
-        push(entry.summary.substring(0, SEARCH_TEXT_PROSE_CAP));
+      if (t) rows.push({ id, t });
+    },
+    finish(): SessionSearchProjection {
+      const kept: string[] = []; let total = 0;
+      const take = (t: string | string[] | null): boolean => {
+        if (!t) return true;
+        const list = typeof t === 'string' ? [t] : t;
+        for (let j = list.length - 1; j >= 0; j--) {
+          if (kept.length && total + list[j]!.length + 1 > SEARCH_TEXT_SESSION_CAP) return false;
+          kept.push(list[j]!); total += list[j]!.length + 1;
+        }
+        return true;
+      };
+      const tree = !!(isTree && tipLeafId), leafId = tree ? tipLeafId : null;
+      if (tree && inOrder) {
+        for (let cur: unknown = leafId; cur != null;) { const n = byId.get(cur); if (!n || !take(n.t)) break; cur = n.p; }
+      } else {
+        const active = tree ? new Set<unknown>() : null;
+        if (active) for (let cur: unknown = leafId; cur != null && !active.has(cur); cur = byId.get(cur)?.p) active.add(cur);
+        for (let i = rows.length - 1; i >= 0; i--) {
+          if ((!active || !rows[i]!.id || active.has(rows[i]!.id)) && !take(rows[i]!.t)) break;
+        }
       }
-    } catch (e) {}
-  }
-  return (head ? parts.slice(head) : parts).join(' ').toLowerCase();
+      return { text: kept.reverse().join(' ').toLowerCase(), tree, leafId };
+    },
+  };
 }
 
 export function buildSearchTextFromContent(content: string): string {
@@ -1012,12 +1054,9 @@ export function buildSearchTextFromContent(content: string): string {
 }
 
 export function buildSearchIndexFromEntries(entries: SessionEntries): SessionSearchProjection {
-  const tree = activeTree(entries);
-  return {
-    text: searchTextFromEntries(entries, tree?.ids || null),
-    tree: !!tree,
-    leafId: tree?.leafId || null,
-  };
+  const builder = createSearchIndexBuilder();
+  for (const raw of entries) builder.add(raw);
+  return builder.finish();
 }
 
 export function extendSearchIndexFromEntries(entries: SessionEntries, tree: boolean, leafId: string | null): SessionSearchProjection | null {
@@ -1036,7 +1075,9 @@ export function extendSearchIndexFromEntries(entries: SessionEntries, tree: bool
     // A linear index has no tree anchor: rebuild once on transition to tree format.
     return null;
   }
-  return { text: searchTextFromEntries(entries, null), tree, leafId: nextLeafId };
+  const builder = createSearchIndexBuilder(false);
+  for (const raw of entries) builder.add(raw);
+  return { text: builder.finish().text, tree, leafId: nextLeafId };
 }
 
 const statsCache = new Map<string, Cached<SessionStats>>();
