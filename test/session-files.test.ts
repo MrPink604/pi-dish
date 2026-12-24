@@ -352,10 +352,31 @@ test('live leaf appends share one cache entry and respect the byte budget', t =>
     const big2 = writeSession([{ ...userMsg('b'.repeat(15_000)), id: 'o2', parentId: null }]);
     const n1 = writeSession([{ ...userMsg('x'.repeat(4000)), id: 'n1', parentId: null }]);
     const n2 = writeSession([{ ...userMsg('y'.repeat(4000)), id: 'n2', parentId: null }]);
+    const n3 = writeSession([{ ...userMsg('z'.repeat(4000)), id: 'n3', parentId: null }]);
     SF.readSessionMessages(big1); SF.readSessionMessages(n1); SF.readSessionMessages(n2);
     open.mock.resetCalls();
     SF.readSessionMessages(big1); SF.readSessionMessages(n1); SF.readSessionMessages(n2);
     assert.equal(open.mock.calls.filter(c => [big1, n1, n2].includes(String(c.arguments[0]))).length, 0, 'one oversize and two budget-fitting files coexist');
+    // Shared normal budget: adding a 3rd ~5.2 KiB file exceeds 12 KiB and evicts oldest normal (n1), keeping big1.
+    SF.readSessionMessages(n3);
+    open.mock.resetCalls();
+    SF.readSessionMessages(big1); SF.readSessionMessages(n2); SF.readSessionMessages(n3);
+    assert.equal(open.mock.calls.filter(c => [big1, n2, n3].includes(String(c.arguments[0]))).length, 0, 'shared budget keeps big1 and newest normal files');
+    SF.readSessionMessages(n1);
+    assert.ok(open.mock.calls.filter(c => c.arguments[0] === n1).length > 0, 'shared budget evicted oldest normal file');
+    // Entry-count cap (8): 8 tiny normal sessions evict oldest normal (t0), not the exempt oversize big1.
+    SF.resetCaches();
+    const tiny = Array.from({ length: 8 }, (_, i) => writeSession([{ ...userMsg(`t${i}`), id: `t${i}`, parentId: null }]));
+    SF.readSessionMessages(big1);
+    for (const f of tiny) SF.readSessionMessages(f);
+    open.mock.resetCalls();
+    SF.readSessionMessages(big1);
+    for (const f of tiny.slice(1)) SF.readSessionMessages(f);
+    assert.equal(open.mock.calls.filter(c => c.arguments[0] === big1 || tiny.slice(1).includes(String(c.arguments[0]))).length, 0, 'count cap evicts normal before oversize');
+    SF.readSessionMessages(tiny[0]!);
+    assert.ok(open.mock.calls.filter(c => c.arguments[0] === tiny[0]).length > 0, 'oldest tiny normal file was evicted at 8-entry cap');
+    SF.resetCaches();
+    SF.readSessionMessages(big1); SF.readSessionMessages(n1); SF.readSessionMessages(n2);
     SF.readSessionMessages(big2);
     open.mock.resetCalls();
     SF.readSessionMessages(big2); SF.readSessionMessages(n1); SF.readSessionMessages(n2);
@@ -457,22 +478,59 @@ test('busy cold parse, concurrent rewrite guard, and interior/tail digest sample
     fs.writeFileSync(file, Buffer.concat([buf.subarray(0, midNl + 1), Buffer.from(midLine), buf.subarray(midNl + 1),
       Buffer.from(JSON.stringify({ ...userMsg('after-len'), id: 'c4', parentId: 'c3' }) + '\n')]));
     compare(SF.readSessionMessagesAtLeaf(src, 'c4'), 'c4', 'length-changing mid-file edit');
-    // 3. In-place rewrite during a cold parse must NOT store a digest for stale cached data.
+    // 3. Prefix rewrite PLUS growth during a cold parse must fail the before/after digest comparison.
     SF.resetCaches();
     const headOff = fs.readFileSync(file, 'utf8').indexOf('hello-0');
     let mutated = false;
     fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
       const n = origRead(...args);
-      if (!mutated && n === 1024 * 1024) { mutated = true; patch(headOff, 'mutat-0'); }
+      if (!mutated && n === 1024 * 1024) {
+        mutated = true;
+        patch(headOff, 'mutat-0');
+        fs.appendFileSync(file, JSON.stringify({ ...userMsg('during-mut'), id: 'c5', parentId: 'c4' }) + '\n');
+      }
       return n;
     }) as typeof fs.readSync;
     const stale = SF.readSessionMessagesAtLeaf(src, 'c4');
     fs.readSync = origRead;
     assert.ok(mutated && String(messageText(stale[0])).startsWith('hello-0'));
-    fs.appendFileSync(file, JSON.stringify({ ...userMsg('after-mut'), id: 'c5', parentId: 'c4' }) + '\n');
     const refreshed = SF.readSessionMessagesAtLeaf(src, 'c5');
-    assert.ok(String(messageText(refreshed[0])).startsWith('mutat-0'), 'stability guard prevents storing digest for rewritten cold parse');
-    compare(refreshed, 'c5', 'concurrent rewrite during cold parse');
+    assert.ok(String(messageText(refreshed[0])).startsWith('mutat-0'), 'before/after digest check rejects prefix rewrite + append during cold parse');
+    compare(refreshed, 'c5', 'concurrent rewrite + append during cold parse');
+    // 3b. Same-size rewrite of an unsampled interior byte during cold parse: digest matches,
+    // so only sameInodeUnchangedOrGrown rejects storing a stale cursor.
+    SF.resetCaches();
+    const unsampledOff = 120_000; // past head 64 KiB, well before interior sample #1 (~1 MiB)
+    let unsampledMut = false;
+    fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+      const n = origRead(...args);
+      if (!unsampledMut && n === 1024 * 1024) { unsampledMut = true; patch(unsampledOff, 'UNSMPLD'); }
+      return n;
+    }) as typeof fs.readSync;
+    const staleUnsampled = SF.readSessionMessagesAtLeaf(src, 'c5');
+    fs.readSync = origRead;
+    assert.ok(unsampledMut && !String(messageText(staleUnsampled[1])).includes('UNSMPLD'));
+    fs.appendFileSync(file, JSON.stringify({ ...userMsg('after-unsampled'), id: 'c6', parentId: 'c5' }) + '\n');
+    const afterUnsampled = SF.readSessionMessagesAtLeaf(src, 'c6');
+    assert.ok(String(messageText(afterUnsampled[1])).includes('UNSMPLD'), 'sameInodeUnchangedOrGrown rejects same-size rewrite during cold parse');
+    compare(afterUnsampled, 'c6', 'same-size unsampled rewrite during cold parse');
+    // 3c. Inode swap and truncation during cold parse both force fresh reads (no stale cursor).
+    SF.resetCaches();
+    const swappedPath = file + '.swap';
+    fs.copyFileSync(file, swappedPath);
+    const swapFd = fs.openSync(swappedPath, 'r+');
+    try { fs.writeSync(swapFd, Buffer.from('SWAPPED'), 0, 7, unsampledOff); } finally { fs.closeSync(swapFd); }
+    let swapped = false;
+    fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+      const n = origRead(...args);
+      if (!swapped && n === 1024 * 1024) { swapped = true; fs.renameSync(swappedPath, file); }
+      return n;
+    }) as typeof fs.readSync;
+    SF.readSessionMessagesAtLeaf(src, 'c6');
+    fs.readSync = origRead;
+    assert.ok(swapped);
+    const afterSwap = SF.readSessionMessagesAtLeaf(src, 'c6');
+    assert.ok(String(messageText(afterSwap[1])).includes('SWAPPED'), 'inode swap during cold parse invalidates cache');
     // 4. >16 MiB release() evicts prior oversize entry before streaming parse starts.
     const prevLim = process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES;
     process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES = '8000';
@@ -489,7 +547,19 @@ test('busy cold parse, concurrent rewrite guard, and interior/tail digest sample
       if (prevLim === undefined) delete process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES;
       else process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES = prevLim;
     }
-  } finally { fs.readSync = origRead; fs.rmSync(file, { force: true }); }
+    // 5. Truncation during cold >16 MiB parse falls back to fresh parse (no stale cursor).
+    SF.resetCaches();
+    let truncated = false;
+    fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+      const n = origRead(...args);
+      if (!truncated && n === 1024 * 1024) { truncated = true; fs.truncateSync(file, 500_000); }
+      return n;
+    }) as typeof fs.readSync;
+    SF.readSessionMessages(src);
+    fs.readSync = origRead;
+    assert.ok(truncated);
+    assert.ok(SF.readSessionMessages(src).length < 10, 'truncation during cold parse falls back to fresh parse');
+  } finally { fs.readSync = origRead; fs.rmSync(file, { force: true }); fs.rmSync(file + '.swap', { force: true }); }
 });
 
 test('incremental append works past 16 MiB and falls back on rewrites, branches, and torn lines', t => {

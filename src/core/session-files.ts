@@ -673,12 +673,20 @@ function pruneMessagesCache(incoming: number, skipFile?: string): void {
       if (k !== skipFile && incomingOversize) messagesCache.delete(k);
     } else normalBytes += e.approxBytes;
   }
+  // Evict oldest normal entries first (for both shared budget and entry count);
+  // evict the exempt oversize entry only if no normal entry remains to satisfy count.
   for (const [k, e] of messagesCache) {
-    if (k === skipFile) continue;
+    if (k === skipFile || e.approxBytes > limit) continue;
     if (messagesCache.size <= maxEntries && normalBytes <= limit) break;
-    if (e.approxBytes > limit && messagesCache.size <= maxEntries) continue;
-    if (e.approxBytes <= limit) normalBytes -= e.approxBytes;
+    normalBytes -= e.approxBytes;
     messagesCache.delete(k);
+  }
+  if (messagesCache.size > maxEntries) {
+    for (const k of messagesCache.keys()) {
+      if (k === skipFile) continue;
+      if (messagesCache.size <= maxEntries) break;
+      messagesCache.delete(k);
+    }
   }
 }
 

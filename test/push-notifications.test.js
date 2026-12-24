@@ -116,6 +116,20 @@ test('a finished session notifies every device with a preview; agent-launched pe
         body: 'Done: all tests pass.', tag: 'host-1:a',
     });
 });
+test('a finished private session never reads messages or leaks its name or preview', async () => {
+    const rows = { current: [{ ...working('priv'), name: 'Secret project', private: true }] };
+    const { instance, sent, readCalls } = notifier(rows);
+    instance.subscribe(subscription('https://push.example/phone'), instance.publicKey());
+    await instance.sample();
+    rows.current = [{ ...idle('priv'), name: 'Secret project', private: true }];
+    await instance.sample();
+    await instance.sample();
+    assert.deepEqual(readCalls, []);
+    assert.deepEqual(sent.map(entry => entry.payload), [{
+            kind: 'finished', hostId: 'host-1', sessionId: 'priv',
+            title: 'Private session · laptop', body: 'Finished', tag: 'host-1:priv',
+        }]);
+});
 test('a host-level notification reaches every device with a host-scoped tag', async () => {
     const { instance, sent } = notifier({ current: [] });
     await instance.notify({ kind: 'vault', title: 'Vault request', body: 'b', sessionId: null, tag: 'vault:r1', vaultRequestId: 'r1' });
