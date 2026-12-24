@@ -16,7 +16,7 @@ import os = require('node:os');
 import path = require('node:path');
 import { record, records } from './test-types.js';
 import {
-  GRANT_WINDOW_MS, LISTENER_STALE_MS, VAULT_ATTACHMENTS_FILE, VAULT_AUDIT_FILE, VAULT_ENROLLED_FILE, VAULT_POLICY_FILE,
+  GRANT_WINDOW_MS, LISTENER_STALE_MS, SESSION_ATTACH_TTL_SEC, VAULT_ATTACHMENTS_FILE, VAULT_AUDIT_FILE, VAULT_ENROLLED_FILE, VAULT_POLICY_FILE,
   createVaultApprovals, createVaultHandlers, evaluateOriginMatch, httpsOriginOfUri,
   loadEnrolledFingerprints, loadVaultPolicies, parseOrigin, readVaultAudit, vaultPushPayload,
 } from '../lib/vault-approvals';
@@ -1165,6 +1165,230 @@ test('attachments persist across restart, handle malformed files, replace, 100 c
   }
 });
 
+test('approve-session approves, attaches exact requested fields for 24h, merges into existing attachments, and enforces every guard and failure order', () => {
+  const fullPi = '019f9834-sess-7000-8000-000000000001';
+  const siblingPi = '019f9834-sess-7000-8000-000000000002';
+  const ompNative = '2026-11-21T02-49-15-846Z_01a1fc02-0f45-76a5-a102-3240a8883b41';
+  const ompRoute = sessionKey.encodeSessionKey('omp' as never, ompNative as never);
+  const primeRoute = sessionKey.encodeSessionKey('prime' as never, fullPi as never);
+  const botRoute = sessionKey.encodeSessionKey('bot' as never, fullPi as never);
+  const privatePi = '019f9834-priv-7000-8000-000000000099';
+  const hostId = 'h-desktop';
+
+  const ctx = vault({ isPrivateSession: id => id === privatePi });
+  ctx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device, restrictedDevice] });
+
+  // 1. Happy path with OMP route key; forged device/itemId/item/fields/ttlSec in body are ignored.
+  const req1 = created(ctx.instance, {
+    itemId: 'bw-gh-1', item: 'github.com', fields: ['password'],
+    session: { ref: `desktop/${ompNative}`, name: 'Deploy', host: 'desktop' },
+  });
+  const approved1 = ctx.instance.decide(req1.id, 'approve-session', {
+    hostId, sessionId: ompRoute, sessionName: 'Deploy',
+    device: restrictedDevice.fingerprint, itemId: 'bw-evil', item: 'Evil', fields: ['username', 'password', 'notes'], ttlSec: null,
+  });
+  assert.ok(approved1.ok, approved1.ok ? '' : approved1.error);
+  assert.equal(approved1.value.status, 'approved');
+  assert.ok(approved1.value.grantId);
+  const atts1 = ctx.instance.overview().attachments;
+  assert.equal(atts1.length, 1);
+  assert.equal(atts1[0]!.id, approved1.value.grantId);
+  assert.equal(atts1[0]!.hostId, hostId);
+  assert.equal(atts1[0]!.sessionId, ompRoute);
+  assert.equal(atts1[0]!.nativeId, ompNative);
+  assert.equal(atts1[0]!.device.fingerprint, device.fingerprint);
+  assert.equal(atts1[0]!.itemId, 'bw-gh-1');
+  assert.equal(atts1[0]!.item, 'github.com');
+  assert.deepEqual(atts1[0]!.fields, ['password']);
+  assert.equal(atts1[0]!.expiresAt, T0 + SESSION_ATTACH_TTL_SEC * 1000);
+
+  // Strict audit recorded decision: "approved-session", by: "operator", sessionRef.
+  const audit1 = ctx.instance.audit({ decision: 'approved-session' });
+  assert.equal(audit1.length, 1);
+  assert.equal(audit1[0]!.requestId, req1.id);
+  assert.equal(audit1[0]!.by, 'operator');
+  assert.equal(audit1[0]!.sessionRef, `desktop/${ompNative}`);
+
+  // Double-tap / second browser race returns 409 and does not write a second audit line.
+  const race = ctx.instance.decide(req1.id, 'approve-session', { hostId, sessionId: ompRoute });
+  assert.equal(race.ok, false);
+  if (!race.ok) assert.equal(race.status, 409);
+  assert.equal(ctx.instance.audit({ decision: 'approved-session' }).length, 1);
+
+  // Subsequent matching request auto-approves without notify; extra unattached field asks instead.
+  const beforeNotify = ctx.notified.length;
+  const hit = created(ctx.instance, {
+    itemId: 'bw-gh-1', item: 'github.com', fields: ['password'],
+    session: { ref: `desktop/${ompNative}`, name: 'Deploy', host: 'desktop' },
+  });
+  assert.equal(hit.status, 'approved');
+  assert.equal(hit.auto, true);
+  assert.equal(ctx.notified.length, beforeNotify);
+
+  // 2. Merge into existing attachment: adds new fields, preserves uses/lastUsedAt, keeps later expiry.
+  ctx.clock.now = T0 + 3600_000;
+  const reqMerge1 = created(ctx.instance, {
+    itemId: 'bw-gh-1', item: 'github.com', fields: ['username', 'password', 'field:token'],
+    session: { ref: `desktop/${ompNative}`, name: 'Deploy', host: 'desktop' }, expiresAt: ctx.clock.now + 60_000,
+  });
+  assert.equal(reqMerge1.status, 'pending');
+  const merged1 = ctx.instance.decide(reqMerge1.id, 'approve-session', { hostId, sessionId: ompRoute });
+  assert.ok(merged1.ok, merged1.ok ? '' : merged1.error);
+  const afterMerge1 = ctx.instance.overview().attachments.find(a => a.itemId === 'bw-gh-1')!;
+  assert.equal(afterMerge1.id, atts1[0]!.id);
+  assert.deepEqual(afterMerge1.fields, ['username', 'password', 'field:token']);
+  assert.equal(afterMerge1.expiresAt, ctx.clock.now + SESSION_ATTACH_TTL_SEC * 1000);
+  assert.equal(afterMerge1.uses, 1);
+  assert.equal(afterMerge1.lastUsedAt, T0);
+  assert.equal(afterMerge1.sessionName, 'Deploy');
+
+  // Existing attachment with LATER expiry (e.g. 48h ahead) keeps the later expiry; unlimited (null) keeps null.
+  const longCtx = vault();
+  longCtx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] });
+  const unlim = longCtx.instance.attach({
+    hostId, sessionId: fullPi, sessionName: 'Long', device: device.fingerprint,
+    itemId: 'bw-unlim', item: 'Unlim', fields: ['username'], ttlSec: null,
+  });
+  assert.ok(unlim.ok);
+  const reqUnlim = created(longCtx.instance, { itemId: 'bw-unlim', item: 'Unlim', fields: ['totp'], session: { ref: `desktop/${fullPi}` } });
+  const okUnlim = longCtx.instance.decide(reqUnlim.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.ok(okUnlim.ok);
+  const mergedUnlim = longCtx.instance.overview().attachments[0]!;
+  assert.deepEqual(mergedUnlim.fields, ['username', 'totp']);
+  assert.equal(mergedUnlim.expiresAt, null);
+
+  // Later finite expiry: attach at T0+10h for 24h (expires T0+34h), then approve-session at T0 (would be T0+24h) -> keeps T0+34h.
+  longCtx.clock.now = T0 + 10 * 3600_000;
+  const later = longCtx.instance.attach({
+    hostId, sessionId: fullPi, device: device.fingerprint, itemId: 'bw-later', item: 'Later', fields: ['username'], ttlSec: 86400,
+  });
+  assert.ok(later.ok);
+  const expectedLaterExpiry = longCtx.clock.now + 86400 * 1000;
+  longCtx.clock.now = T0;
+  const reqLater = created(longCtx.instance, { itemId: 'bw-later', item: 'Later', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
+  assert.equal(longCtx.instance.decide(reqLater.id, 'approve-session', { hostId, sessionId: fullPi }).ok, true);
+  const mergedLater = longCtx.instance.overview().attachments.find(a => a.itemId === 'bw-later')!;
+  assert.deepEqual(mergedLater.fields, ['username', 'password']);
+  assert.equal(mergedLater.expiresAt, expectedLaterExpiry);
+
+  // 3. Refusals: short ref, missing session, mismatched sessionId, missing itemId, create, origin mismatch, private, unsupported harnesses, malformed key, expired.
+  const reqShort = created(ctx.instance, { itemId: 'bw-2', fields: ['password'], session: { ref: 'desktop/01a0a845' }, expiresAt: ctx.clock.now + 60_000 });
+  const rShort = ctx.instance.decide(reqShort.id, 'approve-session', { hostId, sessionId: '01a0a845' });
+  assert.equal(rShort.ok, false); if (!rShort.ok) assert.equal(rShort.status, 400);
+
+  const reqNoSess = created(ctx.instance, { itemId: 'bw-2', fields: ['password'], session: null, expiresAt: ctx.clock.now + 60_000 });
+  const rNoSess = ctx.instance.decide(reqNoSess.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rNoSess.ok, false); if (!rNoSess.ok) assert.equal(rNoSess.status, 400);
+
+  const reqPi = created(ctx.instance, { itemId: 'bw-2', fields: ['password'], session: { ref: `desktop/${fullPi}` }, expiresAt: ctx.clock.now + 60_000 });
+  for (const [label, target, expectedStatus] of [
+    ['sibling session', { hostId, sessionId: siblingPi }, 400],
+    ['prime harness', { hostId, sessionId: primeRoute }, 400],
+    ['bot harness', { hostId, sessionId: botRoute }, 400],
+    ['malformed route key', { hostId, sessionId: '~sk1_bad' }, 400],
+    ['missing hostId', { sessionId: fullPi }, 400],
+  ] as const) {
+    const res = ctx.instance.decide(reqPi.id, 'approve-session', target);
+    assert.equal(res.ok, false, label);
+    if (!res.ok) assert.equal(res.status, expectedStatus, label);
+    const st = ctx.instance.requestStatus(reqPi.id);
+    assert.ok(st.ok && st.value.status === 'pending', `${label} leaves request pending`);
+  }
+
+  const reqNoItemId = created(ctx.instance, { fields: ['password'], session: { ref: `desktop/${fullPi}` }, expiresAt: ctx.clock.now + 60_000 });
+  const rNoItem = ctx.instance.decide(reqNoItemId.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rNoItem.ok, false); if (!rNoItem.ok) assert.equal(rNoItem.status, 400);
+
+  const reqCreate = created(ctx.instance, { action: 'create', folder: 'dev', itemId: 'bw-c', fields: ['password'], session: { ref: `desktop/${fullPi}` }, expiresAt: ctx.clock.now + 60_000 });
+  const rCreate = ctx.instance.decide(reqCreate.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rCreate.ok, false); if (!rCreate.ok) assert.equal(rCreate.status, 400);
+
+  const reqMismatch = created(ctx.instance, { itemId: 'bw-m', fields: ['password'], origin: 'https://evil.example', itemUris: ['https://good.example'], session: { ref: `desktop/${fullPi}` }, expiresAt: ctx.clock.now + 60_000 });
+  const rMismatch = ctx.instance.decide(reqMismatch.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rMismatch.ok, false); if (!rMismatch.ok) assert.equal(rMismatch.status, 400);
+
+  const reqPriv = created(ctx.instance, { itemId: 'bw-p', fields: ['password'], session: { ref: `desktop/${privatePi}` }, expiresAt: ctx.clock.now + 60_000 });
+  const rPriv = ctx.instance.decide(reqPriv.id, 'approve-session', { hostId, sessionId: privatePi });
+  assert.equal(rPriv.ok, false); if (!rPriv.ok) assert.equal(rPriv.status, 403);
+  const privSt = ctx.instance.requestStatus(reqPriv.id);
+  assert.ok(privSt.ok && privSt.value.status === 'pending');
+
+  // Expired request -> 409.
+  const reqExp = created(ctx.instance, { itemId: 'bw-e', fields: ['password'], session: { ref: `desktop/${fullPi}` }, expiresAt: ctx.clock.now + 1000 });
+  ctx.clock.now += 2000;
+  const rExp = ctx.instance.decide(reqExp.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rExp.ok, false); if (!rExp.ok) assert.equal(rExp.status, 409);
+
+  // 4. Policy enforcement: allowWindow: false at creation AND tightened after creation, plus malformed policies.json on legacy device.
+  const polCtx = vault({ policy: { devices: { [restrictedDevice.fingerprint]: { name: 'no-win', allowWindow: false } } } });
+  const reqNoWin = created(polCtx.instance, { device: restrictedDevice, itemId: 'bw-nw', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
+  const rNoWin = polCtx.instance.decide(reqNoWin.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rNoWin.ok, false); if (!rNoWin.ok) assert.equal(rNoWin.status, 400);
+
+  const tightenCtx = vault({ policy: { devices: { [restrictedDevice.fingerprint]: { name: 'tight', allowWindow: true, allowedFields: ['password'] } } } });
+  const reqTight = created(tightenCtx.instance, { device: restrictedDevice, itemId: 'bw-t', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
+  tightenCtx.writePolicy({ devices: { [restrictedDevice.fingerprint]: { name: 'tight', allowWindow: false, allowedFields: ['password'] } } });
+  const rTightWin = tightenCtx.instance.decide(reqTight.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rTightWin.ok, false); if (!rTightWin.ok) assert.equal(rTightWin.status, 400);
+  tightenCtx.writePolicy({ devices: { [restrictedDevice.fingerprint]: { name: 'tight', allowWindow: true, allowedFields: ['username'] } } });
+  const rTightField = tightenCtx.instance.decide(reqTight.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rTightField.ok, false); if (!rTightField.ok) assert.equal(rTightField.status, 403);
+
+  const brokenPol = vault({ rawPolicyText: '{not-json' });
+  const reqBroken = created(brokenPol.instance, { itemId: 'bw-b', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
+  const rBroken = brokenPol.instance.decide(reqBroken.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rBroken.ok, false); if (!rBroken.ok) assert.equal(rBroken.status, 403);
+
+  // 5. 100-entry cap fails 409 BEFORE writing audit, while merging into an existing entry at 100 cap succeeds.
+  const capCtx = vault();
+  capCtx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] });
+  for (let i = 0; i < 100; i += 1) {
+    assert.equal(capCtx.instance.attach({
+      hostId, sessionId: fullPi, device: device.fingerprint, itemId: `bw-cap-${i}`, item: `Item ${i}`, fields: ['username'], ttlSec: 3600,
+    }).ok, true);
+  }
+  const reqCapNew = created(capCtx.instance, { itemId: 'bw-cap-overflow', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
+  const rCap = capCtx.instance.decide(reqCapNew.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rCap.ok, false); if (!rCap.ok) assert.equal(rCap.status, 409);
+  assert.equal(capCtx.instance.audit({ decision: 'approved-session' }).length, 0, 'cap failure must happen before strict audit');
+  const reqCapMerge = created(capCtx.instance, { itemId: 'bw-cap-0', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
+  assert.equal(capCtx.instance.decide(reqCapMerge.id, 'approve-session', { hostId, sessionId: fullPi }).ok, true);
+  assert.deepEqual(capCtx.instance.overview().attachments.find(a => a.itemId === 'bw-cap-0')?.fields, ['username', 'password']);
+
+  // 6. Strict order on audit write failure: returns 500, no attachment saved, request stays pending.
+  const auditFailDir = fs.mkdtempSync(path.join(tmpHome, 'as-audit-fail-'));
+  const af = vault({ stateDir: auditFailDir });
+  const reqAf = created(af.instance, { itemId: 'bw-af', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
+  fs.rmSync(af.auditPath, { force: true });
+  fs.mkdirSync(af.auditPath);
+  const rAf = af.instance.decide(reqAf.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rAf.ok, false); if (!rAf.ok) assert.equal(rAf.status, 500);
+  assert.equal(af.instance.overview().attachments.length, 0, 'audit failure must not save attachment');
+  const stAf = af.instance.requestStatus(reqAf.id);
+  assert.ok(stAf.ok && stAf.value.status === 'pending', 'audit failure must leave request pending');
+
+  // 7. Strict order on attachment save failure: audit runs, save fails 500, memory (request AND attachments) unchanged!
+  const saveFailDir = fs.mkdtempSync(path.join(tmpHome, 'as-save-fail-'));
+  const sf2 = vault({ stateDir: saveFailDir });
+  sf2.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] });
+  assert.equal(sf2.instance.attach({
+    hostId, sessionId: fullPi, device: device.fingerprint, itemId: 'bw-sf', item: 'KeepFields', fields: ['username'], ttlSec: 3600,
+  }).ok, true);
+  const reqSf = created(sf2.instance, { itemId: 'bw-sf', item: 'KeepFields', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
+  const sfVaultDir = path.dirname(sf2.attachmentsPath);
+  fs.chmodSync(sfVaultDir, 0o500);
+  try {
+    const rSf = sf2.instance.decide(reqSf.id, 'approve-session', { hostId, sessionId: fullPi });
+    assert.equal(rSf.ok, false); if (!rSf.ok) assert.equal(rSf.status, 500);
+    const stSf = sf2.instance.requestStatus(reqSf.id);
+    assert.ok(stSf.ok && stSf.value.status === 'pending' && stSf.value.decidedAt === null && stSf.value.grantId === null, 'save failure must leave request pending and untouched');
+    assert.deepEqual(sf2.instance.overview().attachments.map(a => a.fields), [['username']], 'save failure must leave existing attachment unchanged in memory');
+    assert.equal(sf2.instance.audit({ decision: 'approved-session' }).length, 1, 'strict audit is written before save attempt');
+  } finally {
+    fs.chmodSync(sfVaultDir, 0o700);
+  }
+});
+
 test('vault search validates listener state, text bounds, concurrency, timeout, bad JSON, dash-prefixed text and never leaks search text', async () => {
   const dir = fs.mkdtempSync(path.join(tmpHome, 'search-'));
   const stubScript = path.join(dir, 'fake-vault-cli.js');
@@ -1540,6 +1764,28 @@ process.exit(child.status ?? 1);
       const afterRemove = await inFlight;
       assert.deepEqual({ status: afterRemove.status, body: afterRemove.body }, { status: 201, body: { status: 'pending' } });
       assert.equal((await call('DELETE', `/api/vault/attachments/${attachmentId}`)).status, 404);
+
+      // Approve-session HTTP route works end-to-end with an OMP route key and exposes approved-session in /api/vault/audit.
+      const ompNative = '2026-12-24T10-00-00-000Z_019f9834-aaaa-7000-8000-000000007777';
+      const ompRoute = sessionKey.encodeSessionKey('omp' as never, ompNative as never);
+      const postedAs = await call('POST', '/api/vault/bridge/requests', {
+        id: 'bridge-approve-sess-1', device, itemId: 'bw_live_1', item: 'staging key', fields: ['password'],
+        session: { ref: `desktop/${ompNative}`, name: 'Deploy OMP', host: 'desktop' }, expiresAt: Date.now() + 60_000,
+      }, token);
+      assert.deepEqual({ status: postedAs.status, body: postedAs.body }, { status: 201, body: { status: 'pending' } });
+      const decAs = await call('POST', '/api/vault/requests/bridge-approve-sess-1/decision', {
+        decision: 'approve-session', hostId, sessionId: ompRoute, sessionName: 'Deploy OMP',
+      });
+      assert.equal(decAs.status, 200);
+      assert.equal(record(record(decAs.body).request).status, 'approved');
+      const autoAs = await call('POST', '/api/vault/bridge/requests', {
+        id: 'bridge-approve-sess-2', device, itemId: 'bw_live_1', item: 'staging key', fields: ['password'],
+        session: { ref: `desktop/${ompNative}`, name: 'Deploy OMP', host: 'desktop' }, expiresAt: Date.now() + 60_000,
+      }, token);
+      assert.deepEqual({ status: autoAs.status, body: autoAs.body }, { status: 201, body: { status: 'approved' } });
+      const auditAs = await call('GET', '/api/vault/audit?decision=approved-session&limit=5');
+      assert.equal(auditAs.status, 200);
+      assert.equal(records(record(auditAs.body).entries).some(e => e.requestId === 'bridge-approve-sess-1' && e.by === 'operator'), true);
 
       // Leak check: marker value must never appear in attachments file, audit, logs, or any API reply.
       const attachFile = path.join(tmpHome, '.pi', 'dish', 'vault', VAULT_ATTACHMENTS_FILE);

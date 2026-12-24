@@ -5817,7 +5817,7 @@ body:has(.main.usage-open) .ext-ui-toasts {
 .vault-result-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 @media (max-width: 768px) {
   .vault-panel { left: 8px; right: 8px; width: auto; }
-  .vault-actions button { flex: 1 1 auto; padding: 9px 12px; }
+  .vault-actions button { flex: 1 1 auto; min-height: 44px; padding: 9px 12px; }
   .vault-search-input, .vault-device-select, .vault-ttl-select { font-size: 16px; min-height: 44px; }
   .vault-find-btn, .vault-result-head, .vault-field-opt, .vault-pick-btn, .vault-attachments button, .vault-other summary, .vault-head .btn-icon, .ns-vault-chip button { min-height: 44px; }
   .vault-other summary { line-height: 44px; }

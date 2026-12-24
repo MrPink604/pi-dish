@@ -1,16 +1,16 @@
 import { escapeHtml } from '../core/helper-format';
-import { decodeVaultFields, resolveSessionRefAmong, type VaultField } from '../core/helper-refs';
+import { SESSION_ROUTE_KEY_PREFIX, decodeRouteSessionId, decodeVaultFields, resolveSessionRefAmong, type VaultField } from '../core/helper-refs';
 import { finite, record, text } from '../core/helper-values';
 import { shortDisplayRef } from './bot-display';
 import { formatTime } from './helper-format';
 
-export type VaultDecision = 'approve' | 'approve-window' | 'deny';
+export type VaultDecision = 'approve' | 'approve-window' | 'approve-session' | 'deny';
 export type VaultOriginMatchView = 'match' | 'mismatch' | 'no-origin';
 export const ATTACHABLE_HARNESSES: ReadonlySet<string> = new Set(['pi', 'omp', 'agy']);
 export const VAULT_KEY_ICON_HTML = '<svg class="vault-key-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="16" r="4.8"/><path d="M10.9 12.6 21 2.5M18 5.5l2.8 2.8M15 8.5l2.3 2.3"/></svg>';
 export interface VaultDeviceView { readonly name: string; readonly fingerprint: string }
 export interface VaultRequestView {
-  readonly id: string; readonly device: string; readonly action: 'release' | 'create'; readonly item: string; readonly folder: string; readonly fields: readonly string[];
+  readonly id: string; readonly device: string; readonly action: 'release' | 'create'; readonly itemId: string; readonly item: string; readonly folder: string; readonly fields: readonly string[];
   readonly origin: string; readonly topOrigin: string; readonly originMatch: VaultOriginMatchView; readonly allowWindow: boolean; readonly policyName: string;
   readonly reason: string; readonly sessionName: string; readonly sessionRef: string; readonly sessionHost: string; readonly expiresAt: number;
 }
@@ -72,7 +72,7 @@ export function decodeVaultOverview(value: unknown): VaultOverviewView {
     const allowWindow = action !== 'create' && (entry.allowWindow === undefined || entry.allowWindow === true);
     return [{
       id: entry.id, device: record(entry.device) ? text(entry.device.name) : '', action,
-      item: text(entry.item), folder: text(entry.folder), fields: strings(entry.fields),
+      itemId: text(entry.itemId), item: text(entry.item), folder: text(entry.folder), fields: strings(entry.fields),
       origin, topOrigin, originMatch: decodeOriginMatch(entry.originMatch, origin), allowWindow, policyName: text(entry.policyName),
       reason: text(entry.reason), sessionName: text(session.name), sessionRef: text(session.ref), sessionHost: text(session.host),
       expiresAt: entry.expiresAt,
@@ -95,6 +95,22 @@ export function matchPairedDevice(host: { readonly name?: string | null; readonl
   const names = new Set([host?.name, host?.label].map(v => (typeof v === 'string' ? v.trim().toLowerCase() : '')).filter(Boolean));
   const matches = names.size ? devices.filter(d => names.has(d.name.trim().toLowerCase())) : [];
   return matches.length === 1 ? matches[0]! : null;
+}
+
+// eslint-disable-next-line no-control-regex
+export const cleanSessionName = (name?: string | null): string => (name || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
+export function vaultAllowSessionTarget(
+  request: Pick<VaultRequestView, 'allowWindow' | 'itemId' | 'originMatch' | 'sessionRef' | 'sessionHost'>,
+  sessions: readonly VaultSessionLike[], listener: VaultListenerView | null | undefined,
+  resolveHostId: (session: VaultSessionLike) => string | null, supportsHost: (hostId: string | null | undefined) => boolean,
+): { readonly hostId: string; readonly sessionId: string; readonly sessionName: string } | null {
+  const claimed = request.sessionRef.slice(request.sessionRef.lastIndexOf('/') + 1);
+  if (!request.allowWindow || !request.itemId || request.originMatch === 'mismatch' || claimed.length <= 8) return null;
+  const session = vaultRequestSession(request, sessions);
+  const hostId = session && canAttach(session, listener) ? resolveHostId(session) : null;
+  if (!session || !hostId || !supportsHost(hostId) || !supportsHost(null)) return null;
+  const nativeId = session.id.startsWith(SESSION_ROUTE_KEY_PREFIX) ? decodeRouteSessionId(session.id)?.nativeSessionId : session.id;
+  return nativeId === claimed ? { hostId, sessionId: session.id, sessionName: cleanSessionName(session.name) } : null;
 }
 
 /** The `<host label>/<short ref>` claim resolves only to a unique session on a host with that label. */
@@ -126,7 +142,7 @@ function originMatchBadge(match: VaultOriginMatchView): string {
 }
 
 /** Every agent-supplied string is escaped; session and reason are labelled as the agent's own claims. A create or no-window policy opens no window. */
-export function vaultCardsHtml(requests: readonly VaultRequestView[], options: { readonly now: number; readonly busy: ReadonlySet<string>; readonly inSession: boolean }): string {
+export function vaultCardsHtml(requests: readonly VaultRequestView[], options: { readonly now: number; readonly busy: ReadonlySet<string>; readonly inSession: boolean; readonly allowSessionIds?: ReadonlySet<string> }): string {
   return requests.map(request => {
     const disabled = options.busy.has(request.id) ? ' disabled' : '';
     const session = request.sessionName || shortDisplayRef(request.sessionRef);
@@ -155,6 +171,7 @@ export function vaultCardsHtml(requests: readonly VaultRequestView[], options: {
       <div class="vault-actions">
         <button class="btn-small vault-approve" data-vault-decision="approve"${disabled}>Approve once</button>
         ${request.allowWindow ? `<button class="btn-small" data-vault-decision="approve-window"${disabled}>Allow for 15 min</button>` : ''}
+        ${options.allowSessionIds?.has(request.id) ? `<button class="btn-small" data-vault-decision="approve-session"${disabled}>Allow for this session (24 h)</button>` : ''}
         <button class="btn-small vault-deny" data-vault-decision="deny"${disabled}>Deny</button>
       </div>
     </article>`;
@@ -174,7 +191,7 @@ function attachmentListHtml(items: readonly VaultAttachmentView[], options: { re
       <button type="button" class="btn-small" data-vault-remove="${escapeHtml(att.id)}" aria-label="Remove ${escapeHtml(att.item)}"${options.busy.has(att.id) ? ' disabled' : ''}>Remove</button></li>`;
   }).join('')}</ul>`;
 }
-export function vaultPanelHtml(view: VaultOverviewView, options: { readonly now: number; readonly busy: ReadonlySet<string>; readonly notice: string; readonly canAttach?: boolean; readonly updateHost?: string | null; readonly sessionAttachments?: readonly VaultAttachmentView[] }): string {
+export function vaultPanelHtml(view: VaultOverviewView, options: { readonly now: number; readonly busy: ReadonlySet<string>; readonly notice: string; readonly canAttach?: boolean; readonly updateHost?: string | null; readonly sessionAttachments?: readonly VaultAttachmentView[]; readonly allowSessionIds?: ReadonlySet<string> }): string {
   const grants = view.grants.length ? `<h4>Active approvals</h4><ul class="vault-grants">${view.grants.map(grant =>
     `<li><span>${escapeHtml(grant.item)} <small>${escapeHtml([grant.fields.join(', '), grant.device, shortDisplayRef(grant.sessionRef), `${remaining(grant.expiresAt, options.now)} left`].filter(Boolean).join(' · '))}</small></span>
       <button class="btn-small" data-vault-revoke="${escapeHtml(grant.id)}">Revoke</button></li>`).join('')}</ul>` : '';

@@ -2,7 +2,7 @@ import { ApiHttpError, errorMessage, sendJson, type ApiRequest } from './api-cli
 import type { VaultAttachmentHint } from '../core/helper-refs';
 import { record } from '../core/helper-values';
 import { hostDisplayLabel } from './helper-identity';
-import { canAttach, decodeVaultAttachment, decodeVaultOverview, vaultCardsHtml, vaultOtherAttachmentsHtml, vaultPanelHtml, vaultRequestSession } from './vault-approvals-data';
+import { canAttach, cleanSessionName, decodeVaultAttachment, decodeVaultOverview, vaultAllowSessionTarget, vaultCardsHtml, vaultOtherAttachmentsHtml, vaultPanelHtml, vaultRequestSession } from './vault-approvals-data';
 import type { VaultAttachmentView, VaultListenerView, VaultOverviewView, VaultRequestView, VaultSessionLike } from './vault-approvals-data';
 import { createVaultPicker, type VaultPickerController, type VaultPickerPick } from './vault-picker';
 import { countLabel } from './helper-format';
@@ -54,6 +54,8 @@ export function createVaultApprovals(options: {
 
   const sessionOf = (request: VaultRequestView) => vaultRequestSession(request, options.sessions());
   const sessionHostId = (session: Pick<VaultSessionLike, 'host'> | null | undefined) => session?.host || options.selfHostId() || null;
+  const allowTargetOf = (request: VaultRequestView) => vaultAllowSessionTarget(request, options.sessions(), view?.listener, sessionHostId, options.supportsHost);
+  const allowSessionIds = (requests: readonly VaultRequestView[]) => new Set(requests.filter(r => allowTargetOf(r) !== null).map(r => r.id));
   const dropPicker = () => { picker?.dispose(); picker = null; pickerKey = null; if (pickerHost) { pickerHost.replaceChildren(); pickerHost.hidden = true; } };
   const liveAttachments = (now = Date.now()) => (view?.attachments ?? []).filter(att => att.expiresAt === null || att.expiresAt > now);
   const forSession = (session: VaultSessionLike | null | undefined, now = Date.now()) => {
@@ -147,7 +149,7 @@ export function createVaultApprovals(options: {
       dock.addEventListener('click', onClick);
       inputArea.insertBefore(dock, document.getElementById('attachmentStrip'));
     }
-    dock.innerHTML = vaultCardsHtml(mine, { now: Date.now(), busy, inSession: true });
+    dock.innerHTML = vaultCardsHtml(mine, { now: Date.now(), busy, inSession: true, allowSessionIds: allowSessionIds(mine) });
   }
 
   function render(): void {
@@ -183,7 +185,7 @@ export function createVaultApprovals(options: {
     panel.hidden = false;
     positionPanel();
     const updateHost = eligible ? updateHostLabel(current) : null, curHostId = sessionHostId(current);
-    const topHtml = vaultPanelHtml(view, { now, busy, notice, canAttach: eligible, updateHost, sessionAttachments: mine });
+    const topHtml = vaultPanelHtml(view, { now, busy, notice, canAttach: eligible, updateHost, sessionAttachments: mine, allowSessionIds: allowSessionIds(view.pending) });
     if (topHtml !== lastTopHtml) { liveTop.innerHTML = topHtml; lastTopHtml = topHtml; }
     const nextKey = eligible && !updateHost && current && curHostId ? `${curHostId}\0${current.id}` : null;
     if (nextKey !== pickerKey) {
@@ -247,8 +249,7 @@ export function createVaultApprovals(options: {
     target: { readonly hostId: string; readonly sessionId: string; readonly sessionName?: string | null },
     pick: VaultPickerPick, init?: { readonly timeoutMs?: number },
   ): Promise<VaultAttachmentView> {
-    // eslint-disable-next-line no-control-regex
-    const sessionName = (target.sessionName || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
+    const sessionName = cleanSessionName(target.sessionName);
     const data = await sendJson(options.request, null, '/api/vault/attachments', {
       hostId: target.hostId, sessionId: target.sessionId, ...(sessionName ? { sessionName } : {}),
       device: pick.device.fingerprint, itemId: pick.itemId, item: pick.item, fields: pick.fields, ttlSec: pick.ttlSec,
@@ -288,7 +289,14 @@ export function createVaultApprovals(options: {
     const card = target.closest<HTMLElement>('[data-vault-request]');
     if (decision && card?.dataset.vaultRequest) {
       const id = card.dataset.vaultRequest;
-      void act(`/api/vault/requests/${encodeURIComponent(id)}/decision`, { decision }, 'POST', id).then(() => poll());
+      if (busy.has(id)) return;
+      const target = decision === 'approve-session' ? (() => { const r = view?.pending.find(entry => entry.id === id); return r ? allowTargetOf(r) : null; })() : null;
+      if (decision === 'approve-session' && !target) return;
+      const body = target ? { decision, hostId: target.hostId, sessionId: target.sessionId, ...(target.sessionName ? { sessionName: target.sessionName } : {}) } : { decision };
+      void act(`/api/vault/requests/${encodeURIComponent(id)}/decision`, body, 'POST', id).then(ok => {
+        if (ok) { mutationSeq++; if (view) view = { ...view, pending: view.pending.filter(entry => entry.id !== id) }; }
+        render(); return poll();
+      });
     } else if (target.dataset.vaultRevoke) {
       const id = target.dataset.vaultRevoke;
       void act(`/api/vault/grants/${encodeURIComponent(id)}`, {}, 'DELETE', id).then(() => poll());

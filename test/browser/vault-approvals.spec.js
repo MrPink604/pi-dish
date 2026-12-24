@@ -1091,3 +1091,187 @@ fixtures_js_1.test.describe('phone layout (390x844 & 320px)', () => {
         await (0, fixtures_js_1.expect)(panel).toContainText('This session');
     });
 });
+fixtures_js_1.test.describe('Allow for this session on the approval card (desktop + phone)', () => {
+    fixtures_js_1.test.use({ liveSessions: true });
+    (0, fixtures_js_1.test)('desktop: eligibility gates, double-tap guard, 409 race, 500 failure, and old hub hide the 4th button', async ({ page, fleet }) => {
+        await page.setViewportSize(DESKTOP_VIEWPORT);
+        await fleet.select(fleet.self, fixtures_js_1.ROOT);
+        const selfLabel = await page.evaluate(() => fixtureApp.features.hostDirectory.self.label || 'self');
+        const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }, PEER_DEVICE];
+        const dirtyName = `Deploy\nProd\t${'x'.repeat(210)}`;
+        await page.evaluate(({ id, host, name }) => {
+            window.fixtureSessionListPatch(id, { name }, host);
+        }, { id: fixtures_js_1.ROOT, host: fleet.self.hostId, name: dirtyName });
+        const reqEligible = {
+            id: 'req-allow-sess-1', device: devices[0], action: 'release', itemId: 'bw-reg-1', item: 'Container Registry',
+            fields: ['password'], origin: null, topOrigin: null, originMatch: 'no-origin', allowWindow: true, policyName: null,
+            reason: 'push build', session: { ref: `${selfLabel}/${fixtures_js_1.ROOT}`, name: 'Deploy Prod', host: selfLabel }, expiresAt: Date.now() + 90_000,
+        };
+        const reqShortRef = { ...reqEligible, id: 'req-short-1', session: { ref: `${selfLabel}/${fixtures_js_1.ROOT.slice(0, 8)}`, name: 'Old CLI', host: selfLabel } };
+        const reqNoItem = { ...reqEligible, id: 'req-noitem-1', itemId: null };
+        const reqNoWin = { ...reqEligible, id: 'req-nowin-1', allowWindow: false, policyName: 'cu-sandbox' };
+        const reqMismatch = { ...reqEligible, id: 'req-mis-1', origin: 'https://evil.example', originMatch: 'mismatch' };
+        let pending = [reqEligible, reqShortRef, reqNoItem, reqNoWin, reqMismatch];
+        const attachments = [];
+        const decisionPosts = [];
+        let heldDecision = null;
+        let nextDecisionStatus = 200;
+        await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+            json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending, recent: [], grants: [], attachments },
+        }));
+        await page.route(`${fleet.self.base}/api/vault/requests/*/decision`, route => {
+            const id = decodeURIComponent(new URL(route.request().url()).pathname.split('/').slice(-2, -1)[0] || '');
+            const body = JSON.parse(route.request().postData() || '{}');
+            decisionPosts.push({ id, body });
+            if (heldDecision) {
+                const h = heldDecision;
+                heldDecision = null;
+                h.hold(route);
+                return;
+            }
+            if (nextDecisionStatus === 409) {
+                pending = pending.filter(r => r.id !== id);
+                return route.fulfill({ status: 409, json: { error: 'This request is already approved' } });
+            }
+            if (nextDecisionStatus === 500) {
+                return route.fulfill({ status: 500, json: { error: 'Could not save vault attachment' } });
+            }
+            pending = pending.filter(r => r.id !== id);
+            attachments.push({
+                id: 'att-from-card-1', hostId: String(body.hostId), sessionId: String(body.sessionId), nativeId: fixtures_js_1.ROOT,
+                sessionName: typeof body.sessionName === 'string' ? body.sessionName : null, device: devices[0],
+                itemId: 'bw-reg-1', item: 'Container Registry', fields: ['password'],
+                createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
+            });
+            return route.fulfill({ json: { request: { id, status: 'approved' } } });
+        });
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        const dockedCard = page.locator('#vaultSessionDock .vault-card[data-vault-request="req-allow-sess-1"]');
+        await (0, fixtures_js_1.expect)(dockedCard).toBeVisible();
+        await (0, fixtures_js_1.expect)(dockedCard.locator('[data-vault-decision="approve-session"]')).toHaveText('Allow for this session (24 h)');
+        await page.locator('#btnSessionVault').click();
+        const panel = page.locator('.vault-panel');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]')).toBeVisible();
+        for (const hiddenId of ['req-short-1', 'req-noitem-1', 'req-nowin-1', 'req-mis-1']) {
+            await (0, fixtures_js_1.expect)(panel.locator(`.vault-card[data-vault-request="${hiddenId}"] [data-vault-decision="approve-session"]`)).toHaveCount(0);
+        }
+        // Old hub (no vaultAttachmentsV1) hides the 4th button even for a request from a capable peer host!
+        const peerLabel = await page.evaluate(id => fixtureApp.features.hostDirectory.effectiveHosts().find(h => h.hostId === id)?.label || 'peer', fleet.peer.hostId);
+        const reqPeer = { ...reqEligible, id: 'req-peer-cap-1', device: PEER_DEVICE, session: { ref: `${peerLabel}/${fixtures_js_1.ROOT}`, name: 'Peer Live', host: peerLabel } };
+        pending = [reqEligible, reqPeer, reqShortRef, reqNoItem, reqNoWin, reqMismatch];
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-peer-cap-1"] [data-vault-decision="approve-session"]')).toBeVisible();
+        const savedCaps = await page.evaluate(() => {
+            const s = fixtureApp.features.hostDirectory.self;
+            const prev = { ...(s.capabilities || {}) };
+            const stripped = { ...prev };
+            delete stripped.vaultAttachmentsV1;
+            fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId, label: s.label, version: s.version, capabilities: stripped });
+            fixtureApp.features.vaultApprovals.render();
+            return prev;
+        });
+        await (0, fixtures_js_1.expect)(dockedCard.locator('[data-vault-decision="approve-session"]')).toHaveCount(0);
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-peer-cap-1"] [data-vault-decision="approve-session"]')).toHaveCount(0);
+        await page.evaluate(caps => {
+            const s = fixtureApp.features.hostDirectory.self;
+            fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId, label: s.label, version: s.version, capabilities: caps });
+            fixtureApp.features.vaultApprovals.render();
+        }, savedCaps);
+        // Save failure (500): shows notice, re-enables buttons, keeps request pending.
+        nextDecisionStatus = 500;
+        await panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]').click();
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-notice')).toContainText('Could not save vault attachment');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]')).toBeEnabled();
+        // Double-tap guard: hold POST, verify all 4 buttons disable and a duplicate click does NOT fire a second POST.
+        nextDecisionStatus = 200;
+        decisionPosts.length = 0;
+        const hold = (0, fixtures_js_1.heldRoute)();
+        heldDecision = hold;
+        const btn = dockedCard.locator('[data-vault-decision="approve-session"]');
+        await btn.click();
+        const inflight = await hold.received;
+        (0, fixtures_js_1.expect)(await dockedCard.locator('.vault-actions button:disabled').count()).toBe(4);
+        await btn.click({ force: true });
+        (0, fixtures_js_1.expect)(decisionPosts).toHaveLength(1);
+        (0, fixtures_js_1.expect)(decisionPosts[0].id).toBe('req-allow-sess-1');
+        (0, fixtures_js_1.expect)(Object.keys(decisionPosts[0].body).sort()).toEqual(['decision', 'hostId', 'sessionId', 'sessionName']);
+        (0, fixtures_js_1.expect)(decisionPosts[0].body.decision).toBe('approve-session');
+        (0, fixtures_js_1.expect)(decisionPosts[0].body.hostId).toBe(fleet.self.hostId);
+        (0, fixtures_js_1.expect)(decisionPosts[0].body.sessionId).toBe(fixtures_js_1.ROOT);
+        const postedName = String(decisionPosts[0].body.sessionName || '');
+        (0, fixtures_js_1.expect)(postedName.length).toBe(200);
+        (0, fixtures_js_1.expect)(postedName.includes('\n')).toBe(false);
+        pending = pending.filter(r => r.id !== 'req-allow-sess-1');
+        attachments.push({
+            id: 'att-from-card-1', hostId: fleet.self.hostId, sessionId: fixtures_js_1.ROOT, nativeId: fixtures_js_1.ROOT,
+            sessionName: postedName, device: devices[0], itemId: 'bw-reg-1', item: 'Container Registry', fields: ['password'],
+            createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
+        });
+        await inflight.fulfill({ json: { request: { id: 'req-allow-sess-1', status: 'approved' } } });
+        await (0, fixtures_js_1.expect)(dockedCard).toHaveCount(0);
+        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('1');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-attachments')).toContainText('Container Registry');
+        // Two-browser / expired 409 race shows clean notice and removes card after refresh.
+        pending = [{ ...reqEligible, id: 'req-race-409' }];
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-race-409"] [data-vault-decision="approve-session"]')).toBeVisible();
+        nextDecisionStatus = 409;
+        await panel.locator('.vault-card[data-vault-request="req-race-409"] [data-vault-decision="approve-session"]').click();
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-notice')).toHaveText('That request was already decided or expired.');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-race-409"]')).toHaveCount(0);
+    });
+    (0, fixtures_js_1.test)('phone 390x844: all four approval buttons fit inside docked card and panel with 44 px tap targets and zero overflow', async ({ page, fleet }) => {
+        await page.setViewportSize(PHONE_VIEWPORT);
+        await fleet.select(fleet.self, fixtures_js_1.ROOT);
+        const selfLabel = await page.evaluate(() => fixtureApp.features.hostDirectory.self.label || 'self');
+        const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }];
+        const req = {
+            id: 'req-phone-4btn', device: devices[0], action: 'release', itemId: 'bw-reg-1', item: 'Container Registry',
+            fields: ['username', 'password'], origin: null, topOrigin: null, originMatch: 'no-origin', allowWindow: true, policyName: null,
+            reason: 'push staging image', session: { ref: `${selfLabel}/${fixtures_js_1.ROOT}`, name: 'Live', host: selfLabel }, expiresAt: Date.now() + 90_000,
+        };
+        await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+            json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [req], recent: [], grants: [], attachments: [] },
+        }));
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        // Docked card above mobile composer: all 4 buttons >= 44px tall, zero overflow.
+        const dockedCard = page.locator('#vaultSessionDock .vault-card[data-vault-request="req-phone-4btn"]');
+        await (0, fixtures_js_1.expect)(dockedCard).toBeVisible();
+        const dockMetrics = await page.evaluate(() => {
+            const card = document.querySelector('#vaultSessionDock .vault-card');
+            const cardRect = card.getBoundingClientRect();
+            const buttons = [...card.querySelectorAll('.vault-actions button')].map(b => {
+                const r = b.getBoundingClientRect();
+                return { text: b.textContent, height: Math.round(r.height), rightOver: Math.round(r.right - cardRect.right) };
+            });
+            return { docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth, cardOverflow: card.scrollWidth - card.clientWidth, buttons };
+        });
+        (0, fixtures_js_1.expect)(dockMetrics.docOverflow).toBeLessThanOrEqual(1);
+        (0, fixtures_js_1.expect)(dockMetrics.cardOverflow).toBeLessThanOrEqual(1);
+        (0, fixtures_js_1.expect)(dockMetrics.buttons).toHaveLength(4);
+        for (const b of dockMetrics.buttons) {
+            (0, fixtures_js_1.expect)(b.height, `${b.text} height >= 44`).toBeGreaterThanOrEqual(44);
+            (0, fixtures_js_1.expect)(b.rightOver, `${b.text} stays within card`).toBeLessThanOrEqual(1);
+        }
+        // Panel at 390x844: all 4 buttons >= 44px tall, zero overflow.
+        await page.locator('#sessionVaultChip').click();
+        const panel = page.locator('.vault-panel');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-phone-4btn"]')).toBeVisible();
+        const panelMetrics = await page.evaluate(() => {
+            const p = document.querySelector('.vault-panel');
+            const pr = p.getBoundingClientRect();
+            const buttons = [...p.querySelectorAll('.vault-card .vault-actions button')].map(b => {
+                const r = b.getBoundingClientRect();
+                return { text: b.textContent, height: Math.round(r.height), rightOver: Math.round(r.right - pr.right) };
+            });
+            return { docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth, panelOverflow: p.scrollWidth - p.clientWidth, buttons };
+        });
+        (0, fixtures_js_1.expect)(panelMetrics.docOverflow).toBeLessThanOrEqual(1);
+        (0, fixtures_js_1.expect)(panelMetrics.panelOverflow).toBeLessThanOrEqual(1);
+        (0, fixtures_js_1.expect)(panelMetrics.buttons).toHaveLength(4);
+        for (const b of panelMetrics.buttons) {
+            (0, fixtures_js_1.expect)(b.height, `${b.text} height >= 44`).toBeGreaterThanOrEqual(44);
+            (0, fixtures_js_1.expect)(b.rightOver, `${b.text} stays within panel`).toBeLessThanOrEqual(1);
+        }
+    });
+});
