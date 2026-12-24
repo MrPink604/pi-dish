@@ -66,7 +66,7 @@ function scanContext(): ScanContext {
 }
 interface MetaEntry extends CacheStamp {
   info: IndexedSessionInfo; profileId: string; profileVersion: number; pricingRevision: string; cacheRetentionRevision: string;
-  ctimeMs?: number; dev?: number; ino?: number;
+  ctimeMs?: number; dev?: number; ino?: number; persistedSize?: number;
 }
 interface TextEntry extends CacheStamp { text: string | TextRange; endsNl: boolean; tree: boolean; leafId: string | null }
 interface SkillsEntry extends CacheStamp { records: SkillActivation[]; state: SkillState | null }
@@ -75,6 +75,7 @@ interface IndexState {
   metaLog: NdjsonLog; textLog: NdjsonLog; skillsLog: NdjsonLog;
   meta: Map<string, MetaEntry>; text: Map<string, TextEntry>; skills: Map<string, SkillsEntry>;
   backlog: Map<string, SessionSource>;
+  flushTimer: NodeJS.Timeout | null;
   building: boolean;
 }
 type LogRow = Record<string, unknown> & { f: string; _bytes: number };
@@ -84,6 +85,7 @@ function persistedFlag(value: unknown): boolean {
 }
 
 const SYNC_BUDGET_DEFAULT = 20;
+const EXTEND_PERSIST_DEFAULT = 8 * 1024 * 1024;
 const FLUSH_MS = 500;
 const FLUSH_BYTES = 1024 * 1024;
 const SEARCH_IDLE_MS = 15 * 60_000;
@@ -175,20 +177,21 @@ function* logLines(fd: number) {
   }
 }
 
-interface PendingLine { line: string; bytes: number; entry?: TextEntry; size?: number }
+interface PendingLine { line: string; bytes: number; entry?: IndexEntry; size?: number }
 
 /** One append-only NDJSON file: load-latest-wins, buffered appends, compaction. */
 class NdjsonLog {
   buffer: PendingLine[] = [];
   bufferedBytes = 0;
-  flushTimer: NodeJS.Timeout | null = null;
   liveBytes = 0;
   deadBytes = 0;
   private unterminated = false;
   constructor(readonly filePath: string) {}
 
-  /** Latest line per file wins; an unparseable (torn) line is counted dead. */
-  load(coldText = false) {
+  /** Latest line per file wins; an unparseable (torn) line is counted dead.
+   * When `matchStamp` is given, rows that do not match the committed meta stamp
+   * (uncommitted WAL rows ahead of meta, or orphans) are skipped as dead bytes. */
+  load(coldText = false, matchStamp?: (file: string) => { mtimeMs: number; size: number } | undefined) {
     const entries = new Map<string, LogRow>();
     let fd;
     try {
@@ -201,11 +204,20 @@ class NdjsonLog {
         try { obj = JSON.parse(line); } catch { this.deadBytes += bytes; continue; }
         if (!isRecord(obj) || typeof obj.f !== 'string') { this.deadBytes += bytes; continue; }
         const prev = entries.get(obj.f);
-        if (prev) this.deadBytes += prev._bytes;
+        const target = matchStamp?.(obj.f);
+        if (matchStamp && !target) { this.deadBytes += bytes; continue; }
         if (obj.del) {
+          if (prev && target && prev.m === target.mtimeMs && prev.s === target.size) {
+            this.deadBytes += bytes; continue;
+          }
+          if (prev) this.deadBytes += prev._bytes;
           entries.delete(obj.f);
           this.deadBytes += bytes;
         } else {
+          if (target && (obj.m !== target.mtimeMs || obj.s !== target.size)) {
+            this.deadBytes += bytes; continue;
+          }
+          if (prev) this.deadBytes += prev._bytes;
           if (coldText && typeof obj.t === 'string') obj.t = new TextRange(log, offset, bytes);
           entries.set(obj.f, { ...obj, f: obj.f, _bytes: bytes });
         }
@@ -223,19 +235,24 @@ class NdjsonLog {
   append(obj: unknown, entry?: IndexEntry): number {
     const line = JSON.stringify(obj);
     const bytes = Buffer.byteLength(line);
-    if (this.bufferedBytes + bytes > FLUSH_BYTES) this.flush();
     const pending: PendingLine = { line, bytes };
-    if (entry && 'text' in entry) { pending.entry = entry; pending.size = entry.size; }
+    if (entry && ('text' in entry || 'info' in entry)) { pending.entry = entry; pending.size = entry.size; }
     this.buffer.push(pending);
     this.bufferedBytes += bytes + 1;
     this.liveBytes += bytes;
-    if (!this.flushTimer) this.flushTimer = setTimeout(() => this.flush(), FLUSH_MS).unref();
     return bytes;
   }
 
-  flush() {
-    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null; }
-    if (!this.buffer.length) return;
+  discardBuffer(failed = false): void {
+    if (failed) {
+      for (const { entry } of this.buffer) if (entry && 'info' in entry) entry.persistedSize = 0;
+    }
+    this.buffer = [];
+    this.bufferedBytes = 0;
+  }
+
+  flush(): boolean {
+    if (!this.buffer.length) return true;
     const chunk = this.buffer.length === 1 ? this.buffer[0]!.line + '\n' : this.buffer.map(p => p.line).join('\n') + '\n';
     let fd;
     try {
@@ -249,16 +266,19 @@ class NdjsonLog {
       this.unterminated = false;
       for (const { entry, bytes, size } of this.buffer) {
         // An in-memory extension can outrun the delayed write of its base.
-        if (entry && entry.size === size) entry.text = new TextRange(log, offset, bytes);
+        if (entry && 'text' in entry && entry.size === size) entry.text = new TextRange(log, offset, bytes);
+        if (entry && 'info' in entry && size !== undefined) entry.persistedSize = size;
         offset += bytes + 1;
       }
+      return true;
     } catch (e) {
       this.unterminated = true;
+      for (const { entry } of this.buffer) if (entry && 'info' in entry) entry.persistedSize = 0;
       console.error(`session-index: append to ${this.filePath} failed:`, errorMessage(e));
+      return false;
     } finally {
       if (fd !== undefined) fs.closeSync(fd);
-      this.buffer = [];
-      this.bufferedBytes = 0;
+      this.discardBuffer();
     }
   }
 
@@ -332,6 +352,7 @@ function getState(): IndexState {
       text: new Map(),
       skills: new Map(),
       backlog: new Map(), // file -> candidate pending background indexing
+      flushTimer: null,
       building: false,
     };
     for (const [f, e] of st.metaLog.load()) {
@@ -342,7 +363,7 @@ function getState(): IndexState {
           !(e.pr === undefined || typeof e.pr === 'string') ||
           !(e.cr === undefined || typeof e.cr === 'string')) { st.metaLog.markDead(e._bytes); continue; }
       st.meta.set(f, {
-        mtimeMs: e.m, size: e.s, info,
+        mtimeMs: e.m, size: e.s, persistedSize: e.s, info,
         ctimeMs: finite(e.c) ? e.c : undefined, dev: finite(e.d) ? e.d : undefined, ino: finite(e.i) ? e.i : undefined,
         version: finite(e.ver) ? e.ver : 0,
         profileId: typeof e.p === 'string' ? e.p : 'pi-v3', profileVersion: finite(e.pv) ? e.pv : 1,
@@ -350,7 +371,8 @@ function getState(): IndexState {
         cacheRetentionRevision: typeof e.cr === 'string' ? e.cr : '', _bytes: e._bytes,
       });
     }
-    for (const [f, e] of st.textLog.load(true)) {
+    const metaStamp = (f: string) => st!.meta.get(f);
+    for (const [f, e] of st.textLog.load(true, metaStamp)) {
       if (!finite(e.m) || !finite(e.s) || !(e.t instanceof TextRange) ||
           !persistedFlag(e.nl) ||
           !persistedFlag(e.tr) ||
@@ -361,7 +383,7 @@ function getState(): IndexState {
         leafId: typeof e.l === 'string' ? e.l : null, _bytes: e._bytes,
       });
     }
-    for (const [f, e] of st.skillsLog.load()) {
+    for (const [f, e] of st.skillsLog.load(false, metaStamp)) {
       const records = decodeSkillRecords(e.r);
       const state = e.st == null ? null : decodeSkillState(e.st);
       if (!finite(e.m) || !finite(e.s) || !records || (e.st != null && !state)) { st.skillsLog.markDead(e._bytes); continue; }
@@ -370,9 +392,9 @@ function getState(): IndexState {
         version: finite(e.ver) ? e.ver : 0, _bytes: e._bytes,
       });
     }
-    if (st.metaLog.needsCompaction()) compactMeta(st);
     if (st.textLog.needsCompaction()) compactText(st);
     if (st.skillsLog.needsCompaction()) compactSkills(st);
+    if (st.metaLog.needsCompaction()) compactMeta(st);
     states.set(dir, st);
   }
   return st;
@@ -462,25 +484,15 @@ function indexFile(st: IndexState, candidate: SessionSource, stats: fs.Stats,
   };
   const search = buildSearchIndexFromEntries(entries);
   checkSearchLeaf(search);
-  setEntry(st.meta, st.metaLog, file,
-    { mtimeMs: stats.mtimeMs, size: stats.size, ctimeMs: stats.ctimeMs, dev: stats.dev, ino: stats.ino, version: META_SCHEMA_VERSION, profileId: candidate.profileId, profileVersion: candidate.profileVersion, pricingRevision: ctx.harnessRevision(candidate.harnessId), cacheRetentionRevision: ctx.cacheConfig.revision, info }, encodeMeta);
-  setEntry(st.text, st.textLog, file,
-    {
-      mtimeMs: stats.mtimeMs,
-      size: stats.size,
-      version: TEXT_SCHEMA_VERSION,
-      text: search.text,
-      tree: search.tree,
-      leafId: search.leafId,
-      endsNl,
-    }, encodeText);
   const mined = mineSkillsFromEntries(entries, {
     // Public Pi routes stay raw ids; alternate harnesses need the encoded tuple to avoid cross-corpus clashes.
     sessionId: candidate.harnessId === 'pi' ? nativeSessionId : sessionKey,
     skillCtx,
   });
-  setEntry(st.skills, st.skillsLog, file,
-    { mtimeMs: stats.mtimeMs, size: stats.size, version: SKILLS_SCHEMA_VERSION, records: mined.records, state: mined.state }, encodeSkills);
+  persistEntries(st, file,
+    { mtimeMs: stats.mtimeMs, size: stats.size, persistedSize: stats.size, ctimeMs: stats.ctimeMs, dev: stats.dev, ino: stats.ino, version: META_SCHEMA_VERSION, profileId: candidate.profileId, profileVersion: candidate.profileVersion, pricingRevision: ctx.harnessRevision(candidate.harnessId), cacheRetentionRevision: ctx.cacheConfig.revision, info },
+    { mtimeMs: stats.mtimeMs, size: stats.size, version: TEXT_SCHEMA_VERSION, text: search.text, tree: search.tree, leafId: search.leafId, endsNl },
+    { mtimeMs: stats.mtimeMs, size: stats.size, version: SKILLS_SCHEMA_VERSION, records: mined.records, state: mined.state });
   return info;
 }
 
@@ -574,6 +586,10 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
     entry.mtimeMs = stats.mtimeMs;
     entry.size = stats.size;
   }
+  const threshold = extendPersistBytes();
+  if (threshold > 0 && stats.size - (meta.persistedSize ?? 0) >= threshold) {
+    persistEntries(st, file, meta, text, skills, true);
+  }
   return meta.info;
 }
 
@@ -582,17 +598,64 @@ function setEntry<T extends IndexEntry>(map: Map<string, T>, log: NdjsonLog, fil
   if (prev) log.markDead(prev._bytes || 0);
   entry._bytes = log.append(encode(file, entry), entry);
   map.set(file, entry);
-  if (log.needsCompaction()) log.compact(map, encode);
+}
+
+/** Flush order: text -> skills -> meta (commit marker). */
+function flushOrder(st: IndexState): boolean {
+  if (!st.textLog.flush()) { st.skillsLog.discardBuffer(); st.metaLog.discardBuffer(true); return false; }
+  if (!st.skillsLog.flush()) { st.metaLog.discardBuffer(true); return false; }
+  return st.metaLog.flush();
+}
+
+function flushLogs(st: IndexState): boolean {
+  if (st.flushTimer) { clearTimeout(st.flushTimer); st.flushTimer = null; }
+  if (!flushOrder(st)) return false;
+  if (st.textLog.needsCompaction() || st.skillsLog.needsCompaction() || st.metaLog.needsCompaction()) {
+    // Commit unpersisted in-memory extensions before single-log compaction overwrites their base.
+    let staged = false;
+    for (const [file, meta] of st.meta) {
+      if (meta.size === meta.persistedSize) continue;
+      const text = st.text.get(file), skills = st.skills.get(file);
+      if (!text || !skills) continue;
+      setEntry(st.text, st.textLog, file, text, encodeText);
+      setEntry(st.skills, st.skillsLog, file, skills, encodeSkills);
+      setEntry(st.meta, st.metaLog, file, meta, encodeMeta);
+      staged = true;
+    }
+    if (staged && !flushOrder(st)) return false;
+    if (st.textLog.needsCompaction()) compactText(st);
+    if (st.skillsLog.needsCompaction()) compactSkills(st);
+    if (st.metaLog.needsCompaction()) compactMeta(st);
+  }
+  return true;
+}
+
+function scheduleFlush(st: IndexState): void {
+  const buffered = st.textLog.bufferedBytes + st.skillsLog.bufferedBytes + st.metaLog.bufferedBytes;
+  if (buffered > FLUSH_BYTES || st.textLog.needsCompaction() || st.skillsLog.needsCompaction() || st.metaLog.needsCompaction()) {
+    flushLogs(st);
+  } else if (buffered > 0 && !st.flushTimer) {
+    st.flushTimer = setTimeout(() => flushLogs(st), FLUSH_MS).unref();
+  }
+}
+
+function persistEntries(st: IndexState, file: string, meta: MetaEntry, text: TextEntry, skills: SkillsEntry, flushNow = false): void {
+  setEntry(st.text, st.textLog, file, text, encodeText);
+  setEntry(st.skills, st.skillsLog, file, skills, encodeSkills);
+  setEntry(st.meta, st.metaLog, file, meta, encodeMeta);
+  if (flushNow) flushLogs(st);
+  else scheduleFlush(st);
 }
 
 function dropEntry(st: IndexState, file: string): void {
-  for (const [map, log] of [[st.meta, st.metaLog], [st.text, st.textLog], [st.skills, st.skillsLog]] as const) {
+  for (const [map, log] of [[st.text, st.textLog], [st.skills, st.skillsLog], [st.meta, st.metaLog]] as const) {
     const prev = map.get(file);
     if (!prev) continue;
     map.delete(file);
     log.markDead(prev._bytes || 0);
     log.append({ f: file, del: 1 });
   }
+  scheduleFlush(st);
   st.backlog.delete(file);
   forgetCacheLifetimeFile(file);
 }
@@ -600,6 +663,11 @@ function dropEntry(st: IndexState, file: string): void {
 function syncBudget() {
   const n = parseInt(process.env.PI_DISH_INDEX_SYNC_BUDGET || '', 10);
   return Number.isFinite(n) ? n : SYNC_BUDGET_DEFAULT;
+}
+
+function extendPersistBytes(): number {
+  const n = parseInt(process.env.PI_DISH_INDEX_PERSIST_BYTES || '', 10);
+  return Number.isFinite(n) && n >= 0 ? n : EXTEND_PERSIST_DEFAULT;
 }
 
 /** Drain the backlog one file per tick so requests interleave freely. */
@@ -755,12 +823,18 @@ export function getSkillActivations(filter: { skill?: string; sinceMs?: number; 
   return out;
 }
 
+/** Flush pending index writes in WAL order (text -> skills -> meta). */
+export function flushIndex(): void {
+  for (const st of states.values()) flushLogs(st);
+}
+process.on('exit', flushIndex);
+
 /** Test hook: flush pending appends and forget in-memory state. */
 export function resetForTests(): void {
   clearHotText();
   for (const st of states.values()) {
     st.backlog.clear();
-    st.metaLog.flush(); st.textLog.flush(); st.skillsLog.flush();
+    flushLogs(st);
   }
   states.clear();
 }

@@ -35,5 +35,7 @@ export declare function getSkillActivations(filter?: {
     cwd?: string;
     kind?: string;
 }): SkillActivation[];
+/** Flush pending index writes in WAL order (text -> skills -> meta). */
+export declare function flushIndex(): void;
 /** Test hook: flush pending appends and forget in-memory state. */
 export declare function resetForTests(): void;

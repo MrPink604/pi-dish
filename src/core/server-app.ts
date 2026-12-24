@@ -1620,6 +1620,7 @@ export function startServer(rootDirectory: string): Server {
     pushNotifier.stop();
     agyImport.stop();
     featureHandlers.planLimitsPoller.stop();
+    sessionIndex.flushIndex();
     ompModelsHandlers.dispose();
     botRegistry?.close();
     botRegistry = null;
