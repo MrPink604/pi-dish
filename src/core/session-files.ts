@@ -309,24 +309,29 @@ function predictionText(reply: string): string | null {
  * later message or compaction retired it, or none is stored yet. Reads backwards, no further than the last message.
  */
 export function readPromptPrediction(file: string, leaf?: unknown): PromptPrediction | null {
+  let beside: { parentId: unknown; prediction: PromptPrediction } | null = null;
   for (const line of linesFromEnd(file)) {
     let entry: unknown;
     try { entry = JSON.parse(line); } catch { continue; }
     if (!isRecord(entry) || typeof entry.id !== 'string' || entry.type === 'session') continue;
     // Usage of a side request hangs off its own branch and names the leaf it left active.
     if (leaf === undefined) leaf = entry.activeLeafId === undefined ? entry.id : entry.activeLeafId;
+    if (beside && entry.id === leaf && entry.id === beside.parentId) return beside.prediction;
     if (entry.type === 'compaction' || entry.type === 'branch_summary' || entry.type === 'reset_boundary') return null;
     const message = entry.type === 'message' ? entry.message : entry.type === 'custom_message' ? entry : null;
     // Advisor notes and rows kept out of the model's context leave omp's prediction standing.
     if (isRecord(message) && message.excludeFromContext !== true
       && message.customType !== 'advisor' && message.customType !== 'eval-state-context') return null;
-    if (entry.id !== leaf) continue;
     if (entry.type === 'model_usage' && entry.purpose === 'composer-prediction') {
       const completion = isRecord(entry.completion) ? entry.completion : {};
-      const offered = entry.stopReason === 'stop' && entry.activeLeafId === undefined && completion.offered !== false;
-      return { id: entry.id, text: offered && typeof completion.reply === 'string' ? predictionText(completion.reply) : null };
+      const offered = entry.stopReason === 'stop' && completion.offered !== false;
+      const prediction: PromptPrediction = { id: entry.id, text: offered && typeof completion.reply === 'string' ? predictionText(completion.reply) : null };
+      if (entry.id === leaf) return prediction;
+      // A title that arrived while omp was predicting moved the leaf on. The prediction hangs beside it, off the
+      // entry it was made for, and stands if the active path still leads there without a later message.
+      if (entry.activeLeafId !== undefined) beside ??= { parentId: entry.parentId, prediction };
     }
-    leaf = entry.parentId;
+    if (entry.id === leaf) leaf = entry.parentId;
   }
   return null;
 }

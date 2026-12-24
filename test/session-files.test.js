@@ -1382,13 +1382,22 @@ test('omp prompt predictions: only the standing one of the active leaf, as one s
     assert.deepEqual(read([predicted('run the tests'), title]), standing);
     assert.deepEqual(read([predicted('run the tests'), { type: 'custom', id: 'c', parentId: 'p' }]), standing);
     assert.deepEqual(read([predicted('run the tests'), { type: 'custom_message', id: 'n', parentId: 'p', customType: 'stats', excludeFromContext: true }]), standing);
+    // The first turn's title often lands while omp is predicting: the prediction then hangs beside it, off the answer.
+    const titled = { type: 'title_change', id: 'c', parentId: 'a' }, besideTitle = predicted('run the tests', { activeLeafId: 'c' });
+    assert.deepEqual(read([titled, besideTitle]), standing);
+    assert.deepEqual(read([titled, besideTitle], 'c'), standing);
+    assert.deepEqual(read([titled, besideTitle, { type: 'custom', id: 'd', parentId: 'c' }], 'd'), standing);
+    assert.equal(read([titled, besideTitle], 'u'), null);
+    assert.equal(read([titled, besideTitle, { type: 'message', id: 'u2', parentId: 'c', message: { role: 'user', content: 'no' } }]), null);
+    // Made for the answer, but the active path has gone on to another one.
+    assert.equal(read([{ type: 'message', id: 'a2', parentId: 'a', message: { role: 'assistant', content: [] } }, { ...titled, parentId: 'a2' }, besideTitle]), null);
     // Retired: a later message, a compaction, or omp's leaf moved away by /tree.
     assert.equal(read([predicted('run the tests'), { type: 'message', id: 'u2', parentId: 'p', message: { role: 'user', content: 'no' } }]), null);
     assert.equal(read([predicted('run the tests'), { type: 'compaction', id: 'k', parentId: 'p' }]), null);
     assert.equal(read([predicted('run the tests')], 'u'), null);
     assert.deepEqual(read([predicted('run the tests')], 'p'), standing);
     // Answered without an offer: the turn is settled, there is nothing to show.
-    for (const declined of [predicted('NO_PREDICTION', {}, { offered: false }), predicted('run it', { stopReason: 'aborted' }), predicted('run it', { activeLeafId: 'a' }), predicted(undefined)]) {
+    for (const declined of [predicted('NO_PREDICTION', {}, { offered: false }), predicted('run it', { stopReason: 'aborted' }), predicted(undefined)]) {
         assert.equal(read([declined], 'p')?.text, null);
     }
     assert.equal(text('NO_PREDICTION'), null);
