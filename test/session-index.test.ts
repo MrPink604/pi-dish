@@ -3563,7 +3563,7 @@ test('pd-q11a: non-blocking text compaction yields, handles concurrent save/dele
     index.resetForTests();
     assert.equal(withBudget(0, () => index.scanSessions(files.map(sourceForFile))).indexing, false);
 
-    let fakeNow = origNow(), injected = false, renames = 0, tmpAfterFlush = true, fdsAfterFlush = -1;
+    let fakeNow = origNow(), injected = false, renames = 0, tmpAfterFlush = true, fdsAfterFlush = -1, compactErrors = 0;
     const trackedFds = new Set<number>();
     const oSpy = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
       const fd = origOpen(...args);
@@ -3572,6 +3572,9 @@ test('pd-q11a: non-blocking text compaction yields, handles concurrent save/dele
     });
     const cSpy = t.mock.method(fs, 'closeSync', (fd: number) => { trackedFds.delete(fd); return origClose(fd); });
     const nSpy = t.mock.method(performance, 'now', () => (fakeNow += 10));
+    const eSpy = kind === 'shutdown-abort' ? t.mock.method(console, 'error', (...args: unknown[]) => {
+      if (String(args[0] || '').includes('compact of')) compactErrors++;
+    }) : null;
     const rSpy = t.mock.method(fs, 'renameSync', (...args: Parameters<typeof fs.renameSync>) => {
       if (args[0] === tmpPath) {
         renames++;
@@ -3599,11 +3602,23 @@ test('pd-q11a: non-blocking text compaction yields, handles concurrent save/dele
       fs.writeFileSync(trig, JSON.stringify(userMsg('shrunk')) + '\n');
       index.scanSessions([sourceForFile(trig)], { prune: false });
       await index.waitForCompaction();
+      // Let the aborted compaction's pending setImmediate wake up before checking post-yield abort behavior.
+      await new Promise<void>(r => origSetImmediate(r));
       if (kind === 'shutdown-abort') {
         assert.equal(injected, true, 'triggered flushIndex mid-compaction');
         assert.equal(tmpAfterFlush, false, 'flushIndex immediately aborted compaction and removed .tmp');
         assert.equal(fdsAfterFlush, 0, 'flushIndex immediately closed all compaction fds');
         assert.equal(renames, 0, 'aborted compaction never renamed .tmp');
+        assert.equal(compactErrors, 0, 'post-yield abort check exited cleanly without hitting catch/failCompaction');
+        // Because clean abort did not set compactRetryAt backoff, the very next flush compacts immediately!
+        const sizeBeforeRetry = fs.statSync(textPath).size;
+        fs.appendFileSync(k1, JSON.stringify({
+          type: 'message', id: 'shut-2', parentId: 'shut-1', timestamp: '2026-07-20T11:01:00.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: 'RETRY_COMPACT_AFTER_ABORT' }] },
+        }) + '\n');
+        withPersistBytes(10, () => index.scanSessions([sourceForFile(k1)], { prune: false }));
+        await index.waitForCompaction();
+        assert.ok(fs.statSync(textPath).size < sizeBeforeRetry, 'clean abort did not trigger 2x backoff on next compaction');
       }
       assert.equal(fs.existsSync(tmpPath), false, `${kind}: cleaned up .tmp`);
       assert.equal(trackedFds.size, 0, `${kind}: closed all compaction fds`);
@@ -3611,9 +3626,9 @@ test('pd-q11a: non-blocking text compaction yields, handles concurrent save/dele
       const warm = withBudget(0, () => index.scanSessions(files.map(sourceForFile)));
       assert.equal(warm.indexing, false, `${kind}: I_old stayed coherent across reload`);
       assert.ok(index.getSearchText(sourceForFile(k2)).includes(`q11_${kind}_2_chunk_0`));
-      if (kind === 'shutdown-abort') assert.ok(index.getSearchText(sourceForFile(k1)).includes('saved_before_shutdown_abort'));
+      if (kind === 'shutdown-abort') assert.ok(index.getSearchText(sourceForFile(k1)).includes('retry_compact_after_abort'));
     } finally {
-      oSpy.mock.restore(); cSpy.mock.restore(); nSpy.mock.restore(); rSpy?.mock.restore(); siSpy.mock.restore();
+      oSpy.mock.restore(); cSpy.mock.restore(); nSpy.mock.restore(); eSpy?.mock.restore(); rSpy.mock.restore(); siSpy.mock.restore();
       for (const f of files) fs.rmSync(f, { force: true });
       index.scanSessions([]);
       index.resetForTests();
@@ -3715,6 +3730,136 @@ test('pd-q11a: non-blocking text compaction yields, handles concurrent save/dele
     for (const f of hugeFiles) fs.rmSync(f, { force: true });
     index.scanSessions([]);
     index.resetForTests();
+  }
+
+  // 4. Review-nit guards: EMFILE on compaction src open, raw-row reuse al check, and alPending retained on text flush failure.
+  {
+    // (a) EMFILE opening text.ndjson for read during compaction must abort compaction (not replace with empty),
+    //     leave no .tmp or open fd behind, preserve every row, and allow a later compaction once recovered.
+    const keep1 = writeSession([userMsg('emfile_survive_one')]);
+    const keep2 = writeSession([userMsg('emfile_survive_two')]);
+    const trig1 = makeBigSession('emfile_trig1', 14); // ~1.35 MiB
+    const trig2 = makeBigSession('emfile_trig2', 30); // ~2.85 MiB (pushes past 2x backoff on recovery)
+    withAsyncBytes(0, () => index.scanSessions([keep1, keep2, trig1].map(sourceForFile)));
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([keep1, keep2, trig1].map(sourceForFile))).indexing, false);
+    const sizeBeforeEmfile = fs.statSync(textPath).size;
+    const emfileFds = new Set<number>();
+    let emfileInjected = false;
+    const oEm = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] === textPath && args[1] === 'r') {
+        emfileInjected = true;
+        throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+      }
+      const fd = origOpen(...args);
+      if (args[0] === tmpPath) emfileFds.add(fd);
+      return fd;
+    });
+    const cEm = t.mock.method(fs, 'closeSync', (fd: number) => { emfileFds.delete(fd); return origClose(fd); });
+    try {
+      fs.writeFileSync(trig1, JSON.stringify(userMsg('trig1_shrunk')) + '\n');
+      index.scanSessions([sourceForFile(trig1)], { prune: false });
+      await index.waitForCompaction();
+      assert.equal(emfileInjected, true, 'injected EMFILE on text.ndjson read open');
+      assert.equal(fs.existsSync(tmpPath), false, 'EMFILE cleaned up .tmp');
+      assert.equal(emfileFds.size, 0, 'EMFILE closed tmpFd without leaking');
+      assert.ok(fs.statSync(textPath).size >= sizeBeforeEmfile, 'old text.ndjson was preserved, not overwritten with empty');
+    } finally { oEm.mock.restore(); cEm.mock.restore(); }
+    // Verify every row survived reload with 0 JSONL opens.
+    index.resetForTests();
+    const surviveOpens = t.mock.method(fs, 'openSync');
+    const afterEmfile = withBudget(0, () => index.scanSessions([keep1, keep2, trig1].map(sourceForFile)));
+    assert.equal(afterEmfile.indexing, false, 'all rows survived EMFILE without re-indexing');
+    for (const f of [keep1, keep2, trig1]) assert.equal(surviveOpens.mock.calls.filter(c => c.arguments[0] === f).length, 0);
+    assert.equal(index.getSearchText(sourceForFile(keep1)), 'emfile_survive_one');
+    assert.equal(index.getSearchText(sourceForFile(keep2)), 'emfile_survive_two');
+    surviveOpens.mock.restore();
+    // Recovery: a later compaction succeeds once deadBytes passes backoff and fds are available.
+    withAsyncBytes(0, () => index.scanSessions([sourceForFile(trig2)], { prune: false }));
+    fs.writeFileSync(trig2, JSON.stringify(userMsg('trig2_shrunk')) + '\n');
+    index.scanSessions([sourceForFile(trig2)], { prune: false });
+    await index.waitForCompaction();
+    assert.ok(fs.statSync(textPath).size < 200_000, 'later compaction succeeded after EMFILE recovery');
+    assert.equal(index.getSearchText(sourceForFile(keep1)), 'emfile_survive_one');
+    assert.equal(index.getSearchText(sourceForFile(keep2)), 'emfile_survive_two');
+    for (const f of [keep1, keep2, trig1, trig2]) fs.rmSync(f, { force: true });
+    index.scanSessions([]);
+    index.resetForTests();
+
+    // (b) Compaction raw-row reuse must NOT skip re-encoding when activeLeafChecked (al) became true in memory.
+    const ompDir = path.join(tmpHome, '.omp', 'agent', 'sessions', '--q11a-al--');
+    fs.mkdirSync(ompDir, { recursive: true });
+    const ompSrc = (f: string) => sourceForIdentity('omp', nativeId(path.basename(f, '.jsonl')), f);
+    const jline = (e: Record<string, unknown>) => JSON.stringify(e) + '\n';
+    const ompFiles: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const f = path.join(ompDir, `al-compact-${i}.jsonl`);
+      fs.writeFileSync(f, [
+        jline({ type: 'session', version: 3, id: `alc-${i}`, cwd: '/proj/omp' }),
+        jline({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: `alc_${i}_a ` + 'm'.repeat(50_000) }] } }),
+        jline({ type: 'message', id: 'u2', parentId: 'u1', message: { role: 'user', content: [{ type: 'text', text: `alc_${i}_b ` + 'n'.repeat(50_000) }] } }),
+        jline({ type: 'message', id: 'u3', parentId: 'u2', message: { role: 'user', content: [{ type: 'text', text: `alc_${i}_tail` }] } }),
+      ].join(''));
+      ompFiles.push(f);
+    }
+    const alTrig = makeBigSession('al_compact_trig', 16); // ~1.5 MiB
+    withAsyncBytes(0, () => index.scanSessions([...ompFiles.map(ompSrc), sourceForFile(alTrig)]));
+    index.resetForTests();
+    const ompSet = new Set(ompFiles);
+    fs.writeFileSync(textPath, fs.readFileSync(textPath, 'utf8').split('\n').filter(Boolean).map(raw => {
+      const row = record(JSON.parse(raw));
+      if (!row.del && ompSet.has(String(row.f))) delete row.al;
+      return JSON.stringify(row);
+    }).join('\n') + '\n');
+    sessionFiles.resetCaches();
+    try {
+      // Scanning all 4 marks activeLeafChecked=true and queues all 4 in alPending (~400 KiB > 256 KiB budget).
+      assert.equal(withBudget(0, () => index.scanSessions([...ompFiles.map(ompSrc), sourceForFile(alTrig)])).indexing, false);
+      // Shrinking alTrig runs flushLogs: stageAlPending only persists <=256 KiB (~2 of 4), then compactText compacts ALL 4!
+      fs.writeFileSync(alTrig, JSON.stringify(userMsg('al_trig_shrunk')) + '\n');
+      index.scanSessions([sourceForFile(alTrig)], { prune: false });
+      await index.waitForCompaction();
+      const rows = readRecords(textPath);
+      for (const f of ompFiles) {
+        assert.equal(lastLiveRecord(rows, f).al, 1, `${path.basename(f)} received al: 1 during compaction instead of reusing raw non-al bytes`);
+      }
+    } finally {
+      for (const f of [...ompFiles, alTrig]) fs.rmSync(f, { force: true });
+      index.scanSessions([]);
+      index.resetForTests();
+    }
+
+    // (c) Failed textLog.flush() must NOT clear alPending so the next successful flush persists al: 1.
+    const failAlFile = path.join(ompDir, 'al-flush-fail.jsonl');
+    fs.writeFileSync(failAlFile, [
+      jline({ type: 'session', version: 3, id: 'al-fail', cwd: '/proj/omp' }),
+      jline({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'al_retry_text' }] } }),
+    ].join(''));
+    const failAlSrc = ompSrc(failAlFile);
+    withAsyncBytes(0, () => index.scanSessions([failAlSrc]));
+    index.resetForTests();
+    fs.writeFileSync(textPath, fs.readFileSync(textPath, 'utf8').split('\n').filter(Boolean).map(raw => {
+      const row = record(JSON.parse(raw));
+      if (!row.del && row.f === failAlFile) delete row.al;
+      return JSON.stringify(row);
+    }).join('\n') + '\n');
+    sessionFiles.resetCaches();
+    try {
+      assert.equal(withBudget(0, () => index.scanSessions([failAlSrc])).indexing, false);
+      const failTextFlush = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+        if (args[0] === textPath && args[1] === 'a') throw new Error('ENOSPC-al-flush');
+        return origOpen(...args);
+      });
+      try { index.flushIndex(); } finally { failTextFlush.mock.restore(); }
+      const validTextRows = () => fs.readFileSync(textPath, 'utf8').split('\n').filter(Boolean).map(l => record(JSON.parse(l)));
+      assert.equal(lastLiveRecord(validTextRows(), failAlFile).al, undefined, 'failed text flush did not persist al');
+      index.flushIndex();
+      assert.equal(lastLiveRecord(validTextRows(), failAlFile).al, 1, 'alPending survived failed text flush and persisted on retry');
+    } finally {
+      fs.rmSync(failAlFile, { force: true });
+      index.scanSessions([]);
+      index.resetForTests();
+    }
   }
 });
 

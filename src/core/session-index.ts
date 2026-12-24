@@ -468,7 +468,8 @@ function compactText(st: IndexState): void {
       tmpFd = fs.openSync(tmp, 'w');
       const newLog = logFile(log.filePath, tmpFd);
       let srcLog: LogFile | undefined;
-      try { srcFd = fs.openSync(log.filePath, 'r'); srcLog = logFile(log.filePath, srcFd); } catch {}
+      try { srcFd = fs.openSync(log.filePath, 'r'); srcLog = logFile(log.filePath, srcFd); }
+      catch (e) { if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') throw e; }
       log.onFlushed = onFlushed;
       let offset = 0, dead = 0, sliceBytes = 0, deadline = performance.now() + REINDEX_YIELD_MS;
       const written = new Map<string, { entry?: TextEntry; size?: number; offset: number; bytes: number }>();
@@ -494,7 +495,6 @@ function compactText(st: IndexState): void {
           sliceBytes = 0; deadline = performance.now() + REINDEX_YIELD_MS;
         }
       }
-      if (aborted || states.get(st.dir) !== st) { cleanup(true); return; }
       for (const d of delta) { fs.writeFileSync(tmpFd, d.line + '\n'); recordWrite(d.file, d.bytes, d.isDel, d.entry && 'text' in d.entry ? d.entry : undefined, d.size); }
       fs.closeSync(tmpFd); tmpFd = undefined;
       if (srcFd !== undefined) { fs.closeSync(srcFd); srcFd = undefined; }
