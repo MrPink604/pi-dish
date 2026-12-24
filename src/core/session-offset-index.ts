@@ -137,7 +137,7 @@ function scheduleSearchExpiry(): void {
     if (e.expiresAt <= now) searchTextCache.delete(k);
     else if (e.expiresAt < next) next = e.expiresAt;
   }
-  if (Number.isFinite(next)) searchIdleTimer = setTimeout(scheduleSearchExpiry, Math.max(1, next - now)).unref();
+  if (Number.isFinite(next)) searchIdleTimer = setTimeout(scheduleSearchExpiry, Math.min(2 ** 31 - 1, Math.max(1, next - now))).unref();
 }
 
 function putSearchTextCache(file: string, entry: CachedSearchText): void {
