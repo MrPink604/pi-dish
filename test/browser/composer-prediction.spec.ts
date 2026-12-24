@@ -90,6 +90,27 @@ test('a lost or ended stream withdraws the prediction until the next one replays
   await predict(page, 'p1', 'Run the tests'); await expect(row).toBeHidden();
 });
 
+test('a send spends only the prediction of the session it went to', async ({ page, fleet }) => {
+  const row = page.locator('#composerPrediction'), input = page.locator('#promptInput');
+  const send = async (host: BrowserHost) => {
+    await input.fill('Something else'); await input.press('Enter');
+    await expect.poll(() => sends(host).length).toBe(1);
+    host.emit('turn_start', {}); host.emit('agent_end', {});
+    await expect.poll(() => page.evaluate(() => fixtureApp.features.sessionActivity.turn)).toBe(false);
+  };
+  await fleet.select(fleet.self);
+  await predict(page, 'p1', 'Run the tests'); await expect(row).toBeVisible();
+  await fleet.select(fleet.peer); await expect(row).toBeHidden();
+  await send(fleet.peer);
+  await fleet.select(fleet.self);
+  await predict(page, 'p1', 'Run the tests'); await expect(row).toBeVisible();
+  await send(fleet.self);
+  await fleet.select(fleet.peer);
+  await predict(page, 'p2', 'Commit it'); await expect(row).toBeVisible();
+  await fleet.select(fleet.self);
+  await predict(page, 'p1', 'Run the tests'); await expect(row).toBeHidden();
+});
+
 test('typed text, a draft or an attachment is never replaced', async ({ page, fleet }) => {
   await fleet.select(fleet.self);
   const row = page.locator('#composerPrediction'), input = page.locator('#promptInput');

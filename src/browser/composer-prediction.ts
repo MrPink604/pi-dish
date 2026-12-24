@@ -1,4 +1,5 @@
 import { record } from '../core/helper-values';
+import { sessionKey } from './helper-identity';
 import type { SelectionOwner, SessionState } from './session-state';
 
 export interface ComposerPrediction {
@@ -27,7 +28,9 @@ export function createComposerPrediction(options: {
   pinned: (container: HTMLElement) => boolean; scroll: (container: HTMLElement) => void;
 }): ComposerPrediction {
   const { document, sessionState } = options;
-  let current: { owner: SelectionOwner; id: string; text: string } | null = null, lastId = '', sentId = '', announcedId = '';
+  /** Each session's latest prediction, kept across reconnects and session switches. */
+  const latest = new Map<string, { id: string; announced: boolean; spent: boolean }>();
+  let current: { owner: SelectionOwner; text: string; seen: { announced: boolean } } | null = null;
   document.getElementById('composerPrediction')?.addEventListener('click', () => { accept(); });
 
   function sync() {
@@ -45,18 +48,21 @@ export function createComposerPrediction(options: {
       row.replaceChildren(label, body);
       row.style.display = text ? '' : 'none';
       const status = document.getElementById('composerPredictionStatus');
-      if (status) status.textContent = text && lastId !== announcedId ? 'Suggested prompt available. Press Right Arrow in the empty message box to insert it.' : '';
-      if (text) announcedId = lastId;
+      if (status) status.textContent = text && !current?.seen.announced ? 'Suggested prompt available. Press Right Arrow in the empty message box to insert it.' : '';
+      if (text && current) current.seen.announced = true;
       if (messages && pinned) options.scroll(messages);
     }
     return !!text;
   }
   function offer(value: unknown, owner: SelectionOwner) {
     if (!record(value) || typeof value.id !== 'string' || typeof value.text !== 'string') return;
+    if (!value.text || value.text.length > 500 || options.busy() || !sessionState.ownsSelection(owner)) return;
+    const key = sessionKey(owner.host, owner.id), known = latest.get(key);
+    const seen = known?.id === value.id ? known : { id: value.id, announced: false, spent: false };
     // The transcript still ends with a prediction just answered until the next turn starts.
-    if (!value.text || value.text.length > 500 || value.id === sentId || options.busy() || !sessionState.ownsSelection(owner)) return;
-    current = { owner, id: value.id, text: value.text };
-    lastId = value.id;
+    if (seen.spent) return;
+    latest.set(key, seen);
+    current = { owner, text: value.text, seen };
     sync();
   }
   function accept() {
@@ -70,6 +76,10 @@ export function createComposerPrediction(options: {
     return true;
   }
   function reset() { current = null; sync(); }
-  function sent() { sentId = lastId; reset(); }
+  function sent() {
+    const owner = sessionState.captureSelection(), seen = owner && latest.get(sessionKey(owner.host, owner.id));
+    if (seen) seen.spent = true;
+    reset();
+  }
   return { offer, accept, reset, sent, sync };
 }

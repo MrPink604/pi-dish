@@ -104,6 +104,33 @@ const sends = (host) => host.commands.filter(({ command }) => ['prompt', 'steer'
     await predict(page, 'p1', 'Run the tests');
     await (0, fixtures_js_1.expect)(row).toBeHidden();
 });
+(0, fixtures_js_1.test)('a send spends only the prediction of the session it went to', async ({ page, fleet }) => {
+    const row = page.locator('#composerPrediction'), input = page.locator('#promptInput');
+    const send = async (host) => {
+        await input.fill('Something else');
+        await input.press('Enter');
+        await fixtures_js_1.expect.poll(() => sends(host).length).toBe(1);
+        host.emit('turn_start', {});
+        host.emit('agent_end', {});
+        await fixtures_js_1.expect.poll(() => page.evaluate(() => fixtureApp.features.sessionActivity.turn)).toBe(false);
+    };
+    await fleet.select(fleet.self);
+    await predict(page, 'p1', 'Run the tests');
+    await (0, fixtures_js_1.expect)(row).toBeVisible();
+    await fleet.select(fleet.peer);
+    await (0, fixtures_js_1.expect)(row).toBeHidden();
+    await send(fleet.peer);
+    await fleet.select(fleet.self);
+    await predict(page, 'p1', 'Run the tests');
+    await (0, fixtures_js_1.expect)(row).toBeVisible();
+    await send(fleet.self);
+    await fleet.select(fleet.peer);
+    await predict(page, 'p2', 'Commit it');
+    await (0, fixtures_js_1.expect)(row).toBeVisible();
+    await fleet.select(fleet.self);
+    await predict(page, 'p1', 'Run the tests');
+    await (0, fixtures_js_1.expect)(row).toBeHidden();
+});
 (0, fixtures_js_1.test)('typed text, a draft or an attachment is never replaced', async ({ page, fleet }) => {
     await fleet.select(fleet.self);
     const row = page.locator('#composerPrediction'), input = page.locator('#promptInput');
