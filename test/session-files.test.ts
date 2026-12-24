@@ -343,21 +343,153 @@ test('live leaf appends share one cache entry and respect the byte budget', t =>
   assert.equal(SF.readSessionMessages(anchor).length, 1);
   assert.equal(open.mock.calls.filter(c => c.arguments[0] === anchor || c.arguments[0] === live).length, 0);
   const prevLimit = process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES;
-  process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES = '8000';
+  process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES = '12000';
   try {
     SF.resetCaches();
-    const f1 = writeSession([{ ...userMsg('x'.repeat(5000)), id: 'b1', parentId: null }]);
-    const f2 = writeSession([{ ...userMsg('y'.repeat(5000)), id: 'b2', parentId: null }]);
-    SF.readSessionMessages(f1); SF.readSessionMessages(f2);
+    // 1.3x estimate: two ~4 KiB files (~5.2 KiB each = ~10.4 KiB) fit together, and
+    // one oversize (~15 KiB -> ~19.5 KiB > 12 KiB) entry is exempt until replaced.
+    const big1 = writeSession([{ ...userMsg('a'.repeat(15_000)), id: 'o1', parentId: null }]);
+    const big2 = writeSession([{ ...userMsg('b'.repeat(15_000)), id: 'o2', parentId: null }]);
+    const n1 = writeSession([{ ...userMsg('x'.repeat(4000)), id: 'n1', parentId: null }]);
+    const n2 = writeSession([{ ...userMsg('y'.repeat(4000)), id: 'n2', parentId: null }]);
+    SF.readSessionMessages(big1); SF.readSessionMessages(n1); SF.readSessionMessages(n2);
     open.mock.resetCalls();
-    SF.readSessionMessages(f2);
-    assert.equal(open.mock.calls.filter(c => c.arguments[0] === f2).length, 0);
-    SF.readSessionMessages(f1);
-    assert.ok(open.mock.calls.filter(c => c.arguments[0] === f1).length > 0, 'byte cap evicted older file');
+    SF.readSessionMessages(big1); SF.readSessionMessages(n1); SF.readSessionMessages(n2);
+    assert.equal(open.mock.calls.filter(c => [big1, n1, n2].includes(String(c.arguments[0]))).length, 0, 'one oversize and two budget-fitting files coexist');
+    SF.readSessionMessages(big2);
+    open.mock.resetCalls();
+    SF.readSessionMessages(big2); SF.readSessionMessages(n1); SF.readSessionMessages(n2);
+    assert.equal(open.mock.calls.filter(c => [big2, n1, n2].includes(String(c.arguments[0]))).length, 0, 'new oversize keeps normal files warm');
+    SF.readSessionMessages(big1);
+    assert.ok(open.mock.calls.filter(c => c.arguments[0] === big1).length > 0, 'new oversize evicted old oversize');
+    // release() must evict before parseMessageData runs (even if the parse throws).
+    assert.throws(() => SF.readSessionMessagesAtLeaf(big2, 'missing'), /leaf not found/);
+    open.mock.resetCalls();
+    SF.readSessionMessages(big1);
+    assert.ok(open.mock.calls.filter(c => c.arguments[0] === big1).length > 0, 'release() evicted old oversize before failing parse');
   } finally {
     if (prevLimit === undefined) delete process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES;
     else process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES = prevLimit;
   }
+});
+
+test('lagging live leaf extends cache to tip while slicing rows; older leaf falls back', t => {
+  const row = (id: string, parentId: string | null, text = id) => ({ ...userMsg(text), id, parentId });
+  const file = writeSession([row('m1', null), row('m2', 'm1')]);
+  const omp = { file, profileId: 'omp-v1', harnessId: 'omp' };
+  const cold = SF.readSessionMessagesAtLeaf(omp, 'm2');
+  const open = t.mock.method(fs, 'openSync');
+  fs.appendFileSync(file, [
+    { type: 'custom', customType: 'tool_execution_start', id: 'm3', parentId: 'm2', data: {} },
+    row('m4', 'm3'), row('m5', 'm4'),
+  ].map(e => JSON.stringify(e) + '\n').join(''));
+  const atOld = SF.readSessionMessagesAtLeaf(omp, 'm2');
+  assert.strictEqual(atOld[0], cold[0], 'lagging at old leaf extends without full parse');
+  assert.deepStrictEqual(atOld.map(m => m.id), ['m1', 'm2']);
+  open.mock.resetCalls();
+  assert.deepStrictEqual(SF.readSessionMessagesAtLeaf(omp, 'm5').map(m => m.id), ['m1', 'm2', 'm4', 'm5']);
+  assert.equal(open.mock.calls.filter(c => c.arguments[0] === file).length, 0, 'cache already advanced to tip');
+  fs.appendFileSync(file, [row('m6', 'm5'), { type: 'mode_change', id: 'm7', parentId: 'm6', mode: 'normal' }, row('m8', 'm7')].map(e => JSON.stringify(e) + '\n').join(''));
+  const atMid = SF.readSessionMessagesAtLeaf(omp, 'm7');
+  assert.strictEqual(atMid[0], cold[0], 'lagging at intermediate non-message leaf extends without full parse');
+  assert.deepStrictEqual(atMid.map(m => m.id), ['m1', 'm2', 'm4', 'm5', 'm6']);
+  open.mock.resetCalls();
+  assert.equal(SF.readSessionMessages(omp).length, 6);
+  assert.equal(open.mock.calls.filter(c => c.arguments[0] === file).length, 0);
+  fs.appendFileSync(file, JSON.stringify(row('m9', 'm8')) + '\n');
+  const older = SF.readSessionMessagesAtLeaf(omp, 'm1');
+  assert.deepStrictEqual(older.map(m => m.id), ['m1'], 'leaf older than cached leaf must not serve newer rows');
+});
+
+test('busy cold parse, concurrent rewrite guard, and interior/tail digest samples past 16 MiB', t => {
+  const file = path.join(tmpDir, `large-guards-${fileSeq++}.jsonl`);
+  const payload = 'a'.repeat(100_000);
+  const lines = Array.from({ length: 170 }, (_, i) => JSON.stringify({ ...userMsg(i === 0 ? 'hello-0 ' + payload : payload), id: `l${i}`, parentId: i ? `l${i - 1}` : null }));
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  const src = { file, profileId: 'omp-v1', harnessId: 'omp' };
+  const compare = (actual: readonly unknown[], leaf: string, why: string) => {
+    const copy = file + '.cold';
+    fs.copyFileSync(file, copy);
+    try { assert.deepStrictEqual(actual, SF.readSessionMessagesAtLeaf({ ...src, file: copy }, leaf), why); }
+    finally { fs.rmSync(copy, { force: true }); }
+  };
+  const origRead = fs.readSync;
+  try {
+    // 1. Append during cold >16 MiB parse still produces an extendable digest.
+    let injected = false;
+    fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+      const n = origRead(...args);
+      if (!injected && n === 1024 * 1024) {
+        injected = true;
+        fs.appendFileSync(file, JSON.stringify({ ...userMsg('during-cold'), id: 'c1', parentId: 'l169' }) + '\n');
+      }
+      return n;
+    }) as typeof fs.readSync;
+    const cold = SF.readSessionMessagesAtLeaf(src, 'l169');
+    fs.readSync = origRead;
+    assert.ok(injected); assert.equal(cold.length, 170);
+    const read = t.mock.method(fs, 'readSync');
+    const extended = SF.readSessionMessagesAtLeaf(src, 'c1');
+    const bytesRead = read.mock.calls.reduce((sum, c) => sum + Number(c.result || 0), 0);
+    read.mock.restore();
+    assert.strictEqual(extended[0], cold[0], 'append during cold parse must stay extendable');
+    assert.ok(bytesRead < 512 * 1024, `expected bounded delta read, got ${bytesRead}`);
+    compare(extended, 'c1', 'append during cold parse');
+    // 2. Interior sample, tail sample, and length-changing mid-file edit all force full parse.
+    const size = fs.statSync(file).size;
+    const patch = (off: number, marker: string) => {
+      const fd = fs.openSync(file, 'r+');
+      try { fs.writeSync(fd, Buffer.from(marker), 0, marker.length, off); } finally { fs.closeSync(fd); }
+    };
+    patch(Math.floor(size / 17) + 500, 'MIDEDIT');
+    fs.appendFileSync(file, JSON.stringify({ ...userMsg('after-mid'), id: 'c2', parentId: 'c1' }) + '\n');
+    const afterMid = SF.readSessionMessagesAtLeaf(src, 'c2');
+    assert.ok(afterMid.some(m => String(messageText(m)).includes('MIDEDIT')), 'interior sample detects mid-file edit');
+    compare(afterMid, 'c2', 'interior sample edit');
+    patch(fs.statSync(file).size - 1000, 'TAILEDT');
+    fs.appendFileSync(file, JSON.stringify({ ...userMsg('after-tail'), id: 'c3', parentId: 'c2' }) + '\n');
+    const afterTail = SF.readSessionMessagesAtLeaf(src, 'c3');
+    assert.ok(afterTail.some(m => String(messageText(m)).includes('TAILEDT')), 'tail sample detects tail edit');
+    compare(afterTail, 'c3', 'tail sample edit');
+    const buf = fs.readFileSync(file);
+    const midNl = buf.indexOf(10, Math.floor(buf.length / 2));
+    const midLine = JSON.stringify({ ...userMsg('inserted-mid'), id: 'c_ins', parentId: 'l85' }) + '\n';
+    fs.writeFileSync(file, Buffer.concat([buf.subarray(0, midNl + 1), Buffer.from(midLine), buf.subarray(midNl + 1),
+      Buffer.from(JSON.stringify({ ...userMsg('after-len'), id: 'c4', parentId: 'c3' }) + '\n')]));
+    compare(SF.readSessionMessagesAtLeaf(src, 'c4'), 'c4', 'length-changing mid-file edit');
+    // 3. In-place rewrite during a cold parse must NOT store a digest for stale cached data.
+    SF.resetCaches();
+    const headOff = fs.readFileSync(file, 'utf8').indexOf('hello-0');
+    let mutated = false;
+    fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+      const n = origRead(...args);
+      if (!mutated && n === 1024 * 1024) { mutated = true; patch(headOff, 'mutat-0'); }
+      return n;
+    }) as typeof fs.readSync;
+    const stale = SF.readSessionMessagesAtLeaf(src, 'c4');
+    fs.readSync = origRead;
+    assert.ok(mutated && String(messageText(stale[0])).startsWith('hello-0'));
+    fs.appendFileSync(file, JSON.stringify({ ...userMsg('after-mut'), id: 'c5', parentId: 'c4' }) + '\n');
+    const refreshed = SF.readSessionMessagesAtLeaf(src, 'c5');
+    assert.ok(String(messageText(refreshed[0])).startsWith('mutat-0'), 'stability guard prevents storing digest for rewritten cold parse');
+    compare(refreshed, 'c5', 'concurrent rewrite during cold parse');
+    // 4. >16 MiB release() evicts prior oversize entry before streaming parse starts.
+    const prevLim = process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES;
+    process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES = '8000';
+    try {
+      SF.resetCaches();
+      const other = writeSession([{ ...userMsg('z'.repeat(15_000)), id: 'ov', parentId: null }]);
+      SF.readSessionMessages(other);
+      const open = t.mock.method(fs, 'openSync');
+      assert.throws(() => SF.readSessionMessagesAtLeaf(src, 'missing'), /leaf not found/);
+      open.mock.resetCalls();
+      SF.readSessionMessages(other);
+      assert.ok(open.mock.calls.filter(c => c.arguments[0] === other).length > 0, '>16 MiB release() evicted old oversize before failing parse');
+    } finally {
+      if (prevLim === undefined) delete process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES;
+      else process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES = prevLim;
+    }
+  } finally { fs.readSync = origRead; fs.rmSync(file, { force: true }); }
 });
 
 test('incremental append works past 16 MiB and falls back on rewrites, branches, and torn lines', t => {

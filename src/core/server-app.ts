@@ -1106,7 +1106,10 @@ export function startServer(rootDirectory: string): Server {
       const launchParents: ReadonlyMap<string, unknown> = decodeLaunchParents(sessionProvenance.readLaunches());
       return launchParents.has(id);
     },
-    readMessages: file => readSessionMessages(file),
+    readMessages: (file, id) => {
+      const src = id ? findSessionSource(id) : null;
+      return readSessionMessages(src && src.file === file ? src : file);
+    },
     host: () => ({ hostId: hostIdentity.getHostId(), label: hostIdentity.getHostLabel(readDishSettings()) }),
   });
 

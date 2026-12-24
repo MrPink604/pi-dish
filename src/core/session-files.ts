@@ -154,6 +154,10 @@ function sameFile(left: fs.Stats, right: fs.Stats): boolean {
     left.ctimeMs === right.ctimeMs && left.dev === right.dev && left.ino === right.ino;
 }
 
+function sameInodeUnchangedOrGrown(left: fs.Stats, right: fs.Stats): boolean {
+  return sameFile(left, right) || (left.dev === right.dev && left.ino === right.ino && right.size > left.size);
+}
+
 // One opportunistic raw parse shared by all readers and the corpus index. WeakRef
 // avoids pinning a second large transcript; GC changes work, never freshness.
 let parsedFile: { file: string; profileId: string; stats: fs.Stats; entries: WeakRef<SessionEntries>; endsNl: boolean } | undefined;
@@ -509,7 +513,7 @@ function messageFromEntry(entry: Record<string, unknown>, candidate: SessionFile
  * tree path only.
  */
 function parseMessageData(entries: SessionEntries, candidate: SessionFileProfile, leafOverride?: unknown,
-  digest?: Buffer, anchored = false, previous?: MessageData): MessageData {
+  digest?: Buffer, anchored = false, previous?: MessageData, slice?: { leaf: unknown; len: number }): MessageData {
   const cacheConfig = loadCacheRetentionConfig();
   const estimateCost = createUsageCostEstimator(candidate?.harnessId);
   const tree = previous ? null : activeTree(entries, leafOverride);
@@ -555,13 +559,14 @@ function parseMessageData(entries: SessionEntries, candidate: SessionFileProfile
         cursor.policies.set(`${responseCacheExpiry.identity}\0${responseCacheExpiry.tier ?? ''}`, { raw: responseCacheExpiry, served });
       }
       const message = messageFromEntry(entry, candidate, estimateCost, model, served, tiers.value);
-      if (!message) continue;
-      // Abandoned entries stay addressable so a rendered lazy image URL can't
-      // change meaning after /tree navigation.
-      if (entry.id) byId.set(entry.id, message);
-      if (active && entry.id && !active.has(entry.id)) continue;
-      messages.push(message);
+      if (message) {
+        // Abandoned entries stay addressable so a rendered lazy image URL can't
+        // change meaning after /tree navigation.
+        if (entry.id) byId.set(entry.id, message);
+        if (!active || !entry.id || active.has(entry.id)) messages.push(message);
+      }
     } catch (e) {}
+    if (slice && isRecord(raw) && raw.id === slice.leaf) slice.len = (previous?.messages.length ?? 0) + messages.length;
   }
   if (cursor) cursor.cacheExpiry = cacheExpiry;
   return { messages: previous ? previous.messages.concat(messages) : messages, byId, leafId: resolvedLeaf, atTip: previous || !tree ? true : tree.atTip, cursor };
@@ -641,34 +646,39 @@ function assistantGenStats(entry: Record<string, unknown>): AssistantGenStats {
 }
 
 // Keyed by transcript path (at most one full parse per file, never per leafId)
-// and bounded by both entry count and approximate retained bytes.
+// and bounded by entry count and approximate retained bytes (one oversize entry exempt).
 const messagesCache = new Map<string, CachedMessageData>();
-let messagesCacheBytes = 0;
 const MESSAGES_CACHE_MAX_ENTRIES = 8;
 const MESSAGES_CACHE_DEFAULT_MAX_BYTES = 256 * 1024 * 1024;
 // Bound temporary full/delta read buffers so large transcripts stay on bounded reads.
 const MESSAGE_BUFFER_LIMIT = 16 * 1024 * 1024;
 const ANCHOR_EDGE = 64 * 1024, ANCHOR_SLICE = 4 * 1024, ANCHOR_SLICES = 16;
 
+// Measured retained heap is ~1.05x–1.26x file size (~1.7x with lowercased searchText);
+// 1.3x keeps two ~70 MiB sessions inside 256 MiB while bounding total heap well under 4 GiB.
 function approxMessageBytes(size: number, withSearch = false): number {
-  return Math.max(1024, Math.round(size * (withSearch ? 2.5 : 2)));
-}
-
-function dropMessageKey(file: string): void {
-  const existing = messagesCache.get(file);
-  if (!existing) return;
-  messagesCache.delete(file);
-  messagesCacheBytes = Math.max(0, messagesCacheBytes - existing.approxBytes);
+  return Math.max(1024, Math.round(size * (withSearch ? 1.7 : 1.3)));
 }
 
 function pruneMessagesCache(incoming: number, skipFile?: string): void {
   const env = parseInt(process.env.PI_DISH_MESSAGES_CACHE_MAX_BYTES || '', 10);
   const limit = Number.isFinite(env) && env > 0 ? env : MESSAGES_CACHE_DEFAULT_MAX_BYTES;
   const maxEntries = skipFile ? MESSAGES_CACHE_MAX_ENTRIES : MESSAGES_CACHE_MAX_ENTRIES - 1;
-  for (const key of messagesCache.keys()) {
-    if (key === skipFile) continue;
-    if (messagesCache.size <= maxEntries && messagesCacheBytes + incoming <= limit) break;
-    dropMessageKey(key);
+  const incomingOversize = skipFile ? (messagesCache.get(skipFile)?.approxBytes ?? 0) > limit : incoming > limit;
+  // Exempt at most one oversize (> limit) entry from the shared byte budget so reading
+  // ordinary sessions does not evict a giant transcript; a newer oversize entry replaces it.
+  let normalBytes = !skipFile && incoming <= limit ? incoming : 0;
+  for (const [k, e] of messagesCache) {
+    if (e.approxBytes > limit) {
+      if (k !== skipFile && incomingOversize) messagesCache.delete(k);
+    } else normalBytes += e.approxBytes;
+  }
+  for (const [k, e] of messagesCache) {
+    if (k === skipFile) continue;
+    if (messagesCache.size <= maxEntries && normalBytes <= limit) break;
+    if (e.approxBytes > limit && messagesCache.size <= maxEntries) continue;
+    if (e.approxBytes <= limit) normalBytes -= e.approxBytes;
+    messagesCache.delete(k);
   }
 }
 
@@ -692,6 +702,14 @@ function anchoredDigest(fd: number, size: number): Buffer | undefined {
   return slice(tail, size - tail) ? hash.digest() : undefined;
 }
 
+function stableAnchoredDigest(file: string, stats: fs.Stats, expected?: Buffer): Buffer | undefined {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const d = sameInodeUnchangedOrGrown(stats, fs.fstatSync(fd)) ? anchoredDigest(fd, stats.size) : undefined;
+    return d && (!expected || d.equals(expected)) && sameInodeUnchangedOrGrown(stats, fs.fstatSync(fd)) ? d : undefined;
+  } finally { fs.closeSync(fd); }
+}
+
 function readTailDelta(file: string, stats: fs.Stats, old: CachedMessageData): { delta: Buffer; digest: Buffer } | undefined {
   const deltaSize = stats.size - old.stats.size;
   if (!old.value.cursor?.anchored || old.stats.dev !== stats.dev || old.stats.ino !== stats.ino ||
@@ -700,13 +718,17 @@ function readTailDelta(file: string, stats: fs.Stats, old: CachedMessageData): {
   try {
     if (!anchoredDigest(fd, old.stats.size)?.equals(old.value.cursor.digest)) return;
     const delta = Buffer.allocUnsafe(deltaSize);
-    if (readExact(fd, delta, deltaSize, old.stats.size) !== deltaSize || delta.at(-1) !== 10 || !sameFile(stats, fs.fstatSync(fd))) return;
+    if (readExact(fd, delta, deltaSize, old.stats.size) !== deltaSize || delta.at(-1) !== 10) return;
+    const after = fs.fstatSync(fd);
+    if (!sameInodeUnchangedOrGrown(stats, after)) return;
+    if (!sameFile(stats, after) && !anchoredDigest(fd, old.stats.size)?.equals(old.value.cursor.digest)) return;
     const digest = anchoredDigest(fd, stats.size);
-    return digest ? { delta, digest } : undefined;
+    return digest && sameInodeUnchangedOrGrown(stats, fs.fstatSync(fd)) ? { delta, digest } : undefined;
   } finally { fs.closeSync(fd); }
 }
 
-function extendMessages(delta: Buffer, digest: Buffer, anchored: boolean, candidate: SessionFileSource, previous: MessageData, leafOverride?: unknown): MessageData | undefined {
+function extendMessages(delta: Buffer, digest: Buffer, anchored: boolean, candidate: SessionFileSource, previous: MessageData,
+  leafOverride?: unknown, view?: { sliceLen?: number }): MessageData | undefined {
   const cursor = previous.cursor;
   if (!cursor || !delta.length || delta.at(-1) !== 10) return;
   let leaf = cursor.leaf;
@@ -726,18 +748,23 @@ function extendMessages(delta: Buffer, digest: Buffer, anchored: boolean, candid
     }
     entries.push(e);
   }
-  if (!entries.length || (leafOverride !== undefined && leafOverride !== leaf)) return;
+  if (!entries.length) return;
+  const lagging = leafOverride !== undefined && leafOverride !== leaf;
+  if (lagging && (cursor.leaf === undefined || (leafOverride !== cursor.leaf && !(typeof leafOverride === 'string' && ids.has(leafOverride))))) return;
   // Learned expiry can change without a settings revision. A full parse would
   // reprice those earlier rows too; don't reuse them if their policy moved.
   for (const { raw, served } of cursor.policies.values()) {
     const now = applyLearnedCacheExpiry(raw);
     if (now?.basis !== served?.basis || now?.retentionMs !== served?.retentionMs || now?.retention !== served?.retention) return;
   }
-  return parseMessageData(entries, candidate, leaf, digest, anchored, previous);
+  const slice = lagging ? { leaf: leafOverride, len: previous.messages.length } : undefined;
+  const extended = parseMessageData(entries, candidate, leaf, digest, anchored, previous, slice);
+  if (slice && view) view.sliceLen = slice.len;
+  return extended;
 }
 
 function loadMessageData(file: string, stats: fs.Stats, candidate: SessionFileSource, leafOverride: unknown,
-  old: CachedMessageData | undefined, release: () => void): MessageData {
+  old: CachedMessageData | undefined, release: () => void, view: { sliceLen?: number }): MessageData {
   if (candidate.profileId === AGY_BRAIN_PROFILE_ID || isAgyBrainTranscriptPath(file)) {
     old = undefined; release();
     return parseMessageData(readSessionFileEntries(file, stats, candidate.profileId).entries, candidate, leafOverride);
@@ -749,15 +776,13 @@ function loadMessageData(file: string, stats: fs.Stats, candidate: SessionFileSo
   }
   if (stats.size > MESSAGE_BUFFER_LIMIT) {
     const tail = old && readTailDelta(file, stats, old);
-    const extended = tail && extendMessages(tail.delta, tail.digest, true, candidate, old!.value, leafOverride);
+    const extended = tail && extendMessages(tail.delta, tail.digest, true, candidate, old!.value, leafOverride, view);
     if (extended) return extended;
     old = undefined; release();
+    // Parse stops at stats.size, so a pure append during the parse keeps a valid prefix digest.
+    const preDigest = stableAnchoredDigest(file, stats);
     const { entries, endsNl } = readSessionFileEntries(file, stats, candidate.profileId);
-    let digest: Buffer | undefined;
-    if (endsNl) {
-      const fd = fs.openSync(file, 'r');
-      try { const d = anchoredDigest(fd, stats.size); if (d && sameFile(stats, fs.fstatSync(fd))) digest = d; } finally { fs.closeSync(fd); }
-    }
+    const digest = endsNl && preDigest ? stableAnchoredDigest(file, stats, preDigest) : undefined;
     return parseMessageData(entries, candidate, leafOverride, digest, true);
   }
   const fd = fs.openSync(file, 'r');
@@ -780,7 +805,7 @@ function loadMessageData(file: string, stats: fs.Stats, candidate: SessionFileSo
       const delta = bytes.subarray(old.stats.size);
       digest = hash.update(delta).digest();
       if (matches) {
-        const extended = extendMessages(delta, digest, false, candidate, old.value, leafOverride);
+        const extended = extendMessages(delta, digest, false, candidate, old.value, leafOverride, view);
         if (extended) return extended;
       }
     } else digest = hash.update(bytes).digest();
@@ -807,16 +832,16 @@ function messageData(filePath: string | SessionFileSource, leafOverride?: unknow
   cached = undefined;
   const release = () => {
     prev = undefined;
-    dropMessageKey(file);
+    messagesCache.delete(file);
     pruneMessagesCache(incomingBytes);
     if (parsedFile?.file === file && !sameFile(parsedFile.stats, stats)) parsedFile = undefined;
   };
-  const value = loadMessageData(file, stats, candidate, leafOverride, prev, release);
-  dropMessageKey(file);
+  const view: { sliceLen?: number } = {};
+  const value = loadMessageData(file, stats, candidate, leafOverride, prev, release, view);
+  messagesCache.delete(file);
   pruneMessagesCache(incomingBytes);
   messagesCache.set(file, { variant, stats, approxBytes: incomingBytes, value });
-  messagesCacheBytes += incomingBytes;
-  return value;
+  return view.sliceLen !== undefined ? { ...value, messages: value.messages.slice(0, view.sliceLen) } : value;
 }
 
 export function readSessionMessages(filePath: string | SessionFileSource): readonly SessionMessage[] {
@@ -848,9 +873,7 @@ export function readSessionSearchText(filePath: string | SessionFileSource): {
     data.searchText = data.messages.map(message => extractTextContent(message.content).toLowerCase());
     const cached = messagesCache.get(candidate.file);
     if (cached?.value === data) {
-      const nextBytes = approxMessageBytes(cached.stats.size, true);
-      messagesCacheBytes += nextBytes - cached.approxBytes;
-      cached.approxBytes = nextBytes;
+      cached.approxBytes = approxMessageBytes(cached.stats.size, true);
       pruneMessagesCache(0, candidate.file);
     }
   }
@@ -1401,7 +1424,6 @@ export function readSessionTailEntry(input: string | SessionFileSource): unknown
 export function resetCaches(): void {
   infoCache.clear();
   messagesCache.clear();
-  messagesCacheBytes = 0;
   statsCache.clear();
   tailCache.clear();
   parsedFile = undefined;

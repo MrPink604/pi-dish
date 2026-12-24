@@ -67,10 +67,14 @@ test('VAPID keys are generated once, private to the user, and stable', () => {
 const subscription = (endpoint) => ({ endpoint, keys: { p256dh: 'BP-key_value', auth: 'auth_value' } });
 function notifier(rows, options = {}) {
     const sent = [];
+    const readCalls = [];
     const instance = (0, push_notifications_1.createPushNotifier)({
         sessions: () => rows.current,
         agentLaunched: id => options.launched?.has(id) ?? false,
-        readMessages: () => [{ role: 'assistant', content: [{ type: 'text', text: 'Done:\n  all   tests pass.' }] }, { role: 'user', content: 'thanks' }],
+        readMessages: (file, id) => {
+            readCalls.push({ file, id });
+            return [{ role: 'assistant', content: [{ type: 'text', text: 'Done:\n  all   tests pass.' }] }, { role: 'user', content: 'thanks' }];
+        },
         host: () => ({ hostId: 'host-1', label: 'laptop' }),
         send: async (target, payload) => {
             sent.push({ endpoint: target.endpoint, payload });
@@ -79,7 +83,7 @@ function notifier(rows, options = {}) {
         log: { error: () => { } },
         now: () => options.clock?.now ?? Date.now(),
     });
-    return { instance, sent };
+    return { instance, sent, readCalls };
 }
 test('subscriptions are admitted only with this host key and an https endpoint', () => {
     const { instance } = notifier({ current: [] });
@@ -98,13 +102,14 @@ test('subscriptions are admitted only with this host key and an https endpoint',
 });
 test('a finished session notifies every device with a preview; agent-launched peers do not', async () => {
     const rows = { current: [working('a'), working('peer')] };
-    const { instance, sent } = notifier(rows, { launched: new Set(['peer']) });
+    const { instance, sent, readCalls } = notifier(rows, { launched: new Set(['peer']) });
     instance.subscribe(subscription('https://push.example/phone'), instance.publicKey());
     instance.subscribe(subscription('https://push.example/laptop'), instance.publicKey());
     await instance.sample();
     rows.current = [idle('a'), idle('peer')];
     await instance.sample();
     await instance.sample();
+    assert.deepEqual(readCalls, [{ file: '/sessions/a.jsonl', id: 'a' }]);
     assert.deepEqual(sent.map(entry => entry.endpoint).sort(), ['https://push.example/laptop', 'https://push.example/phone']);
     assert.deepEqual(sent[0].payload, {
         kind: 'finished', hostId: 'host-1', sessionId: 'a', title: 'a · laptop',
