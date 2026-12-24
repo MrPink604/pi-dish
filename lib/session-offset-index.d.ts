@@ -58,7 +58,7 @@ export declare function readLastAssistantMessageAsync(filePath: string | Session
 export declare function readSessionMessageCountAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<number>;
 /** O(1) count when the offset index is warm and fresh; null otherwise. */
 export declare function getCachedOffsetMessageCount(filePath: string | SessionFileSource): number | null;
-/** Non-blocking session stats using offset-index flag bits; falls back to full scan if stats flags are absent. */
+/** Non-blocking session stats using offset-index flag bits and the shared stats accumulator. */
 export declare function readSessionStatsAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<Readonly<SessionStats>>;
 /** Non-blocking chunked in-session search over active messages, backed by a size-bounded text cache for repeat queries. */
 export declare function searchSessionMessagesAsync(filePath: string | SessionFileSource, tokens: readonly string[], mode: 'message' | 'any', signal?: AbortSignal): Promise<IndexedSearchResult>;

@@ -1644,3 +1644,171 @@ test('Part B guards: search text cache bounds, client abort, mid-read rewrite/to
         SF.resetCaches();
     }
 });
+test('Part B Round 1 guards: single accumulating search, mid-search branch switch, non-Latin1 bytes, oversize replacement, and per-entry idle expiry', async () => {
+    const { performance } = require('node:perf_hooks');
+    const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    const prevMax = process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES;
+    const prevOver = process.env.PI_DISH_SEARCH_TEXT_CACHE_OVERSIZE_BYTES;
+    const prevIdle = process.env.PI_DISH_SEARCH_TEXT_CACHE_IDLE_MS;
+    process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+    const makeRows = (name, count, textFn) => {
+        const f = path.join(tmpDir, name);
+        let out = jline({ type: 'session', version: 3, id: name, cwd: '/tmp' });
+        let p = null;
+        for (let i = 0; i < count; i++) {
+            const id = `m${i}`;
+            out += jline({ type: 'message', id, parentId: p, message: { role: 'user', content: [{ type: 'text', text: textFn(i) }] } });
+            p = id;
+        }
+        fs.writeFileSync(f, out);
+        return f;
+    };
+    try {
+        // 1. Overlapping cold searches: only one accumulates text for searchTextCache; others stream and release on finish/abort/error.
+        SF.resetCaches();
+        const fA = makeRows('r1-overlap-a.jsonl', 40, i => `alpha_${i}`);
+        const fB = makeRows('r1-overlap-b.jsonl', 40, i => `beta_${i}`);
+        const srcA = makeSource(fA, true), srcB = makeSource(fB, true);
+        await OI.readSessionPageAsync(srcA, { limit: 5 });
+        await OI.readSessionPageAsync(srcB, { limit: 5 });
+        const origNow = performance.now;
+        let fakeNow = 1000;
+        performance.now = () => (fakeNow += 10);
+        try {
+            const [resA, resB] = await Promise.all([
+                OI.searchSessionMessagesAsync(srcA, ['alpha_20'], 'message'),
+                OI.searchSessionMessagesAsync(srcB, ['beta_20'], 'message'),
+            ]);
+            assert.deepEqual(resA.matches, [{ index: 20, role: 'user' }]);
+            assert.deepEqual(resB.matches, [{ index: 20, role: 'user' }]);
+            assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 1, 'only one overlapping cold search may collect text for cache');
+            // After scan A finishes, searchAccumulating is released so a subsequent cold search on fB caches normally.
+            await OI.searchSessionMessagesAsync(srcB, ['beta_20'], 'message');
+            assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 2, 'accumulator flag released on normal completion');
+            // Released on abort too.
+            SF.resetCaches();
+            await OI.readSessionPageAsync(srcA, { limit: 5 });
+            await OI.readSessionPageAsync(srcB, { limit: 5 });
+            const ac = new AbortController();
+            setImmediate(() => ac.abort());
+            await assert.rejects(() => OI.searchSessionMessagesAsync(srcA, ['alpha_20'], 'message', ac.signal), { name: 'AbortError' });
+            await OI.searchSessionMessagesAsync(srcB, ['beta_20'], 'message');
+            assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 1, 'accumulator flag released on abort');
+            // Released on error too (fd read failure).
+            SF.resetCaches();
+            const fErr = makeRows('r1-overlap-err.jsonl', 40, i => `err_${i}`);
+            const srcErr = makeSource(fErr, true);
+            await OI.readSessionPageAsync(srcErr, { limit: 5 });
+            await OI.readSessionPageAsync(srcB, { limit: 5 });
+            const origRead = fs.readSync;
+            fs.readSync = (() => { throw new Error('EIO-search'); });
+            try {
+                await assert.rejects(() => OI.searchSessionMessagesAsync(srcErr, ['err_1'], 'message'), /EIO-search/);
+            }
+            finally {
+                fs.readSync = origRead;
+            }
+            await OI.searchSessionMessagesAsync(srcB, ['beta_20'], 'message');
+            assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 1, 'accumulator flag released on error');
+        }
+        finally {
+            performance.now = origNow;
+        }
+        // 2. Mid-search branch switch while a page read refreshes the index must not cache the old branch as current.
+        SF.resetCaches();
+        const fBranch = path.join(tmpDir, 'r1-mid-branch.jsonl');
+        const srcBranch = makeSource(fBranch, true);
+        let branchContent = jline({ type: 'session', version: 3, id: 'r1-branch', cwd: '/tmp' });
+        let prev = null;
+        for (let i = 0; i < 32; i++) {
+            const id = `b${i}`;
+            branchContent += jline({ type: 'message', id, parentId: prev, message: { role: 'user', content: [{ type: 'text', text: i === 31 ? 'old_prompt_unique' : `step_${i}` }] } });
+            prev = id;
+        }
+        fs.writeFileSync(fBranch, branchContent);
+        await OI.readSessionPageAsync(srcBranch, { limit: 5 });
+        performance.now = () => (fakeNow += 10);
+        try {
+            const searchPromise = OI.searchSessionMessagesAsync(srcBranch, ['old_prompt_unique'], 'message');
+            // After the first yield, replace the last prompt on a new branch off b30 and refresh the index via a page read.
+            await new Promise(r => setImmediate(r));
+            fs.appendFileSync(fBranch, jline({ type: 'message', id: 'b31-new', parentId: 'b30', message: { role: 'user', content: [{ type: 'text', text: 'new_prompt_unique' }] } }));
+            const refreshedPage = await OI.readSessionPageAsync(srcBranch, { limit: 5 });
+            assert.equal(refreshedPage.pageMessages.at(-1)?.id, 'b31-new');
+            await searchPromise;
+        }
+        finally {
+            performance.now = origNow;
+        }
+        const newHit = await OI.searchSessionMessagesAsync(srcBranch, ['new_prompt_unique'], 'message');
+        assert.deepEqual(newHit, { matches: [{ index: 31, role: 'user' }], totalMessages: 32 }, 'search after mid-search branch switch finds new prompt');
+        const oldHit = await OI.searchSessionMessagesAsync(srcBranch, ['old_prompt_unique'], 'message');
+        assert.deepEqual(oldHit, { matches: [], totalMessages: 32 }, 'search after mid-search branch switch does not return old abandoned prompt');
+        // 3. Non-Latin1 text counts length * 2 against the byte budget.
+        SF.resetCaches();
+        process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES = '300';
+        delete process.env.PI_DISH_SEARCH_TEXT_CACHE_OVERSIZE_BYTES;
+        const fAscii = makeRows('r1-latin1.jsonl', 1, () => 'a'.repeat(200));
+        const fNonLatin = makeRows('r1-nonlatin1.jsonl', 1, () => '\u03b1' + 'a'.repeat(199));
+        await OI.searchSessionMessagesAsync(makeSource(fAscii, true), ['aaa'], 'message');
+        assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 1, '200-char Latin1 fits within 300 B budget');
+        SF.resetCaches();
+        await OI.searchSessionMessagesAsync(makeSource(fNonLatin, true), ['aaa'], 'message');
+        assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 0, '200-char non-Latin1 (~400 B UTF-16) exceeds 300 B budget');
+        // 4. Oversize replacement: a second oversize entry replaces the first while preserving normal entries.
+        SF.resetCaches();
+        process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES = '300';
+        process.env.PI_DISH_SEARCH_TEXT_CACHE_OVERSIZE_BYTES = '900';
+        const fNorm = makeRows('r1-norm.jsonl', 1, () => 'norm_' + 'n'.repeat(100));
+        const fOver1 = makeRows('r1-over1.jsonl', 1, () => 'over1_' + 'x'.repeat(500));
+        const fOver2 = makeRows('r1-over2.jsonl', 1, () => 'over2_' + 'y'.repeat(500));
+        await OI.searchSessionMessagesAsync(makeSource(fNorm, true), ['norm'], 'message');
+        await OI.searchSessionMessagesAsync(makeSource(fOver1, true), ['over1'], 'message');
+        assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 2, 'normal + 1 oversize coexist');
+        await OI.searchSessionMessagesAsync(makeSource(fOver2, true), ['over2'], 'message');
+        assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 2, 'new oversize replaces old oversize without dropping normal');
+        const hitsBefore = OI.offsetIndexMetrics().searchCacheHits;
+        await OI.searchSessionMessagesAsync(makeSource(fNorm, true), ['norm'], 'message');
+        assert.equal(OI.offsetIndexMetrics().searchCacheHits, hitsBefore + 1, 'normal entry survived oversize replacement');
+        await OI.searchSessionMessagesAsync(makeSource(fOver2, true), ['over2'], 'message');
+        assert.equal(OI.offsetIndexMetrics().searchCacheHits, hitsBefore + 2, 'new oversize entry is cached');
+        await OI.searchSessionMessagesAsync(makeSource(fOver1, true), ['over1'], 'message');
+        assert.equal(OI.offsetIndexMetrics().searchCacheHits, hitsBefore + 2, 'old oversize entry was evicted');
+        // 5. Per-entry idle expiry: activity on session B does not keep session A alive past its TTL.
+        SF.resetCaches();
+        delete process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES;
+        delete process.env.PI_DISH_SEARCH_TEXT_CACHE_OVERSIZE_BYTES;
+        process.env.PI_DISH_SEARCH_TEXT_CACHE_IDLE_MS = '70';
+        const fIdleA = makeRows('r1-idle-a.jsonl', 1, () => 'idle_a_token');
+        const fIdleB = makeRows('r1-idle-b.jsonl', 1, () => 'idle_b_token');
+        await OI.searchSessionMessagesAsync(makeSource(fIdleA, true), ['idle_a'], 'message');
+        await new Promise(r => setTimeout(r, 45));
+        await OI.searchSessionMessagesAsync(makeSource(fIdleB, true), ['idle_b'], 'message');
+        await new Promise(r => setTimeout(r, 45));
+        assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 1, 'session A expired independently despite session B activity');
+        const idleHits = OI.offsetIndexMetrics().searchCacheHits;
+        await OI.searchSessionMessagesAsync(makeSource(fIdleB, true), ['idle_b'], 'message');
+        assert.equal(OI.offsetIndexMetrics().searchCacheHits, idleHits + 1, 'session B remained cached until its own TTL');
+        await new Promise(r => setTimeout(r, 100));
+        assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 0, 'session B evicted after its own idle TTL');
+    }
+    finally {
+        if (prevMin === undefined)
+            delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+        else
+            process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+        if (prevMax === undefined)
+            delete process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES;
+        else
+            process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES = prevMax;
+        if (prevOver === undefined)
+            delete process.env.PI_DISH_SEARCH_TEXT_CACHE_OVERSIZE_BYTES;
+        else
+            process.env.PI_DISH_SEARCH_TEXT_CACHE_OVERSIZE_BYTES = prevOver;
+        if (prevIdle === undefined)
+            delete process.env.PI_DISH_SEARCH_TEXT_CACHE_IDLE_MS;
+        else
+            process.env.PI_DISH_SEARCH_TEXT_CACHE_IDLE_MS = prevIdle;
+        SF.resetCaches();
+    }
+});
