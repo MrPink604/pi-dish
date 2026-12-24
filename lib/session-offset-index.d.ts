@@ -40,6 +40,9 @@ export declare function offsetIndexMetrics(): {
 export declare function isOffsetIndexCandidate(filePath: string | SessionFileSource, stats?: fs.Stats): boolean;
 export declare function readSessionPageAsync(filePath: string | SessionFileSource, options: IndexedPageOptions): Promise<IndexedPageResult>;
 export declare function readSessionMessageByIdAsync(filePath: string | SessionFileSource, entryId: unknown, legacyIndex?: number | null, signal?: AbortSignal): Promise<SessionMessage | null>;
+/** Scans backwards from the tip for the last assistant row with visible text (bounded), matching assistantPreview. */
 export declare function readLastAssistantMessageAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<SessionMessage | null>;
+/** Non-blocking active message count; refreshes/extends the offset index rather than falling back to sync parse. */
+export declare function readSessionMessageCountAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<number>;
 /** O(1) count when the offset index is warm and fresh; null otherwise. */
 export declare function getCachedOffsetMessageCount(filePath: string | SessionFileSource): number | null;

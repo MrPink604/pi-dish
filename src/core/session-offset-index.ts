@@ -61,8 +61,12 @@ export interface IndexedPageResult {
   readonly sparseTaskEntries?: readonly { readonly msgIdx: number; readonly msg: SessionMessage }[];
 }
 
+interface InFlightBuild { promise: Promise<OffsetIndex>; waiters: number; skipped: boolean }
+class StaleIndexReadError extends Error {}
+
+const MAX_ASSISTANT_PREVIEW_SCAN = 64;
 const indexCache = new Map<string, OffsetIndex>();
-const inFlight = new Map<string, Promise<OffsetIndex>>();
+const inFlight = new Map<string, InFlightBuild>();
 let buildChain: Promise<void> = Promise.resolve();
 let buildCountForTest = 0;
 
@@ -110,16 +114,19 @@ function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
+function awaitFlightEntry(entry: InFlightBuild, signal?: AbortSignal): Promise<OffsetIndex> {
   const abortErr = () => Object.assign(new Error('Request aborted'), { name: 'AbortError' });
-  if (signal.aborted) return Promise.reject(abortErr());
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortErr());
+  if (signal?.aborted) return Promise.reject(abortErr());
+  entry.waiters++;
+  let released = false;
+  const release = () => { if (!released) { released = true; entry.waiters = Math.max(0, entry.waiters - 1); } };
+  if (!signal) return entry.promise.finally(release);
+  return new Promise<OffsetIndex>((resolve, reject) => {
+    const onAbort = () => { release(); reject(abortErr()); };
     signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => { signal.removeEventListener('abort', onAbort); resolve(value); },
-      error => { signal.removeEventListener('abort', onAbort); reject(error); },
+    entry.promise.then(
+      value => { signal.removeEventListener('abort', onAbort); release(); resolve(value); },
+      error => { signal.removeEventListener('abort', onAbort); release(); reject(error); },
     );
   });
 }
@@ -136,7 +143,7 @@ function classifyAndStepLine(
   if (!len) return null;
   if (allowFast && len > 512 && lineBuf[0] === 123 && lineBuf[len - 1] === 125) {
     const m = TOOL_RESULT_FAST_RE.exec(lineBuf.toString('utf8', 0, Math.min(len, 512)));
-    if (m && m[3] !== 'task') {
+    if (m && m[3] !== 'task' && lineBuf.indexOf('"parentId":', Buffer.byteLength(m[0])) < 0) {
       return { offset, length: len, flags: FLAG_VISIBLE, id: m[1], parentId: m[2] === 'null' ? null : m[2].slice(1, -1), isSession: false };
     }
   }
@@ -381,20 +388,42 @@ async function refreshOrBuild(candidate: SessionFileSource, variant: string): Pr
 
 async function ensureFreshIndex(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<OffsetIndex> {
   const candidate = normalizeSessionSource(filePath), variant = messageVariant(candidate);
-  const stats = fs.statSync(candidate.file), cached = indexCache.get(candidate.file);
-  if (cached && cached.variant === variant && sameFile(cached.stats, stats)) {
-    indexCache.delete(candidate.file); indexCache.set(candidate.file, cached);
-    return cached;
+  const entryStats = fs.statSync(candidate.file);
+  for (let pass = 0; pass < 2; pass++) {
+    const stats = pass === 0 ? entryStats : fs.statSync(candidate.file);
+    const cached = indexCache.get(candidate.file);
+    if (cached && cached.variant === variant && sameFile(cached.stats, stats)) {
+      indexCache.delete(candidate.file); indexCache.set(candidate.file, cached);
+      return cached;
+    }
+    if (signal?.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+    const flightKey = `${candidate.file}\0${variant}`;
+    let flight = inFlight.get(flightKey);
+    if (!flight || flight.skipped) {
+      const rec: InFlightBuild = { waiters: 0, skipped: false, promise: undefined as unknown as Promise<OffsetIndex> };
+      rec.promise = runSerialized(async () => {
+        if (rec.waiters === 0) {
+          rec.skipped = true;
+          if (inFlight.get(flightKey) === rec) inFlight.delete(flightKey);
+          throw Object.assign(new Error('Build abandoned'), { name: 'AbortError' });
+        }
+        return refreshOrBuild(candidate, variant);
+      }).finally(() => {
+        if (inFlight.get(flightKey) === rec) inFlight.delete(flightKey);
+      });
+      // Prevent unhandledRejection if every waiter disconnects before a build fails; active waiters still see errors.
+      rec.promise.catch(() => {});
+      inFlight.set(flightKey, rec);
+      flight = rec;
+    }
+    const index = await awaitFlightEntry(flight, signal);
+    // If we joined an older refresh that finished behind the file size seen at entry, catch up once more.
+    if (pass === 0 && index.stats.dev === entryStats.dev && index.stats.ino === entryStats.ino && index.stats.size < entryStats.size) {
+      continue;
+    }
+    return index;
   }
-  const flightKey = `${candidate.file}\0${variant}`;
-  let flight = inFlight.get(flightKey);
-  if (!flight) {
-    flight = runSerialized(() => refreshOrBuild(candidate, variant)).finally(() => {
-      if (inFlight.get(flightKey) === flight) inFlight.delete(flightKey);
-    });
-    inFlight.set(flightKey, flight);
-  }
-  return awaitWithAbort(flight, signal);
+  throw new Error(`Transcript refresh did not settle: ${candidate.file}`);
 }
 
 function findCheckpoint(checkpoints: readonly Checkpoint[], nodeIdx: number): Checkpoint {
@@ -425,12 +454,21 @@ async function materializeNodes(fd: number, index: OffsetIndex, candidate: Sessi
         if (!(f & FLAG_CONTINUITY)) continue;
         if ((f & FLAG_CONTEXT_RESET) && !(f & FLAG_VISIBLE)) { state.cacheExpiry = null; continue; }
       }
+      const len = index.lengths[cur]!, buf = Buffer.allocUnsafe(len);
+      if (readExact(fd, buf, len, index.offsets[cur]!) !== len) throw new StaleIndexReadError('Short read');
+      let raw: unknown;
+      try { raw = parseSessionEntry(buf.toString('utf8')); }
+      catch { throw new StaleIndexReadError('Corrupt row at offset'); }
+      if (!isRecord(raw) || raw.id !== index.ids[cur]) throw new StaleIndexReadError('Row id mismatch');
       try {
-        const len = index.lengths[cur]!, buf = Buffer.allocUnsafe(len);
-        if (readExact(fd, buf, len, index.offsets[cur]!) !== len) continue;
-        const { message } = projectSessionEntry(parseSessionEntry(buf.toString('utf8')), candidate, state, estimateCost, cacheConfig);
-        if (want && message) out.set(cur, message);
-      } catch {}
+        const { message } = projectSessionEntry(raw, candidate, state, estimateCost, cacheConfig);
+        if (want) {
+          if (!message) throw new StaleIndexReadError('Visible row disappeared');
+          out.set(cur, message);
+        }
+      } catch (error) {
+        if (error instanceof StaleIndexReadError) throw error;
+      }
       if (performance.now() - sliceStart >= YIELD_SLICE_MS) {
         await new Promise<void>(r => setImmediate(r));
         sliceStart = performance.now();
@@ -444,21 +482,29 @@ async function withValidatedRead<T>(
   candidate: SessionFileSource, signal: AbortSignal | undefined,
   read: (index: OffsetIndex, openFd: () => number) => Promise<T>,
 ): Promise<T> {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const index = await ensureFreshIndex(candidate, signal);
     let fd = -1, stale = false;
+    const isStaleFd = (f: number) => {
+      const st = fs.fstatSync(f);
+      if (!sameInodeUnchangedOrGrown(index.stats, st)) return true;
+      return !sameFile(index.stats, st) && !!index.digest && !anchoredDigest(f, index.stats.size)?.equals(index.digest);
+    };
     const openFd = () => {
       if (fd < 0) {
         fd = fs.openSync(index.file, 'r');
-        if (!sameInodeUnchangedOrGrown(index.stats, fs.fstatSync(fd))) stale = true;
+        if (isStaleFd(fd)) stale = true;
       }
       return fd;
     };
     try {
       const value = await read(index, openFd);
-      if (fd >= 0 && !sameInodeUnchangedOrGrown(index.stats, fs.fstatSync(fd))) stale = true;
+      if (fd >= 0 && isStaleFd(fd)) stale = true;
       if (!stale) return value;
       indexCache.delete(index.file);
+    } catch (error) {
+      if (error instanceof StaleIndexReadError) { indexCache.delete(index.file); continue; }
+      throw error;
     } finally { if (fd >= 0) fs.closeSync(fd); }
   }
   throw new Error(`Transcript changed during indexed read: ${candidate.file}`);
@@ -532,17 +578,41 @@ export async function readSessionMessageByIdAsync(
   });
 }
 
+function hasNonEmptyText(message: SessionMessage): boolean {
+  if (typeof message.content === 'string') return message.content.trim().length > 0;
+  if (!Array.isArray(message.content)) return false;
+  return message.content.some(p => isRecord(p) && p.type === 'text' && typeof p.text === 'string' && p.text.trim().length > 0);
+}
+
+/** Scans backwards from the tip for the last assistant row with visible text (bounded), matching assistantPreview. */
 export async function readLastAssistantMessageAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<SessionMessage | null> {
   const candidate = normalizeSessionSource(filePath);
   return withValidatedRead(candidate, signal, async (index, openFd) => {
     const activeNodes = resolveActiveNodes(index);
-    for (let i = activeNodes.length - 1; i >= 0; i--) {
-      if (index.flags[activeNodes[i]!]! & FLAG_ASSISTANT) {
-        return (await materializeNodes(openFd(), index, candidate, [activeNodes[i]!])).get(activeNodes[i]!) || null;
+    const assistantNodes: number[] = [];
+    for (let i = activeNodes.length - 1; i >= 0 && assistantNodes.length < MAX_ASSISTANT_PREVIEW_SCAN; i--) {
+      if (index.flags[activeNodes[i]!]! & FLAG_ASSISTANT) assistantNodes.push(activeNodes[i]!);
+    }
+    if (!assistantNodes.length) return null;
+    const fd = openFd();
+    for (let pos = 0; pos < assistantNodes.length; ) {
+      const step = pos === 0 ? 1 : 8;
+      const batch = assistantNodes.slice(pos, pos + step).reverse();
+      pos += step;
+      const projected = await materializeNodes(fd, index, candidate, batch);
+      for (let i = batch.length - 1; i >= 0; i--) {
+        const msg = projected.get(batch[i]!);
+        if (msg && hasNonEmptyText(msg)) return msg;
       }
     }
     return null;
   });
+}
+
+/** Non-blocking active message count; refreshes/extends the offset index rather than falling back to sync parse. */
+export async function readSessionMessageCountAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<number> {
+  const index = await ensureFreshIndex(filePath, signal);
+  return resolveActiveNodes(index).length;
 }
 
 /** O(1) count when the offset index is warm and fresh; null otherwise. */

@@ -28,7 +28,7 @@ export interface PublicationPorts {
     /** The private-session PIN gate: true when the request may not see that session. */
     privateRefused(req: PublicationRequest, sessionId: string): boolean;
     /** The transcript's last message index, where a new page card goes; null when unknown. */
-    lastMessageIndex(sessionId: string): number | null;
+    lastMessageIndex(sessionId: string): Promise<number | null> | number | null;
     /** Page cards (PageCardHandlers): changed, isPrivate, refused. */
     cardsChanged(sessionId: string): void;
     cardIsPrivate(token: string, page: pages.PageDto): boolean;

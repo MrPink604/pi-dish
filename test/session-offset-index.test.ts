@@ -96,7 +96,14 @@ async function assertFullParity(
     assert.deepEqual(await OI.readSessionMessageByIdAsync(src, id), SF.readSessionMessageById(src, id));
   }
   assert.deepEqual(await OI.readSessionMessageByIdAsync(src, '999999', 0), tipRef[0] ?? null);
-  const expectedLastAsst = [...tipRef].reverse().find(m => m.role === 'assistant') ?? null;
+  const hasText = (m: { role?: unknown; content?: unknown }) => {
+    if (m.role !== 'assistant') return false;
+    if (typeof m.content === 'string') return m.content.trim().length > 0;
+    return Array.isArray(m.content) && m.content.some(p => typeof p === 'object' && p !== null
+      && (p as Record<string, unknown>).type === 'text' && typeof (p as Record<string, unknown>).text === 'string'
+      && ((p as Record<string, unknown>).text as string).trim().length > 0);
+  };
+  const expectedLastAsst = [...tipRef].reverse().find(hasText) ?? null;
   assert.deepEqual(await OI.readLastAssistantMessageAsync(src), expectedLastAsst);
 }
 
@@ -424,6 +431,388 @@ test('coalescing, serialization, failed-build recovery, abort cancellation, busy
   } finally {
     if (prevMax === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MAX_BYTES;
     else process.env.PI_DISH_OFFSET_INDEX_MAX_BYTES = prevMax;
+  }
+});
+
+test('review findings 3-6, 9-10 and mutation guards: unhandledRejection, stale rewrite, preview scan-back, joined torn line, catchup join, abandoned queue, prefix extend, fd close, yields, cache limits and threshold', async () => {
+  const makeSized = (name: string, n: number, padLen = 1200) => {
+    const f = path.join(tmpDir, name);
+    let out = jline({ type: 'session', version: 3, id: name, cwd: '/tmp' });
+    let prev: string | null = null;
+    const pad = 'q'.repeat(padLen);
+    for (let i = 1; i <= n; i++) {
+      const id = `r${i}`;
+      out += jline({ type: 'message', id, parentId: prev, message: { role: i % 2 ? 'user' : 'toolResult', toolName: 'bash', content: [{ type: 'text', text: `${id}:${pad}` }] } });
+      prev = id;
+    }
+    fs.writeFileSync(f, out);
+    return { file: f, lastId: `r${n}` };
+  };
+
+  // Finding 3: build failing after its sole waiter aborted must never emit unhandledRejection.
+  SF.resetCaches();
+  const crashFile = makeSized('f3-crash.jsonl', 900);
+  const crashSrc = makeSource(crashFile.file, true);
+  const unhandled: unknown[] = [];
+  const onUnhandled = (err: unknown) => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+  const ac3 = new AbortController();
+  const origRead = fs.readSync;
+  fs.readSync = ((...args: unknown[]) => {
+    if (args[3] === 512 * 1024 && args[4] === 0) {
+      const end = Date.now() + 8; while (Date.now() < end) {}
+      setImmediate(() => { ac3.abort(); fs.rmSync(crashFile.file, { force: true }); });
+    }
+    return Reflect.apply(origRead, fs, args);
+  }) as typeof fs.readSync;
+  try {
+    await assert.rejects(() => OI.readSessionPageAsync(crashSrc, { limit: 5, signal: ac3.signal }), /Request aborted/);
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(unhandled.length, 0, 'abandoned failing build must not raise unhandledRejection');
+    assert.equal(OI.offsetIndexMetrics().inFlight, 0);
+  } finally {
+    fs.readSync = origRead;
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  // Finding 4: in-place rewrite to a larger size mid-read must retry cleanly (never drop rows), and error if persistent.
+  SF.resetCaches();
+  const rewBig = makeSized('f4-inplace.jsonl', 40, 100);
+  const rewBigSrc = makeSource(rewBig.file, true);
+  await OI.readSessionPageAsync(rewBigSrc, { limit: 10 }); // warm index
+  let shifted = false;
+  fs.readSync = ((...args: unknown[]) => {
+    if (!shifted && typeof args[4] === 'number' && args[4] > 0 && typeof args[3] === 'number' && args[3] < 4096) {
+      shifted = true;
+      // Rewrite same inode in place to a LARGER size with shifted offsets & different ids.
+      let grown = jline({ type: 'session', version: 3, id: 'f4-inplace-shifted-header', cwd: '/tmp/shifted' });
+      let prev: string | null = null;
+      for (let i = 1; i <= 50; i++) {
+        const id = `s${i}`;
+        grown += jline({ type: 'message', id, parentId: prev, message: { role: 'user', content: [{ type: 'text', text: `shifted-${i}-${'X'.repeat(140)}` }] } });
+        prev = id;
+      }
+      const fd = fs.openSync(rewBig.file, 'r+');
+      try { fs.writeSync(fd, grown, 0, 'utf8'); } finally { fs.closeSync(fd); }
+    }
+    return Reflect.apply(origRead, fs, args);
+  }) as typeof fs.readSync;
+  try {
+    const page = await OI.readSessionPageAsync(rewBigSrc, { limit: 20 });
+    assert.equal(shifted, true);
+    assert.equal(page.totalMessages, 50);
+    assert.equal(page.pageMessages.length, 20, 'never return a silently truncated page');
+    assert.deepEqual(page.pageMessages, SF.readSessionMessages(rewBigSrc).slice(-20));
+  } finally { fs.readSync = origRead; }
+
+  // Persistent mid-read corruption across all 3 attempts throws rather than returning partial rows.
+  let persistCount = 0;
+  fs.readSync = ((...args: unknown[]) => {
+    if (typeof args[4] === 'number' && args[4] > 0 && typeof args[3] === 'number' && args[3] < 500) {
+      persistCount++;
+      return 0; // force short read on every materialize attempt without breaking anchoredDigest
+    }
+    return Reflect.apply(origRead, fs, args);
+  }) as typeof fs.readSync;
+  try {
+    await assert.rejects(() => OI.readSessionPageAsync(rewBigSrc, { limit: 5 }), /Transcript changed during indexed read/);
+    assert.ok(persistCount >= 3);
+  } finally { fs.readSync = origRead; }
+
+  // Finding 5: readLastAssistantMessageAsync scans back past tool-only / thinking-only / error assistant rows (bounded at 64).
+  SF.resetCaches();
+  const prevFile = path.join(tmpDir, 'f5-preview.jsonl');
+  const prevSrc = makeSource(prevFile, true);
+  fs.writeFileSync(prevFile, [
+    jline({ type: 'session', version: 3, id: 'f5', cwd: '/tmp' }),
+    jline({ type: 'message', id: 'a1', parentId: null, message: { role: 'assistant', content: [{ type: 'text', text: 'Real summary text' }] } }),
+    jline({ type: 'message', id: 'a2', parentId: 'a1', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'tc1', name: 'bash', arguments: {} }] } }),
+    jline({ type: 'message', id: 'a3', parentId: 'a2', message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'hmm' }] } }),
+    jline({ type: 'custom', id: 'a4', parentId: 'a3', customType: 'pi-dish-turn-error', data: { errorMessage: 'aborted' } }),
+  ].join(''));
+  const previewMsg = await OI.readLastAssistantMessageAsync(prevSrc);
+  assert.equal(previewMsg?.id, 'a1');
+  // Bound: >64 non-text trailing assistant rows stops scanning cleanly and returns null.
+  let tailOnly = '';
+  let lp = 'a4';
+  for (let i = 0; i < 66; i++) {
+    const id = `nt${i}`;
+    tailOnly += jline({ type: 'message', id, parentId: lp, message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'quiet' }] } });
+    lp = id;
+  }
+  fs.appendFileSync(prevFile, tailOnly);
+  assert.equal(await OI.readLastAssistantMessageAsync(prevSrc), null);
+
+  // Finding 6: torn >512B toolResult line joined to another entry must fall back to slow parse and be skipped.
+  SF.resetCaches();
+  const tornJoinFile = path.join(tmpDir, 'f6-joined.jsonl');
+  const tornJoinSrc = makeSource(tornJoinFile, true);
+  const tornPrefix = `{"type":"message","id":"t1","parentId":null,"message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":"${'a'.repeat(600)}`;
+  const joinedNext = JSON.stringify({ type: 'message', id: 't2', parentId: 't1', message: { role: 'user', content: 'glued' } });
+  fs.writeFileSync(tornJoinFile, [
+    jline({ type: 'session', version: 3, id: 'f6', cwd: '/tmp' }),
+    jline({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: 'first' } }),
+    `${tornPrefix}${joinedNext}\n`,
+    jline({ type: 'message', id: 'u2', parentId: 'u1', message: { role: 'user', content: 'second' } }),
+  ].join(''));
+  const ref6 = SF.readSessionMessages(tornJoinSrc);
+  const got6 = await OI.readSessionPageAsync(tornJoinSrc, { limit: 10 });
+  assert.equal(ref6.length, 2);
+  assert.equal(got6.totalMessages, 2);
+  assert.deepEqual(got6.pageMessages, ref6);
+
+  // Finding 9: a request joining an older refresh behind entryStats.size refreshes once more.
+  SF.resetCaches();
+  const f9 = makeSized('f9-join.jsonl', 900);
+  const src9 = makeSource(f9.file, true);
+  let pLate: Promise<Awaited<ReturnType<typeof OI.readSessionPageAsync>>> | undefined;
+  let appended9 = false;
+  fs.readSync = ((...args: unknown[]) => {
+    const n = Reflect.apply(origRead, fs, args);
+    if (!appended9 && args[3] === 512 * 1024 && args[4] === 0) {
+      const end = Date.now() + 8; while (Date.now() < end) {}
+      appended9 = true;
+      // Append during flight #1 and immediately start waiter B (whose entryStats sees the new row).
+      fs.appendFileSync(f9.file, jline({ type: 'message', id: 'r901', parentId: f9.lastId, message: { role: 'user', content: 'joined-late' } }));
+      pLate = OI.readSessionPageAsync(src9, { limit: 5 });
+      // Append 3 more after B joins so bounded catchup can still differ if entry check were removed; B must see >=901.
+      fs.appendFileSync(f9.file, jline({ type: 'message', id: 'r902', parentId: 'r901', message: { role: 'user', content: 'after-b' } }));
+    }
+    return n;
+  }) as typeof fs.readSync;
+  try {
+    await OI.readSessionPageAsync(src9, { limit: 5 });
+    const resB = await pLate!;
+    assert.ok(resB.totalMessages >= 901 && resB.pageMessages.some(m => m.id === 'r901'));
+  } finally { fs.readSync = origRead; }
+
+  // Finding 10: queued build with no waiters left is skipped without reading disk; late joiner never strands.
+  SF.resetCaches();
+  const qA = makeSized('f10-a.jsonl', 900);
+  const qB = makeSized('f10-b.jsonl', 900);
+  const qC = makeSized('f10-c.jsonl', 900);
+  const srcA = makeSource(qA.file, true), srcB = makeSource(qB.file, true), srcC = makeSource(qC.file, true);
+  const acB = new AbortController(), acC = new AbortController();
+  fs.readSync = ((...args: unknown[]) => {
+    if (args[3] === 512 * 1024 && args[4] === 0) { const end = Date.now() + 8; while (Date.now() < end) {} }
+    return Reflect.apply(origRead, fs, args);
+  }) as typeof fs.readSync;
+  try {
+    const pA = OI.readSessionPageAsync(srcA, { limit: 5 });
+    const pB = OI.readSessionPageAsync(srcB, { limit: 5, signal: acB.signal });
+    const pC1 = OI.readSessionPageAsync(srcC, { limit: 5, signal: acC.signal });
+    const pC2 = OI.readSessionPageAsync(srcC, { limit: 5 }); // joins C before A finishes
+    acB.abort(); // B now has 0 waiters -> must be skipped!
+    acC.abort(); // C still has pC2 -> must NOT be skipped!
+    await assert.rejects(() => pB, /Request aborted/);
+    await assert.rejects(() => pC1, /Request aborted/);
+    const [rA, rC] = await Promise.all([pA, pC2]);
+    assert.equal(rA.totalMessages, 900);
+    assert.equal(rC.totalMessages, 900);
+    assert.equal(OI.offsetIndexMetrics().builds, 2, 'abandoned B must be skipped while A and C build');
+    // Subsequent reader for B after skip must succeed cleanly.
+    const rBAfter = await OI.readSessionPageAsync(srcB, { limit: 5 });
+    assert.equal(rBAfter.totalMessages, 900);
+    assert.equal(OI.offsetIndexMetrics().builds, 3);
+  } finally { fs.readSync = origRead; }
+
+  // Mutation guard: prefix check when extending (grow file + mutate earlier prefix on same inode -> MUST rebuild, not extend).
+  SF.resetCaches();
+  const extFile = makeSized('m-prefix-ext.jsonl', 20, 120);
+  const extSrc = makeSource(extFile.file, true);
+  await OI.readSessionPageAsync(extSrc, { limit: 5 });
+  assert.equal(OI.offsetIndexMetrics().builds, 1);
+  const extBuf = fs.readFileSync(extFile.file);
+  const pPos = extBuf.indexOf('r1:');
+  assert.ok(pPos > 0);
+  const wfd = fs.openSync(extFile.file, 'r+');
+  try { fs.writeSync(wfd, Buffer.from('R1:'), 0, 3, pPos); } finally { fs.closeSync(wfd); }
+  fs.appendFileSync(extFile.file, jline({ type: 'message', id: 'r21', parentId: extFile.lastId, message: { role: 'user', content: 'tail' } }));
+  const afterExtMut = await OI.readSessionPageAsync(extSrc, { limit: 5, before: 5 });
+  assert.equal(OI.offsetIndexMetrics().builds, 2, 'mutated prefix during growth must reject extend and rebuild');
+  assert.deepEqual(afterExtMut.pageMessages, SF.readSessionMessages(extSrc).slice(0, 5));
+
+  // Mutation guards: pre-read & post-read stale checks + fd leak check (every opened fd is closed).
+  SF.resetCaches();
+  const fdFile = makeSized('m-fd-stale.jsonl', 30, 80);
+  const fdSrc = makeSource(fdFile.file, true);
+  await OI.readSessionPageAsync(fdSrc, { limit: 5 });
+  const openFds = new Set<number>();
+  const origOpen = fs.openSync, origClose = fs.closeSync;
+  let preSwapDone = false, postSwapDone = false;
+  fs.openSync = ((...args: unknown[]) => {
+    if (!preSwapDone && args[0] === fdFile.file && args[1] === 'r') {
+      preSwapDone = true;
+      // Swap inode right before openFd opens it (pre-read stale check).
+      const tmp = `${fdFile.file}.pre`;
+      fs.writeFileSync(tmp, fs.readFileSync(fdFile.file) + jline({ type: 'message', id: 'r31', parentId: fdFile.lastId, message: { role: 'user', content: 'pre' } }));
+      fs.renameSync(tmp, fdFile.file);
+    }
+    const fd = Reflect.apply(origOpen, fs, args) as number;
+    if (args[0] === fdFile.file) openFds.add(fd);
+    return fd;
+  }) as typeof fs.openSync;
+  fs.closeSync = ((fd: number) => { openFds.delete(fd); return origClose(fd); }) as typeof fs.closeSync;
+  try {
+    const rPre = await OI.readSessionPageAsync(fdSrc, { limit: 5 });
+    assert.equal(rPre.totalMessages, 31);
+    assert.equal(openFds.size, 0, 'all fds closed after pre-read stale retry');
+  } finally { fs.openSync = origOpen; fs.closeSync = origClose; }
+
+  // Post-read stale check: swap inode AFTER materialize reads the row, before withValidatedRead returns.
+  fs.openSync = ((...args: unknown[]) => {
+    const fd = Reflect.apply(origOpen, fs, args) as number;
+    if (args[0] === fdFile.file) openFds.add(fd);
+    return fd;
+  }) as typeof fs.openSync;
+  fs.closeSync = ((fd: number) => { openFds.delete(fd); return origClose(fd); }) as typeof fs.closeSync;
+  fs.readSync = ((...args: unknown[]) => {
+    const n = Reflect.apply(origRead, fs, args);
+    if (!postSwapDone && openFds.has(args[0] as number) && typeof args[3] === 'number' && args[3] < 4096) {
+      postSwapDone = true;
+      const tmp = `${fdFile.file}.post`;
+      fs.writeFileSync(tmp, fs.readFileSync(fdFile.file) + jline({ type: 'message', id: 'r32', parentId: 'r31', message: { role: 'user', content: 'post' } }));
+      fs.renameSync(tmp, fdFile.file);
+    }
+    return n;
+  }) as typeof fs.readSync;
+  try {
+    const rPost = await OI.readSessionPageAsync(fdSrc, { limit: 1 });
+    assert.equal(postSwapDone, true);
+    assert.equal(rPost.totalMessages, 32);
+    assert.equal(openFds.size, 0, 'all fds closed after post-read stale retry');
+  } finally { fs.openSync = origOpen; fs.closeSync = origClose; fs.readSync = origRead; }
+
+  // Mutation guard: yielding during BOTH scans and materializeNodes reads.
+  SF.resetCaches();
+  const yFile = makeSized('m-yield.jsonl', 900);
+  const ySrc = makeSource(yFile.file, true);
+  let scanTicks = 0, readTicks = 0;
+  let spinOnRead = false;
+  fs.readSync = ((...args: unknown[]) => {
+    if (!spinOnRead && args[3] === 512 * 1024 && args[4] === 0) { const end = Date.now() + 8; while (Date.now() < end) {} }
+    if (spinOnRead && typeof args[3] === 'number' && args[3] < 4096) { const end = Date.now() + 4; while (Date.now() < end) {} }
+    return Reflect.apply(origRead, fs, args);
+  }) as typeof fs.readSync;
+  try {
+    let scanActive = true;
+    const bumpScan = () => { if (scanActive) { scanTicks++; setImmediate(bumpScan); } };
+    setImmediate(bumpScan);
+    await OI.readSessionPageAsync(ySrc, { limit: 1 });
+    scanActive = false;
+    assert.ok(scanTicks >= 1, 'scanRange must yield to the event loop');
+
+    spinOnRead = true;
+    let readActive = true;
+    const bumpRead = () => { if (readActive) { readTicks++; setImmediate(bumpRead); } };
+    setImmediate(bumpRead);
+    await OI.readSessionPageAsync(ySrc, { limit: 4 });
+    readActive = false;
+    assert.ok(readTicks >= 1, 'materializeNodes must yield to the event loop');
+  } finally { fs.readSync = origRead; }
+
+  // Mutation guards: 8-entry LRU cap, pricing variant invalidation, and default 16 MiB threshold.
+  SF.resetCaches();
+  const prevMax8 = process.env.PI_DISH_OFFSET_INDEX_MAX_BYTES;
+  process.env.PI_DISH_OFFSET_INDEX_MAX_BYTES = String(100 * 1024 * 1024);
+  try {
+    for (let i = 0; i < 9; i++) {
+      const f = path.join(tmpDir, `lru8-${i}.jsonl`);
+      fs.writeFileSync(f, jline({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: `f${i}` } }));
+      await OI.readSessionPageAsync(makeSource(f, false), { limit: 5 });
+    }
+    assert.equal(OI.offsetIndexMetrics().cachedFiles, 8, 'cache must enforce 8-entry limit');
+  } finally {
+    if (prevMax8 === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MAX_BYTES;
+    else process.env.PI_DISH_OFFSET_INDEX_MAX_BYTES = prevMax8;
+  }
+
+  // Pricing variant invalidation.
+  SF.resetCaches();
+  const HP: typeof import('../lib/harness-pricing.js') = require('../lib/harness-pricing.js');
+  const prFile = path.join(tmpDir, 'm-pricing.jsonl');
+  fs.writeFileSync(prFile, jline({ type: 'message', id: 'p1', parentId: null, message: { role: 'assistant', provider: 'anthropic', model: 'claude-tiered', content: 'hi', usage: { input: 1000, output: 100, totalTokens: 1100 } } }));
+  const prSrc = makeSource(prFile, false);
+  await OI.readSessionPageAsync(prSrc, { limit: 5 });
+  assert.equal(OI.offsetIndexMetrics().builds, 1);
+  const pricingFile = path.join(tmpDir, '.pi', 'dish', 'pricing', 'pi.json');
+  const prevPricing = fs.readFileSync(pricingFile, 'utf8');
+  try {
+    fs.writeFileSync(pricingFile, JSON.stringify({ updatedAt: Date.now(), models: [{ provider: 'anthropic', id: 'claude-tiered', cost: { input: 6, output: 30, cacheRead: 0.6, cacheWrite: 7.5 } }] }) + '\n');
+    HP.resetForTests();
+    await OI.readSessionPageAsync(prSrc, { limit: 5 });
+    assert.equal(OI.offsetIndexMetrics().builds, 2, 'pricing revision change must invalidate cached offset index');
+  } finally { fs.writeFileSync(pricingFile, prevPricing); HP.resetForTests(); }
+
+  // Default 16 MiB threshold (sparse files, <1ms).
+  const prevMin16 = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  const exact16 = path.join(tmpDir, 'exact-16m.jsonl'), over16 = path.join(tmpDir, 'over-16m.jsonl');
+  try {
+    fs.writeFileSync(exact16, ''); fs.truncateSync(exact16, 16 * 1024 * 1024);
+    fs.writeFileSync(over16, ''); fs.truncateSync(over16, 16 * 1024 * 1024 + 1);
+    assert.equal(OI.isOffsetIndexCandidate(makeSource(exact16, true)), false);
+    assert.equal(OI.isOffsetIndexCandidate(makeSource(over16, true)), true);
+  } finally {
+    fs.rmSync(exact16, { force: true }); fs.rmSync(over16, { force: true });
+    if (prevMin16 !== undefined) process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin16;
+  }
+
+  // Mutation guard: live tree leaf and unknown-leaf fallback in createSessionReadHandlers.
+  const { createSessionReadHandlers }: typeof import('../lib/session-read-handlers.js') = require('../lib/session-read-handlers.js');
+  const { BridgeSession }: typeof import('../lib/bridge-session.js') = require('../lib/bridge-session.js');
+  const treeFile = path.join(tmpDir, 'm-live-leaf.jsonl');
+  fs.writeFileSync(treeFile, [
+    jline({ type: 'session', version: 3, id: 'live-leaf-test', cwd: '/tmp' }),
+    jline({ type: 'message', id: 'root', parentId: null, message: { role: 'user', content: 'root' } }),
+    jline({ type: 'message', id: 'b1', parentId: 'root', message: { role: 'assistant', content: [{ type: 'text', text: 'branch-1' }] } }),
+    jline({ type: 'message', id: 'b2', parentId: 'root', message: { role: 'assistant', content: [{ type: 'text', text: 'branch-2' }] } }),
+  ].join(''));
+  let reportedLeaf: unknown = 'b1';
+  const fakeBridge = Object.create(BridgeSession.prototype) as Record<string, unknown>;
+  fakeBridge.capabilities = { treeRead: true };
+  fakeBridge.readTreeLeaf = async () => ({ leafId: reportedLeaf });
+  const fakeSource = { file: treeFile, profileId: 'omp-v1', profileVersion: 1, harnessId: 'omp', nativeSessionId: 'live-leaf-test', routeId: 'omp-live-leaf', sessionKey: 'omp-live-leaf', parentSession: null };
+  const handlers = createSessionReadHandlers({
+    ownership: {
+      liveSessionHistoryPending: () => false,
+      getRegisteredSession: () => ({ id: 'omp-live-leaf', capabilities: { treeRead: true } }),
+      getRPCSession: () => undefined,
+      getLiveSession: async () => fakeBridge,
+      describeRuntime: () => ({}),
+      liveSourceObservations: () => [],
+    } as never,
+    catalog: { parseSessionFile: () => ({ name: 'live', model: null, cwd: '/tmp' }) } as never,
+    findSessionSource: () => fakeSource as never,
+  });
+  const callMessages = async () => {
+    let statusCode = 200, body: Record<string, unknown> = {};
+    const listeners = new Map<string, (() => void)[]>();
+    const res = {
+      writableEnded: false,
+      on(ev: string, fn: () => void) { listeners.set(ev, [...(listeners.get(ev) || []), fn]); },
+      off(ev: string, fn: () => void) { listeners.set(ev, (listeners.get(ev) || []).filter(f => f !== fn)); },
+      status(c: number) { statusCode = c; return res; },
+      json(b: Record<string, unknown>) { body = b; res.writableEnded = true; },
+    };
+    await handlers.messages({ params: { id: 'omp-live-leaf' }, query: { limit: '50', view: 'client' } } as never, res as never, (() => {}) as never);
+    return { statusCode, body };
+  };
+  const prevMinLive = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+  SF.resetCaches();
+  try {
+    const rBranch = await callMessages();
+    assert.equal(rBranch.statusCode, 200);
+    assert.deepEqual((rBranch.body.messages as Array<{ id: string }>).map(m => m.id), ['root', 'b1'], 'handler uses live leaf b1');
+    reportedLeaf = 'nonexistent-leaf';
+    const rFallback = await callMessages();
+    assert.equal(rFallback.statusCode, 200);
+    assert.deepEqual((rFallback.body.messages as Array<{ id: string }>).map(m => m.id), ['root', 'b2'], 'unknown live leaf falls back to file tip b2');
+  } finally {
+    if (prevMinLive === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    else process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMinLive;
+    SF.resetCaches();
   }
 });
 

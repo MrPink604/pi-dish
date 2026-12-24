@@ -656,3 +656,24 @@ test('alternating SSE misses share a walk until a child changes or the snapshot 
     assert.equal(resolver.forParentFrame(parent)('A'), SUB_A_ROUTE);
     assert.equal(walks(), 3);
 });
+test('GET /api/sessions/:id/messages task pairing via offset index matches sync path', async () => {
+    const SF = require('../lib/session-files.js');
+    const OI = require('../lib/session-offset-index.js');
+    const url = `${baseUrl}/api/sessions/${encodeURIComponent(PARENT_ROUTE)}/messages?limit=50&view=client`;
+    const syncBody = await (await fetch(url)).json();
+    const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+    SF.resetCaches();
+    try {
+        const idxBody = await (await fetch(url)).json();
+        assert.deepEqual(idxBody, syncBody);
+        assert.ok(OI.offsetIndexMetrics().builds >= 1);
+    }
+    finally {
+        if (prevMin === undefined)
+            delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+        else
+            process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+        SF.resetCaches();
+    }
+});

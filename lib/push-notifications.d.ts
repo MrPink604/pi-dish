@@ -78,6 +78,7 @@ export interface PushNotifierPorts {
         readonly role?: unknown;
         readonly content: unknown;
     }[];
+    sessionIsPrivate?(sessionId: string): boolean;
     host(): {
         readonly hostId: string;
         readonly label: string;

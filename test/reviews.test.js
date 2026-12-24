@@ -1710,7 +1710,8 @@ test('open-review inbox: blocked first then oldest, ETag 304, private ETag isola
         return Promise.resolve(handler(req, res, () => { })).then(() => out);
     }
     async function create(sessionId, title) {
-        const created = await call(handlers.create, { method: 'POST', params: { id: sessionId }, body: { ...deck, title } });
+        const headers = sessionId === PRIVATE_ID ? { 'x-pi-dish-client': '1', 'x-test-unlocked': '1' } : { 'x-pi-dish-client': '1' };
+        const created = await call(handlers.create, { method: 'POST', params: { id: sessionId }, headers, body: { ...deck, title } });
         assert.equal(created.status, 201, created.body);
         const id = (0, test_types_js_1.record)((0, test_types_js_1.record)(JSON.parse(created.body)).review).id;
         assert.equal(typeof id, 'string');

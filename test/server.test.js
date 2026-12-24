@@ -6726,3 +6726,168 @@ test('offset-index handler wiring serves /messages, /images, review anchoring, a
         SF.resetCaches();
     }
 });
+test('blockers 1 & 2: privacy recheck after await (locked, made-private, deleted) and async lastMessageIndex without sync reparse', async () => {
+    const OI = require('../lib/session-offset-index.js');
+    const SF = require('../lib/session-files.js');
+    const privId = '2026-12-24T11-00-00-privwait';
+    const privFile = privatePiFile(privId);
+    const pubId = '2026-12-24T11-00-01-pubflip1';
+    const pubFile = path.join(sessionDir, `${pubId}.jsonl`);
+    const pubFlippedPriv = privatePiFile(pubId);
+    const cardFile = path.join(realCwd, 'blocker2-card.html');
+    const makeBigSession = (file, id) => {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        let out = JSON.stringify({ type: 'session', version: 3, id, cwd: realCwd, timestamp: '2026-12-24T11:00:00.000Z' }) + '\n';
+        let prev = null;
+        const pad = 'x'.repeat(1200);
+        for (let i = 1; i <= 900; i++) {
+            const mid = `m${i}`;
+            out += JSON.stringify({
+                type: 'message', id: mid, parentId: prev, timestamp: '2026-12-24T11:00:01.000Z',
+                message: i === 1
+                    ? { role: 'user', content: [{ type: 'text', text: pad }, { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png' }, { type: 'video', data: Buffer.from('0123456789').toString('base64'), mimeType: 'video/mp4' }] }
+                    : { role: 'toolResult', toolCallId: `c${i}`, toolName: 'bash', content: [{ type: 'text', text: pad }] },
+            }) + '\n';
+            prev = mid;
+        }
+        fs.writeFileSync(file, out);
+    };
+    const reviewBody = { title: 'Anchor deck', wait: false, cards: [{ id: 'c1', title: 'Card 1', context: 'Short check.', questions: [{ id: 'q1', type: 'approve', prompt: 'Ship?' }] }] };
+    const reviewHeaders = { 'Content-Type': 'application/json', 'x-pi-dish-client': '1' };
+    const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+    fs.writeFileSync(cardFile, '<!doctype html><p>card</p>');
+    const origRead = fs.readSync;
+    const runMidBuild = async (targetFile, onChunk0, action) => {
+        SF.resetCaches();
+        let fired = false;
+        let chunks = 0;
+        const openFds = new Set();
+        const origOpen = fs.openSync, origClose = fs.closeSync;
+        fs.openSync = ((...args) => {
+            const fd = Reflect.apply(origOpen, fs, args);
+            if (args[0] === targetFile)
+                openFds.add(fd);
+            return fd;
+        });
+        fs.closeSync = ((fd) => { openFds.delete(fd); return origClose(fd); });
+        fs.readSync = ((...args) => {
+            if (openFds.has(args[0]) && typeof args[3] === 'number' && args[3] > 64 * 1024) {
+                chunks++;
+                const end = Date.now() + 8;
+                while (Date.now() < end) { }
+                if (!fired && chunks === 1) {
+                    fired = true;
+                    onChunk0();
+                }
+            }
+            return Reflect.apply(origRead, fs, args);
+        });
+        try {
+            const res = await action();
+            assert.equal(fired, true, 'mid-build hook must fire while async scan is active');
+            return res;
+        }
+        finally {
+            fs.openSync = origOpen;
+            fs.closeSync = origClose;
+            fs.readSync = origRead;
+        }
+    };
+    try {
+        await put('/api/private-sessions/pin', { pin: '2468' });
+        const getUnlock = async () => text((await post('/api/private-sessions/unlock', { pin: '2468' })).body.token);
+        makeBigSession(privFile, privId);
+        await get('/api/sessions');
+        // 1a. Locked mid-build: /messages, /images, /media, and POST /reviews must ALL refuse with 404.
+        for (const [label, doReq] of [
+            ['messages', (u) => fetch(`${base}/api/sessions/${privId}/messages?limit=5&view=client`, { headers: { 'X-Pi-Dish-Private-Unlock': u } })],
+            ['image', (u) => fetch(`${base}/api/sessions/${privId}/messages/m1/images/1`, { headers: { 'X-Pi-Dish-Private-Unlock': u } })],
+            ['media', (u) => fetch(`${base}/api/sessions/${privId}/messages/m1/media/2`, { headers: { 'X-Pi-Dish-Private-Unlock': u } })],
+            ['review', (u) => fetch(`${base}/api/sessions/${privId}/reviews`, { method: 'POST', headers: { ...reviewHeaders, 'X-Pi-Dish-Private-Unlock': u }, body: JSON.stringify(reviewBody) })],
+        ]) {
+            const unlock = await getUnlock();
+            let lockPromise;
+            const res = await runMidBuild(privFile, () => {
+                lockPromise = fetch(`${base}/api/private-sessions/lock`, { method: 'POST', headers: { 'X-Pi-Dish-Private-Unlock': unlock } });
+            }, () => doReq(unlock));
+            assert.equal((await lockPromise).status, 200, `${label}: lock acknowledged`);
+            assert.equal(res.status, 404, `${label}: waiting request refused with 404 after lock`);
+        }
+        // 1b. Made private mid-build: /messages returns 404; POST /api/pages card marks private: true.
+        makeBigSession(pubFile, pubId);
+        await get('/api/sessions');
+        const madePrivMsg = await runMidBuild(pubFile, () => {
+            fs.renameSync(pubFile, pubFlippedPriv);
+        }, () => fetch(`${base}/api/sessions/${pubId}/messages?limit=5&view=client`));
+        assert.equal(madePrivMsg.status, 404, 'session made private mid-build must return 404 on /messages');
+        fs.renameSync(pubFlippedPriv, pubFile);
+        await get('/api/sessions');
+        const madePrivCard = await runMidBuild(pubFile, () => {
+            fs.renameSync(pubFile, pubFlippedPriv);
+        }, () => fetch(`${base}/api/pages`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: cardFile, sessionId: pubId, card: true }) }));
+        assert.equal(madePrivCard.status, 200);
+        const madePrivBody = (0, test_types_js_1.record)(await madePrivCard.json());
+        assert.equal((0, test_types_js_1.record)(madePrivBody.card).private, true, 'card published while session became private must be private');
+        await del(`/api/pages/${madePrivBody.token}`);
+        // 1c. Deleted mid-build: /messages, /images, POST /api/pages (card), POST /reviews all return 404.
+        for (const [label, doReq] of [
+            ['messages', () => fetch(`${base}/api/sessions/${pubId}/messages?limit=5&view=client`)],
+            ['image', () => fetch(`${base}/api/sessions/${pubId}/messages/m1/images/1`)],
+            ['card', () => fetch(`${base}/api/pages`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: cardFile, sessionId: pubId, card: true }) })],
+            ['review', () => fetch(`${base}/api/sessions/${pubId}/reviews`, { method: 'POST', headers: reviewHeaders, body: JSON.stringify(reviewBody) })],
+        ]) {
+            fs.rmSync(pubFlippedPriv, { force: true });
+            makeBigSession(pubFile, pubId);
+            await get('/api/sessions');
+            const res = await runMidBuild(pubFile, () => { fs.rmSync(pubFile, { force: true }); }, doReq);
+            assert.equal(res.status, 404, `${label}: deleted mid-build returns 404`);
+        }
+        // 2. Blocker 2: 1-entry-behind index extends asynchronously on POST /api/pages (card) and POST /reviews without sync readSessionMessages.
+        makeBigSession(pubFile, pubId);
+        await get('/api/sessions');
+        SF.resetCaches();
+        assert.equal((await get(`/api/sessions/${pubId}/messages?limit=5&view=client`)).status, 200);
+        assert.equal(OI.offsetIndexMetrics().builds, 1);
+        fs.appendFileSync(pubFile, JSON.stringify({ type: 'message', id: 'm901', parentId: 'm900', timestamp: '2026-12-24T11:00:05.000Z', message: { role: 'user', content: 'one more' } }) + '\n');
+        const cardPub = await post('/api/pages', { path: cardFile, sessionId: pubId, card: true });
+        assert.equal(cardPub.status, 200);
+        assert.equal(OI.offsetIndexMetrics().builds, 1, 'card publish extends offset index without full rebuild');
+        const cardsList = await get(`/api/sessions/${pubId}/cards`);
+        const pubCard = (0, test_types_js_1.records)(cardsList.body.cards).find(c => c.token === cardPub.body.token);
+        assert.equal(pubCard?.anchorMessageIndex, 900);
+        await del(`/api/pages/${cardPub.body.token}`);
+        fs.appendFileSync(pubFile, JSON.stringify({ type: 'message', id: 'm902', parentId: 'm901', timestamp: '2026-12-24T11:00:06.000Z', message: { role: 'user', content: 'two more' } }) + '\n');
+        const revRes = await fetch(`${base}/api/sessions/${pubId}/reviews`, { method: 'POST', headers: reviewHeaders, body: JSON.stringify(reviewBody) });
+        assert.equal(revRes.status, 201);
+        assert.equal(OI.offsetIndexMetrics().builds, 1, 'review create extends offset index without full rebuild');
+        const revJson = (0, test_types_js_1.record)(await revRes.json());
+        assert.equal((0, test_types_js_1.record)(revJson.review).anchorMessageIndex, 901);
+        // Mid-build client disconnect aborts the waiter before the build completes without leaking inFlight.
+        SF.resetCaches();
+        let abortedWhileActive = false;
+        await runMidBuild(pubFile, () => { abortedWhileActive = OI.offsetIndexMetrics().inFlight > 0; }, () => new Promise(resolve => {
+            const req = http.get(`${base}/api/sessions/${pubId}/messages?limit=5&view=client`);
+            req.on('error', () => resolve(new Response(null, { status: 499 })));
+            req.on('close', () => resolve(new Response(null, { status: 499 })));
+            setTimeout(() => req.destroy(), 5);
+        }));
+        await new Promise(r => setTimeout(r, 40));
+        assert.equal(abortedWhileActive, true);
+        assert.equal(OI.offsetIndexMetrics().inFlight, 0);
+    }
+    finally {
+        fs.readSync = origRead;
+        if (prevMin === undefined)
+            delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+        else
+            process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+        fs.rmSync(privFile, { force: true });
+        fs.rmSync(pubFile, { force: true });
+        fs.rmSync(pubFlippedPriv, { force: true });
+        fs.rmSync(cardFile, { force: true });
+        fs.rmSync(path.join(tmpHome, '.pi', 'dish', 'private-pin.json'), { force: true });
+        SF.resetCaches();
+        await get('/api/sessions');
+    }
+});

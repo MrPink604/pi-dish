@@ -223,4 +223,33 @@ test('async readMessages port is awaited for finished previews and skipped for p
     await instance.sample();
     assert.equal(reads, 1, 'only the non-private finished session reads messages');
     assert.equal(sent.find(p => p.sessionId === 'pub')?.body, 'Async preview ok');
+    // Recheck privacy after awaiting async readMessages: made-private or throwing check fails closed.
+    for (const mode of ['made-private', 'throws']) {
+        const out = [];
+        let nowPrivate = false;
+        const r2 = { current: [working('flip')] };
+        const n2 = (0, push_notifications_1.createPushNotifier)({
+            sessions: () => r2.current,
+            agentLaunched: () => false,
+            readMessages: async () => {
+                nowPrivate = true;
+                return [{ role: 'assistant', content: [{ type: 'text', text: 'Secret preview' }] }];
+            },
+            sessionIsPrivate: () => {
+                if (mode === 'throws' && nowPrivate)
+                    throw new Error('check unavailable');
+                return nowPrivate;
+            },
+            host: () => ({ hostId: 'host-1', label: 'laptop' }),
+            send: async (_t, payload) => { out.push(payload); return { gone: false }; },
+        });
+        n2.subscribe(subscription('https://push.example/phone'), n2.publicKey());
+        await n2.sample();
+        r2.current = [idle('flip')];
+        await n2.sample();
+        await n2.sample();
+        assert.equal(out.length, 1);
+        assert.equal(out[0].title, 'Private session · laptop', mode);
+        assert.equal(out[0].body, 'Finished', mode);
+    }
 });

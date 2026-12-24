@@ -179,6 +179,7 @@ export interface PushNotifierPorts {
   /** Agent-launched peers report to the agent that launched them, not the user. */
   agentLaunched(sessionId: string): boolean;
   readMessages(sessionFile: string, sessionId?: string): Promise<readonly { readonly role?: unknown; readonly content: unknown }[]> | readonly { readonly role?: unknown; readonly content: unknown }[];
+  sessionIsPrivate?(sessionId: string): boolean;
   host(): { readonly hostId: string; readonly label: string };
   send?: PushSender;
   log?: { error?(message: string): void };
@@ -247,14 +248,21 @@ export function createPushNotifier(ports: PushNotifierPorts): PushNotifier {
     const { hostId, label } = ports.host();
     const { row, kind } = transition;
     let detail: string | null = null;
+    let isPrivate = !!row.private;
     // A lock screen is outside the PIN gate: private rows send no name or preview.
-    if (kind === 'finished' && row.sessionFile && !row.private) {
+    if (kind === 'finished' && row.sessionFile && !isPrivate) {
       try { detail = assistantPreview(await ports.readMessages(row.sessionFile, row.id)); } catch {}
+      // Recheck privacy after awaiting an async transcript read; fail closed on any error.
+      try {
+        if (ports.sessionIsPrivate?.(row.id) || ports.sessions().find(s => s.id === row.id)?.private) {
+          isPrivate = true; detail = null;
+        }
+      } catch { isPrivate = true; detail = null; }
     }
     // Preview leads the body for the lock screen; the host rides in the title.
     return {
       kind, hostId, sessionId: row.id,
-      title: `${row.private ? 'Private session' : row.name || 'pi-dish session'} · ${label}`,
+      title: `${isPrivate ? 'Private session' : row.name || 'pi-dish session'} · ${label}`,
       body: detail || (kind === 'waiting' ? 'Waiting for your answer' : 'Finished'),
       tag: `${hostId}:${row.id}`,
     };

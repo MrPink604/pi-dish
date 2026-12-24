@@ -33,7 +33,7 @@ export interface ReviewHandlerPorts {
   resolveSessionFile(sessionId: string, absPath: string): Promise<string | null>;
   pageExists(token: string): boolean;
   /** The transcript's last message index; null when unknown. */
-  lastMessageIndex(sessionId: string): number | null;
+  lastMessageIndex(sessionId: string): Promise<number | null> | number | null;
   /** Resolves to null once the session took it, or to why that is unconfirmed (SessionCommandHandlers.deliverText). */
   deliverMessage(sessionId: string, text: string): Promise<string | null>;
   log(line: string): void;
@@ -522,6 +522,11 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
     if ('errors' in checked) return res.status(400).json({ error: checked.errors.join('; '), errors: checked.errors });
     const resolved = await resolveMedia(sessionId, checked.spec);
     if ('errors' in resolved) return res.status(400).json({ error: resolved.errors.join('; '), errors: resolved.errors });
+    const anchorMessageIndex = await ports.lastMessageIndex(sessionId);
+    let denied = true;
+    try { denied = !ports.sessionKnown(sessionId) || ports.privateRefused?.(req, sessionId) === true; }
+    catch { denied = true; }
+    if (denied) return res.status(404).json({ error: 'Session not found' });
     const stored = reviews.readReviews(sessionId);
     const open = stored.filter(review => review.status === 'open');
     if (open.length >= reviews.MAX_OPEN_REVIEWS) {
@@ -532,7 +537,7 @@ export function createReviewHandlers(ports: ReviewHandlerPorts): ReviewHandlers 
       return res.status(409).json({ error: `this session already has ${reviews.MAX_OPEN_FULL_REVIEWS} open full reviews; wait for answers or cancel one` });
     }
     const review: ReviewRecord = {
-      id: reviews.newReviewId(), sessionId, createdAt: Date.now(), anchorMessageIndex: ports.lastMessageIndex(sessionId),
+      id: reviews.newReviewId(), sessionId, createdAt: Date.now(), anchorMessageIndex,
       spec: checked.spec, media: resolved.media, assets: resolved.assets, status: 'open', submission: null,
     };
     reviews.writeReviews(sessionId, [...stored, review]);

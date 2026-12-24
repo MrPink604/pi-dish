@@ -16,7 +16,7 @@ import sessionProvenance = require('./session-provenance');
 import recoveryStore = require('./session-recovery');
 import * as piSDK from './pi-sdk';
 import { readSessionMessages, readSessionCwd, readSessionTailEntry } from './session-files';
-import { getCachedOffsetMessageCount, isOffsetIndexCandidate, readLastAssistantMessageAsync } from './session-offset-index';
+import { isOffsetIndexCandidate, readLastAssistantMessageAsync, readSessionMessageCountAsync } from './session-offset-index';
 import { knownWorkspaceCwds } from './skill-feature-handlers';
 import { getHarness, listHarnesses } from './harnesses';
 import { dishDir, readDishSettings, readStore, replaceFile } from './dish-store';
@@ -582,7 +582,7 @@ export function startServer(rootDirectory: string): Server {
 
   const uploadRoot = () => path.join(dishDir(), 'uploads');
   const fileHandlers = createFileHandlers({ resolveSessionCwd, findSessionSource, uploadRoot });
-  const sessionReadHandlers = createSessionReadHandlers({ ownership, catalog, findSessionSource });
+  const sessionReadHandlers = createSessionReadHandlers({ ownership, catalog, findSessionSource, privateRefused: privateSessions.refused });
   const publicationHandlers = createPublicationHandlers({
     ownership, catalog, findSessionSource,
     reads: sessionReadHandlers,
@@ -597,11 +597,12 @@ export function startServer(rootDirectory: string): Server {
     cardIsPrivate: (token, page) => pageCardHandlers.isPrivate(token, page),
     cardRefused: (req, token, page) => pageCardHandlers.refused(req, token, page),
   });
-  function lastMessageIndex(id: string): number | null {
+  async function lastMessageIndex(id: string): Promise<number | null> {
     const source = findSessionSource(id);
     if (!source) return null;
-    const indexed = getCachedOffsetMessageCount(source);
-    if (indexed !== null) return indexed ? indexed - 1 : null;
+    if (isOffsetIndexCandidate(source)) {
+      try { const count = await readSessionMessageCountAsync(source); return count ? count - 1 : null; } catch { return null; }
+    }
     try { const count = readSessionMessages(source).length; return count ? count - 1 : null; } catch { return null; }
   }
   const sessionLaunch = createSessionLaunch({ runHarnessModelCommand, cuLeases: cuAgentLeases });
@@ -1118,6 +1119,7 @@ export function startServer(rootDirectory: string): Server {
       }
       return readSessionMessages(target);
     },
+    sessionIsPrivate,
     host: () => ({ hostId: hostIdentity.getHostId(), label: hostIdentity.getHostLabel(readDishSettings()) }),
   });
 

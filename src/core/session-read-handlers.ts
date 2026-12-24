@@ -42,6 +42,7 @@ export interface SessionReadPorts {
   ownership: SessionOwnership;
   catalog: CatalogRuntime;
   findSessionSource(id: string, options?: { exact?: boolean }): SessionSource | null;
+  privateRefused?(req: Parameters<ReadHandler>[0], sessionId: string): boolean;
 }
 
 export interface SessionExportOptions {
@@ -410,8 +411,19 @@ export async function liveTreeLeafId(session: InstanceType<typeof BridgeSession>
   return (isRecord(result) ? result.leafId : undefined) ?? null;
 }
 
-export function createSessionReadHandlers({ ownership, catalog, findSessionSource }: SessionReadPorts): SessionReadHandlers {
+export function createSessionReadHandlers({ ownership, catalog, findSessionSource, privateRefused }: SessionReadPorts): SessionReadHandlers {
   const { liveSessionHistoryPending, getRegisteredSession, getRPCSession, getLiveSession, describeRuntime } = ownership;
+
+  /** Fail-closed recheck after an async index build (covers locked, made-private, or deleted mid-wait). */
+  function accessDenied(req: Parameters<ReadHandler>[0], sessionId: string, expectedFile?: string): boolean {
+    try {
+      if (privateRefused?.(req, sessionId)) return true;
+      const current = findSessionSource(sessionId);
+      if (!current || (expectedFile && current.file !== expectedFile) || !fs.existsSync(current.file)) return true;
+      if (current.routeId !== sessionId && privateRefused?.(req, current.routeId)) return true;
+      return false;
+    } catch { return true; }
+  }
 
   /** Any transport: bridge registry, pi-dish RPC child, Prime daemon root. */
   function isLive(sessionId: string): boolean {
@@ -481,6 +493,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       message = readSessionMessageById(session, messageId);
       if (!message && legacyIndex != null && Number.isSafeInteger(legacyIndex)) message = readSessionMessages(session)[legacyIndex];
     }
+    if (accessDenied(req, req.params.id, session.file)) { res.status(404).json({ error: 'Session not found' }); return; }
     const content = message?.content;
     const block = asRecord(content == null ? undefined : Reflect.get(Object(content), String(blockIndex)));
     const isImage = block.type === 'image';
@@ -505,18 +518,24 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     res.type(mimeType).send(bytes);
   }
 
+  function sendAsyncError(req: Parameters<ReadHandler>[0], res: Parameters<ReadHandler>[1], error: unknown): void {
+    if (res.writableEnded) return;
+    if (accessDenied(req, req.params.id)) { res.status(404).json({ error: 'Session not found' }); return; }
+    res.status(500).json({ error: errorMessage(error) });
+  }
+
   const image: ReadHandler = async (req, res) => {
     try { await serveMessageMediaBlock(req, res, false); }
-    catch (error) { if (!res.writableEnded) res.status(500).json({ error: errorMessage(error) }); }
+    catch (error) { sendAsyncError(req, res, error); }
   };
   const media: ReadHandler = async (req, res) => {
     try { await serveMessageMediaBlock(req, res, true); }
-    catch (error) { if (!res.writableEnded) res.status(500).json({ error: errorMessage(error) }); }
+    catch (error) { sendAsyncError(req, res, error); }
   };
 
   const messages: ReadHandler = async (req, res) => {
     try { await sendMessages(req, res); }
-    catch (error) { if (!res.writableEnded) res.status(500).json({ error: errorMessage(error) }); }
+    catch (error) { sendAsyncError(req, res, error); }
   };
 
   async function sendMessages(req: Parameters<ReadHandler>[0], res: Parameters<ReadHandler>[1]) {
@@ -610,6 +629,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       }
       pageMessages = startIdx <= endIdx && totalMessages > 0 ? all.slice(startIdx, endIdx + 1) : [];
     }
+    if (accessDenied(req, sessionId, source.file)) { res.status(404).json({ error: 'Session not found' }); return; }
     if (startIdx > endIdx || totalMessages === 0) {
       res.json({ ...viewField, catchup, messages: [], session: { ...identity, isActive, ...info }, totalMessages,
         firstIndex: null, lastIndex: null, hasMore: startIdx > 0 && totalMessages > 0 });

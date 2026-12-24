@@ -11,6 +11,7 @@ export interface SessionReadPorts {
     findSessionSource(id: string, options?: {
         exact?: boolean;
     }): SessionSource | null;
+    privateRefused?(req: Parameters<ReadHandler>[0], sessionId: string): boolean;
 }
 export interface SessionExportOptions {
     /** External native snapshot; the OMP exporter narrows consumed members. */
@@ -43,5 +44,5 @@ export interface SessionReadHandlers {
 export declare function pairTaskCallsInMemory(messages: readonly SessionMessage[]): Map<string, number>;
 /** Leaf-only tree read, falling back to the full tree for older bridges. */
 export declare function liveTreeLeafId(session: InstanceType<typeof BridgeSession>): Promise<unknown>;
-export declare function createSessionReadHandlers({ ownership, catalog, findSessionSource }: SessionReadPorts): SessionReadHandlers;
+export declare function createSessionReadHandlers({ ownership, catalog, findSessionSource, privateRefused }: SessionReadPorts): SessionReadHandlers;
 export {};

@@ -47,7 +47,7 @@ export interface PublicationPorts {
   /** The private-session PIN gate: true when the request may not see that session. */
   privateRefused(req: PublicationRequest, sessionId: string): boolean;
   /** The transcript's last message index, where a new page card goes; null when unknown. */
-  lastMessageIndex(sessionId: string): number | null;
+  lastMessageIndex(sessionId: string): Promise<number | null> | number | null;
   /** Page cards (PageCardHandlers): changed, isPrivate, refused. */
   cardsChanged(sessionId: string): void;
   cardIsPrivate(token: string, page: pages.PageDto): boolean;
@@ -561,7 +561,12 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
   // Deliberately no path gate: the main app is trusted-only and agents can
   // already copy any file into their cwd, so a workspace-path rule is theater.
   // The public share listener never registers, only serves known tokens.
-  const createPage: PublicationHandler = (req, res) => {
+  const createPage: PublicationHandler = async (req, res) => {
+    try { await handleCreatePage(req, res); }
+    catch (error) { if (!res.writableEnded) res.status(errorStatus(error, 500)).json({ error: errorMessage(error) }); }
+  };
+
+  async function handleCreatePage(req: PublicationRequest, res: PublicationResponse) {
     const input = asRecord(req.body);
     const { path: rawPath, title, sessionId, renderer } = input;
     const hasSessionId = Object.hasOwn(input, 'sessionId');
@@ -634,21 +639,36 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
           + `(limit ${pageForms.MAX_FORM_RESPONSE_BYTES / 1024} KiB); shorten the title, labels or images` });
       }
     }
+    let cardAnchor: number | null = null;
+    if (input.card === true && associatedSessionId) {
+      cardAnchor = await ports.lastMessageIndex(associatedSessionId);
+      if (res.writableEnded) return;
+      // Recheck session existence after awaiting an async index refresh (fail closed on error).
+      let stillKnown: string | null = null;
+      try { stillKnown = canonicalKnownSessionId(associatedSessionId); } catch { stillKnown = null; }
+      if (!stillKnown) {
+        return res.status(404).json({ error: 'sessionId does not identify a known active or historical session' });
+      }
+      associatedSessionId = stillKnown;
+    }
+    const currentExisting = input.card === true ? pages.listPages().find(page => page.root === root) : existing;
     // Answers belong to one recipient. A page once bound to a form's recipient
     // gets a new token when published for another session, whatever its HTML
     // or renderer now: the old link, its answers and receipts end with the old binding.
-    const bound = typeof existing?.formRecipient === 'string' ? existing.formRecipient
-      : form && typeof existing?.sessionId === 'string' ? existing.sessionId : null;
+    const bound = typeof currentExisting?.formRecipient === 'string' ? currentExisting.formRecipient
+      : form && typeof currentExisting?.sessionId === 'string' ? currentExisting.sessionId : null;
     let replacedToken: string | null = null;
-    if (existing && typeof existing.token === 'string' && bound && associatedSessionId && bound !== associatedSessionId) {
-      pages.revokePage(existing.token);
-      replacedToken = existing.token;
+    if (currentExisting && typeof currentExisting.token === 'string' && bound && associatedSessionId && bound !== associatedSessionId) {
+      pages.revokePage(currentExisting.token);
+      replacedToken = currentExisting.token;
     }
-    const previousCard = existing && !replacedToken ? pages.pageCard(existing) : null;
+    const previousCard = currentExisting && !replacedToken ? pages.pageCard(currentExisting) : null;
     let card: pages.PageCard | null = null;
     if (input.card === true && associatedSessionId) {
-      const hidden = ports.sessionIsPrivate(associatedSessionId) || (previousCard?.private && previousCard.sessionId === associatedSessionId);
-      card = { sessionId: associatedSessionId, anchor: ports.lastMessageIndex(associatedSessionId), at: Date.now(), ...(hidden ? { private: true } : {}) };
+      let hidden = true;
+      try { hidden = ports.sessionIsPrivate(associatedSessionId) || !!(previousCard?.private && previousCard.sessionId === associatedSessionId); }
+      catch { hidden = true; }
+      card = { sessionId: associatedSessionId, anchor: cardAnchor, at: Date.now(), ...(hidden ? { private: true } : {}) };
     }
     const token = pages.createPage({
       root,
@@ -667,7 +687,7 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
     // `card` tells the CLI this server shows cards; an older one ignores the request field.
     const cardInfo = card ? { card: { private: !!card.private } } : {};
     res.json({ ...pagePayload(token, pages.getPage(token)!), form: formInfo, ...cardInfo, ...(replacedToken ? { replacedToken } : {}) });
-  };
+  }
 
   const listPages: PublicationHandler = (req, res) => {
     // A locked private session's cards are not listed; its transcript is not either.

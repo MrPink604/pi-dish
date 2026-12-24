@@ -11,7 +11,7 @@ export interface ReviewHandlerPorts {
     resolveSessionFile(sessionId: string, absPath: string): Promise<string | null>;
     pageExists(token: string): boolean;
     /** The transcript's last message index; null when unknown. */
-    lastMessageIndex(sessionId: string): number | null;
+    lastMessageIndex(sessionId: string): Promise<number | null> | number | null;
     /** Resolves to null once the session took it, or to why that is unconfirmed (SessionCommandHandlers.deliverText). */
     deliverMessage(sessionId: string, text: string): Promise<string | null>;
     log(line: string): void;
