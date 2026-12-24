@@ -3182,4 +3182,209 @@ test('pd-uned guard mutations: pause/cache state-swap, post-cache inode swap, sk
   }
 });
 
+test('pd-qdou: unreadable OMP tail without al re-indexes once, and passed checks persist at next flush without write burst', async t => {
+  index.resetForTests();
+  sessionFiles.resetCaches();
+  const ompDir = path.join(tmpHome, '.omp', 'agent', 'sessions', '--qdou--');
+  fs.mkdirSync(ompDir, { recursive: true });
+  const ompSource = (file: string) => sourceForIdentity('omp', nativeId(path.basename(file, '.jsonl')), file);
+  const line = (entry: Record<string, unknown>) => JSON.stringify(entry) + '\n';
+  const textPath = path.join(indexDir, 'text.ndjson');
+  const metaPath = path.join(indexDir, 'meta.ndjson');
+  const origOpen = fs.openSync;
+  const parseValid = (f: string): TestRecord[] => fs.readFileSync(f, 'utf8').split('\n').flatMap(raw => {
+    if (!raw.trim()) return [];
+    try { return [record(JSON.parse(raw))]; } catch { return []; }
+  });
+  const stripAl = (targets: Set<string>, corrupt?: Map<string, { l: string; t: string }>) => {
+    const out = fs.readFileSync(textPath, 'utf8').split('\n').filter(Boolean).map(raw => {
+      let row: TestRecord;
+      try { row = record(JSON.parse(raw)); } catch { return raw; }
+      if (row.del || !targets.has(String(row.f))) return JSON.stringify(row);
+      delete row.al;
+      const bad = corrupt?.get(String(row.f));
+      if (bad) { row.l = bad.l; row.t = bad.t; }
+      return JSON.stringify(row);
+    }).join('\n') + '\n';
+    fs.writeFileSync(textPath, out);
+  };
+
+  // Part (a): unreadable tails (>64 KiB last line, torn last line, and large async file) without al re-index ONCE.
+  const longTail = path.join(ompDir, 'qdou-long-tail.jsonl');
+  const tornTail = path.join(ompDir, 'qdou-torn-tail.jsonl');
+  const largeLongTail = path.join(ompDir, 'qdou-large-long-tail.jsonl');
+  const makeLongTail = (tag: string) => [
+    line({ type: 'session', version: 3, id: tag, cwd: '/proj/omp' }),
+    line({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: `${tag}_root` }] } }),
+    line({ type: 'message', id: 'a1', parentId: 'u1', message: { role: 'assistant', content: [{ type: 'text', text: `${tag}_recovered_needle` }] } }),
+    line({ type: 'message', id: 'big-end', parentId: 'a1', message: { role: 'user', content: [{ type: 'text', text: `${tag}_tail ` + 'x'.repeat(70_000) }] } }),
+  ].join('');
+  fs.writeFileSync(longTail, makeLongTail('long'));
+  fs.writeFileSync(largeLongTail, makeLongTail('largelong'));
+  fs.writeFileSync(tornTail, [
+    line({ type: 'session', version: 3, id: 'torn', cwd: '/proj/omp' }),
+    line({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'torn_root' }] } }),
+    line({ type: 'message', id: 'a1', parentId: 'u1', message: { role: 'assistant', content: [{ type: 'text', text: 'torn_recovered_needle' }] } }),
+    line({ type: 'model_usage', id: 'mu1', parentId: 'u1', activeLeafId: 'a1', purpose: 'composer-prediction' }),
+    '{"type":"message","id":"torn-eof","broken', // torn last line -> readSessionTailEntry returns null
+  ].join(''));
+
+  const partAFiles = [longTail, tornTail, largeLongTail];
+  withAsyncBytes(0, () => index.scanSessions(partAFiles.map(ompSource)));
+  index.resetForTests();
+  stripAl(new Set(partAFiles), new Map([
+    [longTail, { l: 'mu-old', t: 'stale_long_only' }],
+    [tornTail, { l: 'mu1', t: 'stale_torn_only' }],
+    [largeLongTail, { l: 'mu-old', t: 'stale_large_only' }],
+  ]));
+  sessionFiles.resetCaches();
+  try {
+    // Direct getSearchText on torn-tail row without al must re-index once and recover text.
+    const tornText = withAsyncBytes(0, () => index.getSearchText(ompSource(tornTail)));
+    assert.ok(tornText.includes('torn_recovered_needle'), 'torn tail without al re-indexed on getSearchText');
+
+    // scanSessions on >64 KiB tail rows without al: sync for small, async for large.
+    const scanA = withAsyncBytes(100_000, () => index.scanSessions([ompSource(longTail)]));
+    assert.equal(scanA.indexing, false);
+    assert.ok(index.getSearchText(ompSource(longTail)).includes('long_recovered_needle'), '>64 KiB tail without al re-indexed synchronously');
+
+    const scanLarge = withAsyncBytes(1024, () => index.scanSessions([ompSource(largeLongTail)]));
+    assert.equal(scanLarge.indexing, true, 'large >64 KiB tail without al queues async re-index');
+    await index.waitForReindex(largeLongTail);
+    assert.ok(index.getSearchText(ompSource(largeLongTail)).includes('largelong_recovered_needle'));
+
+    // After restart, all three persisted al: 1 and do ZERO opens on subsequent scan (re-indexed ONCE).
+    index.resetForTests();
+    sessionFiles.resetCaches();
+    const rowsA = parseValid(textPath);
+    for (const f of partAFiles) {
+      assert.equal(lastLiveRecord(rowsA, f).al, 1, `${path.basename(f)} persisted al: 1 after unreadable-tail re-index`);
+    }
+    let opensAfter = 0;
+    const oSpy = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      if (typeof args[0] === 'string' && partAFiles.includes(args[0])) opensAfter++;
+      return origOpen(...args);
+    });
+    try {
+      const warm = withBudget(0, () => index.scanSessions(partAFiles.map(ompSource)));
+      assert.equal(warm.indexing, false);
+      assert.equal(opensAfter, 0, 'unreadable-tail OMP rows are not re-indexed a second time after restart');
+    } finally { oSpy.mock.restore(); }
+  } finally {
+    for (const f of partAFiles) fs.rmSync(f, { force: true });
+    index.resetForTests();
+  }
+
+  // Part (b): passed hasStaleOmpLeaf check persists al: 1 at the next flush without a write burst.
+  const healthy1 = path.join(ompDir, 'qdou-healthy-1.jsonl');
+  const otherPi = writeSession([userMsg('flush trigger session')]);
+  fs.writeFileSync(healthy1, [
+    line({ type: 'session', version: 3, id: 'qdou-healthy-1', cwd: '/proj/omp' }),
+    line({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'healthy_persist_al_text' }] } }),
+  ].join(''));
+  const healthy1Src = ompSource(healthy1);
+  withAsyncBytes(0, () => index.scanSessions([healthy1Src]));
+  index.resetForTests();
+  stripAl(new Set([healthy1]));
+  sessionFiles.resetCaches();
+  const textSizeBeforeScan = fs.statSync(textPath).size;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    // Scanning healthy pre-deploy OMP file checks tail, sets activeLeafChecked in memory, and schedules NO flush on its own.
+    const s1 = withBudget(0, () => index.scanSessions([healthy1Src]));
+    assert.equal(s1.indexing, false);
+    assert.equal(fs.statSync(textPath).size, textSizeBeforeScan, 'read-only scan does not write text.ndjson immediately');
+    t.mock.timers.tick(1000);
+    assert.equal(fs.statSync(textPath).size, textSizeBeforeScan, 'read-only scan does not schedule its own flush timer');
+
+    // When another session triggers the next flush (500ms timer), healthy1's al: 1 piggybacks onto that flush.
+    index.scanSessions([sourceForFile(otherPi)]);
+    t.mock.timers.tick(500);
+    const afterNextFlush = lastLiveRecord(parseValid(textPath), healthy1);
+    assert.equal(afterNextFlush.al, 1, 'passed hasStaleOmpLeaf check persisted al: 1 at the next flush');
+  } finally {
+    t.mock.timers.reset();
+  }
+  // After restart, healthy1 does ZERO tail reads.
+  index.resetForTests();
+  sessionFiles.resetCaches();
+  let healthy1Opens = 0;
+  const oSpyH = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (args[0] === healthy1) healthy1Opens++;
+    return origOpen(...args);
+  });
+  try {
+    assert.equal(withBudget(0, () => index.scanSessions([healthy1Src])).indexing, false);
+    assert.equal(healthy1Opens, 0, 'persisted al: 1 avoids re-reading healthy OMP tail on restart');
+    assert.equal(index.getSearchText(healthy1Src), 'healthy_persist_al_text');
+  } finally {
+    oSpyH.mock.restore();
+    fs.rmSync(healthy1, { force: true });
+    fs.rmSync(otherPi, { force: true });
+    index.resetForTests();
+  }
+
+  // No write burst: 8 healthy pre-deploy OMP files (~80 KiB text each, readable tail < 64 KiB) drain across multiple flushes (<= ~256 KiB/flush).
+  const burstFiles: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    const f = path.join(ompDir, `qdou-burst-${i}.jsonl`);
+    fs.writeFileSync(f, [
+      line({ type: 'session', version: 3, id: `burst-${i}`, cwd: '/proj/omp' }),
+      line({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: `burst_${i}_a ` + 'b'.repeat(40_000) }] } }),
+      line({ type: 'message', id: 'u2', parentId: 'u1', message: { role: 'user', content: [{ type: 'text', text: `burst_${i}_b ` + 'c'.repeat(40_000) }] } }),
+      line({ type: 'message', id: 'u3', parentId: 'u2', message: { role: 'user', content: [{ type: 'text', text: `burst_${i}_tail` }] } }),
+    ].join(''));
+    burstFiles.push(f);
+  }
+  try {
+    withAsyncBytes(0, () => index.scanSessions(burstFiles.map(ompSource)));
+    index.resetForTests();
+    stripAl(new Set(burstFiles));
+    sessionFiles.resetCaches();
+    const sizePre = fs.statSync(textPath).size;
+    assert.equal(withBudget(0, () => index.scanSessions(burstFiles.map(ompSource))).indexing, false);
+    assert.equal(fs.statSync(textPath).size, sizePre, 'scanning 8 healthy OMP files triggers zero immediate writes');
+
+    // One flush persists a bounded batch (NOT all 8 / 640 KiB in one burst).
+    index.flushIndex();
+    const afterOneFlush = parseValid(textPath);
+    const alCount1 = burstFiles.filter(f => lastLiveRecord(afterOneFlush, f).al === 1).length;
+    assert.ok(alCount1 >= 1 && alCount1 < burstFiles.length, `one flush bounded al writes (persisted ${alCount1}/${burstFiles.length})`);
+
+    // Subsequent flushes drain the remaining files until all 8 have al: 1.
+    for (let step = 0; step < 5; step++) index.flushIndex();
+    const afterAll = parseValid(textPath);
+    assert.equal(burstFiles.filter(f => lastLiveRecord(afterAll, f).al === 1).length, burstFiles.length,
+      'subsequent flushes drained all pending al flags');
+  } finally {
+    for (const f of burstFiles) fs.rmSync(f, { force: true });
+    index.resetForTests();
+  }
+
+  // Guard: an in-memory extended file (< 8 MiB persist threshold) must not write an uncommitted al text row ahead of meta.ndjson.
+  const extFile = path.join(ompDir, 'qdou-ext-guard.jsonl');
+  fs.writeFileSync(extFile, [
+    line({ type: 'session', version: 3, id: 'ext-guard', cwd: '/proj/omp' }),
+    line({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'ext_base' }] } }),
+  ].join(''));
+  const extSrc = ompSource(extFile);
+  try {
+    withAsyncBytes(0, () => index.scanSessions([extSrc]));
+    index.resetForTests();
+    stripAl(new Set([extFile]));
+    sessionFiles.resetCaches();
+    const metaSizeBefore = fs.statSync(metaPath).size;
+    const textSizeBefore = fs.statSync(textPath).size;
+    assert.equal(withBudget(0, () => index.scanSessions([extSrc])).indexing, false); // enters alPending
+    fs.appendFileSync(extFile, line({ type: 'message', id: 'u2', parentId: 'u1', message: { role: 'user', content: [{ type: 'text', text: 'unpersisted_ext' }] } }));
+    assert.equal(withBudget(0, () => index.scanSessions([extSrc])).indexing, false); // extended in memory, meta not persisted
+    index.flushIndex();
+    assert.equal(fs.statSync(metaPath).size, metaSizeBefore, 'meta still at base size');
+    assert.equal(fs.statSync(textPath).size, textSizeBefore, 'did not write uncommitted extended text row ahead of meta');
+  } finally {
+    fs.rmSync(extFile, { force: true });
+    index.resetForTests();
+  }
+});
+
 export {};

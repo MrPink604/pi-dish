@@ -83,6 +83,7 @@ interface IndexState {
   metaLog: NdjsonLog; textLog: NdjsonLog; skillsLog: NdjsonLog;
   meta: Map<string, MetaEntry>; text: Map<string, TextEntry>; skills: Map<string, SkillsEntry>;
   backlog: Map<string, SessionSource>;
+  alPending: Set<string>;
   reindexing: Map<string, Promise<void>>; reindexQueue: Map<string, { candidate: SessionSource; done: () => void }>;
   reindexRunning: number; reindexFailed: Map<string, ReindexFailure>;
   flushTimer: NodeJS.Timeout | null;
@@ -102,6 +103,7 @@ const REINDEX_CHUNK_BYTES = 512 * 1024, REINDEX_YIELD_MS = 6, REINDEX_CONCURRENC
 const REINDEX_PAUSE_STEP_MS = 20, REINDEX_PAUSE_MAX_MS = 30_000, SKILL_HOLD_MAX = 64;
 const FLUSH_MS = 500;
 const FLUSH_BYTES = 1024 * 1024;
+const AL_FLUSH_BUDGET_BYTES = 256 * 1024;
 const SEARCH_IDLE_MS = 15 * 60_000;
 const COMPACT_MIN_DEAD_BYTES = 1_000_000;
 // Bumping a schema version re-indexes stale entries through the bounded backlog.
@@ -375,6 +377,7 @@ function getState(): IndexState {
       text: new Map(),
       skills: new Map(),
       backlog: new Map(), // file -> candidate pending background indexing
+      alPending: new Set(),
       reindexing: new Map(), reindexQueue: new Map(), reindexRunning: 0, reindexFailed: new Map(),
       flushTimer: null,
       building: false,
@@ -524,12 +527,13 @@ function indexFile(st: IndexState, candidate: SessionSource, stats: fs.Stats,
 }
 
 /** Detect pre-deploy OMP rows saved with an activeLeafId side entry as leafId without bumping schema versions. */
-function hasStaleOmpLeaf(candidate: SessionSource, cachedText: TextEntry): boolean {
+function hasStaleOmpLeaf(st: IndexState, candidate: SessionSource, cachedText: TextEntry): boolean {
   if (candidate.profileId !== 'omp-v1' || !cachedText.tree || !cachedText.leafId || cachedText.activeLeafChecked) return false;
   let tail: unknown;
-  try { tail = readSessionTailEntry(candidate); } catch { return false; }
-  if (isRecord(tail) && tail.id === cachedText.leafId && entryActiveLeaf(tail, candidate.profileId) !== tail.id) return true;
+  try { tail = readSessionTailEntry(candidate); } catch { return true; }
+  if (!isRecord(tail) || (tail.id === cachedText.leafId && entryActiveLeaf(tail, candidate.profileId) !== tail.id)) return true;
   cachedText.activeLeafChecked = true;
+  st.alPending.add(candidate.file);
   return false;
 }
 
@@ -551,7 +555,7 @@ function isEntryFresh(st: IndexState, file: string, candidate: SessionSource, st
     cached.ctimeMs === stats.ctimeMs && cached.dev === stats.dev && cached.ino === stats.ino &&
     cachedText.mtimeMs === stats.mtimeMs && cachedText.size === stats.size &&
     cachedSkills.mtimeMs === stats.mtimeMs && cachedSkills.size === stats.size &&
-    !hasStaleOmpLeaf(candidate, cachedText));
+    !hasStaleOmpLeaf(st, candidate, cachedText));
 }
 
 /**
@@ -643,15 +647,40 @@ function setEntry<T extends IndexEntry>(map: Map<string, T>, log: NdjsonLog, fil
 }
 
 /** Flush order: text -> skills -> meta (commit marker). */
-function flushOrder(st: IndexState): boolean {
+function flushOrder(st: IndexState, onTextFlushed?: () => void): boolean {
   if (!st.textLog.flush()) { st.skillsLog.discardBuffer(); st.metaLog.discardBuffer(true); return false; }
+  onTextFlushed?.();
   if (!st.skillsLog.flush()) { st.metaLog.discardBuffer(true); return false; }
   return st.metaLog.flush();
 }
 
+/** Piggyback a bounded batch of passed OMP al:1 checks onto the next flush without a write burst. */
+function stageAlPending(st: IndexState): string[] {
+  if (!st.alPending.size) return [];
+  const staged: string[] = [];
+  let bytes = 0;
+  for (const file of [...st.alPending]) {
+    const meta = st.meta.get(file), text = st.text.get(file);
+    if (!meta || !text || !text.activeLeafChecked || meta.size !== meta.persistedSize ||
+        text.size !== meta.size || text.mtimeMs !== meta.mtimeMs) {
+      st.alPending.delete(file);
+      continue;
+    }
+    const est = text._bytes || 0;
+    if (staged.length > 0 && bytes + est > AL_FLUSH_BUDGET_BYTES) break;
+    let row: unknown;
+    try { row = encodeText(file, text); } catch { st.alPending.delete(file); continue; }
+    setEntry(st.text, st.textLog, file, text, () => row);
+    staged.push(file);
+    bytes += text._bytes || 0;
+  }
+  return staged;
+}
+
 function flushLogs(st: IndexState): boolean {
   if (st.flushTimer) { clearTimeout(st.flushTimer); st.flushTimer = null; }
-  if (!flushOrder(st)) return false;
+  const stagedAl = stageAlPending(st);
+  if (!flushOrder(st, () => { for (const f of stagedAl) st.alPending.delete(f); })) return false;
   if (st.textLog.needsCompaction() || st.skillsLog.needsCompaction() || st.metaLog.needsCompaction()) {
     // Commit unpersisted in-memory extensions before single-log compaction overwrites their base.
     let staged = false;
@@ -675,7 +704,7 @@ function flushLogs(st: IndexState): boolean {
       staged = true;
     }
     if (staged && !flushOrder(st)) return false;
-    if (st.textLog.needsCompaction()) compactText(st);
+    if (st.textLog.needsCompaction()) { compactText(st); if (st.textLog.deadBytes === 0) st.alPending.clear(); }
     if (st.skillsLog.needsCompaction()) compactSkills(st);
     if (st.metaLog.needsCompaction()) compactMeta(st);
   }
@@ -692,6 +721,7 @@ function scheduleFlush(st: IndexState): void {
 }
 
 function persistEntries(st: IndexState, file: string, meta: MetaEntry, text: TextEntry, skills: SkillsEntry, flushNow = false): void {
+  st.alPending.delete(file);
   setEntry(st.text, st.textLog, file, text, encodeText);
   setEntry(st.skills, st.skillsLog, file, skills, encodeSkills);
   setEntry(st.meta, st.metaLog, file, meta, encodeMeta);
@@ -709,6 +739,7 @@ function dropEntry(st: IndexState, file: string): void {
   }
   scheduleFlush(st);
   st.backlog.delete(file);
+  st.alPending.delete(file);
   st.reindexFailed.delete(file);
   forgetCacheLifetimeFile(file);
 }
@@ -1037,7 +1068,7 @@ export function getSearchText(input: SessionSource): string {
       meta.info.sessionKey === candidate.sessionKey && meta.info.nativeSessionId === candidate.nativeSessionId &&
       meta.profileId === candidate.profileId && meta.profileVersion === candidate.profileVersion &&
       meta.ctimeMs === stats.ctimeMs && meta.dev === stats.dev && meta.ino === stats.ino &&
-      cached.mtimeMs === stats.mtimeMs && cached.size === stats.size && !hasStaleOmpLeaf(candidate, cached)) {
+      cached.mtimeMs === stats.mtimeMs && cached.size === stats.size && !hasStaleOmpLeaf(st, candidate, cached)) {
     try { return searchText(file, cached); } catch { st.text.delete(file); /* Log removed/replaced: rebuild. */ }
   }
   if (st.reindexing.has(file)) return sameInodeText();

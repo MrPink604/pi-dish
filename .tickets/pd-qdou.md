@@ -12,9 +12,9 @@ tags: [omp, perf, ui]
 # OMP activeLeafId: unreadable tail re-index, persist al flag, empty-branch UI note
 
 Follow-up nits from pd-v5p6 review (1072580f):
-(a) src/core/session-index.ts:527 — hasStaleOmpLeaf treats an unreadable tail (last line >64 KiB or torn) as healthy, so an old wrong pre-deploy search row stays wrong until the file grows. Fix: if the tail is unreadable and the row has no al flag, re-index once.
-(b) src/core/session-index.ts:532 — a passed hasStaleOmpLeaf check sets activeLeafChecked only in memory, so every restart re-reads all healthy OMP tails (~60-70 ms for ~1,300 files). Fix: persist the al: 1 flag at the next flush.
-(c) UI — a session whose active branch is empty (activeLeafId: null, matching omp) shows no messages. Add a short 'active branch is empty' note in the UI.
+(a) [DONE] src/core/session-index.ts — `hasStaleOmpLeaf` now returns `true` when `readSessionTailEntry` returns a non-record (last line >64 KiB or torn) or throws and the row has no `al: 1` flag, so the file re-indexes once and persists `al: 1`.
+(b) [DONE] src/core/session-index.ts — a passed `hasStaleOmpLeaf` check queues the file in `alPending` (no immediate write or timer) and piggybacks up to 256 KiB per flush onto the next `flushLogs` (or clears all on `compactText`), avoiding a write burst while persisting `al: 1` across restarts.
+(c) [LEFT OPEN - UI lane] UI — a session whose active branch is empty (activeLeafId: null, matching omp) shows no messages. Add a short 'active branch is empty' note in the UI.
 
 ## Progress
 
