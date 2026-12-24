@@ -7535,6 +7535,11 @@ test('always-failing large file stays listed during backoff and active-only list
     assert.equal(duringBackoff.status, 200);
     assert.equal(duringBackoff.body.indexing, false, 'backoff clears indexing flag');
     assert.ok(records(duringBackoff.body.previous).find(r => r.id === failId), 'failing large file stays listed during backoff');
+    // Shrinking a failing file below the async threshold must drop its placeholder row.
+    fs.writeFileSync(failFile, JSON.stringify({ type: 'session', version: 3, id: failId, cwd: realCwd }) + '\n');
+    const afterShrink = await get('/api/sessions');
+    assert.equal(afterShrink.status, 200);
+    assert.equal(records(afterShrink.body.previous).find(r => r.id === failId), undefined, 'shrunk failing file drops placeholder row');
     fs.openSync = origOpen;
 
     // 2. Active-only list (/api/sessions?active=1) sets indexing:true while an active session is re-indexing.

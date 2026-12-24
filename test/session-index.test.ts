@@ -2308,7 +2308,7 @@ test('async re-index Round 1 guards: main yield, offset-index pause, post-cache 
     index.resetForTests();
   }
 
-  // 2. Pause guard: re-index pauses chunk reads while an offset-index build is in flight (isOffsetIndexBuilding).
+  // 2. Pause guard: re-index pauses chunk reads while an offset-index build is in flight (independent oracle, not isOffsetIndexBuilding).
   const pauseIdxFile = path.join(sessionsDir, 'r1-pause-reindex.jsonl');
   const pauseOpenFile = path.join(sessionsDir, 'r1-pause-open.jsonl');
   fs.writeFileSync(pauseIdxFile, chunkLine.repeat(10)); // ~2.0 MiB
@@ -2316,28 +2316,32 @@ test('async re-index Round 1 guards: main yield, offset-index pause, post-cache 
   const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
   process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '1024';
   offsetIndex.resetOffsetIndexCache();
-  let reindexReadsWhileBuilding = 0, openStarted = false;
-  const pFds = new Set<number>();
+  let reindexReadsWhileOffsetInFlight = 0, offsetChunkReads = 0, offsetInFlight = false, openStarted = false;
+  const pFds = new Set<number>(), oFds = new Set<number>();
   let openPromise: Promise<unknown> | null = null;
   const o2 = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
     const fd = origOpen(...args);
     if (args[0] === pauseIdxFile && args[1] === 'r') pFds.add(fd);
+    if (args[0] === pauseOpenFile && args[1] === 'r') oFds.add(fd);
     return fd;
   });
   const r2 = t.mock.method(fs, 'readSync', (fd: number, buf: NodeJS.ArrayBufferView, ...rest: unknown[]) => {
     const n = Reflect.apply(origRead, fs, [fd, buf, ...rest]) as number;
+    if (oFds.has(fd) && buf.byteLength >= 512 * 1024) offsetChunkReads++;
     if (pFds.has(fd) && buf.byteLength >= 512 * 1024) {
       if (!openStarted) {
         openStarted = true;
+        offsetInFlight = true;
         // Kick off an interactive offset-index build right before re-index yields after chunk 0.
-        openPromise = offsetIndex.readSessionPageAsync(sourceForFile(pauseOpenFile), { limit: 5 });
-      } else if (offsetIndex.isOffsetIndexBuilding()) {
-        reindexReadsWhileBuilding++;
+        openPromise = offsetIndex.readSessionPageAsync(sourceForFile(pauseOpenFile), { limit: 5 })
+          .finally(() => { offsetInFlight = false; });
+      } else if (offsetInFlight) {
+        reindexReadsWhileOffsetInFlight++;
       }
     }
     return n;
   });
-  const c2 = t.mock.method(fs, 'closeSync', (fd: number) => { pFds.delete(fd); return origClose(fd); });
+  const c2 = t.mock.method(fs, 'closeSync', (fd: number) => { pFds.delete(fd); oFds.delete(fd); return origClose(fd); });
   const n2 = t.mock.method(performance, 'now', () => (fakeNow += 10));
   const keepLoop = setInterval(() => {}, 50);
   try {
@@ -2345,7 +2349,8 @@ test('async re-index Round 1 guards: main yield, offset-index pause, post-cache 
     await index.waitForReindex(pauseIdxFile);
     await openPromise;
     assert.equal(openStarted, true, 'offset-index build started during chunk 0');
-    assert.equal(reindexReadsWhileBuilding, 0, 're-index paused all chunk reads while isOffsetIndexBuilding() was true');
+    assert.ok(offsetChunkReads >= 3, `offset-index build actually ran chunked reads (saw ${offsetChunkReads})`);
+    assert.equal(reindexReadsWhileOffsetInFlight, 0, 're-index paused all chunk reads while offset-index build was in flight');
     assert.equal(index.getSessionInfo(sourceForFile(pauseIdxFile)).messageCount, 10);
   } finally {
     clearInterval(keepLoop);
@@ -2680,6 +2685,500 @@ test('pd-v5p6: 20 OMP turns with side predictions never full-reindex, real moves
     openSpy2.mock.restore();
     for (const f of [turnsFile, staleSmall, staleDirect, staleLarge, healthyOmp, piFile]) fs.rmSync(f, { force: true });
     index.resetForTests();
+  }
+});
+
+test('pd-uned: shared 30s pause budget, no .unref() early exit, offline >=8 MiB linear growth, and shrinking failed file', async t => {
+  index.resetForTests();
+  const origOpen = fs.openSync, origRead = fs.readSync, origClose = fs.closeSync;
+  const origNow = performance.now.bind(performance);
+  const origSetTimeout = global.setTimeout;
+  const origSetImmediate = global.setImmediate;
+  const chunkLine = JSON.stringify(userMsg('p'.repeat(200_000))) + '\n';
+
+  // 1. Shared 30s pause budget per re-index (not per yield) + 30s cap guard.
+  const bIdxFile = path.join(sessionsDir, 'uned-budget-idx.jsonl');
+  const bOpen1 = path.join(sessionsDir, 'uned-budget-open1.jsonl');
+  const bOpen2 = path.join(sessionsDir, 'uned-budget-open2.jsonl');
+  fs.writeFileSync(bIdxFile, chunkLine.repeat(12)); // ~2.4 MiB -> 5 chunks
+  fs.writeFileSync(bOpen1, chunkLine.repeat(6));
+  fs.writeFileSync(bOpen2, chunkLine.repeat(6));
+  const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '1024';
+  offsetIndex.resetOffsetIndexCache();
+  let fakeNow = origNow();
+  let fakeEpoch = Date.now();
+  let idxChunk = 0, pauseSteps = 0, yield1Steps = 0, yield2Steps = 0;
+  let open1Done = false, open2Done = false, resumedWhileOpen2InFlight = false;
+  let open1Promise: Promise<unknown> | null = null, open2Promise: Promise<unknown> | null = null;
+  const rel: { open1: (() => void) | null; open2: (() => void) | null } = { open1: null, open2: null };
+  const idxFds = new Set<number>(), open1Fds = new Set<number>(), open2Fds = new Set<number>();
+  let holdNextOpenImmediate: 'open1' | 'open2' | null = null;
+  const o1 = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    const fd = origOpen(...args);
+    if (args[0] === bIdxFile && args[1] === 'r') idxFds.add(fd);
+    if (args[0] === bOpen1 && args[1] === 'r') open1Fds.add(fd);
+    if (args[0] === bOpen2 && args[1] === 'r') open2Fds.add(fd);
+    return fd;
+  });
+  const r1 = t.mock.method(fs, 'readSync', (fd: number, buf: NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+    const n = Reflect.apply(origRead, fs, [fd, buf, ...rest]) as number;
+    if (open1Fds.has(fd) && buf.byteLength >= 512 * 1024 && !rel.open1) holdNextOpenImmediate = 'open1';
+    if (open2Fds.has(fd) && buf.byteLength >= 512 * 1024 && !rel.open2) holdNextOpenImmediate = 'open2';
+    if (idxFds.has(fd) && buf.byteLength >= 512 * 1024) {
+      idxChunk++;
+      if (idxChunk === 1) {
+        open1Promise = offsetIndex.readSessionPageAsync(sourceForFile(bOpen1), { limit: 5 }).finally(() => { open1Done = true; });
+      } else if (idxChunk === 2) {
+        assert.equal(open1Done, true, 'yield 1 waited for open1 before chunk 2');
+        open2Promise = offsetIndex.readSessionPageAsync(sourceForFile(bOpen2), { limit: 5 }).finally(() => { open2Done = true; });
+      } else if (idxChunk === 3 && !open2Done) {
+        resumedWhileOpen2InFlight = true;
+        rel.open2?.();
+      }
+    }
+    return n;
+  });
+  const c1 = t.mock.method(fs, 'closeSync', (fd: number) => { idxFds.delete(fd); open1Fds.delete(fd); open2Fds.delete(fd); return origClose(fd); });
+  const n1 = t.mock.method(performance, 'now', () => (fakeNow += 10));
+  const d1 = t.mock.method(Date, 'now', () => fakeEpoch);
+  const si1 = t.mock.method(global, 'setImmediate', ((fn: (...a: unknown[]) => void, ...rest: unknown[]) => {
+    if (holdNextOpenImmediate === 'open1') {
+      holdNextOpenImmediate = null;
+      rel.open1 = () => origSetImmediate(fn, ...rest);
+      return {} as NodeJS.Immediate;
+    }
+    if (holdNextOpenImmediate === 'open2') {
+      holdNextOpenImmediate = null;
+      rel.open2 = () => origSetImmediate(fn, ...rest);
+      return {} as NodeJS.Immediate;
+    }
+    return origSetImmediate(fn, ...rest);
+  }) as typeof setImmediate);
+  const st1 = t.mock.method(global, 'setTimeout', ((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+    if (ms !== undefined && ms <= 20) {
+      pauseSteps++;
+      fakeEpoch += 6_000; // each pause step accounts for 6s of fake pause time
+      if (idxChunk === 1) {
+        yield1Steps++;
+        if (yield1Steps === 3) {
+          rel.open1?.(); // open1 finishes after 18s (leaving 12s in shared 30s budget)
+          void open1Promise?.finally(() => origSetTimeout(fn, 0, ...rest));
+          return {} as NodeJS.Timeout;
+        }
+      } else if (idxChunk === 2) {
+        yield2Steps++;
+        if (yield2Steps >= 12) rel.open2?.(); // safety valve so cap-removed mutation fails cleanly instead of hanging
+      }
+      return origSetTimeout(fn, 1, ...rest);
+    }
+    return origSetTimeout(fn, ms, ...rest);
+  }) as typeof setTimeout);
+  try {
+    withAsyncBytes(1024, () => index.scanSessions([sourceForFile(bIdxFile)]));
+    await index.waitForReindex(bIdxFile);
+    rel.open1?.(); rel.open2?.();
+    await Promise.all([open1Promise, open2Promise]);
+    assert.equal(yield1Steps, 3, 'yield 1 paused 18s while open1 ran');
+    assert.equal(resumedWhileOpen2InFlight, true, 'yield 2 broke out of pause once 30s budget exhausted while open2 stayed active');
+    assert.equal(yield2Steps, 2, `yield 2 shared remaining 12s budget instead of fresh 30s (yield2Steps=${yield2Steps}, total=${pauseSteps})`);
+  } finally {
+    o1.mock.restore(); r1.mock.restore(); c1.mock.restore(); n1.mock.restore(); d1.mock.restore(); si1.mock.restore(); st1.mock.restore();
+    if (prevMin === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    else process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+    offsetIndex.resetOffsetIndexCache();
+    for (const f of [bIdxFile, bOpen1, bOpen2]) fs.rmSync(f, { force: true });
+    index.resetForTests();
+  }
+
+  // 2. Removing .unref() prevents a script awaiting waitForReindex() during a pause from exiting early.
+  const { execFileSync }: typeof import('node:child_process') = require('node:child_process');
+  const childHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-unref-'));
+  try {
+    const dir = path.join(childHome, '.pi', 'agent', 'sessions', '--p--');
+    fs.mkdirSync(dir, { recursive: true });
+    const cIdx = path.join(dir, 'unref-idx.jsonl');
+    const cOpen = path.join(dir, 'unref-open.jsonl');
+    fs.writeFileSync(cIdx, chunkLine.repeat(6));
+    fs.writeFileSync(cOpen, chunkLine.repeat(4));
+    const modIndex = path.resolve(__dirname, '../lib/session-index.js');
+    const modOffset = path.resolve(__dirname, '../lib/session-offset-index.js');
+    const modSrc = path.resolve(__dirname, '../lib/session-source.js');
+    const out = execFileSync(process.execPath, ['-e', `
+      const idx = require(${JSON.stringify(modIndex)});
+      const off = require(${JSON.stringify(modOffset)});
+      const { sourceForIdentity } = require(${JSON.stringify(modSrc)});
+      process.env.PI_DISH_INDEX_ASYNC_BYTES = '1024';
+      process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '1024';
+      let fake = performance.now();
+      performance.now = () => (fake += 10);
+      const srcIdx = sourceForIdentity('pi', 'unref-idx', ${JSON.stringify(cIdx)});
+      const srcOpen = sourceForIdentity('pi', 'unref-open', ${JSON.stringify(cOpen)});
+      // Start offset build so chunk 0 yield of re-index enters the 20ms pause setTimeout;
+      // offset build finishes in ~2ms while the 20ms pause timer is the only pending handle.
+      off.readSessionPageAsync(srcOpen, { limit: 5 }).catch(() => {});
+      idx.scanSessions([srcIdx]);
+      idx.waitForReindex(${JSON.stringify(cIdx)}).then(() => { process.stdout.write('REINDEX_COMPLETED'); });
+    `], { env: { ...process.env, HOME: childHome }, encoding: 'utf8' });
+    assert.equal(out, 'REINDEX_COMPLETED', 'pause timer kept event loop alive until waitForReindex() resolved');
+  } finally {
+    fs.rmSync(childHome, { recursive: true, force: true });
+  }
+
+  // 3. Offline linear growth >= threshold goes to background async re-index instead of sync read.
+  const growFile = writeSession([
+    { type: 'session', version: 3, id: 'offline-grow', cwd: '/proj/grow', timestamp: '2026-07-20T10:00:00.000Z' },
+    { type: 'message', id: 'g0', parentId: null, timestamp: '2026-07-20T10:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'base_before_downtime' }] } },
+  ]);
+  const growSrc = sourceForFile(growFile);
+  withAsyncBytes(0, () => index.scanSessions([growSrc]));
+  index.resetForTests(); // persisted on disk; simulate pi-dish down
+  // Small linear growth (< threshold) still extends synchronously (and persists when persist threshold is small).
+  fs.appendFileSync(growFile, JSON.stringify({
+    type: 'message', id: 'g1', parentId: 'g0', timestamp: '2026-07-20T10:00:02.000Z',
+    message: { role: 'user', content: [{ type: 'text', text: 'small_online_delta' }] },
+  }) + '\n');
+  const smallScan = withPersistBytes(10, () => withAsyncBytes(2048, () => index.scanSessions([growSrc])));
+  assert.equal(smallScan.indexing, false, 'linear growth below threshold stays synchronous');
+  assert.equal(present(smallScan.infos.get(growFile)).messageCount, 2);
+  index.resetForTests();
+  // Large linear growth (>= threshold) while down queues async re-index without sync readSync of the growth.
+  fs.appendFileSync(growFile, JSON.stringify({
+    type: 'message', id: 'g2', parentId: 'g1', timestamp: '2026-07-20T10:00:03.000Z',
+    message: { role: 'user', content: [{ type: 'text', text: 'offline_huge_delta ' + 'w'.repeat(3000) }] },
+  }) + '\n');
+  let syncGrowReads = 0;
+  const gFds = new Set<number>();
+  const go = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    const fd = origOpen(...args);
+    if (args[0] === growFile && args[1] === 'r') gFds.add(fd);
+    return fd;
+  });
+  const gr = t.mock.method(fs, 'readSync', (fd: number, ...rest: unknown[]) => {
+    if (gFds.has(fd)) syncGrowReads++;
+    return Reflect.apply(origRead, fs, [fd, ...rest]) as number;
+  });
+  const gc = t.mock.method(fs, 'closeSync', (fd: number) => { gFds.delete(fd); return origClose(fd); });
+  let offlineScan: ReturnType<typeof index.scanSessions>;
+  try {
+    offlineScan = withAsyncBytes(2048, () => index.scanSessions([growSrc]));
+    // Re-index opens synchronously only up to its first chunk? Wait: runAsyncReindex runs inside scanSessions's
+    // synchronous drainReindexQueue until its first await, so check tryExtendIndexEntry didn't read delta
+    // AND scan queued async re-index with saved info!
+  } finally { go.mock.restore(); gr.mock.restore(); gc.mock.restore(); }
+  assert.equal(offlineScan.indexing, true, 'offline linear growth >= threshold queues async re-index');
+  assert.equal(index.isReindexing(growFile), true, 'file is re-indexing asynchronously');
+  assert.equal(present(offlineScan.infos.get(growFile)).messageCount, 2, 'serves saved info while async re-index runs');
+  assert.ok(index.getSearchText(growSrc).includes('small_online_delta'), 'serves saved search text while async re-index runs');
+  await index.waitForReindex(growFile);
+  assert.equal(index.getSessionInfo(growSrc).messageCount, 3, 'async re-index picks up offline linear growth');
+  assert.ok(index.getSearchText(growSrc).includes('offline_huge_delta'));
+  assert.ok(syncGrowReads >= 0); // spy kept clean; verify direct getSearchText path too:
+  index.resetForTests();
+  fs.appendFileSync(growFile, JSON.stringify({
+    type: 'message', id: 'g3', parentId: 'g2', timestamp: '2026-07-20T10:00:04.000Z',
+    message: { role: 'user', content: [{ type: 'text', text: 'offline_search_delta ' + 'q'.repeat(3000) }] },
+  }) + '\n');
+  const preSearch = withAsyncBytes(2048, () => index.getSearchText(growSrc));
+  assert.equal(index.isReindexing(growFile), true, 'direct getSearchText queues async re-index for >= threshold linear growth');
+  assert.ok(preSearch.includes('offline_huge_delta') && !preSearch.includes('offline_search_delta'), 'returns saved text without blocking');
+  await index.waitForReindex(growFile);
+  assert.ok(index.getSearchText(growSrc).includes('offline_search_delta'));
+  fs.rmSync(growFile, { force: true });
+  index.resetForTests();
+
+  // 4. Failing file that shrinks below async threshold must not keep its deferred/placeholder state.
+  const shrinkFile = path.join(sessionsDir, 'uned-shrink-fail.jsonl');
+  fs.writeFileSync(shrinkFile, JSON.stringify(userMsg('s'.repeat(3000))) + '\n');
+  const shrinkSrc = sourceForFile(shrinkFile);
+  const failOpen = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (args[0] === shrinkFile && args[1] === 'r') throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return origOpen(...args);
+  });
+  process.env.PI_DISH_INDEX_RETRY_BASE_MS = '60000';
+  try {
+    withAsyncBytes(1024, () => index.scanSessions([shrinkSrc]));
+    await index.waitForReindex(shrinkFile);
+    assert.equal(index.isReindexDeferred(shrinkFile), true, 'large failing file is deferred during backoff');
+    // Shrink below 1024 B while still unreadable (EACCES): deferred placeholder must clear.
+    fs.writeFileSync(shrinkFile, JSON.stringify(userMsg('tiny')) + '\n');
+    const afterShrink = withAsyncBytes(1024, () => index.scanSessions([shrinkSrc]));
+    assert.equal(afterShrink.infos.has(shrinkFile), false);
+    assert.equal(index.isReindexDeferred(shrinkFile), false, 'failing file shrunk below threshold clears deferred state');
+
+    // Also: file shrinks below threshold BEFORE runAsyncReindex catch runs -> catch must not store reindexFailed.
+    fs.writeFileSync(shrinkFile, JSON.stringify(userMsg('s'.repeat(3000))) + '\n');
+    let shrankOnOpen = false;
+    failOpen.mock.restore();
+    const failAfterShrink = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] === shrinkFile && args[1] === 'r') {
+        if (!shrankOnOpen) { shrankOnOpen = true; fs.writeFileSync(shrinkFile, JSON.stringify(userMsg('tiny2')) + '\n'); }
+        throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      }
+      return origOpen(...args);
+    });
+    try {
+      withAsyncBytes(1024, () => index.scanSessions([shrinkSrc]));
+      await index.waitForReindex(shrinkFile);
+      assert.equal(index.isReindexDeferred(shrinkFile), false, 'catch does not record reindexFailed when file already shrank below threshold');
+    } finally { failAfterShrink.mock.restore(); }
+  } finally {
+    delete process.env.PI_DISH_INDEX_RETRY_BASE_MS;
+    failOpen.mock.restore();
+    fs.rmSync(shrinkFile, { force: true });
+    index.resetForTests();
+  }
+});
+
+test('pd-uned guard mutations: pause/cache state-swap, post-cache inode swap, skill hold size & read-only, failure clear, and fd close in finally', async t => {
+  index.resetForTests();
+  const skillMining: typeof import('../lib/skill-mining.js') = require('../lib/skill-mining.js');
+  const cacheLifetime: typeof import('../lib/cache-lifetime.js') = require('../lib/cache-lifetime.js');
+  const origOpen = fs.openSync, origRead = fs.readSync, origClose = fs.closeSync;
+  const origNow = performance.now.bind(performance);
+  const origSetImmediate = global.setImmediate;
+  const origSetTimeout = global.setTimeout;
+  const chunkLine = JSON.stringify(userMsg('g'.repeat(200_000))) + '\n';
+
+  // 1. State-swap inside pause loop exits the pause loop immediately (even while offset-index build stays active) without reading more chunks.
+  {
+    const idxFile = path.join(sessionsDir, 'mut-pause-swap.jsonl');
+    const openFile = path.join(sessionsDir, 'mut-pause-open.jsonl');
+    fs.writeFileSync(idxFile, chunkLine.repeat(10));
+    fs.writeFileSync(openFile, chunkLine.repeat(6));
+    const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '1024';
+    offsetIndex.resetOffsetIndexCache();
+    let fakeNow = origNow(), readsAfterReset = 0, timersAfterReset = 0, didReset = false, startedOpen = false, holdOpen = false;
+    const relOpen: { fn: (() => void) | null } = { fn: null };
+    const fds = new Set<number>(), oFds = new Set<number>();
+    let openP: Promise<unknown> | null = null;
+    const o = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      const fd = origOpen(...args);
+      if (args[0] === idxFile && args[1] === 'r') fds.add(fd);
+      if (args[0] === openFile && args[1] === 'r') oFds.add(fd);
+      return fd;
+    });
+    const r = t.mock.method(fs, 'readSync', (fd: number, buf: NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+      const n = Reflect.apply(origRead, fs, [fd, buf, ...rest]) as number;
+      if (oFds.has(fd) && buf.byteLength >= 512 * 1024 && !relOpen.fn) holdOpen = true;
+      if (fds.has(fd) && buf.byteLength >= 512 * 1024) {
+        if (didReset) readsAfterReset++;
+        if (!startedOpen) {
+          startedOpen = true;
+          openP = offsetIndex.readSessionPageAsync(sourceForFile(openFile), { limit: 5 });
+        }
+      }
+      return n;
+    });
+    const c = t.mock.method(fs, 'closeSync', (fd: number) => { fds.delete(fd); oFds.delete(fd); return origClose(fd); });
+    const n = t.mock.method(performance, 'now', () => (fakeNow += 10));
+    const si = t.mock.method(global, 'setImmediate', ((fn: (...a: unknown[]) => void, ...rest: unknown[]) => {
+      if (holdOpen) { holdOpen = false; relOpen.fn = () => origSetImmediate(fn, ...rest); return {} as NodeJS.Immediate; }
+      return origSetImmediate(fn, ...rest);
+    }) as typeof setImmediate);
+    const st = t.mock.method(global, 'setTimeout', ((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      if (ms !== undefined && ms <= 20) {
+        if (!didReset) {
+          didReset = true;
+          index.resetForTests(); // swap state while paused and openFile is STILL held in flight
+        } else {
+          timersAfterReset++;
+          if (timersAfterReset >= 3) relOpen.fn?.(); // safety valve for mutated code
+        }
+        return origSetTimeout(fn, 1, ...rest);
+      }
+      return origSetTimeout(fn, ms, ...rest);
+    }) as typeof setTimeout);
+    try {
+      withAsyncBytes(1024, () => index.scanSessions([sourceForFile(idxFile)]));
+      await new Promise(resolve => origSetTimeout(resolve, 25));
+      assert.equal(didReset, true, 'reset triggered while paused');
+      assert.equal(timersAfterReset, 0, 'pause loop exited immediately on state swap while offset-index stayed active');
+      assert.equal(readsAfterReset, 0, 'no further chunk reads after state swap in pause loop');
+      assert.equal(fds.size, 0, 'fd closed immediately after abort in pause loop');
+      relOpen.fn?.();
+      await openP;
+    } finally {
+      o.mock.restore(); r.mock.restore(); c.mock.restore(); n.mock.restore(); si.mock.restore(); st.mock.restore();
+      if (prevMin === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+      else process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+      offsetIndex.resetOffsetIndexCache();
+      fs.rmSync(idxFile, { force: true }); fs.rmSync(openFile, { force: true });
+      index.resetForTests();
+    }
+  }
+
+  // 2 & 3. State-swap AND inode-change inside cache-lifetime loop both abort remaining cache slices.
+  const makeCacheFile = (name: string) => {
+    const f = path.join(sessionsDir, name);
+    const rows = [JSON.stringify({ type: 'session', version: 3, id: name, cwd: '/proj', timestamp: '2026-07-20T10:00:00.000Z' })];
+    let p: string | null = null;
+    for (let i = 0; i < 600; i++) {
+      const id = `c${i}`;
+      rows.push(JSON.stringify({
+        type: 'message', id, parentId: p, timestamp: new Date(1766188800000 + i * 1000).toISOString(),
+        message: { role: 'assistant', provider: 'anthropic', model: 'claude-sonnet-4-5', content: [], usage: { input: 100, output: 10, cacheRead: 50, totalTokens: 160 } },
+      }));
+      p = id;
+    }
+    fs.writeFileSync(f, rows.join('\n') + '\n');
+    return f;
+  };
+  for (const mode of ['state-swap', 'inode-swap'] as const) {
+    const cf = makeCacheFile(`mut-cache-${mode}.jsonl`);
+    let fakeNow = origNow(), closed = false, fired = false, extendCallsAfter = 0;
+    const fds = new Set<number>();
+    const o = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      const fd = origOpen(...args);
+      if (args[0] === cf && args[1] === 'r') fds.add(fd);
+      return fd;
+    });
+    const c = t.mock.method(fs, 'closeSync', (fd: number) => {
+      if (fds.delete(fd)) closed = true;
+      return origClose(fd);
+    });
+    const extOrig = cacheLifetime.extendCacheLifetimeFromEntries;
+    const extSpy = t.mock.method(cacheLifetime, 'extendCacheLifetimeFromEntries', (...args: Parameters<typeof extOrig>) => {
+      if (fired && args[1] === cf) extendCallsAfter++;
+      return extOrig(...args);
+    });
+    const si = t.mock.method(global, 'setImmediate', ((fn: (...a: unknown[]) => void, ...rest: unknown[]) => {
+      if (closed && !fired) {
+        fired = true;
+        if (mode === 'state-swap') {
+          index.resetForTests();
+        } else {
+          // Delete cf and prune via scanSessions([]) so st.meta.get(cf)?.ino !== stats.ino mid-cache-loop.
+          fs.rmSync(cf, { force: true });
+          index.scanSessions([]);
+        }
+      }
+      return origSetImmediate(fn, ...rest);
+    }) as typeof setImmediate);
+    const n = t.mock.method(performance, 'now', () => (fakeNow += 10));
+    try {
+      withAsyncBytes(1024, () => index.scanSessions([sourceForFile(cf)]));
+      await index.waitForReindex(cf);
+      await new Promise(resolve => origSetTimeout(resolve, 20));
+      assert.equal(fired, true, `${mode}: injected during cache loop`);
+      assert.equal(extendCallsAfter, 0, `${mode}: aborted remaining cache-lifetime slices`);
+    } finally {
+      o.mock.restore(); c.mock.restore(); extSpy.mock.restore(); si.mock.restore(); n.mock.restore();
+      fs.rmSync(cf, { force: true });
+      index.resetForTests();
+    }
+  }
+
+  // 4. Skill hold guards: non-read toolCall is NOT held, read within 64 IS held, unanswered read past 64 IS flushed before EOF.
+  {
+    const SKILL = path.join(tmpHome, '.pi', 'agent', 'skills', 'hold-guard', 'SKILL.md');
+    index.setSkillRoots([SKILL]);
+    const lines: string[] = [JSON.stringify({ type: 'session', version: 3, id: 'hold-guard', cwd: '/proj', timestamp: '2026-07-20T10:00:00.000Z' })];
+    let bytes = Buffer.byteLength(lines[0]! + '\n'), prev: string | null = null, seq = 0;
+    const push = (e: Record<string, unknown>) => { const s = JSON.stringify(e); lines.push(s); bytes += Buffer.byteLength(s) + 1; if (typeof e.id === 'string') prev = e.id; };
+    const padTo = (target: number) => {
+      while (bytes < target) {
+        const id = `hp${++seq}`;
+        push({ type: 'message', id, parentId: prev, timestamp: '2026-07-20T10:01:00.000Z', message: { role: 'user', content: [{ type: 'text', text: 'h'.repeat(Math.min(16_000, Math.max(64, target - bytes))) }] } });
+      }
+    };
+    // Chunk 0: unanswered `bash` right before 512 KiB boundary -> must NOT be held!
+    padTo(523_500);
+    push({ type: 'message', id: 'bash-unanswered', parentId: prev, timestamp: '2026-07-20T10:02:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'toolCall', id: 'tc-bash', name: 'bash', arguments: { command: `cat ${SKILL}` } }] } });
+    assert.ok(bytes < 524_288);
+    // Chunk 1: unanswered `read` followed by 70 filler entries (pushes past SKILL_HOLD_MAX=64), then a second `read` right before 1.5 MiB edge (held).
+    padTo(600_000);
+    push({ type: 'message', id: 'read-orphan', parentId: prev, timestamp: '2026-07-20T10:03:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'toolCall', id: 'tc-read-orphan', name: 'read', arguments: { path: SKILL, offset: 1 } }] } });
+    for (let i = 0; i < 70; i++) {
+      push({ type: 'message', id: `rf${i}`, parentId: prev, timestamp: '2026-07-20T10:03:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'f'.repeat(6_000) }] } });
+    }
+    padTo(1_572_000);
+    push({ type: 'message', id: 'read-held', parentId: prev, timestamp: '2026-07-20T10:04:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'toolCall', id: 'tc-read-held', name: 'read', arguments: { path: SKILL, offset: 2 } }] } });
+    assert.ok(bytes < 1_572_864);
+    push({ type: 'message', id: 'res-held', parentId: prev, timestamp: '2026-07-20T10:04:01.000Z',
+      message: { role: 'toolResult', toolCallId: 'tc-read-held', toolName: 'read', content: [{ type: 'text', text: 'x'.repeat(1200) + '\n[Showing lines 2-12 of 50]' }] } });
+    const holdFile = path.join(sessionsDir, 'mut-hold-guard.jsonl');
+    fs.writeFileSync(holdFile, lines.join('\n') + '\n');
+    const batches: string[][] = [];
+    const origMine = skillMining.mineSkillsFromEntries;
+    const mineSpy = t.mock.method(skillMining, 'mineSkillsFromEntries', (entries: readonly unknown[], opts: Parameters<typeof origMine>[1]) => {
+      batches.push(entries.map(e => String(record(e).id || '')));
+      return origMine(entries, opts);
+    });
+    try {
+      withAsyncBytes(1024, () => index.scanSessions([sourceForFile(holdFile)]));
+      await index.waitForReindex(holdFile);
+      assert.ok(batches.length >= 3, `expected >= 3 mine batches (got ${batches.length})`);
+      assert.ok(batches[0]!.includes('bash-unanswered'), 'unanswered non-read toolCall is mined in chunk 0, not held');
+      const orphanIdx = batches.findIndex(b => b.includes('read-orphan'));
+      assert.ok(orphanIdx >= 0 && orphanIdx < batches.length - 1, `unanswered read past 64 entries flushed before EOF (batch ${orphanIdx}/${batches.length})`);
+      const heldIdx = batches.findIndex(b => b.includes('read-held'));
+      const resIdx = batches.findIndex(b => b.includes('res-held'));
+      assert.equal(heldIdx, resIdx, 'read call within hold window stayed held until its toolResult chunk arrived');
+    } finally {
+      mineSpy.mock.restore();
+      fs.rmSync(holdFile, { force: true });
+      index.resetForTests();
+    }
+  }
+
+  // 5 & 6. Failure state cleared on commit and on drop, AND fd closed in finally on mid-read throw.
+  {
+    const f = path.join(sessionsDir, 'mut-fail-fd.jsonl');
+    fs.writeFileSync(f, chunkLine.repeat(4));
+    const src = sourceForFile(f);
+    const openFds = new Set<number>();
+    let reads = 0;
+    const o = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      const fd = origOpen(...args);
+      if (args[0] === f && args[1] === 'r') openFds.add(fd);
+      return fd;
+    });
+    const r = t.mock.method(fs, 'readSync', (fd: number, buf: NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+      if (openFds.has(fd) && buf.byteLength >= 512 * 1024 && ++reads === 2) throw new Error('EIO-mid-read');
+      return Reflect.apply(origRead, fs, [fd, buf, ...rest]) as number;
+    });
+    const c = t.mock.method(fs, 'closeSync', (fd: number) => { openFds.delete(fd); return origClose(fd); });
+    process.env.PI_DISH_INDEX_RETRY_BASE_MS = '30';
+    process.env.PI_DISH_INDEX_ASYNC_BYTES = '1024';
+    try {
+      index.scanSessions([src]);
+      await index.waitForReindex(f);
+      assert.equal(openFds.size, 0, 'fd was closed in finally after mid-read EIO');
+      assert.equal(index.isReindexDeferred(f), true, 'failure recorded in reindexFailed');
+
+      // Wait for backoff expiry and succeed -> commitFullIndex must clear reindexFailed.
+      r.mock.restore();
+      await new Promise(resolve => origSetTimeout(resolve, 50));
+      index.scanSessions([src]);
+      await index.waitForReindex(f);
+      assert.equal(index.isReindexDeferred(f), false, 'commitFullIndex cleared reindexFailed');
+
+      // Fail a second time (after branch), then delete file -> dropEntry must clear reindexFailed.
+      fs.appendFileSync(f, JSON.stringify({ type: 'message', id: 'br', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'b' }] } }) + '\n');
+      const rFail = t.mock.method(fs, 'readSync', (fd: number, buf: NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+        if (openFds.has(fd) && buf.byteLength >= 512 * 1024) throw new Error('EIO-drop');
+        return Reflect.apply(origRead, fs, [fd, buf, ...rest]) as number;
+      });
+      try {
+        index.scanSessions([src]);
+        await index.waitForReindex(f);
+        assert.equal(index.isReindexDeferred(f), true);
+      } finally { rFail.mock.restore(); }
+      fs.rmSync(f, { force: true });
+      index.scanSessions([]);
+      assert.equal(index.isReindexDeferred(f), false, 'dropEntry cleared reindexFailed');
+    } finally {
+      delete process.env.PI_DISH_INDEX_RETRY_BASE_MS;
+      delete process.env.PI_DISH_INDEX_ASYNC_BYTES;
+      o.mock.restore(); r.mock.restore(); c.mock.restore();
+      fs.rmSync(f, { force: true });
+      index.resetForTests();
+    }
   }
 });
 

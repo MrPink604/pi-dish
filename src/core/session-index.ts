@@ -575,6 +575,8 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
   if (meta.mtimeMs !== text.mtimeMs || meta.size !== text.size ||
       meta.mtimeMs !== skills.mtimeMs || meta.size !== skills.size) return null;
   if (!(stats.size > meta.size) || !text.endsNl) return null;
+  const asyncThreshold = asyncIndexBytes();
+  if (asyncThreshold > 0 && stats.size - meta.size >= asyncThreshold) return null;
   if (meta.dev !== stats.dev || meta.ino !== stats.ino) return null; // replaced, not appended
   // Continuity state (running provider/model/cwd) is required to accumulate a delta.
   if (!meta.info?.usage?.state || !skills.state) return null;
@@ -749,13 +751,17 @@ function collectCacheEntry(out: unknown[], raw: unknown, profileId: string, mode
   }
 }
 
-/** Yield to the event loop and pause while an interactive offset-index build is in flight (capped at 30 s). */
-async function yieldReindex(active: () => boolean): Promise<boolean> {
+/** Yield to the event loop and pause while an interactive offset-index build is in flight (shared 30 s budget per re-index). */
+async function yieldReindex(active: () => boolean, pauseBudget: { left: number }): Promise<boolean> {
   await new Promise<void>(r => setImmediate(r));
-  const pauseUntil = Date.now() + REINDEX_PAUSE_MAX_MS;
-  while (active() && isOffsetIndexBuilding() && Date.now() < pauseUntil) {
-    await new Promise<void>(r => setTimeout(r, REINDEX_PAUSE_STEP_MS).unref());
+  if (!active() || pauseBudget.left <= 0 || !isOffsetIndexBuilding()) return active();
+  const started = Date.now();
+  while (active() && isOffsetIndexBuilding()) {
+    const elapsed = Math.max(0, Date.now() - started);
+    if (elapsed >= pauseBudget.left) break;
+    await new Promise<void>(r => setTimeout(r, Math.min(REINDEX_PAUSE_STEP_MS, pauseBudget.left - elapsed)));
   }
+  pauseBudget.left = Math.max(0, pauseBudget.left - Math.max(0, Date.now() - started));
   return active();
 }
 
@@ -775,7 +781,8 @@ function skillHoldCut(batch: readonly unknown[]): number {
 }
 
 async function forEachChunkedEntries(fd: number, endPos: number,
-  onChunk: (chunk: unknown[] & { firstEntryOnFirstLine?: boolean }) => void, active: () => boolean): Promise<boolean | null> {
+  onChunk: (chunk: unknown[] & { firstEntryOnFirstLine?: boolean }) => void,
+  active: () => boolean, pauseBudget: { left: number }): Promise<boolean | null> {
   const buf = Buffer.allocUnsafe(REINDEX_CHUNK_BYTES);
   let pos = 0, lineIndex = 0, lastByte = -1, deadline = performance.now() + REINDEX_YIELD_MS, partial: Buffer[] = [];
   const pushLine = (chunk: unknown[] & { firstEntryOnFirstLine?: boolean }, line: string) => {
@@ -795,7 +802,7 @@ async function forEachChunkedEntries(fd: number, endPos: number,
     if (start < n) partial.push(Buffer.from(buf.subarray(start, n)));
     if (chunk.length) onChunk(chunk);
     if (pos < endPos && performance.now() >= deadline) {
-      if (!await yieldReindex(active)) return null;
+      if (!await yieldReindex(active, pauseBudget)) return null;
       deadline = performance.now() + REINDEX_YIELD_MS;
     }
   }
@@ -814,6 +821,7 @@ async function runAsyncReindex(st: IndexState, candidate: SessionSource): Promis
   const skillSessionId = candidate.harnessId === 'pi' ? candidate.nativeSessionId : candidate.sessionKey;
   const wasPrivate = checkPrivateState(file);
   if (wasPrivate === null) { dropEntry(st, file); return; }
+  const pauseBudget = { left: REINDEX_PAUSE_MAX_MS };
   for (let pass = 0; pass < 2; pass++) {
     if (!active()) return;
     let fd: number | undefined, stats: fs.Stats | undefined;
@@ -848,12 +856,12 @@ async function runAsyncReindex(st: IndexState, candidate: SessionSource): Promis
         mineBatch(pendingSkill.length ? pendingSkill.concat(chunk) : chunk);
         rateSamples.push(...extractRateLimitSamples(chunk));
         for (const raw of chunk) { collectCacheEntry(cacheEntries, raw, candidate.profileId, cacheModel); searchBuilder.add(raw); }
-      }, active);
+      }, active, pauseBudget);
       if (endsNl === null) return;
       mineBatch(pendingSkill, true);
       const search = searchBuilder.finish();
       checkSearchLeaf(search);
-      if (!await yieldReindex(active)) return;
+      if (!await yieldReindex(active, pauseBudget)) return;
       // Validate path, inode, prefix digest, and privacy AFTER the last await before commit (pins inode).
       let after: fs.Stats | null = null;
       try { after = fs.statSync(file); } catch {}
@@ -877,7 +885,7 @@ async function runAsyncReindex(st: IndexState, candidate: SessionSource): Promis
           if (i === 0) observeCacheLifetimeFromEntries(sl, file, candidate.profileId);
           else extendCacheLifetimeFromEntries(sl, file, candidate.profileId);
           if (i + 256 < cacheEntries.length && performance.now() >= dl) {
-            if (!await yieldReindex(active) || st.meta.get(file)?.ino !== stats.ino) return;
+            if (!await yieldReindex(active, pauseBudget) || st.meta.get(file)?.ino !== stats.ino) return;
             dl = performance.now() + REINDEX_YIELD_MS;
           }
         }
@@ -885,14 +893,18 @@ async function runAsyncReindex(st: IndexState, candidate: SessionSource): Promis
       flushCacheLifetime(); flushPlanLimits();
       try { after = fs.statSync(file); } catch { dropEntry(st, file); return; }
       if (sameFile(stats, after) ||
-          (sameInodeUnchangedOrGrown(stats, after) && after.size - stats.size < asyncIndexBytes() && tryExtendIndexEntry(st, candidate, after, scanContext()))) return;
+          (sameInodeUnchangedOrGrown(stats, after) && tryExtendIndexEntry(st, candidate, after, scanContext()))) return;
     } catch (error) {
-      const count = (st.reindexFailed.get(file)?.count || 0) + 1;
       let curStats = stats; if (!curStats) try { curStats = fs.statSync(file); } catch {}
-      st.reindexFailed.set(file, {
-        until: Date.now() + reindexRetryBaseMs() * (2 ** Math.min(count - 1, 5)), count,
-        mtimeMs: curStats?.mtimeMs ?? -1, size: curStats?.size ?? -1,
-      });
+      if (curStats && !isLargeIndexCandidate(candidate, curStats)) {
+        st.reindexFailed.delete(file);
+      } else {
+        const count = (st.reindexFailed.get(file)?.count || 0) + 1;
+        st.reindexFailed.set(file, {
+          until: Date.now() + reindexRetryBaseMs() * (2 ** Math.min(count - 1, 5)), count,
+          mtimeMs: curStats?.mtimeMs ?? -1, size: curStats?.size ?? -1,
+        });
+      }
       console.error(`session-index: async re-index of ${file} failed:`, errorMessage(error));
       return;
     } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
@@ -932,11 +944,17 @@ function enqueueAsyncReindex(st: IndexState, candidate: SessionSource, stats: fs
 /** Resolve via fresh entry, O(delta) extend, or non-blocking large-file async re-index; null means small-file sync build. */
 function resolveOrQueueLarge(st: IndexState, candidate: SessionSource, stats: fs.Stats, ctx: ScanContext): { info: IndexedSessionInfo | null } | null {
   const file = candidate.file;
-  if (isEntryFresh(st, file, candidate, stats, ctx)) return { info: st.meta.get(file)!.info };
-  if (!st.reindexing.has(file) && !isReindexBackedOff(st, file, stats)) {
-    const extended = tryExtendIndexEntry(st, candidate, stats, ctx);
-    if (extended) return { info: extended };
-    if (!isLargeIndexCandidate(candidate, stats)) return null;
+  if (isEntryFresh(st, file, candidate, stats, ctx)) { st.reindexFailed.delete(file); return { info: st.meta.get(file)!.info }; }
+  if (!st.reindexing.has(file)) {
+    if (!isLargeIndexCandidate(candidate, stats)) {
+      st.reindexFailed.delete(file);
+      const extended = tryExtendIndexEntry(st, candidate, stats, ctx);
+      return extended ? { info: extended } : null;
+    }
+    if (!isReindexBackedOff(st, file, stats)) {
+      const extended = tryExtendIndexEntry(st, candidate, stats, ctx);
+      if (extended) { st.reindexFailed.delete(file); return { info: extended }; }
+    }
   }
   enqueueAsyncReindex(st, candidate, stats);
   return { info: savedSameInodeMeta(st, candidate, stats)?.info ?? null };
@@ -1022,12 +1040,14 @@ export function getSearchText(input: SessionSource): string {
       cached.mtimeMs === stats.mtimeMs && cached.size === stats.size && !hasStaleOmpLeaf(candidate, cached)) {
     try { return searchText(file, cached); } catch { st.text.delete(file); /* Log removed/replaced: rebuild. */ }
   }
-  if (st.reindexing.has(file) || isReindexBackedOff(st, file, stats)) return sameInodeText();
+  if (st.reindexing.has(file)) return sameInodeText();
+  if (!isLargeIndexCandidate(candidate, stats)) st.reindexFailed.delete(file);
+  else if (isReindexBackedOff(st, file, stats)) return sameInodeText();
   // Freshness inputs are loaded only by the rebuild paths below: a fresh entry
   // would otherwise stat settings.json and re-hash the pricing catalog.
   const ctx = scanContext();
   try {
-    if (tryExtendIndexEntry(st, candidate, stats, ctx)) return searchText(file, st.text.get(file)!);
+    if (tryExtendIndexEntry(st, candidate, stats, ctx)) { st.reindexFailed.delete(file); return searchText(file, st.text.get(file)!); }
     if (isLargeIndexCandidate(candidate, stats)) {
       enqueueAsyncReindex(st, candidate, stats);
       return sameInodeText();
