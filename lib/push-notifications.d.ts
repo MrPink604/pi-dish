@@ -71,7 +71,10 @@ export interface PushNotifierPorts {
     sessions(): readonly PushSessionRow[];
     /** Agent-launched peers report to the agent that launched them, not the user. */
     agentLaunched(sessionId: string): boolean;
-    readMessages(sessionFile: string, sessionId?: string): readonly {
+    readMessages(sessionFile: string, sessionId?: string): Promise<readonly {
+        readonly role?: unknown;
+        readonly content: unknown;
+    }[]> | readonly {
         readonly role?: unknown;
         readonly content: unknown;
     }[];

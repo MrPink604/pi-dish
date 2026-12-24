@@ -178,7 +178,7 @@ export interface PushNotifierPorts {
   sessions(): readonly PushSessionRow[];
   /** Agent-launched peers report to the agent that launched them, not the user. */
   agentLaunched(sessionId: string): boolean;
-  readMessages(sessionFile: string, sessionId?: string): readonly { readonly role?: unknown; readonly content: unknown }[];
+  readMessages(sessionFile: string, sessionId?: string): Promise<readonly { readonly role?: unknown; readonly content: unknown }[]> | readonly { readonly role?: unknown; readonly content: unknown }[];
   host(): { readonly hostId: string; readonly label: string };
   send?: PushSender;
   log?: { error?(message: string): void };
@@ -243,13 +243,13 @@ export function createPushNotifier(ports: PushNotifierPorts): PushNotifier {
     return failures;
   }
 
-  function payloadFor(transition: SessionTransition): PushPayload {
+  async function payloadFor(transition: SessionTransition): Promise<PushPayload> {
     const { hostId, label } = ports.host();
     const { row, kind } = transition;
     let detail: string | null = null;
     // A lock screen is outside the PIN gate: private rows send no name or preview.
     if (kind === 'finished' && row.sessionFile && !row.private) {
-      try { detail = assistantPreview(ports.readMessages(row.sessionFile, row.id)); } catch {}
+      try { detail = assistantPreview(await ports.readMessages(row.sessionFile, row.id)); } catch {}
     }
     // Preview leads the body for the lock screen; the host rides in the title.
     return {
@@ -269,7 +269,7 @@ export function createPushNotifier(ports: PushNotifierPorts): PushNotifier {
     for (const transition of step.transitions) {
       if (stopped) return;
       if (ports.agentLaunched(transition.row.id)) continue;
-      await deliver(targets, payloadFor(transition));
+      await deliver(targets, await payloadFor(transition));
     }
   }
 

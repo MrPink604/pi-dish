@@ -28,6 +28,9 @@ import {
   getSessionStats, readSessionMessageById, readSessionMessages, readSessionMessagesAtLeaf, readSessionSearchText,
 } from './session-files';
 import type { SessionMessage } from './session-files';
+import {
+  isOffsetIndexCandidate, readSessionMessageByIdAsync, readSessionPageAsync,
+} from './session-offset-index';
 import { estimateSessionPlanLimits, isPlanLimitsHub, quotaSpend, sumSlotsInRange, WEEK_MS } from './plan-limits';
 import { readDishSettings } from './dish-store';
 import * as remoteHosts from './remote-hosts';
@@ -127,14 +130,17 @@ interface PendingTaskCall {
  *   multiple toolResults claiming the same call occurrence).
  */
 export function pairTaskCallsInMemory(messages: readonly SessionMessage[]): Map<string, number> {
+  return pairTaskCallsSparse(messages.map((msg, msgIdx) => ({ msgIdx, msg })));
+}
+
+function pairTaskCallsSparse(entries: readonly { readonly msgIdx: number; readonly msg: SessionMessage }[]): Map<string, number> {
   const pairs = new Map<string, number>();
   const pending: PendingTaskCall[] = [];
   const recentPairedByRaw = new Map<string, string>();
   const recentPairedByNorm = new Map<string, string>();
   const poisonedNorms = new Set<string>();
 
-  for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
-    const msg = messages[msgIdx];
+  for (const { msgIdx, msg } of entries) {
     if (msg.role === 'assistant' && Array.isArray(msg.content)) {
       for (let blockIdx = 0; blockIdx < msg.content.length; blockIdx++) {
         const block = asRecord(msg.content[blockIdx]);
@@ -443,7 +449,20 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     return piSDK.exportSessionHtml(session.file, outputPath, session.profileId, { shareSnapshot, content });
   }
 
-  function serveMessageMediaBlock(req: Parameters<ReadHandler>[0], res: Parameters<ReadHandler>[1], allowVideo: boolean) {
+  async function withResAbort<T>(res: Parameters<ReadHandler>[1], run: (signal: AbortSignal) => Promise<T>): Promise<{ aborted: true } | { aborted: false; value: T }> {
+    const ac = new AbortController();
+    const onClose = () => { if (!res.writableEnded) ac.abort(); };
+    res.on('close', onClose);
+    try {
+      const value = await run(ac.signal);
+      return ac.signal.aborted || res.writableEnded ? { aborted: true } : { aborted: false, value };
+    } catch (error) {
+      if (ac.signal.aborted) return { aborted: true };
+      throw error;
+    } finally { res.off('close', onClose); }
+  }
+
+  async function serveMessageMediaBlock(req: Parameters<ReadHandler>[0], res: Parameters<ReadHandler>[1], allowVideo: boolean) {
     const messageId = req.params.messageId;
     const blockIndex = Number(req.params.blockIndex);
     if (!VALID_ENTRY_ID_RE.test(messageId) || !Number.isInteger(blockIndex) || blockIndex < 0) {
@@ -452,10 +471,15 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     }
     const session = findSessionSource(req.params.id);
     if (!session) { res.status(404).json({ error: 'Session not found' }); return; }
-    let message = readSessionMessageById(session, messageId);
-    if (!message && /^\d+$/.test(messageId)) {
-      const legacyIndex = Number(messageId);
-      if (Number.isSafeInteger(legacyIndex)) message = readSessionMessages(session)[legacyIndex];
+    const legacyIndex = /^\d+$/.test(messageId) ? Number(messageId) : null;
+    let message: SessionMessage | null | undefined;
+    if (isOffsetIndexCandidate(session)) {
+      const outcome = await withResAbort(res, signal => readSessionMessageByIdAsync(session, messageId, legacyIndex, signal));
+      if (outcome.aborted) return;
+      message = outcome.value;
+    } else {
+      message = readSessionMessageById(session, messageId);
+      if (!message && legacyIndex != null && Number.isSafeInteger(legacyIndex)) message = readSessionMessages(session)[legacyIndex];
     }
     const content = message?.content;
     const block = asRecord(content == null ? undefined : Reflect.get(Object(content), String(blockIndex)));
@@ -481,12 +505,18 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     res.type(mimeType).send(bytes);
   }
 
-  const image: ReadHandler = (req, res) => serveMessageMediaBlock(req, res, false);
-  const media: ReadHandler = (req, res) => serveMessageMediaBlock(req, res, true);
+  const image: ReadHandler = async (req, res) => {
+    try { await serveMessageMediaBlock(req, res, false); }
+    catch (error) { if (!res.writableEnded) res.status(500).json({ error: errorMessage(error) }); }
+  };
+  const media: ReadHandler = async (req, res) => {
+    try { await serveMessageMediaBlock(req, res, true); }
+    catch (error) { if (!res.writableEnded) res.status(500).json({ error: errorMessage(error) }); }
+  };
 
   const messages: ReadHandler = async (req, res) => {
     try { await sendMessages(req, res); }
-    catch (error) { res.status(500).json({ error: errorMessage(error) }); }
+    catch (error) { if (!res.writableEnded) res.status(500).json({ error: errorMessage(error) }); }
   };
 
   async function sendMessages(req: Parameters<ReadHandler>[0], res: Parameters<ReadHandler>[1]) {
@@ -519,46 +549,72 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     if (liveUsage.tokens != null) info.contextTokens = liveUsage.tokens;
     if (liveUsage.percent != null) info.contextPercent = Math.round(Number(liveUsage.percent) * 10) / 10;
     if (liveUsage.contextWindow) info.contextWindow = liveUsage.contextWindow;
-    let all: readonly SessionMessage[] | undefined;
+    // `after` alone (including older pages sending `limit`) still means every
+    // subsequent row. Opted-in readers can page the gap from either end.
+    const tailLimit = clientView ? cursor(req.query.tailLimit) : null;
+    let liveLeaf: unknown = undefined;
+    let hasLiveLeaf = false;
     if (source.harnessId === 'omp' && isActive) {
       try {
         const sess = await getLiveSession(sessionId);
         if (sess instanceof BridgeSession && liveSessionSupports(sess, 'treeRead')) {
-          all = readSessionMessagesAtLeaf(source, await liveTreeLeafId(sess));
+          liveLeaf = await liveTreeLeafId(sess);
+          hasLiveLeaf = true;
         }
       } catch {
         // History stays readable when the captured bridge disappears.
       }
     }
-    if (!all) all = readSessionMessages(source);
-    const totalMessages = all.length;
-    let startIdx: number, endIdx: number;
-    // `after` alone (including older pages sending `limit`) still means every
-    // subsequent row. Opted-in readers can page the gap from either end.
-    const tailLimit = clientView ? cursor(req.query.tailLimit) : null;
+    let totalMessages: number, startIdx: number, endIdx: number;
     let catchup: { afterId: string | null; skipped?: CatchupEffects } | undefined;
-    if (after != null) {
-      startIdx = Math.max(0, after + 1); endIdx = totalMessages - 1;
-      if (tailLimit != null && tailLimit > 0) {
-        const afterId = all[after]?.id;
-        catchup = { afterId: typeof afterId === 'string' ? afterId : null };
-        const first = totalMessages - Math.min(300, tailLimit);
-        if (first > startIdx) {
-          catchup.skipped = catchupEffects(all, startIdx, first, req.query.echoes === '1');
-          startIdx = first;
+    let pageMessages: readonly SessionMessage[];
+    let all: readonly SessionMessage[] | undefined;
+    let sparseTaskByIdx: Map<number, SessionMessage> | null = null;
+    let sparseTaskEntries: readonly { readonly msgIdx: number; readonly msg: SessionMessage }[] | undefined;
+
+    if (isOffsetIndexCandidate(source)) {
+      const outcome = await withResAbort(res, async signal => {
+        const pageOpts = { limit, before, after, tailLimit, collectEchoes: req.query.echoes === '1', signal };
+        if (hasLiveLeaf) {
+          try { return await readSessionPageAsync(source, { ...pageOpts, leafId: liveLeaf }); }
+          catch (err) {
+            if (!(err instanceof Error && err.message.startsWith('Session tree leaf not found'))) throw err;
+          }
         }
-      }
-    } else if (before != null) {
-      endIdx = before - 1; startIdx = Math.max(0, endIdx - limit + 1);
+        return readSessionPageAsync(source, pageOpts);
+      });
+      if (outcome.aborted) return;
+      ({ totalMessages, startIdx, endIdx, pageMessages, catchup, sparseTaskEntries } = outcome.value);
+      if (sparseTaskEntries) sparseTaskByIdx = new Map(sparseTaskEntries.map(entry => [entry.msgIdx, entry.msg]));
     } else {
-      endIdx = totalMessages - 1; startIdx = Math.max(0, endIdx - limit + 1);
+      if (hasLiveLeaf) {
+        try { all = readSessionMessagesAtLeaf(source, liveLeaf); } catch {}
+      }
+      if (!all) all = readSessionMessages(source);
+      totalMessages = all.length;
+      if (after != null) {
+        startIdx = Math.max(0, after + 1); endIdx = totalMessages - 1;
+        if (tailLimit != null && tailLimit > 0) {
+          const afterId = all[after]?.id;
+          catchup = { afterId: typeof afterId === 'string' ? afterId : null };
+          const first = totalMessages - Math.min(300, tailLimit);
+          if (first > startIdx) {
+            catchup.skipped = catchupEffects(all, startIdx, first, req.query.echoes === '1');
+            startIdx = first;
+          }
+        }
+      } else if (before != null) {
+        endIdx = before - 1; startIdx = Math.max(0, endIdx - limit + 1);
+      } else {
+        endIdx = totalMessages - 1; startIdx = Math.max(0, endIdx - limit + 1);
+      }
+      pageMessages = startIdx <= endIdx && totalMessages > 0 ? all.slice(startIdx, endIdx + 1) : [];
     }
     if (startIdx > endIdx || totalMessages === 0) {
       res.json({ ...viewField, catchup, messages: [], session: { ...identity, isActive, ...info }, totalMessages,
         firstIndex: null, lastIndex: null, hasMore: startIdx > 0 && totalMessages > 0 });
       return;
     }
-    const pageMessages = all.slice(startIdx, endIdx + 1);
     const descriptor = getHarness(source.harnessId);
     let taskProjection: TaskMessageProjection | undefined;
     if (descriptor?.nestedSubsessions && source.file.endsWith('.jsonl')) {
@@ -568,7 +624,9 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       const hasTaskResultInPage = pageMessages.some(m => m.role === 'toolResult' && m.toolName === 'task');
       if (hasTaskCallInPage || hasTaskResultInPage) {
         // Pure in-memory occurrence pairing (zero filesystem work for off-page invocations).
-        const pairedResultByCall = hasTaskCallInPage ? pairTaskCallsInMemory(all) : null;
+        const pairedResultByCall = hasTaskCallInPage
+          ? (sparseTaskEntries ? pairTaskCallsSparse(sparseTaskEntries) : all ? pairTaskCallsInMemory(all) : null)
+          : null;
         // Lazily builds at most ONE authoritative discovery snapshot for the whole page request.
         const resolveAgent = createNestedSubsessionResolver({
           descriptor,
@@ -579,7 +637,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
         const resolveResultMsg = (msgIdx: number): readonly TaskSubagentProjection[] => {
           const cached = resolvedByMsgIdx.get(msgIdx);
           if (cached) return cached;
-          const msg = all[msgIdx];
+          const msg = all ? all[msgIdx] : (sparseTaskByIdx?.get(msgIdx) ?? pageMessages[msgIdx - startIdx]);
           const subagents = msg && msg.role === 'toolResult' && msg.toolName === 'task'
             ? extractTaskSubagents(msg.details, resolveAgent, { allowProjectedSubagents: false })
             : [];

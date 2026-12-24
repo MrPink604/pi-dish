@@ -201,3 +201,26 @@ test('a private review push names no session, review, title or deck', async () =
     });
     assert.doesNotMatch(JSON.stringify(sent[0].payload), /secret|Salary|HR bot/);
 });
+test('async readMessages port is awaited for finished previews and skipped for private rows', async () => {
+    const sent = [];
+    let reads = 0;
+    const rows = { current: [working('pub'), { ...working('priv'), private: true }] };
+    const instance = (0, push_notifications_1.createPushNotifier)({
+        sessions: () => rows.current,
+        agentLaunched: () => false,
+        readMessages: async () => {
+            reads++;
+            await new Promise(r => setImmediate(r));
+            return [{ role: 'assistant', content: [{ type: 'text', text: 'Async preview ok' }] }];
+        },
+        host: () => ({ hostId: 'host-1', label: 'laptop' }),
+        send: async (_t, payload) => { sent.push(payload); return { gone: false }; },
+    });
+    instance.subscribe(subscription('https://push.example/phone'), instance.publicKey());
+    await instance.sample();
+    rows.current = [idle('pub'), { ...idle('priv'), private: true }];
+    await instance.sample();
+    await instance.sample();
+    assert.equal(reads, 1, 'only the non-private finished session reads messages');
+    assert.equal(sent.find(p => p.sessionId === 'pub')?.body, 'Async preview ok');
+});

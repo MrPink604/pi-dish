@@ -6661,3 +6661,68 @@ test('GET /api/sessions/:id/messages?view=client&outputCap=1 caps only plain pre
         fs.rmSync(capFile, { force: true });
     }
 });
+test('offset-index handler wiring serves /messages, /images, review anchoring, and client disconnects identically', async () => {
+    const OI = require('../lib/session-offset-index.js');
+    const SF = require('../lib/session-files.js');
+    const queries = [
+        `/api/sessions/${SESSION_ID}/messages?limit=50&view=client&outputCap=1`,
+        `/api/sessions/${SESSION_ID}/messages?limit=2&before=3&view=client`,
+        `/api/sessions/${SESSION_ID}/messages?after=0&tailLimit=2&echoes=1&view=client`,
+        `/api/sessions/${IMAGE_TREE_ID}/messages?limit=50&view=client`,
+    ];
+    // Baseline responses via the default sync path.
+    const syncBodies = await Promise.all(queries.map(q => get(q).then(r => r.body)));
+    const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+    SF.resetCaches();
+    try {
+        const idxBodies = await Promise.all(queries.map(q => get(q).then(r => r.body)));
+        assert.deepStrictEqual(idxBodies, syncBodies);
+        assert.ok(OI.offsetIndexMetrics().builds >= 2, 'indexed path handled both fixture sessions');
+        // /images resolves active entry ids, abandoned off-branch ids, and legacy numeric indexes asynchronously.
+        const activeImg = await fetch(`${base}/api/sessions/${SESSION_ID}/messages/img00001/images/1`);
+        assert.equal(activeImg.status, 200);
+        assert.deepStrictEqual(Buffer.from(await activeImg.arrayBuffer()), TINY_PNG);
+        const legacyImg = await fetch(`${base}/api/sessions/${SESSION_ID}/messages/2/images/1`);
+        assert.equal(legacyImg.status, 200);
+        assert.deepStrictEqual(Buffer.from(await legacyImg.arrayBuffer()), TINY_PNG);
+        const offBranchImg = await fetch(`${base}/api/sessions/${IMAGE_TREE_ID}/messages/image001/images/0`);
+        assert.equal(offBranchImg.status, 200);
+        assert.deepStrictEqual(Buffer.from(await offBranchImg.arrayBuffer()), TINY_PNG);
+        assert.equal((await fetch(`${base}/api/sessions/${SESSION_ID}/messages/missing99/images/0`)).status, 404);
+        // Client disconnect mid-build aborts cleanly without leaving inFlight waiters or crashing the server.
+        SF.resetCaches();
+        await new Promise(resolve => {
+            const req = http.get(`${base}/api/sessions/${SESSION_ID}/messages?limit=50&view=client`);
+            req.on('error', () => resolve());
+            req.on('close', () => resolve());
+            setImmediate(() => req.destroy());
+        });
+        await new Promise(r => setTimeout(r, 30));
+        assert.equal(OI.offsetIndexMetrics().inFlight, 0);
+        const afterAbort = await get(`/api/sessions/${SESSION_ID}/messages?limit=50&view=client&outputCap=1`);
+        assert.deepStrictEqual(afterAbort.body, syncBodies[0]);
+        // Warm offset index supplies lastMessageIndex when publishing a page card without reparsing.
+        const cardFile = path.join(realCwd, 'offset-anchor-card.html');
+        fs.writeFileSync(cardFile, '<!doctype html><p>ok</p>');
+        try {
+            const pub = await post('/api/pages', { path: cardFile, sessionId: SESSION_ID, card: true });
+            assert.equal(pub.status, 200);
+            const expectedLast = Number(syncBodies[0]?.totalMessages) - 1;
+            const cardsRes = await get(`/api/sessions/${SESSION_ID}/cards`);
+            const card = (0, test_types_js_1.records)(cardsRes.body.cards).find(c => c.token === pub.body.token);
+            assert.equal(card?.anchorMessageIndex, expectedLast);
+            await del(`/api/pages/${pub.body.token}`);
+        }
+        finally {
+            fs.rmSync(cardFile, { force: true });
+        }
+    }
+    finally {
+        if (prevMin === undefined)
+            delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+        else
+            process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+        SF.resetCaches();
+    }
+});

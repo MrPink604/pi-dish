@@ -16,6 +16,7 @@ import sessionProvenance = require('./session-provenance');
 import recoveryStore = require('./session-recovery');
 import * as piSDK from './pi-sdk';
 import { readSessionMessages, readSessionCwd, readSessionTailEntry } from './session-files';
+import { getCachedOffsetMessageCount, isOffsetIndexCandidate, readLastAssistantMessageAsync } from './session-offset-index';
 import { knownWorkspaceCwds } from './skill-feature-handlers';
 import { getHarness, listHarnesses } from './harnesses';
 import { dishDir, readDishSettings, readStore, replaceFile } from './dish-store';
@@ -599,6 +600,8 @@ export function startServer(rootDirectory: string): Server {
   function lastMessageIndex(id: string): number | null {
     const source = findSessionSource(id);
     if (!source) return null;
+    const indexed = getCachedOffsetMessageCount(source);
+    if (indexed !== null) return indexed ? indexed - 1 : null;
     try { const count = readSessionMessages(source).length; return count ? count - 1 : null; } catch { return null; }
   }
   const sessionLaunch = createSessionLaunch({ runHarnessModelCommand, cuLeases: cuAgentLeases });
@@ -1106,9 +1109,14 @@ export function startServer(rootDirectory: string): Server {
       const launchParents: ReadonlyMap<string, unknown> = decodeLaunchParents(sessionProvenance.readLaunches());
       return launchParents.has(id);
     },
-    readMessages: (file, id) => {
+    readMessages: async (file, id) => {
       const src = id ? findSessionSource(id) : null;
-      return readSessionMessages(src && src.file === file ? src : file);
+      const target = src && src.file === file ? src : file;
+      if (isOffsetIndexCandidate(target)) {
+        const last = await readLastAssistantMessageAsync(target);
+        return last ? [last] : [];
+      }
+      return readSessionMessages(target);
     },
     host: () => ({ hostId: hostIdentity.getHostId(), label: hostIdentity.getHostLabel(readDishSettings()) }),
   });
