@@ -55,7 +55,7 @@ export function createVaultPicker(options: {
   const isReady = () => !!state.listener && !state.listener.stale && state.listener.state === 'ready';
   const setStatus = (msg: string, warn = false) => { statusEl.textContent = msg; statusEl.hidden = !msg; statusEl.classList.toggle('warn', warn); };
   const currentDevice = (): VaultDeviceView | null =>
-    autoDevice ?? (state.listener?.devices ?? []).find(d => d.fingerprint === deviceSelect.value) ?? state.listener?.devices[0] ?? null;
+    autoDevice ?? (state.listener?.devices ?? []).find(d => d.fingerprint === deviceSelect.value) ?? null;
   function updateControls(): void {
     const ready = isReady(); searchInput.disabled = !ready; findBtn.disabled = !ready || searching; findBtn.textContent = searching ? 'Finding…' : 'Find';
     for (const fn of syncPickButtons) fn();
@@ -97,7 +97,7 @@ export function createVaultPicker(options: {
         const ttlSec = ttlSelect.value === '3600' ? 3600 : ttlSelect.value === '86400' ? 86400 : null;
         pickBtn.disabled = true; setStatus('');
         void Promise.resolve(options.onPick({ itemId: item.id, item: item.name, fields, ttlSec, device })).then(() => {
-          if (!disposed) { setOpen(entry, false); if (openRow === entry) openRow = null; }
+          if (!disposed) { setOpen(entry, false); if (openRow === entry) openRow = null; head.focus(); }
         }, caught => { if (!disposed) setStatus(`Attach failed: ${errorMessage(caught)}`, true); }).finally(() => { if (!disposed) syncPickBtn(); });
       }, sig);
       row.append(head, body); resultsEl.append(row);
@@ -114,13 +114,16 @@ export function createVaultPicker(options: {
       if (disposed || seq !== searchSeq) return;
       const st = caught instanceof ApiHttpError ? caught.status : 0, detail = errorMessage(caught);
       setStatus(st === 409 ? 'Vault locked: unlock it in the listener’s tmux window.'
-        : st === 503 ? "Vault listener offline. Attached items can't be used until it is back."
+        : st === 503 ? "Vault listener offline. Approvals and attached items can't release credentials until it is back."
         : st === 429 ? 'A vault search is already running. Try again shortly.'
         : st === 404 ? 'Update pi-dish on this host to attach credentials'
         : /^vault search failed/i.test(detail) ? detail : `Vault search failed: ${detail}`, true);
     }).finally(() => { if (!disposed && seq === searchSeq) { searching = false; updateControls(); } });
   }, sig);
-  deviceSelect.addEventListener('change', () => { if (state.hostId && deviceSelect.value) { try { options.storage?.setItem(DEVICE_KEY(state.hostId), deviceSelect.value); } catch {} } }, sig);
+  deviceSelect.addEventListener('change', () => {
+    if (state.hostId && deviceSelect.value) { try { options.storage?.setItem(DEVICE_KEY(state.hostId), deviceSelect.value); } catch {} }
+    updateControls();
+  }, sig);
 
   return {
     sync(next: VaultPickerState): void {
@@ -134,9 +137,11 @@ export function createVaultPicker(options: {
         if (listSig !== deviceListSig || hostChanged) {
           deviceListSig = listSig; let saved = '';
           if (next.hostId) { try { saved = options.storage?.getItem(DEVICE_KEY(next.hostId)) || ''; } catch {} }
-          const chosen = devices.some(d => d.fingerprint === deviceSelect.value) && !hostChanged
-            ? deviceSelect.value : devices.some(d => d.fingerprint === saved) ? saved : devices[0]!.fingerprint;
-          deviceSelect.replaceChildren(...devices.map(d => { const o = mk('option', undefined, d.name); o.value = d.fingerprint; o.selected = d.fingerprint === chosen; return o; }));
+          const chosen = !hostChanged && devices.some(d => d.fingerprint === deviceSelect.value) ? deviceSelect.value
+            : devices.some(d => d.fingerprint === saved) ? saved : devices.length === 1 ? devices[0]!.fingerprint : '';
+          const opts = devices.map(d => { const o = mk('option', undefined, d.name); o.value = d.fingerprint; o.selected = d.fingerprint === chosen; return o; });
+          if (!chosen) { const p = mk('option', undefined, 'Choose device…'); p.value = ''; p.selected = true; opts.unshift(p); }
+          deviceSelect.replaceChildren(...opts);
         }
       }
       updateControls();

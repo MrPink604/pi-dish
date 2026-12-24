@@ -1267,7 +1267,7 @@ const newSessionController: ReturnType<typeof createNewSession> = createNewSessi
   vault: {
     listener: () => vaultApprovals.listener(),
     supportsHost: hostId => hostSupportsCapability(hostEntryFor(hostId), 'vaultAttachmentsV1', appConfig),
-    attach: (target, pick) => vaultApprovals.attachToSession(target, pick),
+    attach: (target, pick, init) => vaultApprovals.attachToSession(target, pick, init),
     toast: message => extensionUI.toast(message, 'warning'),
   },
 });
@@ -1674,7 +1674,7 @@ createAppBindings({ document, actions: {
   openSettingsModal: () => displayPreferences.open(),
   togglePrivateSessions: () => privateSessions.toggle(),
   openFleetView: () => fleetController.open(),
-  toggleVaultPanel: () => vaultApprovals.togglePanel(),
+  toggleVaultPanel: (_event, node) => vaultApprovals.togglePanel(node),
   // The inbox replaces an open review rather than stacking under it.
   openReviewInbox: () => { reviewView.close(); reviewInbox.open(); },
   closeReviewInbox: () => reviewInbox.close(),

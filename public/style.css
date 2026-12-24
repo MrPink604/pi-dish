@@ -5775,7 +5775,7 @@ body:has(.main.usage-open) .ext-ui-toasts {
 .vault-session-chip { cursor: pointer; border: 1px solid var(--border); background: var(--bg-card); color: var(--text); flex-shrink: 0; }
 .vault-session-chip.vault-has-items { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 14%, var(--bg-card)); color: var(--text-bright); }
 .vault-msg-chip, .ns-vault-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-card); font-size: 12px; }
-.vault-msg-chip { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-msg-chip { display: inline-block; vertical-align: middle; color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ns-vault-chip { overflow-wrap: anywhere; }
 .ns-vault-chip button { background: none; border: 0; color: var(--text-muted); cursor: pointer; padding: 0 4px; font: inherit; }
 .vault-attachments { list-style: none; margin: 4px 0 0; padding: 0; }

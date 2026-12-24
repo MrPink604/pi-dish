@@ -54,7 +54,7 @@ export function createNewSession(options: {
   privateUnlocked: (host: Readonly<NewSessionHost>) => boolean;
   vault?: {
     listener: () => VaultListenerView | null; supportsHost: (hostId: string | null | undefined) => boolean;
-    attach: (target: { readonly hostId: string; readonly sessionId: string; readonly sessionName?: string | null }, pick: VaultPickerPick) => Promise<unknown>;
+    attach: (target: { readonly hostId: string; readonly sessionId: string; readonly sessionName?: string | null }, pick: VaultPickerPick, init?: { readonly timeoutMs?: number }) => Promise<unknown>;
     toast: (message: string) => void;
   };
 }) {
@@ -169,7 +169,8 @@ export function createNewSession(options: {
     if (!vaultChips) return;
     vaultChips.replaceChildren(...vaultPicks.map((pick, index) => {
       const chip = root.ownerDocument.createElement('span'), label = root.ownerDocument.createElement('span'), btn = root.ownerDocument.createElement('button');
-      chip.className = 'ns-vault-chip'; label.textContent = `🔑 ${pick.item} (${pick.fields.join(', ')})`;
+      const ttl = pick.ttlSec === 3600 ? '1h' : pick.ttlSec === 86400 ? '24h' : 'until removed';
+      chip.className = 'ns-vault-chip'; label.textContent = `🔑 ${pick.item} (${pick.fields.join(', ')} · ${ttl})`;
       btn.type = 'button'; btn.setAttribute('aria-label', `Remove ${pick.item}`); btn.textContent = '✕';
       btn.addEventListener('click', () => { vaultPicks.splice(index, 1); renderVaultChips(); }, { signal: lifetime.signal });
       chip.append(label, btn); return chip;
@@ -393,7 +394,7 @@ export function createNewSession(options: {
     const picks = !isPrivate && isAttachableHarness(selectedHarness()) && targetHostId && options.vault ? [...vaultPicks] : [];
     const onReady = picks.length && targetHostId && options.vault ? async (sessionId: string) => {
       for (const pick of picks) {
-        try { await options.vault!.attach({ hostId: targetHostId, sessionId, sessionName: name || null }, pick); }
+        try { await options.vault!.attach({ hostId: targetHostId, sessionId, sessionName: name || null }, pick, { timeoutMs: 15_000 }); }
         catch (caught) { options.vault!.toast(`Could not attach ${pick.item}: ${errorMessage(caught)}`); }
       }
     } : undefined;

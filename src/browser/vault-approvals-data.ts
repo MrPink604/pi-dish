@@ -113,7 +113,7 @@ function remaining(until: number, now: number): string {
 
 /** The listener line explains why an approval would not release anything. */
 export function vaultListenerText(listener: Pick<VaultListenerView, 'state' | 'account' | 'stale'> | null): string {
-  if (!listener || listener.stale) return "Vault listener offline. Attached items can't be used until it is back.";
+  if (!listener || listener.stale) return "Vault listener offline. Approvals and attached items can't release credentials until it is back.";
   if (listener.state === 'locked') return 'Vault locked: unlock it in the listener’s tmux window.';
   return listener.account ? `Vault ready (${listener.account})` : 'Vault ready';
 }

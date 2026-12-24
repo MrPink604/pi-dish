@@ -67,8 +67,8 @@ test('a create card names the folder and offers no window', () => {
     assert.ok(!html.includes('approve-window'));
 });
 test('the listener line says why an approval would not release anything', () => {
-    assert.match(vaultListenerText(null), /offline/);
-    assert.match(vaultListenerText({ state: 'ready', account: '', stale: true }), /offline/);
+    assert.match(vaultListenerText(null), /offline.*Approvals.*attached items.*release credentials/i);
+    assert.match(vaultListenerText({ state: 'ready', account: '', stale: true }), /offline.*Approvals/i);
     assert.match(vaultListenerText({ state: 'locked', account: '', stale: false }), /locked/);
     assert.equal(vaultListenerText({ state: 'ready', account: 'me@example.com', stale: false }), 'Vault ready (me@example.com)');
 });

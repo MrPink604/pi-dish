@@ -15,14 +15,14 @@ export interface VaultHostInfo { readonly hostId?: string | null; readonly self?
 export interface VaultApprovalsController {
   mount(): void;
   render(): void;
-  togglePanel(): void;
+  togglePanel(anchor?: HTMLElement | null): void;
   closePanel(): void;
   isPanelOpen(): boolean;
   /** A vault notification was opened: show its session, or the panel when it has none. */
   open(requestId?: string | null): void;
   listener(): VaultListenerView | null;
   hintsFor(session: VaultSessionLike | null | undefined): readonly VaultAttachmentHint[];
-  attachToSession(target: { readonly hostId: string; readonly sessionId: string; readonly sessionName?: string | null }, pick: VaultPickerPick): Promise<VaultAttachmentView>;
+  attachToSession(target: { readonly hostId: string; readonly sessionId: string; readonly sessionName?: string | null }, pick: VaultPickerPick, init?: { readonly timeoutMs?: number }): Promise<VaultAttachmentView>;
 }
 
 /**
@@ -42,6 +42,7 @@ export function createVaultApprovals(options: {
   const { document, window } = options;
   let panel: HTMLElement | null = null, liveTop: HTMLElement | null = null, pickerHost: HTMLElement | null = null, liveBottom: HTMLElement | null = null;
   let picker: VaultPickerController | null = null, pickerKey: string | null = null, lastTopHtml = '', lastBottomHtml = '';
+  let panelAnchor: HTMLElement | null = null, mutationSeq = 0;
   let view: VaultOverviewView | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let polling = false;
@@ -78,11 +79,30 @@ export function createVaultApprovals(options: {
     return true;
   }
 
-  function showPanel(open: boolean): void {
+  function positionPanel(): void {
+    if (!panel) return;
+    if (window.innerWidth > 768 && panelAnchor?.id === 'btnSessionVault' && panelAnchor.isConnected && !panelAnchor.hidden) {
+      const r = panelAnchor.getBoundingClientRect();
+      panel.style.top = `${Math.round(r.bottom + 6)}px`;
+      panel.style.right = `${Math.min(Math.max(16, Math.round(window.innerWidth - r.right)), Math.max(16, window.innerWidth - 396))}px`;
+      panel.style.left = 'auto';
+    } else { panel.style.top = ''; panel.style.right = ''; panel.style.left = ''; }
+  }
+  function focusPanelFallback(): void {
+    const target = panel?.querySelector<HTMLElement>('[data-vault-remove]:not(:disabled), .vault-search-input:not(:disabled), [data-vault-action="close"]');
+    target?.focus();
+  }
+  function showPanel(open: boolean, restoreFocus = false): void {
+    const prevAnchor = panelAnchor;
     panelOpen = open;
     notice = '';
-    if (!open) { dropPicker(); lastTopHtml = ''; lastBottomHtml = ''; }
+    if (!open) { dropPicker(); lastTopHtml = ''; lastBottomHtml = ''; panelAnchor = null; }
     render();
+    if (!open && restoreFocus) {
+      const fallback = prevAnchor?.isConnected && !prevAnchor.hidden ? prevAnchor
+        : document.getElementById('btnSessionVault')?.hidden === false ? document.getElementById('btnSessionVault') : document.getElementById('btnVault');
+      fallback?.focus();
+    }
   }
 
   /** New pending requests outside the selected session raise one toast each. */
@@ -145,6 +165,7 @@ export function createVaultApprovals(options: {
     if (!panel || !liveTop || !pickerHost || !liveBottom) return;
     if (!panelOpen || !view) { panel.hidden = true; dropPicker(); return; }
     panel.hidden = false;
+    positionPanel();
     const updateHost = eligible ? updateHostLabel(current) : null, curHostId = sessionHostId(current);
     const topHtml = vaultPanelHtml(view, { now, busy, notice, canAttach: eligible, updateHost, sessionAttachments: mine });
     if (topHtml !== lastTopHtml) { liveTop.innerHTML = topHtml; lastTopHtml = topHtml; }
@@ -175,14 +196,19 @@ export function createVaultApprovals(options: {
   async function poll(): Promise<void> {
     if (polling) return;
     polling = true;
+    const seq = mutationSeq;
     let delay = POLL_MS;
     try {
       const response = await options.request(null, '/api/vault', { timeoutMs: 10000 });
-      if (response.status === 404) { view = null; delay = ABSENT_POLL_MS; }
-      else if (response.ok) {
-        view = decodeVaultOverview(await response.json());
-        // No listener has ever reported here: nothing can arrive soon.
-        if (!view.listener && !view.pending.length && !view.attachments.length) delay = ABSENT_POLL_MS;
+      if (response.status === 404) {
+        if (seq === mutationSeq) { view = null; delay = ABSENT_POLL_MS; }
+      } else if (response.ok) {
+        const nextView = decodeVaultOverview(await response.json());
+        if (seq === mutationSeq) {
+          view = nextView;
+          // No listener has ever reported here: nothing can arrive soon.
+          if (!view.listener && !view.pending.length && !view.attachments.length) delay = ABSENT_POLL_MS;
+        }
       }
     } catch {
       // Transient: keep the last view; the next poll retries.
@@ -201,13 +227,19 @@ export function createVaultApprovals(options: {
     schedule(delay);
   }
 
-  async function attachToSession(target: { readonly hostId: string; readonly sessionId: string; readonly sessionName?: string | null }, pick: VaultPickerPick): Promise<VaultAttachmentView> {
+  async function attachToSession(
+    target: { readonly hostId: string; readonly sessionId: string; readonly sessionName?: string | null },
+    pick: VaultPickerPick, init?: { readonly timeoutMs?: number },
+  ): Promise<VaultAttachmentView> {
+    // eslint-disable-next-line no-control-regex
+    const sessionName = (target.sessionName || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
     const data = await sendJson(options.request, null, '/api/vault/attachments', {
-      hostId: target.hostId, sessionId: target.sessionId, ...(target.sessionName ? { sessionName: target.sessionName } : {}),
+      hostId: target.hostId, sessionId: target.sessionId, ...(sessionName ? { sessionName } : {}),
       device: pick.device.fingerprint, itemId: pick.itemId, item: pick.item, fields: pick.fields, ttlSec: pick.ttlSec,
-    }, 'POST');
+    }, 'POST', { timeoutMs: init?.timeoutMs ?? 15_000 });
     const created = record(data) ? decodeVaultAttachment(data.attachment) : null;
     if (!created) throw new Error('Invalid attachment response');
+    mutationSeq++;
     if (view) {
       const rest = view.attachments.filter(att => att.id !== created.id && !(att.hostId === created.hostId && att.sessionId === created.sessionId && att.itemId === created.itemId && att.device.fingerprint === created.device.fingerprint));
       view = { ...view, attachments: [...rest, created] };
@@ -247,8 +279,8 @@ export function createVaultApprovals(options: {
     } else if (target.dataset.vaultRemove) {
       const id = target.dataset.vaultRemove;
       void act(`/api/vault/attachments/${encodeURIComponent(id)}`, {}, 'DELETE', id, 'Remove').then(ok => {
-        if (ok && view) view = { ...view, attachments: view.attachments.filter(att => att.id !== id) };
-        render(); return poll();
+        if (ok) { mutationSeq++; if (view) view = { ...view, attachments: view.attachments.filter(att => att.id !== id) }; }
+        render(); if (panelOpen) focusPanelFallback(); return poll();
       });
     } else if (target.dataset.vaultOpen) {
       const request = view?.pending.find(entry => entry.id === target.dataset.vaultOpen);
@@ -256,7 +288,7 @@ export function createVaultApprovals(options: {
       else notice = 'That session is not in the loaded session lists.';
       render();
     } else if (target.dataset.vaultAction === 'close') {
-      showPanel(false);
+      showPanel(false, true);
     }
   }
 
@@ -274,14 +306,17 @@ export function createVaultApprovals(options: {
       document.body.appendChild(panel);
       document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void poll(); else clearTimeout(timer); });
       window.addEventListener('focus', () => { void poll(); });
+      window.addEventListener('resize', () => { if (panelOpen) positionPanel(); });
       void poll();
     },
     render,
-    togglePanel(): void {
-      showPanel(!panelOpen);
+    togglePanel(anchor?: HTMLElement | null): void {
+      if (panelOpen && anchor && panelAnchor && anchor !== panelAnchor) { panelAnchor = anchor; render(); return; }
+      panelAnchor = !panelOpen ? (anchor ?? null) : panelAnchor;
+      showPanel(!panelOpen, panelOpen);
       if (panelOpen) void poll();
     },
-    closePanel(): void { showPanel(false); },
+    closePanel(): void { showPanel(false, true); },
     isPanelOpen(): boolean { return panelOpen && !!view; },
     open(requestId?: string | null): void {
       pendingOpen = requestId || '';

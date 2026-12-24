@@ -227,6 +227,16 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await headerBtn.click();
         const panel = page.locator('.vault-panel');
         await (0, fixtures_js_1.expect)(panel).toBeVisible();
+        // Desktop panel opened from the session key button sits below the header, right-aligned near the button, leaving the title uncovered.
+        const desktopPos = await page.evaluate(() => {
+            const p = document.querySelector('.vault-panel').getBoundingClientRect();
+            const b = document.getElementById('btnSessionVault').getBoundingClientRect();
+            const t = document.getElementById('sessionName').getBoundingClientRect();
+            return { panelTop: p.top, panelLeft: p.left, panelRight: p.right, btnRight: b.right, titleBottom: t.bottom };
+        });
+        (0, fixtures_js_1.expect)(desktopPos.panelTop).toBeGreaterThanOrEqual(desktopPos.titleBottom);
+        (0, fixtures_js_1.expect)(desktopPos.panelLeft).toBeGreaterThan(500);
+        (0, fixtures_js_1.expect)(Math.abs(desktopPos.panelRight - desktopPos.btnRight)).toBeLessThanOrEqual(2);
         await (0, fixtures_js_1.expect)(panel).toContainText('This session');
         await (0, fixtures_js_1.expect)(panel).toContainText('No items attached.');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-other summary')).toHaveText('Other sessions (1)');
@@ -266,11 +276,12 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await (0, fixtures_js_1.expect)(searchInput).toHaveValue('keep-this-draft');
         (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.className)).toContain('vault-search-input');
         await (0, fixtures_js_1.expect)(regRow.locator('input[value="totp"]')).toBeChecked();
-        // Attach hostile-named item to verify XSS safety AND immediate local view update.
+        // Attach hostile-named item to verify XSS safety, focus staying in panel, AND immediate local view update.
         const xssRow = panel.locator('.vault-result[data-vault-item-id="bw-xss-1"]');
         await xssRow.locator('.vault-result-head').click();
         await xssRow.locator('.vault-pick-btn').click();
         await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('1');
+        (0, fixtures_js_1.expect)(await page.evaluate(() => document.querySelector('.vault-panel')?.contains(document.activeElement))).toBe(true);
         const sessionAtts = panel.locator('.vault-panel-live .vault-attachments');
         await (0, fixtures_js_1.expect)(sessionAtts).toContainText('<b>Evil</b><img src=x onerror=alert(1)>');
         (0, fixtures_js_1.expect)(await panel.locator('img').count()).toBe(0);
@@ -282,10 +293,11 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         attachments[attachments.length - 1].lastUsedAt = Date.now() - 120_000;
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         await (0, fixtures_js_1.expect)(sessionAtts).toContainText('used 3×, last');
-        // Escape closes panel on desktop.
+        // Escape closes panel on desktop and returns focus to the session key button.
         await page.keyboard.press('Escape');
         await (0, fixtures_js_1.expect)(panel).toBeHidden();
-        // Send prompt, steer, and follow-up: all carry `vault` hints, and optimistic + persisted chips escape HTML.
+        (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.id)).toBe('btnSessionVault');
+        // Send prompt, steer, and follow-up: all carry `vault` hints, and optimistic + persisted chips escape HTML with ellipsis CSS.
         await page.locator('#promptInput').fill('Check registry');
         await page.locator('#promptInput').press('Enter');
         await fixtures_js_1.expect.poll(() => sendRequests.length).toBe(1);
@@ -293,6 +305,8 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         (0, fixtures_js_1.expect)(Array.isArray(sendRequests[0].body.vault)).toBe(true);
         (0, fixtures_js_1.expect)(sendRequests[0].body.vault.map(v => v.item)).toEqual(['bw-xss-1', 'bw-reg-1']);
         await (0, fixtures_js_1.expect)(page.locator('.vault-msg-chip').first()).toContainText('🔑 <b>Evil</b><img src=x onerror=alert(1)>');
+        const chipStyle = await page.locator('.vault-msg-chip').first().evaluate(el => ({ display: getComputedStyle(el).display, textOverflow: getComputedStyle(el).textOverflow }));
+        (0, fixtures_js_1.expect)(chipStyle).toEqual({ display: 'block', textOverflow: 'ellipsis' });
         (0, fixtures_js_1.expect)(await page.locator('#messages img').count()).toBe(0);
         await page.evaluate(() => fixtureApp.features.sessionActivity.setTurn(true));
         await page.locator('#promptInput').fill('Steer with secret');
@@ -312,19 +326,128 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         }, '12:00', ''));
         (0, fixtures_js_1.expect)(rendered).toContain('🔑 &lt;b&gt;Prod&lt;/b&gt;');
         (0, fixtures_js_1.expect)(rendered).not.toContain('<vault-attachments>');
-        // Remove both attachments -> count drops to 0 and next prompt omits `vault`.
+        // Remove both attachments -> focus stays inside panel, count drops to 0, and next prompt omits `vault`.
         await headerBtn.click();
         await sessionAtts.locator('button[data-vault-remove]').first().click();
         await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('1');
+        (0, fixtures_js_1.expect)(await page.evaluate(() => document.querySelector('.vault-panel')?.contains(document.activeElement))).toBe(true);
         await sessionAtts.locator('button[data-vault-remove]').first().click();
         await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toBeHidden();
+        (0, fixtures_js_1.expect)(await page.evaluate(() => document.querySelector('.vault-panel')?.contains(document.activeElement))).toBe(true);
         (0, fixtures_js_1.expect)(removedIds).toHaveLength(2);
         await page.keyboard.press('Escape');
+        (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.id)).toBe('btnSessionVault');
         await page.evaluate(() => fixtureApp.features.sessionActivity.setTurn(false));
         await page.locator('#promptInput').fill('No secrets now');
         await page.locator('#promptInput').press('Enter');
         await fixtures_js_1.expect.poll(() => sendRequests.length).toBe(4);
         (0, fixtures_js_1.expect)(sendRequests[3].body.vault).toBeUndefined();
+    });
+    (0, fixtures_js_1.test)('wrong-session guard, stale-poll race on attach/remove, and sessionName sanitization (multiline + >200 chars)', async ({ page, fleet }) => {
+        await page.setViewportSize(DESKTOP_VIEWPORT);
+        await fleet.select(fleet.self, fixtures_js_1.ROOT);
+        const selfLabel = await page.evaluate(() => fixtureApp.features.hostDirectory.self.label || 'self');
+        const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }, PEER_DEVICE];
+        const attachments = [];
+        const attachBodies = [];
+        let heldPoll = null;
+        await page.route(`${fleet.self.base}/api/vault`, route => {
+            if (heldPoll) {
+                const h = heldPoll;
+                heldPoll = null;
+                h.hold(route);
+                return;
+            }
+            return route.fulfill({ json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments } });
+        });
+        await page.route(`${fleet.self.base}/api/vault/items/search`, route => route.fulfill({ json: { results: [FAKE_ITEMS[0]], truncated: false } }));
+        await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
+            const body = JSON.parse(route.request().postData() || '{}');
+            attachBodies.push(body);
+            const dev = devices.find(d => d.fingerprint === body.device) || devices[0];
+            const created = {
+                id: `att-guard-${attachBodies.length}`, hostId: String(body.hostId), sessionId: String(body.sessionId), nativeId: String(body.sessionId),
+                sessionName: typeof body.sessionName === 'string' ? body.sessionName : null, device: dev,
+                itemId: String(body.itemId), item: String(body.item), fields: body.fields,
+                createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
+            };
+            attachments.push(created);
+            return route.fulfill({ status: 201, json: { attachment: created } });
+        });
+        await page.route(`${fleet.self.base}/api/vault/attachments/*`, route => {
+            const id = decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop() || '');
+            const idx = attachments.findIndex(a => a.id === id);
+            if (idx >= 0)
+                attachments.splice(idx, 1);
+            return route.fulfill({ status: 204, body: '' });
+        });
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeVisible();
+        // 1. sessionName with line breaks and >200 chars is sanitized before POST /api/vault/attachments.
+        const dirtyName = `First line\nSecond line\t${'a'.repeat(230)}`;
+        await page.evaluate(({ id, host, name }) => {
+            window.fixtureSessionListPatch(id, { name }, host);
+        }, { id: fixtures_js_1.ROOT, host: fleet.self.hostId, name: dirtyName });
+        await page.locator('#btnSessionVault').click();
+        const panel = page.locator('.vault-panel');
+        await panel.locator('.vault-find-btn').click();
+        await panel.locator('.vault-result-head').first().click();
+        // 2. Stale poll started BEFORE attach must not wipe the newly attached item when it returns.
+        const attachHold = (0, fixtures_js_1.heldRoute)();
+        heldPoll = attachHold;
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        const staleAttachPoll = await attachHold.received;
+        await panel.locator('.vault-pick-btn').first().click();
+        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('1');
+        const postedName = String(attachBodies[0].sessionName || '');
+        (0, fixtures_js_1.expect)(postedName.length).toBe(200);
+        (0, fixtures_js_1.expect)([...postedName].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)).toBe(false);
+        (0, fixtures_js_1.expect)(postedName.startsWith('First line Second line ')).toBe(true);
+        await staleAttachPoll.fulfill({ json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments: [] } });
+        await page.waitForTimeout(150);
+        // Assert immediately (no 5 s retry that could mask a wipe healed by the next 3 s poll).
+        (0, fixtures_js_1.expect)(await page.evaluate(() => ({
+            badge: document.getElementById('sessionVaultBadge')?.textContent,
+            badgeHidden: document.getElementById('sessionVaultBadge')?.hidden,
+            hints: fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length,
+        }))).toEqual({ badge: '1', badgeHidden: false, hints: 1 });
+        // 3. With panel STILL OPEN, switch session to self/CHILD, then switch host to peer/ROOT.
+        await fleet.select(fleet.self, fixtures_js_1.CHILD);
+        await (0, fixtures_js_1.expect)(panel).toBeVisible();
+        await (0, fixtures_js_1.expect)(panel).toContainText('No items attached.');
+        await panel.locator('.vault-find-btn').click();
+        await panel.locator('.vault-result-head').first().click();
+        await panel.locator('.vault-pick-btn').first().click();
+        await fixtures_js_1.expect.poll(() => attachBodies.length).toBe(2);
+        (0, fixtures_js_1.expect)(attachBodies[1].sessionId).toBe(fixtures_js_1.CHILD);
+        (0, fixtures_js_1.expect)(attachBodies[1].hostId).toBe(fleet.self.hostId);
+        // Same sessionId (ROOT) on another host (peer) must show NO attachment from self/ROOT.
+        await fleet.select(fleet.peer, fixtures_js_1.ROOT);
+        await (0, fixtures_js_1.expect)(panel).toBeVisible();
+        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toBeHidden();
+        await (0, fixtures_js_1.expect)(panel).toContainText('No items attached.');
+        (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length)).toBe(0);
+        await panel.locator('.vault-find-btn').click();
+        await panel.locator('.vault-result-head').first().click();
+        await panel.locator('.vault-pick-btn').first().click();
+        await fixtures_js_1.expect.poll(() => attachBodies.length).toBe(3);
+        (0, fixtures_js_1.expect)(attachBodies[2].sessionId).toBe(fixtures_js_1.ROOT);
+        (0, fixtures_js_1.expect)(attachBodies[2].hostId).toBe(fleet.peer.hostId);
+        // 4. Stale poll started BEFORE remove must not resurrect the removed item when it returns.
+        const snapshotWithPeerAtt = [...attachments];
+        const removeHold = (0, fixtures_js_1.heldRoute)();
+        heldPoll = removeHold;
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        const staleRemovePoll = await removeHold.received;
+        await panel.locator('.vault-panel-live button[data-vault-remove]').first().click();
+        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toBeHidden();
+        await staleRemovePoll.fulfill({ json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments: snapshotWithPeerAtt } });
+        await page.waitForTimeout(150);
+        // Assert immediately so a 3 s follow-up poll cannot mask a stale resurrection.
+        (0, fixtures_js_1.expect)(await page.evaluate(() => ({
+            badgeHidden: document.getElementById('sessionVaultBadge')?.hidden,
+            hints: fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length,
+        }))).toEqual({ badgeHidden: true, hints: 0 });
     });
     (0, fixtures_js_1.test)('gates: private, unsupported harness, hibernated/resumable/non-resumable, old host, peer routing, and error states', async ({ page, fleet }) => {
         await page.setViewportSize(DESKTOP_VIEWPORT);
@@ -371,13 +494,21 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
             return route.fulfill({ status: 204, body: '' });
         });
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-        // Unmatched device shows "Paired device for this host" select and remembers choice in localStorage.
+        // Unmatched host + multiple devices starts on "Choose device…" with Attach disabled until chosen.
         await page.locator('#btnSessionVault').click();
         const panel = page.locator('.vault-panel');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-device-row')).toBeVisible();
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-device-select')).toHaveValue('');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-device-select option').first()).toHaveText('Choose device…');
+        searchMode = 'ok';
+        await panel.locator('.vault-find-btn').click();
+        await panel.locator('.vault-result-head').first().click();
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-pick-btn').first()).toBeDisabled();
         await panel.locator('.vault-device-select').selectOption(PEER_DEVICE.fingerprint);
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-pick-btn').first()).toBeEnabled();
         (0, fixtures_js_1.expect)(await page.evaluate(id => localStorage.getItem(`pi-dish-vault-device:${id}`), fleet.self.hostId)).toBe(PEER_DEVICE.fingerprint);
         // Nothing found, search failed, attach failed, remove failed.
+        searchMode = 'empty';
         await panel.locator('.vault-find-btn').click();
         await (0, fixtures_js_1.expect)(panel.locator('.vault-picker-status')).toHaveText('Nothing found.');
         searchMode = 'fail';
@@ -435,8 +566,10 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         }, { id: fixtures_js_1.ROOT, host: fleet.self.hostId });
         await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeHidden();
         (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length)).toBe(0);
+        // Sidebar lock button opens panel top-left (today's position), NOT right-anchored.
         await page.locator('#btnVault').click();
         await (0, fixtures_js_1.expect)(panel).toBeVisible();
+        (0, fixtures_js_1.expect)((await panel.boundingBox()).x).toBeLessThanOrEqual(24);
         await (0, fixtures_js_1.expect)(panel).not.toContainText('This session');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-picker')).toHaveCount(0);
         await page.keyboard.press('Escape');
@@ -558,9 +691,10 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
             await row.locator('.vault-result-head').click();
             await row.locator('.vault-pick-btn').click();
         };
-        // Add & remove chip.
+        // Add & remove chip (chip displays duration).
         await addItem('bw-reg-1');
         await (0, fixtures_js_1.expect)(nsVault.locator('.ns-vault-chip')).toHaveCount(1);
+        await (0, fixtures_js_1.expect)(nsVault.locator('.ns-vault-chip').first()).toContainText('24h');
         await nsVault.locator('.ns-vault-chip button').click();
         await (0, fixtures_js_1.expect)(nsVault.locator('.ns-vault-chip')).toHaveCount(0);
         // Host change clears picks.
@@ -592,16 +726,54 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await page.evaluate(() => fixtureApp.features.newSessionController.create('/tmp/quick'));
         await fixtures_js_1.expect.poll(() => events.includes('spawn-ready')).toBe(true);
         (0, fixtures_js_1.expect)(events.filter(e => e.startsWith('attach:'))).toEqual([]);
-        // Reopen form, pick 2 items (one succeeds, one fails with 403), and click Start session.
+        // Reopen form, pick 2 items (one succeeds, one fails with 403), enter an overlong name, and verify timeoutMs: 15_000.
         events.length = 0;
+        const attachTimeouts = [];
+        const postedAttachBodies = [];
+        await page.evaluate(() => {
+            const transport = fixtureApp.features.apiTransport;
+            const orig = transport.request;
+            const timeouts = [];
+            Reflect.set(globalThis, 'vaultAttachTimeouts', timeouts);
+            transport.request = (host, path, init) => {
+                if (path === '/api/vault/attachments') {
+                    timeouts.push(init?.timeoutMs);
+                    if (typeof init?.body === 'string' && init.body.includes('"bw-note-1"')) {
+                        return Promise.reject(new DOMException('signal timed out', 'TimeoutError'));
+                    }
+                }
+                return orig(host, path, init);
+            };
+        });
+        await page.unroute(`${fleet.self.base}/api/vault/attachments`);
+        await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
+            const body = JSON.parse(route.request().postData() || '{}');
+            postedAttachBodies.push(body);
+            events.push(`attach:${body.itemId}`);
+            if (body.itemId === 'bw-note-1')
+                return route.fulfill({ status: 403, json: { error: 'Policy refused notes' } });
+            const created = {
+                id: 'att-spawn-1', hostId: String(body.hostId), sessionId: String(body.sessionId), nativeId: String(body.sessionId),
+                sessionName: typeof body.sessionName === 'string' ? body.sessionName : null, device: devices[0], itemId: String(body.itemId),
+                item: String(body.item), fields: body.fields, createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
+            };
+            attachments.push(created);
+            return route.fulfill({ status: 201, json: { attachment: created } });
+        });
         await page.locator('[data-app-click="openNewSessionView"]').click();
+        await page.locator('#newSessionName').fill(`Deploy\t${'z'.repeat(230)}`);
         await addItem('bw-reg-1');
         await addItem('bw-note-1');
         await (0, fixtures_js_1.expect)(nsVault.locator('.ns-vault-chip')).toHaveCount(2);
         await page.locator('#nsSpawnBtn').click();
-        await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast')).toContainText('Could not attach Deploy Key Note');
+        await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast')).toContainText('Could not attach Deploy Key Note: signal timed out');
         await (0, fixtures_js_1.expect)(page.locator('#sessionView')).toBeVisible();
-        (0, fixtures_js_1.expect)(events).toEqual(['spawn-ready', 'attach:bw-reg-1', 'attach:bw-note-1']);
+        (0, fixtures_js_1.expect)(events).toEqual(['spawn-ready', 'attach:bw-reg-1']);
+        attachTimeouts.push(...await page.evaluate(() => Reflect.get(globalThis, 'vaultAttachTimeouts') || []));
+        (0, fixtures_js_1.expect)(attachTimeouts).toEqual([15_000, 15_000]);
+        const spawnedName = String(postedAttachBodies[0].sessionName || '');
+        (0, fixtures_js_1.expect)(spawnedName.length).toBe(200);
+        (0, fixtures_js_1.expect)([...spawnedName].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)).toBe(false);
         // First message carries the succeeded item's vault hint immediately.
         await page.locator('#promptInput').fill('First prompt');
         await page.locator('#promptInput').press('Enter');
