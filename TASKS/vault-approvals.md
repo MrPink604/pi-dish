@@ -69,13 +69,16 @@ together with a request, so `pi-dish-vault pair <token>` sends this query once a
 listener answers it with an empty credential without involving pi-dish.
 
 `pidish-vault:search:` + base64url(text) is the search probe. The listener answers it
-itself, without approval, with JSON `{ results: [{ id, name, kind, uris }], truncated }`
-(at most 100, from `bw list items --search`) in the credential's `notes`: metadata only,
-never values or usernames. Before any request reaches pi-dish the listener looks the
-item up (`bw get item`): a locked vault, a missing or ambiguous item, a requested field
-the item lacks, and items in the deny folder (`--deny-folder`, default `no-agents`) are
-refused there, and deny-folder items are never listed. The card shows the item's
-Bitwarden name.
+itself, without approval, from its in-memory non-secret metadata index (built on
+`unlock`, `sync`, and on demand; refreshed in the background after `create`, wiped on
+`lock`), with JSON `{ results: [{ id, name, kind, uris, fields }], truncated }` (at most
+100) in the credential's `notes`: metadata only, never values, usernames, or folders, and
+matching only against item names, id prefixes, URIs, and custom field names (never
+usernames, notes, or values). Before any request reaches pi-dish the listener looks the
+item up (`bw get item` + fresh `bw list folders`): a locked vault, a missing or ambiguous
+item, a requested field the item lacks, and items in the deny folder (`--deny-folder`,
+default `no-agents`) are refused there, and deny-folder or unknown-folder items are never
+indexed or listed. The card shows the item's Bitwarden name.
 
 `pidish-vault:sync` is the sync probe (`pi-dish-vault sync`). The listener answers it
 itself, without approval: while unlocked it runs `bw sync` and replies with an empty
@@ -117,17 +120,19 @@ reads it.
 
 | Method | Path | Body / result |
 | --- | --- | --- |
-| `POST` | `/api/vault/bridge/status` | `{ state: "locked"\|"ready", account?: string, devices: [{ name, fingerprint }] }` → 204. Heartbeat every 15 s; stale after 45 s. |
+| `POST` | `/api/vault/bridge/status` | `{ state: "locked"\|"ready", account?: string, devices: [{ name, fingerprint }], bridgeSearch?: true }` → 204. Heartbeat every 15 s; stale after 45 s. `bridgeSearch: true` advertises local bridge operator search. |
 | `POST` | `/api/vault/bridge/requests` | `{ id, action?: "release"\|"create", device: { name, fingerprint }, item, fields, folder? (create), reason?, session?, expiresAt }` → `201 { status }` (`approved` immediately when a grant matches a release). |
 | `GET` | `/api/vault/bridge/requests/:id` | → `{ status: "pending"\|"approved"\|"denied"\|"expired" }`. Listener polls each second. |
 | `DELETE` | `/api/vault/bridge/requests/:id` | Listener abandoned the request → 204; pending becomes `expired`. |
+| `GET` | `/api/vault/bridge/search/next` | Long-poll (25 s) for the next operator search job → `200 { id, text }`, `204` on idle timeout, or `409` if superseded by a newer listener poll. |
+| `POST` | `/api/vault/bridge/search/:id` | Listener posts `{ ok: true, results, truncated }` (rich operator metadata: `username`, `folder`, non-hidden type 0/2 `previewFields`, never secrets) or `{ ok: false, status: 409\|502, error }` → 204 (`404` unknown id, `400` bad payload). |
 
 ### Browser routes (ordinary `/api`)
 
 | Method | Path | Body / result |
 | --- | --- | --- |
 | `GET` | `/api/vault` | `{ listener: { state, account, devices, updatedAt, stale } \| null, pending: Request[], recent: Request[] (last 20 decided), grants: Grant[], attachments: Attachment[] }` |
-| `POST` | `/api/vault/items/search` | `{ text }` (0–200 chars, no control chars) → `{ results: [{ id, name, kind, uris, fields }], truncated }` (hub's own `pi-dish-vault search --json`; 409 locked, 503 offline, 429 busy, 502 CLI failure). |
+| `POST` | `/api/vault/items/search` | `{ text }` (0–200 chars, no control chars) → `{ results: [{ id, name, kind, folder?, uris, fields, username?, previewFields? }], truncated }`. Uses the loopback bridge when a new listener advertises `bridgeSearch: true` (or is polling `/search/next`), matching name, id prefix, username, folder, URIs, custom field names, and type 0/2 values (never matching words in `notes`); falls back to `pi-dish-vault search --json` for old listeners (redacted). Writes a best-effort audit line (`event: "search"`, time, outcome, result count, path; never query, usernames, values, or item names). 409 locked, 503 offline, 429 busy, 502 failure. |
 | `POST` | `/api/vault/attachments` | `{ hostId, sessionId, sessionName?, device: "<fingerprint>", itemId, item, fields, ttlSec: 3600 \| 86400 \| null }` → `201 { attachment }` (400 invalid/unsupported harness/short id, 403 policy or private, 409 full or unknown device, 500 save failure). |
 | `DELETE` | `/api/vault/attachments/:id` | Remove a session attachment in memory first, then persist → 204 (404 unknown, 500 save failure after memory removal). |
 | `POST` | `/api/vault/requests/:id/decision` | `{ decision: "approve"\|"approve-window"\|"approve-session"\|"deny", hostId?, sessionId?, sessionName? }` → `{ request }`; `409` when no longer pending (`approve-session` attaches or merges the requested fields for 24 h). |

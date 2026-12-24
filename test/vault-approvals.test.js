@@ -1760,12 +1760,32 @@ process.exit(child.status ?? 1);
         if (oldRes.ok)
             assert.equal(oldRes.value.results[0]?.id, 'legacy-1');
         assert.deepEqual(legacyCalls, ['google']);
-        // New listener advertises bridgeSearch: true and long-polls pullBridgeSearch().
+        // Mutation check 4: decodeVaultSearchReply (old CLI path) strips username/folder/previewFields even if injected.
+        const redactedCli = (0, vault_search_1.decodeVaultSearchReply)(JSON.stringify({
+            results: [{
+                    id: 'bw_1', name: 'acct', kind: 'login', uris: ['https://a.example'], fields: ['username'],
+                    username: 'secret.user@example.com', folder: 'Work',
+                    previewFields: [{ field: 'field:env', kind: 'text', value: 'prod' }],
+                }],
+            truncated: false,
+        }));
+        assert.deepEqual(redactedCli, {
+            results: [{ id: 'bw_1', name: 'acct', kind: 'login', uris: ['https://a.example'], fields: ['username'] }],
+            truncated: false,
+        });
+        // F2: evicted long-poll resolves to 'evicted' (409 on HTTP) instead of empty 204.
         ctx.instance.reportStatus({ state: 'ready', account: 'op@example.com', devices: [device], bridgeSearch: true });
+        const firstWaiter = ctx.instance.pullBridgeSearch();
         const waitJob = ctx.instance.pullBridgeSearch();
+        assert.equal(await firstWaiter, 'evicted');
         const searchP = ctx.instance.searchItems({ text: 'Google' });
         const job = await waitJob;
-        assert.ok(job && job.text === 'Google');
+        assert.ok(job && job !== 'evicted' && job.text === 'Google');
+        // Mutation check 3: wrong job id while a search IS actively pending returns 404 without settling the pending search.
+        const wrongId = ctx.instance.completeBridgeSearch('wrong-active-id', { ok: true, results: [], truncated: false });
+        assert.equal(wrongId.ok, false);
+        if (!wrongId.ok)
+            assert.equal(wrongId.status, 404);
         // Busy (429) while bridge search is already in flight.
         const busy = await ctx.instance.searchItems({ text: 'second' });
         assert.equal(busy.ok, false);
@@ -1809,6 +1829,30 @@ process.exit(child.status ?? 1);
             assert.equal(serialized.includes('MUST_DROP'), false);
         }
         assert.deepEqual(legacyCalls, ['google'], 'bridge search did not spawn legacy CLI');
+        // F1: search audit records time, outcome, resultCount, and searchPath without leaking query, usernames, values, or item names.
+        const searchAudit = (0, vault_approvals_1.readVaultAudit)(ctx.auditPath, { limit: 20 }).filter(e => e.event === 'search');
+        assert.deepEqual(searchAudit.map(e => [e.decision, e.resultCount, e.searchPath]), [['ok', 1, 'bridge'], ['error:429', 0, 'bridge'], ['ok', 1, 'cli']]);
+        const rawAudit = fs.readFileSync(ctx.auditPath, 'utf8');
+        for (const secret of ['Google', 'google', 'alice.personal@gmail.com', 'personal', 'accounts.google.com', 'Old CLI Hit']) {
+            assert.equal(rawAudit.includes(secret), false, `search audit must not contain ${secret}`);
+        }
+        // F1: failed audit write must not break search.
+        const failAuditDir = fs.mkdtempSync(path.join(tmpHome, 'search-audit-fail-'));
+        fs.mkdirSync(path.join(failAuditDir, vault_approvals_1.VAULT_AUDIT_FILE));
+        const faCtx = vault({
+            stateDir: failAuditDir,
+            searchItems: async () => ({ ok: true, value: { results: [{ id: 'fa-1', name: 'x', kind: 'login', uris: [], fields: [] }], truncated: false } }),
+        });
+        faCtx.instance.reportStatus({ state: 'ready', account: 'op@example.com', devices: [device] });
+        const origAuditErr = console.error;
+        console.error = () => { };
+        try {
+            const okDespiteAuditFail = await faCtx.instance.searchItems({ text: 'ok' });
+            assert.equal(okDespiteAuditFail.ok, true);
+        }
+        finally {
+            console.error = origAuditErr;
+        }
         // Unknown job id returns 404.
         const unknown = ctx.instance.completeBridgeSearch('does-not-exist', { ok: true, results: [], truncated: false });
         assert.equal(unknown.ok, false);
@@ -1849,9 +1893,11 @@ process.exit(child.status ?? 1);
         for (const proxiedPath of ['/hosts/peer/api/vault/bridge/search/next', '/hosts/peer/api/vault/bridge/search/job-1']) {
             assert.equal((await call('GET', proxiedPath, undefined, token)).status, 404, proxiedPath);
         }
-        // Advertise bridgeSearch: true and round-trip a rich operator search over the loopback bridge.
+        // Advertise bridgeSearch: true; two concurrent polls evict the first with 409 (F2).
         assert.equal((await call('POST', '/api/vault/bridge/status', { state: 'ready', account: 'op@example.com', devices: [device], bridgeSearch: true }, token)).status, 204);
+        const evictedP = call('GET', '/api/vault/bridge/search/next', undefined, token);
         const nextP = call('GET', '/api/vault/bridge/search/next', undefined, token);
+        assert.equal((await evictedP).status, 409);
         const searchP = call('POST', '/api/vault/items/search', { text: 'google' });
         const nextRes = await nextP;
         assert.equal(nextRes.status, 200);

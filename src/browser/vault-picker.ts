@@ -73,19 +73,21 @@ export function createVaultPicker(options: {
   const setStatus = (msg: string, warn = false) => { statusEl.textContent = msg; statusEl.hidden = !msg; statusEl.classList.toggle('warn', warn); };
   const currentDevice = (): VaultDeviceView | null =>
     autoDevice ?? (state.listener?.devices ?? []).find(d => d.fingerprint === deviceSelect.value) ?? null;
+  const clearResults = () => { resultsEl.replaceChildren(); syncPickButtons.length = 0; };
   function updateControls(): void {
-    const ready = isReady(); searchInput.disabled = !ready; findBtn.disabled = !ready || searching; findBtn.textContent = searching ? 'Finding…' : 'Find';
+    const ready = isReady(); searchInput.disabled = !ready; findBtn.disabled = !ready; findBtn.textContent = searching ? 'Finding…' : 'Find';
     for (const fn of syncPickButtons) fn();
   }
   function renderResults(items: readonly VaultSearchItemView[]): void {
-    resultsEl.replaceChildren(); syncPickButtons.length = 0;
+    clearResults();
     let openRow: { body: HTMLElement; head: HTMLButtonElement; caret: HTMLElement } | null = null;
     const setOpen = (el: { body: HTMLElement; head: HTMLButtonElement; caret: HTMLElement }, open: boolean) => {
       el.body.hidden = !open; el.head.setAttribute('aria-expanded', open ? 'true' : 'false'); el.caret.textContent = open ? '▾' : '▸';
     };
     for (const item of items) {
       const row = mk('div', 'vault-result'), head = mk('button', 'vault-result-head'), caret = mk('span', 'vault-result-caret', '▸');
-      const label = mk('span', 'vault-result-label'), sub = item.username || (item.uris[0] ? shortUri(item.uris[0]) : '') || item.kind;
+      const label = mk('span', 'vault-result-label'), host = item.uris[0] ? shortUri(item.uris[0]) : '';
+      const sub = item.username && host ? `${item.username} · ${host}` : item.username || host || item.kind;
       row.dataset.vaultItemId = item.id; head.type = 'button'; head.setAttribute('aria-expanded', 'false');
       label.append(mk('strong', 'vault-result-name', item.name));
       if (sub) label.append(mk('span', 'vault-result-sub', sub));
@@ -93,6 +95,7 @@ export function createVaultPicker(options: {
       const body = mk('div', 'vault-result-body'), fieldsWrap = mk('div', 'vault-field-list'), checked = new Set(defaultCheckedVaultFields(item.fields));
       const previewByField = new Map((item.previewFields ?? []).map(pf => [pf.field, pf] as const));
       body.hidden = true;
+      if (item.folder) body.append(mk('div', 'vault-result-folder', `Folder: ${item.folder}`));
       const boxes = item.fields.map(field => {
         const opt = mk('label', 'vault-field-opt'), cb = mk('input'); cb.type = 'checkbox'; cb.value = field; cb.checked = checked.has(field);
         opt.append(cb, mk('span', 'vault-field-name', field));
@@ -132,8 +135,8 @@ export function createVaultPicker(options: {
     }
   }
   form.addEventListener('submit', event => {
-    event.preventDefault(); if (disposed || searching || !isReady()) return;
-    const seq = ++searchSeq; searching = true; setStatus(''); updateControls();
+    event.preventDefault(); if (disposed || !isReady()) return;
+    const seq = ++searchSeq; searching = true; clearResults(); setStatus(''); updateControls();
     void sendJson(options.request, null, '/api/vault/items/search', { text: searchInput.value.trim() }, 'POST', { timeoutMs: 45_000 }).then(data => {
       if (disposed || seq !== searchSeq) return;
       const { results, truncated } = decodeSearchResults(data); renderResults(results);
@@ -157,6 +160,7 @@ export function createVaultPicker(options: {
     sync(next: VaultPickerState): void {
       if (disposed) return;
       const hostChanged = next.hostId !== state.hostId; state = next;
+      if (next.listener?.state === 'locked') { searchSeq++; searching = false; clearResults(); }
       const devices = next.listener?.devices ?? [];
       autoDevice = matchPairedDevice({ name: next.hostName, label: next.hostLabel }, devices);
       deviceRow.hidden = !!autoDevice || !devices.length;
@@ -174,7 +178,7 @@ export function createVaultPicker(options: {
       }
       updateControls();
     },
-    reset(): void { searchSeq++; searching = false; searchInput.value = ''; syncPickButtons.length = 0; resultsEl.replaceChildren(); setStatus(''); updateControls(); },
+    reset(): void { searchSeq++; searching = false; searchInput.value = ''; clearResults(); setStatus(''); updateControls(); },
     dispose(): void { if (!disposed) { disposed = true; searchSeq++; lifetime.abort(); wrap.remove(); } },
   };
 }

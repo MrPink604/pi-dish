@@ -214,7 +214,7 @@ async fn ask_operator(bridge: &Arc<Bridge>, request: &NewRequest<'_>, deadline: 
 }
 
 /// A create request: refusals before approval and the new item's id travel as JSON in `notes`.
-async fn handle_create(vault: &Vault, bridge: &Arc<Bridge>, device: Device, request: Result<envelope::CreateEnvelope, String>, reply: oneshot::Sender<CredentialRequestReply>) {
+async fn handle_create(vault: &Arc<Vault>, bridge: &Arc<Bridge>, device: Device, request: Result<envelope::CreateEnvelope, String>, reply: oneshot::Sender<CredentialRequestReply>) {
     let name = device.name.clone();
     let request = match request {
         Ok(request) => match vault.check_create(&request.name).await {
@@ -264,6 +264,13 @@ async fn handle_create(vault: &Vault, bridge: &Arc<Bridge>, device: Device, requ
         Ok(item) => {
             println!("[{short}] approved — created {item}");
             answer(reply, Some(serde_json::json!({ "id": item, "name": request.name, "folder": vault.create_folder() }).to_string()));
+            // Refresh the search index after replying so `aac` never races its 5 s answer margin.
+            let bg = Arc::clone(vault);
+            tokio::spawn(async move {
+                if let Err(error) = bg.refresh_index().await {
+                    tracing::warn!("index build after create failed: {error}");
+                }
+            });
         }
         Err(error) => {
             println!("[{short}] approved but not created: {error}");
@@ -830,6 +837,110 @@ mod tests {
         ]));
         let posted_str = posted.to_string();
         assert!(!posted_str.contains("SECRET_PW") && !posted_str.contains("SECRET_CUSTOM") && !posted_str.contains("no-agent-google"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serve_bridge_search_loop_handles_jobs_and_locked_against_local_hub_and_create_refreshes_in_background() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("pi-dish-vault-loop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("bridge.token"), "loop-tok\n").expect("token");
+        let bw = dir.join("bw");
+        let created_marker = dir.join("created");
+        std::fs::write(
+            &bw,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+case "$1 $2" in
+  "list folders") echo '[{"id":"f-ac","name":"agent-created"},{"id":"f-deny","name":"no-agents"}]' ;;
+  "list items")
+    if [ -e "$dir/slow_list" ]; then sleep 0.25; fi
+    if [ -e "$dir/created" ]; then
+      echo '[{"id":"g1","name":"accounts.google.com","type":1,"folderId":null,"login":{"username":"p@gmail.com","password":"PW"}},{"id":"c-bg","name":"bg-created","type":1,"folderId":"f-ac","login":{"username":"bot@bg"}}]'
+    else
+      echo '[{"id":"g1","name":"accounts.google.com","type":1,"folderId":null,"login":{"username":"p@gmail.com","password":"PW"}}]'
+    fi
+    ;;
+  "generate -ulns") echo "Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!" ;;
+  "create item") touch "$dir/created"; echo '{"id":"c-bg","name":"bg-created"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        let vault = Arc::new(Vault::new(bw.to_string_lossy().into_owned(), DEFAULT_DENY_FOLDER.to_string(), DEFAULT_CREATE_FOLDER.to_string(), Some(SecretString::from("session-key"))));
+        vault.refresh_index().await.expect("initial index");
+
+        // Mutation check 5: run the REAL `serve_bridge_search` loop against a local fake hub.
+        let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = hub.local_addr().expect("addr");
+        let bridge = Arc::new(Bridge::new(format!("http://{addr}"), dir.join("bridge.token")));
+        let loop_task = tokio::spawn(serve_bridge_search(vault.clone(), bridge.clone()));
+
+        async fn read_http(sock: &mut tokio::net::TcpStream) -> (String, String) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut chunk).await.expect("read");
+                assert!(n > 0, "unexpected EOF");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; }
+            };
+            let hdrs = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let cl: usize = hdrs.lines().find_map(|l| l.split_once(':').and_then(|(k, v)| k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten())).unwrap_or(0);
+            while buf.len() < header_end + cl {
+                let n = sock.read(&mut chunk).await.expect("read body");
+                assert!(n > 0, "unexpected EOF body");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            (hdrs, String::from_utf8_lossy(&buf[header_end..header_end + cl]).into_owned())
+        }
+
+        // Poll 1: deliver job -> real loop executes operator_search and POSTs rich results.
+        let (mut s1, _) = tokio::time::timeout(Duration::from_secs(3), hub.accept()).await.expect("accept 1").expect("s1");
+        let (h1, _) = read_http(&mut s1).await;
+        assert!(h1.starts_with("GET /api/vault/bridge/search/next "));
+        let job1 = r#"{"id":"real-loop-1","text":"google"}"#;
+        s1.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{job1}", job1.len()).as_bytes()).await.expect("w1");
+
+        let (mut s2, _) = tokio::time::timeout(Duration::from_secs(3), hub.accept()).await.expect("accept 2").expect("s2");
+        let (h2, b2) = read_http(&mut s2).await;
+        assert!(h2.starts_with("POST /api/vault/bridge/search/real-loop-1 "));
+        let reply1: serde_json::Value = serde_json::from_str(&b2).expect("reply1 json");
+        assert_eq!(reply1["ok"], true);
+        assert_eq!(reply1["results"][0]["username"], "p@gmail.com");
+        assert!(!b2.contains("\"PW\""));
+        s2.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.expect("w2");
+        loop_task.abort();
+
+        // F10: handle_create replies BEFORE the 250ms background index refresh completes, then background refresh populates the new item.
+        std::fs::write(dir.join("slow_list"), "").expect("slow marker");
+        let create_hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind create hub");
+        let create_addr = create_hub.local_addr().expect("create addr");
+        let approve_task = tokio::spawn(async move {
+            let (mut s, _) = create_hub.accept().await.expect("accept create");
+            let _ = read_http(&mut s).await;
+            let body = r#"{"status":"approved"}"#;
+            s.write_all(format!("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.expect("approve");
+        });
+        let create_bridge = Arc::new(Bridge::new(format!("http://{create_addr}"), dir.join("bridge.token")));
+        let req = envelope::CreateEnvelope { name: "bg-created".to_string(), username: Some("bot@bg".to_string()), uri: None, length: 32, reason: None, session: None, timeout_sec: 60 };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let t0 = Instant::now();
+        handle_create(&vault, &create_bridge, Device { name: "desktop".to_string(), fingerprint: "aa".repeat(32) }, Ok(req), reply_tx).await;
+        let ans = reply_rx.await.expect("create answer");
+        let reply_elapsed = t0.elapsed();
+        approve_task.await.expect("approve task");
+        assert!(ans.approved && created_marker.exists());
+        assert!(reply_elapsed < Duration::from_millis(200), "create replied after slow refresh: {reply_elapsed:?}");
+        // Wait for background refresh to finish and confirm the newly created item is indexed.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        let found = vault.operator_search("bg-created").await.expect("bg indexed");
+        assert_eq!(found.results.len(), 1);
+        assert_eq!(found.results[0].username.as_deref(), Some("bot@bg"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

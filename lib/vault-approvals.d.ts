@@ -30,10 +30,11 @@ export interface VaultSessionClaim {
 export type VaultRequestStatus = 'pending' | 'approved' | 'denied' | 'expired';
 export type VaultDecision = 'approve' | 'approve-window' | 'approve-session' | 'deny';
 /** `release` hands existing fields to one command; `create` adds one login with a listener-generated password. */
-export type VaultAction = 'release' | 'create';
+export type VaultAction = 'release' | 'create' | 'search';
 export type VaultOriginMatch = 'match' | 'mismatch' | 'no-origin';
-export type VaultAuditEvent = 'request' | 'decision';
+export type VaultAuditEvent = 'request' | 'decision' | 'search';
 export type VaultAuditActor = 'listener' | 'policy' | 'grant' | 'attachment' | 'operator' | 'timeout';
+export type VaultSearchPath = 'bridge' | 'cli' | 'none';
 export interface VaultDevicePolicy {
     readonly name?: string;
     readonly allowFolder?: string;
@@ -62,6 +63,8 @@ export interface VaultAuditEntry {
     readonly policyResult: string;
     readonly policyName: string | null;
     readonly sessionRef?: string;
+    readonly resultCount?: number;
+    readonly searchPath?: VaultSearchPath;
 }
 export interface VaultAuditQuery {
     readonly limit?: number;
@@ -160,6 +163,7 @@ export interface VaultBridgeSearchJob {
     readonly id: string;
     readonly text: string;
 }
+export type VaultBridgePollResult = VaultBridgeSearchJob | null | 'evicted';
 export interface VaultApprovals {
     overview(): VaultOverview;
     reportStatus(body: unknown): Result<VaultListenerStatus>;
@@ -171,7 +175,7 @@ export interface VaultApprovals {
     attach(body: unknown): Result<VaultAttachment>;
     removeAttachment(id: string): Result<VaultAttachment>;
     searchItems(body: unknown): Promise<Result<VaultSearchReply>>;
-    pullBridgeSearch(onAbort?: (cancel: () => void) => void): Promise<VaultBridgeSearchJob | null>;
+    pullBridgeSearch(onAbort?: (cancel: () => void) => void): Promise<VaultBridgePollResult>;
     completeBridgeSearch(id: string, body: unknown): Result<void>;
     audit(query?: VaultAuditQuery): readonly VaultAuditEntry[];
 }

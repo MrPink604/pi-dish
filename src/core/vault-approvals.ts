@@ -56,10 +56,11 @@ export interface VaultSessionClaim { readonly ref: string; readonly name: string
 export type VaultRequestStatus = 'pending' | 'approved' | 'denied' | 'expired';
 export type VaultDecision = 'approve' | 'approve-window' | 'approve-session' | 'deny';
 /** `release` hands existing fields to one command; `create` adds one login with a listener-generated password. */
-export type VaultAction = 'release' | 'create';
+export type VaultAction = 'release' | 'create' | 'search';
 export type VaultOriginMatch = 'match' | 'mismatch' | 'no-origin';
-export type VaultAuditEvent = 'request' | 'decision';
+export type VaultAuditEvent = 'request' | 'decision' | 'search';
 export type VaultAuditActor = 'listener' | 'policy' | 'grant' | 'attachment' | 'operator' | 'timeout';
+export type VaultSearchPath = 'bridge' | 'cli' | 'none';
 
 export interface VaultDevicePolicy {
   readonly name?: string;
@@ -90,6 +91,8 @@ export interface VaultAuditEntry {
   readonly policyResult: string;
   readonly policyName: string | null;
   readonly sessionRef?: string;
+  readonly resultCount?: number;
+  readonly searchPath?: VaultSearchPath;
 }
 
 export interface VaultAuditQuery {
@@ -185,6 +188,8 @@ export interface VaultApprovalPorts {
 
 export interface VaultBridgeSearchJob { readonly id: string; readonly text: string }
 
+export type VaultBridgePollResult = VaultBridgeSearchJob | null | 'evicted';
+
 export interface VaultApprovals {
   overview(): VaultOverview;
   reportStatus(body: unknown): Result<VaultListenerStatus>;
@@ -196,7 +201,7 @@ export interface VaultApprovals {
   attach(body: unknown): Result<VaultAttachment>;
   removeAttachment(id: string): Result<VaultAttachment>;
   searchItems(body: unknown): Promise<Result<VaultSearchReply>>;
-  pullBridgeSearch(onAbort?: (cancel: () => void) => void): Promise<VaultBridgeSearchJob | null>;
+  pullBridgeSearch(onAbort?: (cancel: () => void) => void): Promise<VaultBridgePollResult>;
   completeBridgeSearch(id: string, body: unknown): Result<void>;
   audit(query?: VaultAuditQuery): readonly VaultAuditEntry[];
 }
@@ -683,6 +688,8 @@ function projectAuditEntry(entry: VaultAuditEntry): VaultAuditEntry {
     policyResult: truncateString(entry.policyResult, 128),
     policyName: truncateOptionalString(entry.policyName, 64),
     ...(entry.sessionRef ? { sessionRef: truncateString(entry.sessionRef, MAX_SESSION_REF_CHARS) } : {}),
+    ...(typeof entry.resultCount === 'number' && Number.isInteger(entry.resultCount) && entry.resultCount >= 0 ? { resultCount: entry.resultCount } : {}),
+    ...(entry.searchPath === 'bridge' || entry.searchPath === 'cli' || entry.searchPath === 'none' ? { searchPath: entry.searchPath } : {}),
   };
 }
 
@@ -692,8 +699,8 @@ const VALID_AUDIT_ACTORS = new Set<VaultAuditActor>(['listener', 'policy', 'gran
 function projectAuditEntryFromUnknown(raw: unknown): VaultAuditEntry | null {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.ts !== 'string' || typeof raw.requestId !== 'string' || typeof raw.decision !== 'string') return null;
-  if (raw.event !== 'request' && raw.event !== 'decision') return null;
-  if (raw.action !== 'release' && raw.action !== 'create') return null;
+  if (raw.event !== 'request' && raw.event !== 'decision' && raw.event !== 'search') return null;
+  if (raw.action !== 'release' && raw.action !== 'create' && raw.action !== 'search') return null;
   if (typeof raw.deviceFingerprint !== 'string' || typeof raw.deviceName !== 'string' || typeof raw.itemName !== 'string') return null;
   if (!Array.isArray(raw.fields)) return null;
   const fields: VaultField[] = [];
@@ -727,6 +734,8 @@ function projectAuditEntryFromUnknown(raw: unknown): VaultAuditEntry | null {
     policyResult: raw.policyResult,
     policyName: typeof raw.policyName === 'string' ? raw.policyName : null,
     ...(typeof raw.sessionRef === 'string' && raw.sessionRef ? { sessionRef: raw.sessionRef } : {}),
+    ...(typeof raw.resultCount === 'number' && Number.isInteger(raw.resultCount) && raw.resultCount >= 0 ? { resultCount: raw.resultCount } : {}),
+    ...(raw.searchPath === 'bridge' || raw.searchPath === 'cli' || raw.searchPath === 'none' ? { searchPath: raw.searchPath } : {}),
   });
 }
 
@@ -889,7 +898,7 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
     readonly resolve: (result: Result<VaultSearchReply>) => void; readonly timer: ReturnType<typeof setTimeout>;
   } | null = null;
   let searchWaiter: {
-    readonly deliver: (job: VaultBridgeSearchJob | null) => void; readonly timer: ReturnType<typeof setTimeout>;
+    readonly deliver: (job: VaultBridgePollResult) => void; readonly timer: ReturnType<typeof setTimeout>;
   } | null = null;
 
   function settlePendingSearch(result: Result<VaultSearchReply>): void {
@@ -899,7 +908,7 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
     clearTimeout(current.timer);
     current.resolve(result);
   }
-  function clearSearchWaiter(job: VaultBridgeSearchJob | null): void {
+  function clearSearchWaiter(job: VaultBridgePollResult): void {
     if (!searchWaiter) return;
     const current = searchWaiter;
     searchWaiter = null;
@@ -1332,34 +1341,47 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
     removeAttachment(id) { return attachments.remove(id); },
 
     async searchItems(body) {
+      const searchId = crypto.randomUUID();
+      const finish = (searchPath: VaultSearchPath, result: Result<VaultSearchReply>): Result<VaultSearchReply> => {
+        recordAuditBestEffort({
+          event: 'search', requestId: searchId, action: 'search',
+          deviceFingerprint: '', deviceName: '', itemId: null, itemName: '', fields: [],
+          folderId: null, folder: null, origin: null, originMatch: 'no-origin',
+          decision: result.ok ? 'ok' : `error:${result.status}`, by: 'operator',
+          policyResult: 'search', policyName: null,
+          resultCount: result.ok ? result.value.results.length : 0, searchPath,
+        }, now());
+        return result;
+      };
       const input = asRecord(body);
       if (typeof input.text !== 'string' || input.text.length > 200 || CONTROL_CHAR_RE.test(input.text)) {
-        return fail(400, 'text must be a string of 0-200 characters without control characters');
+        return finish('none', fail(400, 'text must be a string of 0-200 characters without control characters'));
       }
-      if (!listener || now() - listener.updatedAt > LISTENER_STALE_MS) return fail(503, 'Vault listener is offline');
-      if (listener.state === 'locked') return fail(409, 'Vault is locked');
+      if (!listener || now() - listener.updatedAt > LISTENER_STALE_MS) return finish('none', fail(503, 'Vault listener is offline'));
+      if (listener.state === 'locked') return finish('none', fail(409, 'Vault is locked'));
       const useBridge = searchWaiter !== null
         || (listenerBridgeSearch && (bridgeSearchSeenAt === 0 || now() - bridgeSearchSeenAt <= LISTENER_STALE_MS));
       if (useBridge) {
-        if (pendingSearch) return fail(429, 'A vault search is already running');
-        const id = crypto.randomUUID(), text = input.text;
-        return new Promise<Result<VaultSearchReply>>(resolve => {
+        if (pendingSearch) return finish('bridge', fail(429, 'A vault search is already running'));
+        const text = input.text;
+        const result = await new Promise<Result<VaultSearchReply>>(resolve => {
           const timer = setTimeout(() => {
-            if (pendingSearch?.id === id) {
+            if (pendingSearch?.id === searchId) {
               console.error('[vault] bridge search timed out');
               settlePendingSearch(fail(502, 'search timed out'));
             }
           }, bridgeSearchTimeoutMs);
           timer.unref?.();
-          pendingSearch = { id, text, pickedUp: false, resolve, timer };
+          pendingSearch = { id: searchId, text, pickedUp: false, resolve, timer };
           if (searchWaiter) {
             pendingSearch.pickedUp = true;
-            clearSearchWaiter({ id, text });
+            clearSearchWaiter({ id: searchId, text });
           }
         });
+        return finish('bridge', result);
       }
-      if (!ports.searchItems) return fail(503, 'Vault search is unavailable');
-      return ports.searchItems(input.text);
+      if (!ports.searchItems) return finish('none', fail(503, 'Vault search is unavailable'));
+      return finish('cli', await ports.searchItems(input.text));
     },
 
     pullBridgeSearch(onAbort) {
@@ -1368,8 +1390,8 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
         pendingSearch.pickedUp = true;
         return Promise.resolve({ id: pendingSearch.id, text: pendingSearch.text });
       }
-      if (searchWaiter) clearSearchWaiter(null);
-      return new Promise<VaultBridgeSearchJob | null>(resolve => {
+      if (searchWaiter) clearSearchWaiter('evicted');
+      return new Promise<VaultBridgePollResult>(resolve => {
         const waiter = {
           deliver: resolve,
           timer: setTimeout(() => { if (searchWaiter === waiter) clearSearchWaiter(null); }, bridgeSearchPollMs),
@@ -1470,7 +1492,9 @@ export function createVaultHandlers(vault: VaultApprovals, token: () => string =
       res.setHeader('Cache-Control', 'private, no-store');
       void vault.pullBridgeSearch(cancel => { res.on('close', () => { if (!res.writableEnded) cancel(); }); }).then(job => {
         if (res.writableEnded) return;
-        if (job) res.json(job); else res.status(204).end();
+        if (job === 'evicted') res.status(409).json({ error: 'Superseded by another listener poll' });
+        else if (job) res.json(job);
+        else res.status(204).end();
       });
     },
     bridgeSearchReply: (req, res) => reply(res, vault.completeBridgeSearch(req.params.id, req.body), () => res.status(204).end()),

@@ -1283,13 +1283,13 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
             (0, fixtures_js_1.expect)(b.rightOver, `${b.text} stays within panel`).toBeLessThanOrEqual(1);
         }
     });
-    (0, fixtures_js_1.test)('picker shows username subtitle with URI/kind fallbacks, expanded text/boolean values as textContent, clean attach payload, and fits desktop/390/320 px', async ({ page, fleet }) => {
+    (0, fixtures_js_1.test)('picker shows username · host subtitle, expanded folder and text/boolean values as textContent, clears on search/fail/lock, drops late replies, and fits desktop/390/320 px', async ({ page, fleet }) => {
         await fleet.select(fleet.self, fixtures_js_1.ROOT);
         const selfLabel = await page.evaluate(() => fixtureApp.features.hostDirectory.self.label || 'self');
         const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }];
         const richItems = [
             {
-                id: 'bw-google-personal', name: 'accounts.google.com', kind: 'login',
+                id: 'bw-google-personal', name: 'accounts.google.com', kind: 'login', folder: 'Personal <b>Vault</b>',
                 uris: ['https://accounts.google.com/signin'],
                 fields: ['username', 'password', 'uri', 'field:workspace', 'field:primary', 'field:recovery_code'],
                 username: 'alice.personal@gmail.com',
@@ -1299,7 +1299,7 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
                 ],
             },
             {
-                id: 'bw-google-work', name: 'accounts.google.com', kind: 'login',
+                id: 'bw-google-work', name: 'accounts.google.com', kind: 'login', folder: 'Work',
                 uris: ['https://accounts.google.com/signin'],
                 fields: ['username', 'password', 'field:org_unit', 'field:xss_field'],
                 username: 'jonathan.yarwood+very-long-workspace-account@company-subdomain.example.com',
@@ -1307,6 +1307,18 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
                     { field: 'field:org_unit', kind: 'text', value: 'engineering-platform-prod' },
                     { field: 'field:xss_field', kind: 'text', value: '<img src=x onerror=window.__vaultPickerXss=1>' },
                 ],
+            },
+            {
+                id: 'bw-sso-us', name: 'Corp SSO', kind: 'login',
+                uris: ['https://us.sso.example.com/login'],
+                fields: ['username', 'password'],
+                username: 'alice@company.example',
+            },
+            {
+                id: 'bw-sso-eu', name: 'Corp SSO', kind: 'login',
+                uris: ['https://eu.sso.example.com/login'],
+                fields: ['username', 'password'],
+                username: 'alice@company.example',
             },
             {
                 id: 'bw-uri-fallback', name: 'Router Admin', kind: 'login',
@@ -1320,10 +1332,24 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
             },
         ];
         let postedAttachBody = null;
+        let listenerState = { state: 'ready', account: 'op@example.com', stale: false, devices };
+        let searchBehavior = 'rich';
+        const heldFirst = (0, fixtures_js_1.heldRoute)();
+        let holdCall = 0;
         await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
-            json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments: [] },
+            json: { listener: listenerState, pending: [], recent: [], grants: [], attachments: [] },
         }));
-        await page.route(`${fleet.self.base}/api/vault/items/search`, route => route.fulfill({ json: { results: richItems, truncated: false } }));
+        await page.route(`${fleet.self.base}/api/vault/items/search`, route => {
+            if (searchBehavior === 'fail')
+                return route.fulfill({ status: 502, json: { error: 'bridge down' } });
+            if (searchBehavior === 'hold-then-new') {
+                holdCall += 1;
+                if (holdCall === 1)
+                    return heldFirst.hold(route);
+                return route.fulfill({ json: { results: [{ id: 'bw-newer', name: 'Newer Result', kind: 'login', uris: ['https://new.example'], fields: ['password'], username: 'new@example.com' }], truncated: false } });
+            }
+            return route.fulfill({ json: { results: richItems, truncated: false } });
+        });
         await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
             postedAttachBody = JSON.parse(route.request().postData() || '{}');
             return route.fulfill({
@@ -1343,30 +1369,38 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
         const panel = page.locator('.vault-panel');
         await panel.locator('.vault-search-input').fill('Google');
         await panel.locator('.vault-find-btn').click();
-        // Subtitle priority: username -> URI host -> kind.
-        await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-google-personal"] .vault-result-sub')).toHaveText('alice.personal@gmail.com');
-        await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-google-work"] .vault-result-sub')).toHaveText('jonathan.yarwood+very-long-workspace-account@company-subdomain.example.com');
+        // F8: Subtitle is `username · host` (disambiguating same name + same username on different sites), falling back to host -> kind.
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-google-personal"] .vault-result-sub')).toHaveText('alice.personal@gmail.com · accounts.google.com');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-google-work"] .vault-result-sub')).toHaveText('jonathan.yarwood+very-long-workspace-account@company-subdomain.example.com · accounts.google.com');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-sso-us"] .vault-result-sub')).toHaveText('alice@company.example · us.sso.example.com');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-sso-eu"] .vault-result-sub')).toHaveText('alice@company.example · eu.sso.example.com');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-uri-fallback"] .vault-result-sub')).toHaveText('router.lan:8443');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-kind-fallback"] .vault-result-sub')).toHaveText('note');
-        // Expand personal account: text & boolean preview values appear beside their checkboxes; password & hidden field have NO value span.
+        // Expand personal account: folder renders as textContent; text & boolean preview values appear; password & hidden field have NO value span.
         const personalRow = panel.locator('.vault-result[data-vault-item-id="bw-google-personal"]');
         await personalRow.locator('.vault-result-head').click();
+        await (0, fixtures_js_1.expect)(personalRow.locator('.vault-result-folder')).toHaveText('Folder: Personal <b>Vault</b>');
+        (0, fixtures_js_1.expect)(await personalRow.locator('.vault-result-folder b').count()).toBe(0);
         await (0, fixtures_js_1.expect)(personalRow.locator('.vault-field-opt:has(input[value="field:workspace"]) .vault-field-val')).toHaveText('personal');
         await (0, fixtures_js_1.expect)(personalRow.locator('.vault-field-opt:has(input[value="field:primary"]) .vault-field-val')).toHaveText('true');
         await (0, fixtures_js_1.expect)(personalRow.locator('.vault-field-opt:has(input[value="password"]) .vault-field-val')).toHaveCount(0);
         await (0, fixtures_js_1.expect)(personalRow.locator('.vault-field-opt:has(input[value="field:recovery_code"]) .vault-field-val')).toHaveCount(0);
+        // Item without folder omits .vault-result-folder.
+        const usRow = panel.locator('.vault-result[data-vault-item-id="bw-sso-us"]');
+        await usRow.locator('.vault-result-head').click();
+        await (0, fixtures_js_1.expect)(usRow.locator('.vault-result-folder')).toHaveCount(0);
         // Expand work account: XSS string renders literally as textContent, never HTML.
         const workRow = panel.locator('.vault-result[data-vault-item-id="bw-google-work"]');
         await workRow.locator('.vault-result-head').click();
         await (0, fixtures_js_1.expect)(workRow.locator('.vault-field-opt:has(input[value="field:xss_field"]) .vault-field-val')).toHaveText('<img src=x onerror=window.__vaultPickerXss=1>');
         (0, fixtures_js_1.expect)(await page.evaluate(() => window.__vaultPickerXss ?? 0)).toBe(0);
         (0, fixtures_js_1.expect)(await workRow.locator('img').count()).toBe(0);
-        // Attach posts NO username or previewFields.
+        // Attach posts NO username, folder, or previewFields.
         await workRow.locator('.vault-pick-btn').click();
         await fixtures_js_1.expect.poll(() => postedAttachBody).not.toBeNull();
         (0, fixtures_js_1.expect)(JSON.stringify(postedAttachBody)).not.toContain('jonathan.yarwood');
         (0, fixtures_js_1.expect)(JSON.stringify(postedAttachBody)).not.toContain('engineering-platform-prod');
-        // Layout check at 390x844 and 320x568 with long email and expanded preview values: zero horizontal overflow and 44 px targets.
+        // Layout check at 390x844 and 320x568 with long email + host and expanded folder/preview values: zero overflow and 44 px targets.
         for (const vp of [PHONE_VIEWPORT, { width: 320, height: 568 }]) {
             await page.setViewportSize(vp);
             await page.evaluate(() => window.dispatchEvent(new Event('resize')));
@@ -1385,5 +1419,28 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
             (0, fixtures_js_1.expect)(layout.panelOverflow, `${vp.width}px panel overflow`).toBeLessThanOrEqual(1);
             (0, fixtures_js_1.expect)(layout.headHeight, `${vp.width}px row height >= 44`).toBeGreaterThanOrEqual(44);
         }
+        // F9: failed search clears previous results so old items cannot be attached.
+        await page.setViewportSize(DESKTOP_VIEWPORT);
+        await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+        searchBehavior = 'fail';
+        await panel.locator('.vault-find-btn').click();
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-picker-status')).toContainText('bridge down');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-result')).toHaveCount(0);
+        // F9: late reply to an older search never replaces newer results.
+        searchBehavior = 'hold-then-new';
+        await panel.locator('.vault-search-input').fill('older');
+        await panel.locator('.vault-find-btn').click();
+        const firstRoute = await heldFirst.received;
+        await panel.locator('.vault-search-input').fill('newer');
+        await panel.locator('.vault-find-btn').click();
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-newer"]')).toBeVisible();
+        await firstRoute.fulfill({ json: { results: [{ id: 'bw-stale-old', name: 'Stale Old', kind: 'login', uris: [], fields: ['password'], username: 'old@example.com' }], truncated: false } });
+        await page.waitForTimeout(80);
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-newer"]')).toBeVisible();
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-result[data-vault-item-id="bw-stale-old"]')).toHaveCount(0);
+        // F9: locking clears usernames and preview values from screen immediately.
+        listenerState = { ...listenerState, state: 'locked' };
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-result')).toHaveCount(0);
     });
 });
