@@ -135,6 +135,49 @@ test('OMP bridge adopts session_switch identity in place and suppresses same-id 
   }
 });
 
+test('OMP bridge adopts session_branch into a new session while in-session rewinds keep the same session', { skip: !bunAvailable }, async () => {
+  const host = await startHost('omp');
+  const switches: unknown[] = [];
+  const trees: unknown[] = [];
+  host.session.on('session_switch', (data: unknown) => switches.push(data));
+  host.session.on('session_tree', (data: unknown) => trees.push(data));
+  try {
+    // Ordinary in-session tree rewind (session_tree) stays on the same session and still notifies clients.
+    host.child.kill('SIGALRM');
+    await waitFor(() => trees.length === 1, 'session_tree rewind event');
+    assert.deepEqual(trees[0], { newLeafId: 'leaf-rewind-1' });
+    assert.equal(switches.length, 0);
+    assert.equal(record(JSON.parse(fs.readFileSync(host.registryPath, 'utf8'))).nativeSessionId, 'old-session');
+
+    // A session_branch that keeps the same session file/id does not bounce clients.
+    host.child.kill('SIGCONT');
+    await waitFor(() => fs.readFileSync(host.marker, 'utf8').includes('branch-same'), 'same-session branch completion');
+    await delay(100);
+    assert.equal(switches.length, 0);
+    assert.equal(record(JSON.parse(fs.readFileSync(host.registryPath, 'utf8'))).nativeSessionId, 'old-session');
+
+    // OMP /btw "branch to chat" emits session_branch for a new session file/id: updates claim in place and emits session_switch.
+    host.child.kill('SIGUSR2');
+    const updated = await waitFor(() => {
+      const entry = record(JSON.parse(fs.readFileSync(host.registryPath, 'utf8')));
+      return entry.nativeSessionId === 'new-session' && entry;
+    }, 'rewritten OMP registry identity on session_branch');
+    await waitFor(() => switches.length === 1, 'session_switch wire event from session_branch');
+    assert.equal(updated.sessionFile, host.newFile);
+    assert.equal(host.session.registryClaim.nativeSessionId, 'new-session');
+    assert.deepEqual(record(switches[0]), {
+      sessionId: 'new-session',
+      sessionFile: host.newFile,
+      previousSessionId: 'old-session',
+      previousSessionFile: host.oldFile,
+      cwd: '/workspace/new',
+      reason: 'btw',
+    });
+  } finally {
+    await host.stop();
+  }
+});
+
 test('Pi descriptor does not subscribe to preserved-runner session_switch events', { skip: !bunAvailable }, async () => {
   const host = await startHost('pi');
   const events: unknown[] = [];

@@ -436,8 +436,9 @@ export type BridgeDescriptor = {
   selfPrime?: boolean;
   piLifecycleEvents?: boolean;
   // OMP keeps one extension runner alive while /new, /resume, fork, and
-  // handoff replace the session underneath it. Other known hosts either
-  // replace the runner or do not publish this event.
+  // /btw "branch to chat" replace the session underneath it (emitting
+  // session_switch or session_branch). Other known hosts either replace the
+  // runner or do not publish these events.
   sessionSwitchEvents?: boolean;
   publicCompactionEvents?: boolean;
   compactArgument?: (instructions: string) => unknown;
@@ -2874,7 +2875,7 @@ export function createBridge(descriptor: BridgeDescriptor) {
     broadcast({ type: "event", event: "session_start", data: { sessionId, sessionFile, cwd } });
   });
 
-  if (descriptor.sessionSwitchEvents) on("session_switch", (event: HostObject, ctx: HostObject) => {
+  const handleSessionSwitch = (event: HostObject, ctx: HostObject) => {
     wrapExtensionUI(ctx);
     lastCtx = ctx ?? lastCtx;
     commandCtx = null;
@@ -2935,7 +2936,11 @@ export function createBridge(descriptor: BridgeDescriptor) {
     }
     announcedSessionFile = sessionFile;
     refreshNativeProjection();
-  });
+  };
+  if (descriptor.sessionSwitchEvents) {
+    on("session_switch", handleSessionSwitch);
+    on("session_branch", handleSessionSwitch);
+  }
 
   on("session_shutdown", async () => {
     recoveryObserver.event("shutdown");

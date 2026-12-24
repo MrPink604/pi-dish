@@ -97,8 +97,23 @@ async function switchSession(reason: 'new' | 'resume' | 'move'): Promise<void> {
   fs.appendFileSync(marker, reason + '\n');
 }
 
+async function branchSession(adoptNew: boolean): Promise<void> {
+  const previousSessionFile = currentFile;
+  if (adoptNew) currentFile = newFile;
+  projectionListener?.(projection());
+  await emit('session_branch', { type: 'session_branch', reason: adoptNew ? 'btw' : 'rewind', previousSessionFile });
+  fs.appendFileSync(marker, (adoptNew ? 'branch-new' : 'branch-same') + '\n');
+}
+
+async function rewindTree(): Promise<void> {
+  await emit('session_tree', { type: 'session_tree', newLeafId: 'leaf-rewind-1' });
+  fs.appendFileSync(marker, 'tree\n');
+}
+
 process.on('SIGUSR1', () => { void switchSession('new'); });
-process.on('SIGUSR2', () => { void switchSession('resume'); });
+process.on('SIGUSR2', () => { void branchSession(true); });
+process.on('SIGCONT', () => { void branchSession(false); });
+process.on('SIGALRM', () => { void rewindTree(); });
 process.on('SIGHUP', () => { void switchSession('move'); });
 // A store update for the unchanged transcript.
 process.on('SIGWINCH', () => { projectionListener?.({ todos: [{ name: 'stable update', tasks: [] }] }); });
