@@ -460,7 +460,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
           const liveChild = liveIds.has(source.routeId);
           const info = scan.infos.get(source.file);
           if (!info) {
-            if (liveChild || sessionIndex.isReindexing(source.file)) {
+            if (liveChild || sessionIndex.isReindexDeferred(source.file)) {
               history.push({ source, info: lightweightSessionInfo(source), liveChild, advice: historicalAdvice(source, liveChild) });
             } else {
               deferred.push(source);

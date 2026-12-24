@@ -20,6 +20,7 @@ const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-idx-'));
 process.env.HOME = tmpHome;
 
 const index: typeof import('../lib/session-index.js') = require('../lib/session-index.js')
+const offsetIndex: typeof import('../lib/session-offset-index.js') = require('../lib/session-offset-index.js')
 const sessionFiles: typeof import('../lib/session-files.js') = require('../lib/session-files.js')
 const { sourceForIdentity }: typeof import('../lib/session-source.js') = require('../lib/session-source.js')
 
@@ -2178,6 +2179,312 @@ test('createSearchIndexBuilder inOrder fast path matches fallback across 4 MiB c
   assert.ok(fast.text.length <= sessionFiles.SEARCH_TEXT_SESSION_CAP);
   assert.ok(fast.text.includes('row_114') && fast.text.includes('src/file_114.ts'));
   assert.ok(!fast.text.includes('row_0') && !fast.text.includes('off_branch_should_vanish'));
+});
+
+test('chunk-split skill read pairs preserve truncation end lines and bound unanswered reads against sync indexFile', async () => {
+  index.resetForTests();
+  const SKILL = path.join(tmpHome, '.pi', 'agent', 'skills', 'split-chunk', 'SKILL.md');
+  index.setSkillRoots([SKILL]);
+  const lines: string[] = [
+    JSON.stringify({ type: 'session', version: 3, id: 'split-skill', cwd: '/proj/sk', timestamp: '2026-07-20T10:00:00.000Z' }),
+  ];
+  let prev: string | null = null, bytes = Buffer.byteLength(lines[0]! + '\n'), seq = 0;
+  const push = (entry: Record<string, unknown>) => {
+    const s = JSON.stringify(entry);
+    lines.push(s);
+    bytes += Buffer.byteLength(s) + 1;
+    if (typeof entry.id === 'string') prev = entry.id;
+  };
+  const padTo = (target: number) => {
+    while (bytes < target) {
+      const id = `pad${++seq}`;
+      const len = Math.min(16_000, Math.max(64, target - bytes));
+      push({ type: 'message', id, parentId: prev, timestamp: '2026-07-20T10:01:00.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'p'.repeat(len) }] } });
+    }
+  };
+  // Pair 1 (offset, no limit): read call right before 512 KiB edge, toolResult right after.
+  padTo(523_400);
+  push({ type: 'message', id: 'call1', parentId: prev, timestamp: '2026-07-20T10:02:00.000Z',
+    message: { role: 'assistant', provider: 'anthropic', model: 'claude-sonnet-4-5', content: [
+      { type: 'toolCall', id: 'tc-split-1', name: 'read', arguments: { path: SKILL, offset: 10 } },
+    ] } });
+  assert.ok(bytes < 524_288, 'call1 lands in chunk 0');
+  push({ type: 'message', id: 'res1', parentId: prev, timestamp: '2026-07-20T10:02:01.000Z',
+    message: { role: 'toolResult', toolCallId: 'tc-split-1', toolName: 'read', content: [{ type: 'text', text: 'body\n' + 'r'.repeat(1200) + '\n[Showing lines 10-42 of 200]' }] } });
+  assert.ok(bytes > 524_288, 'res1 lands in chunk 1');
+
+  // Pair 2 (un-ranged): read call right before 1 MiB edge, truncated toolResult right after.
+  padTo(1_047_700);
+  push({ type: 'message', id: 'call2', parentId: prev, timestamp: '2026-07-20T10:03:00.000Z',
+    message: { role: 'assistant', provider: 'anthropic', model: 'claude-sonnet-4-5', content: [
+      { type: 'toolCall', id: 'tc-split-2', name: 'read', arguments: { path: SKILL } },
+    ] } });
+  assert.ok(bytes < 1_048_576, 'call2 lands in chunk 1');
+  push({ type: 'message', id: 'res2', parentId: prev, timestamp: '2026-07-20T10:03:01.000Z',
+    message: { role: 'toolResult', toolCallId: 'tc-split-2', toolName: 'read', content: [{ type: 'text', text: 'body\n' + 'q'.repeat(1200) + '\n[Truncated: showing 88 of 300 lines]' }] } });
+  assert.ok(bytes > 1_048_576, 'res2 lands in chunk 2');
+
+  // Pair 3 (never answered): followed by > 64 entries across another chunk edge so the hold bound flushes it,
+  // followed by Pair 4 split across a later chunk edge to prove flushing does not break subsequent splits.
+  push({ type: 'message', id: 'call3-orphan', parentId: prev, timestamp: '2026-07-20T10:04:00.000Z',
+    message: { role: 'assistant', provider: 'anthropic', model: 'claude-sonnet-4-5', content: [
+      { type: 'toolCall', id: 'tc-orphan', name: 'read', arguments: { path: SKILL, offset: 5 } },
+    ] } });
+  for (let i = 0; i < 75; i++) {
+    push({ type: 'message', id: `gap${i}`, parentId: prev, timestamp: '2026-07-20T10:04:10.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: 'g'.repeat(7_000) }] } });
+  }
+  padTo(2_096_300);
+  push({ type: 'message', id: 'call4', parentId: prev, timestamp: '2026-07-20T10:05:00.000Z',
+    message: { role: 'assistant', provider: 'anthropic', model: 'claude-sonnet-4-5', content: [
+      { type: 'toolCall', id: 'tc-split-4', name: 'read', arguments: { path: SKILL, offset: 1 } },
+    ] } });
+  assert.ok(bytes < 2_097_152, 'call4 lands before 2 MiB boundary');
+  push({ type: 'message', id: 'res4', parentId: prev, timestamp: '2026-07-20T10:05:01.000Z',
+    message: { role: 'toolResult', toolCallId: 'tc-split-4', toolName: 'read', content: [{ type: 'text', text: 'body\n' + 'z'.repeat(1200) + '\n[Showing lines 1-19 of 100]' }] } });
+  assert.ok(bytes > 2_097_152, 'res4 lands after 2 MiB boundary');
+
+  const raw = lines.join('\n') + '\n';
+  const syncFile = path.join(sessionsDir, 'skill-split-sync.jsonl');
+  const asyncFile = path.join(sessionsDir, 'skill-split-async.jsonl');
+  fs.writeFileSync(syncFile, raw);
+  fs.writeFileSync(asyncFile, raw);
+  const syncSrc = sourceForFile(syncFile), asyncSrc = sourceForFile(asyncFile);
+  try {
+    withAsyncBytes(0, () => index.scanSessions([syncSrc]));
+    withAsyncBytes(1024, () => index.scanSessions([asyncSrc]));
+    await index.waitForReindex(asyncFile);
+    const strip = (v: unknown) => { const r = { ...record(v) }; delete r.sessionId; return r; };
+    const syncRecs = index.getSkillActivations({ skill: SKILL }).filter(r => r.sessionId === syncSrc.nativeSessionId).map(strip);
+    const asyncRecs = index.getSkillActivations({ skill: SKILL }).filter(r => r.sessionId === asyncSrc.nativeSessionId).map(strip);
+    assert.equal(asyncRecs.length, 4);
+    assert.deepEqual(asyncRecs, syncRecs, 'chunk-split skill pairs match sync indexFile bit-for-bit');
+    assert.deepEqual(asyncRecs[0]!.ranges, [[10, 42]]);
+    assert.equal(asyncRecs[1]!.truncatedTo, 88);
+    assert.deepEqual(asyncRecs[2]!.ranges, [[5, -1]]);
+    assert.deepEqual(asyncRecs[3]!.ranges, [[1, 19]]);
+  } finally {
+    fs.rmSync(syncFile, { force: true });
+    fs.rmSync(asyncFile, { force: true });
+    index.resetForTests();
+  }
+});
+
+test('async re-index Round 1 guards: main yield, offset-index pause, post-cache re-stat, inode/mtime check, and old-schema rejection', async t => {
+  index.resetForTests();
+  const origOpen = fs.openSync, origRead = fs.readSync, origClose = fs.closeSync;
+  const origNow = performance.now.bind(performance);
+
+  // 1. Main yield guard: a setTimeout(0) timer fires BETWEEN chunk reads of a multi-chunk re-index.
+  const yieldFile = path.join(sessionsDir, 'r1-yield.jsonl');
+  const chunkLine = JSON.stringify(userMsg('y'.repeat(200_000))) + '\n';
+  fs.writeFileSync(yieldFile, chunkLine.repeat(8)); // ~1.6 MiB -> 4 chunks of 512 KiB
+  let readsSeen = 0, readsWhenTimerFired = -1;
+  let fakeNow = origNow();
+  const yFds = new Set<number>();
+  const o1 = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    const fd = origOpen(...args);
+    if (args[0] === yieldFile && args[1] === 'r') yFds.add(fd);
+    return fd;
+  });
+  const r1 = t.mock.method(fs, 'readSync', (fd: number, buf: NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+    const n = Reflect.apply(origRead, fs, [fd, buf, ...rest]) as number;
+    if (yFds.has(fd) && buf.byteLength >= 512 * 1024) readsSeen++;
+    return n;
+  });
+  const c1 = t.mock.method(fs, 'closeSync', (fd: number) => { yFds.delete(fd); return origClose(fd); });
+  const n1 = t.mock.method(performance, 'now', () => (fakeNow += 10));
+  try {
+    withAsyncBytes(1024, () => index.scanSessions([sourceForFile(yieldFile)]));
+    await new Promise<void>(resolve => setTimeout(() => { readsWhenTimerFired = readsSeen; resolve(); }, 0));
+    await index.waitForReindex(yieldFile);
+    assert.ok(readsSeen >= 3, `expected >= 3 chunks (saw ${readsSeen})`);
+    assert.ok(readsWhenTimerFired > 0 && readsWhenTimerFired < readsSeen,
+      `timer must fire mid-scan between chunk reads (timer at ${readsWhenTimerFired}/${readsSeen})`);
+  } finally {
+    o1.mock.restore(); r1.mock.restore(); c1.mock.restore(); n1.mock.restore();
+    fs.rmSync(yieldFile, { force: true });
+    index.resetForTests();
+  }
+
+  // 2. Pause guard: re-index pauses chunk reads while an offset-index build is in flight (isOffsetIndexBuilding).
+  const pauseIdxFile = path.join(sessionsDir, 'r1-pause-reindex.jsonl');
+  const pauseOpenFile = path.join(sessionsDir, 'r1-pause-open.jsonl');
+  fs.writeFileSync(pauseIdxFile, chunkLine.repeat(10)); // ~2.0 MiB
+  fs.writeFileSync(pauseOpenFile, chunkLine.repeat(10));
+  const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '1024';
+  offsetIndex.resetOffsetIndexCache();
+  let reindexReadsWhileBuilding = 0, openStarted = false;
+  const pFds = new Set<number>();
+  let openPromise: Promise<unknown> | null = null;
+  const o2 = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    const fd = origOpen(...args);
+    if (args[0] === pauseIdxFile && args[1] === 'r') pFds.add(fd);
+    return fd;
+  });
+  const r2 = t.mock.method(fs, 'readSync', (fd: number, buf: NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+    const n = Reflect.apply(origRead, fs, [fd, buf, ...rest]) as number;
+    if (pFds.has(fd) && buf.byteLength >= 512 * 1024) {
+      if (!openStarted) {
+        openStarted = true;
+        // Kick off an interactive offset-index build right before re-index yields after chunk 0.
+        openPromise = offsetIndex.readSessionPageAsync(sourceForFile(pauseOpenFile), { limit: 5 });
+      } else if (offsetIndex.isOffsetIndexBuilding()) {
+        reindexReadsWhileBuilding++;
+      }
+    }
+    return n;
+  });
+  const c2 = t.mock.method(fs, 'closeSync', (fd: number) => { pFds.delete(fd); return origClose(fd); });
+  const n2 = t.mock.method(performance, 'now', () => (fakeNow += 10));
+  const keepLoop = setInterval(() => {}, 50);
+  try {
+    withAsyncBytes(1024, () => index.scanSessions([sourceForFile(pauseIdxFile)]));
+    await index.waitForReindex(pauseIdxFile);
+    await openPromise;
+    assert.equal(openStarted, true, 'offset-index build started during chunk 0');
+    assert.equal(reindexReadsWhileBuilding, 0, 're-index paused all chunk reads while isOffsetIndexBuilding() was true');
+    assert.equal(index.getSessionInfo(sourceForFile(pauseIdxFile)).messageCount, 10);
+  } finally {
+    clearInterval(keepLoop);
+    o2.mock.restore(); r2.mock.restore(); c2.mock.restore(); n2.mock.restore();
+    if (prevMin === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    else process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+    offsetIndex.resetOffsetIndexCache();
+    fs.rmSync(pauseIdxFile, { force: true });
+    fs.rmSync(pauseOpenFile, { force: true });
+    index.resetForTests();
+  }
+
+  // 3. Post-cache re-stat guard (Fix 4): append arriving during the cache-loop yields is picked up immediately.
+  const cacheFile = path.join(sessionsDir, 'r1-cache-restat.jsonl');
+  const cacheRows: string[] = [
+    JSON.stringify({ type: 'session', version: 3, id: 'cache-restat', cwd: '/proj', timestamp: '2026-07-20T10:00:00.000Z' }),
+  ];
+  let cPrev: string | null = null;
+  for (let i = 0; i < 270; i++) {
+    const id = `ca${i}`;
+    cacheRows.push(JSON.stringify({
+      type: 'message', id, parentId: cPrev, timestamp: new Date(1766188800000 + i * 1000).toISOString(),
+      message: { role: 'assistant', provider: 'anthropic', model: 'claude-sonnet-4-5', content: [], usage: { input: 100, output: 10, cacheRead: 50, totalTokens: 160 } },
+    }));
+    cPrev = id;
+  }
+  fs.writeFileSync(cacheFile, cacheRows.join('\n') + '\n');
+  let appendedDuringCache = false, closedBeforeCache = false;
+  const cFds = new Set<number>();
+  const o3 = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    const fd = origOpen(...args);
+    if (args[0] === cacheFile && args[1] === 'r') cFds.add(fd);
+    return fd;
+  });
+  const c3 = t.mock.method(fs, 'closeSync', (fd: number) => {
+    if (cFds.delete(fd)) closedBeforeCache = true;
+    return origClose(fd);
+  });
+  const origSetImmediate = global.setImmediate;
+  let yieldsAfterClose = 0;
+  const siSpy = t.mock.method(global, 'setImmediate', ((fn: (...a: unknown[]) => void, ...rest: unknown[]) => {
+    if (closedBeforeCache && !appendedDuringCache && ++yieldsAfterClose === 1) {
+      appendedDuringCache = true;
+      // Append a BRANCH right during the cache-loop yield (after pre-cache statSync already ran!).
+      // Because it branches, a subsequent scan cannot linearly extend it — only Fix 4's re-stat catches it in Pass 1.
+      fs.appendFileSync(cacheFile, JSON.stringify({
+        type: 'message', id: 'late-user', parentId: 'ca0', timestamp: '2026-07-20T12:00:00.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'appended during cache loop' }] },
+      }) + '\n');
+    }
+    return origSetImmediate(fn, ...rest);
+  }) as typeof setImmediate);
+  const n3 = t.mock.method(performance, 'now', () => (fakeNow += 10));
+  try {
+    withAsyncBytes(1024, () => index.scanSessions([sourceForFile(cacheFile)]));
+    await index.waitForReindex(cacheFile);
+    assert.equal(appendedDuringCache, true, 'injected append during cache-loop yield');
+    const afterScan = withAsyncBytes(1024, () => withBudget(0, () => index.scanSessions([sourceForFile(cacheFile)])));
+    assert.equal(afterScan.indexing, false, 're-stat after cache loop picked up the append');
+    assert.equal(present(afterScan.infos.get(cacheFile)).messageCount, 1, 'appended user turn is already indexed');
+  } finally {
+    o3.mock.restore(); c3.mock.restore(); siSpy.mock.restore(); n3.mock.restore();
+    fs.rmSync(cacheFile, { force: true });
+    index.resetForTests();
+  }
+
+  // 4. Inode & same-size mtime guards: Pass 0 must reject without committing stale data before Pass 1 retries.
+  // inode-swap grows the new inode so after.size !== stats.size (isolating sameInodeUnchangedOrGrown);
+  // mtime-bump keeps same inode & size while bumping mtimeMs (isolating after.size === stats.size && !sameFile).
+  for (const kind of ['inode-swap', 'mtime-bump'] as const) {
+    const f = path.join(sessionsDir, `r1-${kind}.jsonl`);
+    const oldBody = (JSON.stringify(userMsg('OLD_INODE_TAG ' + 'y'.repeat(200_000))) + '\n').repeat(3);
+    const newBody = (JSON.stringify(userMsg('NEW_INODE_TAG ' + 'y'.repeat(200_000))) + '\n').repeat(3)
+      + JSON.stringify(userMsg('NEW_INODE_EXTRA')) + '\n';
+    fs.writeFileSync(f, oldBody);
+    let injected = false, textAppends = 0;
+    const fds = new Set<number>();
+    const textPath = path.join(indexDir, 'text.ndjson');
+    const o4 = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] === textPath && args[1] === 'a') textAppends++;
+      const fd = origOpen(...args);
+      if (args[0] === f && args[1] === 'r') fds.add(fd);
+      return fd;
+    });
+    const r4 = t.mock.method(fs, 'readSync', (fd: number, buf: NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+      const n = Reflect.apply(origRead, fs, [fd, buf, ...rest]) as number;
+      if (fds.has(fd) && buf.byteLength >= 512 * 1024 && !injected) {
+        injected = true;
+        if (kind === 'inode-swap') {
+          const copy = f + '.swap';
+          fs.writeFileSync(copy, newBody);
+          fs.renameSync(copy, f);
+        } else {
+          const future = new Date(Date.now() + 60_000);
+          fs.utimesSync(f, future, future);
+        }
+      }
+      return n;
+    });
+    const c4 = t.mock.method(fs, 'closeSync', (fd: number) => { fds.delete(fd); return origClose(fd); });
+    const n4 = t.mock.method(performance, 'now', () => (fakeNow += 10));
+    try {
+      withAsyncBytes(1024, () => index.scanSessions([sourceForFile(f)]));
+      await index.waitForReindex(f);
+      assert.equal(injected, true);
+      assert.equal(textAppends, 1, `${kind}: Pass 0 must not commit stale data before Pass 1 retries (text appends=${textAppends})`);
+      const check = withAsyncBytes(1024, () => withBudget(0, () => index.scanSessions([sourceForFile(f)])));
+      assert.equal(check.indexing, false, `${kind}: Pass 1 committed updated stat`);
+      if (kind === 'inode-swap') assert.ok(index.getSearchText(sourceForFile(f)).includes('new_inode_extra'));
+    } finally {
+      o4.mock.restore(); r4.mock.restore(); c4.mock.restore(); n4.mock.restore();
+      fs.rmSync(f, { force: true });
+      index.resetForTests();
+    }
+  }
+
+  // 5. Old-schema info guard (savedSameInodeMeta version check): ver:17 meta is NOT served while re-indexing.
+  const oldFile = writeSession([
+    { type: 'session', version: 3, id: 'old-ver', cwd: '/proj/old', timestamp: '2026-07-20T10:00:00.000Z' },
+    userMsg('old schema body ' + 'v'.repeat(2000)),
+  ]);
+  const oldSrc = sourceForFile(oldFile);
+  withAsyncBytes(0, () => index.scanSessions([oldSrc]));
+  index.resetForTests();
+  const metaPath = path.join(indexDir, 'meta.ndjson');
+  const existing = lastLiveRecord(fs.readFileSync(metaPath, 'utf8').split('\n').filter(Boolean).map(l => record(JSON.parse(l))), oldFile);
+  fs.appendFileSync(metaPath, JSON.stringify({ ...existing, ver: 17 }) + '\n');
+  try {
+    const scan = withAsyncBytes(1024, () => index.scanSessions([oldSrc]));
+    assert.equal(scan.indexing, true, 'old-schema large file queues async re-index');
+    assert.equal(scan.infos.has(oldFile), false, 'old-schema saved info must not be served while re-indexing');
+    await index.waitForReindex(oldFile);
+    const done = withBudget(0, () => index.scanSessions([oldSrc]));
+    assert.equal(done.indexing, false);
+    assert.equal(present(done.infos.get(oldFile)).messageCount, 1);
+  } finally {
+    fs.rmSync(oldFile, { force: true });
+    index.resetForTests();
+  }
 });
 
 export {};

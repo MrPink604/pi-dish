@@ -6993,3 +6993,94 @@ test('large unindexed or branched session stays listed in /api/sessions with ind
         await get('/api/sessions');
     }
 });
+test('always-failing large file stays listed during backoff and active-only list reports indexing:true while re-indexing', async () => {
+    const SI = require('../lib/session-index.js');
+    const prevAsync = process.env.PI_DISH_INDEX_ASYNC_BYTES;
+    const prevRetry = process.env.PI_DISH_INDEX_RETRY_BASE_MS;
+    const sessionDir = path.join(tmpHome, '.pi', 'agent', 'sessions', '--home-user-proj--');
+    const registryDir = path.join(tmpHome, '.pi', 'dish', 'sessions');
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.mkdirSync(registryDir, { recursive: true });
+    const failId = '2026-12-24T15-00-00-failbackoff';
+    const failFile = path.join(sessionDir, `${failId}.jsonl`);
+    const activeId = '2026-12-24T15-00-01-activeidx';
+    const activeFile = path.join(sessionDir, `${activeId}.jsonl`);
+    const socketPath = path.join(tmpHome, 'active-reindex-guard.sock');
+    const registryPath = path.join(registryDir, 'active-reindex-guard.json');
+    const origOpen = fs.openSync;
+    const origNow = performance.now.bind(performance);
+    let bridge = null;
+    const bridgeSockets = new Set();
+    try {
+        fs.writeFileSync(failFile, JSON.stringify({ type: 'session', version: 3, id: failId, cwd: realCwd, timestamp: '2026-12-24T15:00:00.000Z' }) + '\n'
+            + JSON.stringify({ type: 'message', id: 'f1', parentId: null, timestamp: '2026-12-24T15:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'x'.repeat(20_000) }] } }) + '\n');
+        SI.resetForTests();
+        process.env.PI_DISH_INDEX_ASYNC_BYTES = '1024';
+        process.env.PI_DISH_INDEX_RETRY_BASE_MS = '60000';
+        // 1. Failing large file: listed during attempt AND still listed during backoff (no flicker).
+        fs.openSync = ((...args) => {
+            if (args[0] === failFile && args[1] === 'r')
+                throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+            return origOpen(...args);
+        });
+        const duringAttempt = await get('/api/sessions');
+        assert.equal(duringAttempt.status, 200);
+        assert.ok((0, test_types_js_1.records)(duringAttempt.body.previous).find(r => r.id === failId), 'listed during failed attempt');
+        await SI.waitForReindex(failFile);
+        const duringBackoff = await get('/api/sessions');
+        assert.equal(duringBackoff.status, 200);
+        assert.equal(duringBackoff.body.indexing, false, 'backoff clears indexing flag');
+        assert.ok((0, test_types_js_1.records)(duringBackoff.body.previous).find(r => r.id === failId), 'failing large file stays listed during backoff');
+        fs.openSync = origOpen;
+        // 2. Active-only list (/api/sessions?active=1) sets indexing:true while an active session is re-indexing.
+        const bigRow = JSON.stringify({ type: 'message', id: 'a1', parentId: null, timestamp: '2026-12-24T15:00:02.000Z', message: { role: 'user', content: [{ type: 'text', text: 'a'.repeat(600_000) }] } }) + '\n';
+        fs.writeFileSync(activeFile, JSON.stringify({ type: 'session', version: 3, id: activeId, cwd: realCwd, timestamp: '2026-12-24T15:00:01.000Z' }) + '\n' + bigRow.repeat(2));
+        const identity = (0, test_types_js_1.present)(processIdentity(process.pid));
+        const claim = {
+            protocolVersion: 2, harnessId: 'pi', nativeSessionId: activeId, sessionId: activeId,
+            sessionFile: activeFile, cwd: realCwd, bridgeInstanceId: 'active-reindex-guard', instanceId: 'active-reindex-guard',
+            socketPath, pid: identity.pid, startTime: identity.startTime, spawnToken: null, capabilities: {},
+        };
+        bridge = net.createServer(sock => {
+            bridgeSockets.add(sock);
+            sock.on('close', () => bridgeSockets.delete(sock));
+            sock.write(JSON.stringify({ type: 'hello', ...claim }) + '\n');
+        });
+        await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(socketPath, resolve); });
+        fs.writeFileSync(registryPath, JSON.stringify(claim));
+        invalidateRegistryCache();
+        let fakeNow = origNow();
+        performance.now = () => (fakeNow += 10);
+        const activeWhile = await get('/api/sessions?active=1');
+        performance.now = origNow;
+        assert.equal(activeWhile.status, 200);
+        assert.ok((0, test_types_js_1.records)(activeWhile.body.active).find(r => r.id === activeId), 'active session listed');
+        assert.equal(activeWhile.body.indexing, true, 'active-only list reports indexing:true while active session re-indexes');
+        await SI.waitForReindex(activeFile);
+        const activeDone = await get('/api/sessions?active=1');
+        assert.equal(activeDone.body.indexing, false, 'active-only list clears indexing once re-index completes');
+    }
+    finally {
+        fs.openSync = origOpen;
+        performance.now = origNow;
+        if (prevAsync === undefined)
+            delete process.env.PI_DISH_INDEX_ASYNC_BYTES;
+        else
+            process.env.PI_DISH_INDEX_ASYNC_BYTES = prevAsync;
+        if (prevRetry === undefined)
+            delete process.env.PI_DISH_INDEX_RETRY_BASE_MS;
+        else
+            process.env.PI_DISH_INDEX_RETRY_BASE_MS = prevRetry;
+        fs.rmSync(registryPath, { force: true });
+        invalidateRegistryCache();
+        for (const sock of bridgeSockets)
+            sock.destroy();
+        if (bridge)
+            await new Promise(resolve => bridge.close(() => resolve()));
+        fs.rmSync(socketPath, { force: true });
+        fs.rmSync(failFile, { force: true });
+        fs.rmSync(activeFile, { force: true });
+        SI.resetForTests();
+        await get('/api/sessions');
+    }
+});

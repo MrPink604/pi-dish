@@ -24,6 +24,7 @@ import {
   extendIndexedUsageFromEntries, anchoredDigest, sameFile, sameInodeUnchangedOrGrown, SEARCH_TEXT_SESSION_CAP,
 } from './session-files.js';
 import { readSessionHeader } from './session-discovery.js';
+import { isOffsetIndexBuilding } from './session-offset-index.js';
 import { pathMayBePrivate } from './private-sessions.js';
 import { listHarnesses } from './harnesses.js';
 import { AGY_BRAIN_PROFILE_ID, readAgyBrainCacheProbeEntries } from './agy-brain.js';
@@ -97,6 +98,7 @@ const EXTEND_PERSIST_DEFAULT = 8 * 1024 * 1024;
 // Measured ~50 ms sync indexFile stall at 8 MiB on real-shape transcripts (~102 ms dense).
 const ASYNC_INDEX_DEFAULT = 8 * 1024 * 1024;
 const REINDEX_CHUNK_BYTES = 512 * 1024, REINDEX_YIELD_MS = 6, REINDEX_CONCURRENCY = 2, REINDEX_RETRY_BASE_MS = 5_000;
+const REINDEX_PAUSE_STEP_MS = 20, REINDEX_PAUSE_MAX_MS = 30_000, SKILL_HOLD_MAX = 64;
 const FLUSH_MS = 500;
 const FLUSH_BYTES = 1024 * 1024;
 const SEARCH_IDLE_MS = 15 * 60_000;
@@ -501,6 +503,7 @@ function commitFullIndex(st: IndexState, candidate: SessionSource, stats: fs.Sta
     { mtimeMs: stats.mtimeMs, size: stats.size, version: TEXT_SCHEMA_VERSION, text: search.text, tree: search.tree, leafId: search.leafId, endsNl },
     { mtimeMs: stats.mtimeMs, size: stats.size, version: SKILLS_SCHEMA_VERSION, records: mined.records, state: mined.state },
     flushNow);
+  st.reindexFailed.delete(candidate.file);
   return info;
 }
 
@@ -732,8 +735,33 @@ function collectCacheEntry(out: unknown[], raw: unknown, profileId: string, mode
   }
 }
 
+/** Yield to the event loop and pause while an interactive offset-index build is in flight (capped at 30 s). */
+async function yieldReindex(active: () => boolean): Promise<boolean> {
+  await new Promise<void>(r => setImmediate(r));
+  const pauseUntil = Date.now() + REINDEX_PAUSE_MAX_MS;
+  while (active() && isOffsetIndexBuilding() && Date.now() < pauseUntil) {
+    await new Promise<void>(r => setTimeout(r, REINDEX_PAUSE_STEP_MS).unref());
+  }
+  return active();
+}
+
+/** First unanswered `read` toolCall within the last SKILL_HOLD_MAX entries so split call/result pairs keep truncation info. */
+function skillHoldCut(batch: readonly unknown[]): number {
+  const answered = new Set<unknown>();
+  for (const e of batch) {
+    const m = isRecord(e) && e.type === 'message' && isRecord(e.message) ? e.message : null;
+    if (m?.role === 'toolResult' && m.toolCallId != null) answered.add(m.toolCallId);
+  }
+  for (let i = Math.max(0, batch.length - SKILL_HOLD_MAX); i < batch.length; i++) {
+    const e = batch[i], m = isRecord(e) && e.type === 'message' && isRecord(e.message) ? e.message : null;
+    if (m?.role === 'assistant' && Array.isArray(m.content) &&
+        m.content.some(b => isRecord(b) && b.type === 'toolCall' && b.name === 'read' && b.id != null && !answered.has(b.id))) return i;
+  }
+  return batch.length;
+}
+
 async function forEachChunkedEntries(fd: number, endPos: number,
-  onChunk: (chunk: unknown[] & { firstEntryOnFirstLine?: boolean }) => void): Promise<boolean> {
+  onChunk: (chunk: unknown[] & { firstEntryOnFirstLine?: boolean }) => void, active: () => boolean): Promise<boolean | null> {
   const buf = Buffer.allocUnsafe(REINDEX_CHUNK_BYTES);
   let pos = 0, lineIndex = 0, lastByte = -1, deadline = performance.now() + REINDEX_YIELD_MS, partial: Buffer[] = [];
   const pushLine = (chunk: unknown[] & { firstEntryOnFirstLine?: boolean }, line: string) => {
@@ -753,7 +781,7 @@ async function forEachChunkedEntries(fd: number, endPos: number,
     if (start < n) partial.push(Buffer.from(buf.subarray(start, n)));
     if (chunk.length) onChunk(chunk);
     if (pos < endPos && performance.now() >= deadline) {
-      await new Promise<void>(r => setImmediate(r));
+      if (!await yieldReindex(active)) return null;
       deadline = performance.now() + REINDEX_YIELD_MS;
     }
   }
@@ -768,11 +796,12 @@ async function forEachChunkedEntries(fd: number, endPos: number,
 /** Chunked non-blocking full re-index over one consistent snapshot, then at most one follow-up catch-up pass. */
 async function runAsyncReindex(st: IndexState, candidate: SessionSource): Promise<void> {
   const file = candidate.file;
+  const active = () => states.get(st.dir) === st;
   const skillSessionId = candidate.harnessId === 'pi' ? candidate.nativeSessionId : candidate.sessionKey;
   const wasPrivate = checkPrivateState(file);
   if (wasPrivate === null) { dropEntry(st, file); return; }
   for (let pass = 0; pass < 2; pass++) {
-    if (states.get(st.dir) !== st) return;
+    if (!active()) return;
     let fd: number | undefined, stats: fs.Stats | undefined;
     try {
       const ctx = scanContext();
@@ -784,40 +813,49 @@ async function runAsyncReindex(st: IndexState, candidate: SessionSource): Promis
       if (isEntryFresh(st, file, candidate, stats, ctx)) { st.reindexFailed.delete(file); return; }
       const preDigest = anchoredDigest(fd, stats.size), est = ctx.estimateCost(candidate.harnessId);
       const usage = buildIndexedUsageFromEntries([], candidate, est), searchBuilder = createSearchIndexBuilder();
-      let builtInfo: SessionInfo | null = null, skillState: SkillState | null = null;
+      let builtInfo: SessionInfo | null = null, skillState: SkillState | null = null, pendingSkill: unknown[] = [];
       const records: SkillActivation[] = [], rateSamples: ReturnType<typeof extractRateLimitSamples> = [], cacheEntries: unknown[] = [];
       const cacheModel = { cur: null as string | null };
+      const mineBatch = (batch: unknown[], flush = false) => {
+        if (!batch.length) return;
+        const cut = flush ? batch.length : skillHoldCut(batch);
+        if (cut > 0) {
+          const mined = mineSkillsFromEntries(cut === batch.length ? batch : batch.slice(0, cut), { sessionId: skillSessionId, skillCtx, initialState: skillState });
+          if (mined.records.length) records.push(...mined.records);
+          skillState = mined.state;
+        }
+        pendingSkill = cut < batch.length ? batch.slice(cut) : [];
+      };
       const endsNl = await forEachChunkedEntries(fd, stats.size, chunk => {
         builtInfo = builtInfo
           ? extendSessionInfoFromEntries(builtInfo, chunk, stats!.mtime, candidate, ctx.cacheConfig)
           : sessionInfoFromEntries(chunk, stats!.mtime, candidate, ctx.cacheConfig);
         extendIndexedUsageFromEntries(usage, chunk, candidate, est);
-        const mined = mineSkillsFromEntries(chunk, { sessionId: skillSessionId, skillCtx, initialState: skillState });
-        if (mined.records.length) records.push(...mined.records);
-        skillState = mined.state;
+        mineBatch(pendingSkill.length ? pendingSkill.concat(chunk) : chunk);
         rateSamples.push(...extractRateLimitSamples(chunk));
         for (const raw of chunk) { collectCacheEntry(cacheEntries, raw, candidate.profileId, cacheModel); searchBuilder.add(raw); }
-      });
+      }, active);
+      if (endsNl === null) return;
+      mineBatch(pendingSkill, true);
       const search = searchBuilder.finish();
       checkSearchLeaf(search);
-      await new Promise<void>(r => setImmediate(r));
+      if (!await yieldReindex(active)) return;
       // Validate path, inode, prefix digest, and privacy AFTER the last await before commit (pins inode).
       let after: fs.Stats | null = null;
       try { after = fs.statSync(file); } catch {}
       const postDigest = anchoredDigest(fd, stats.size);
       const prefixIntact = !!preDigest && !!postDigest && preDigest.equals(postDigest);
       fs.closeSync(fd); fd = undefined;
-      if (states.get(st.dir) !== st) return;
+      if (!active()) return;
       const nowPrivate = checkPrivateState(file);
       if (!after || nowPrivate === null || (!wasPrivate && nowPrivate)) { dropEntry(st, file); return; }
-      if (!prefixIntact || !sameInodeUnchangedOrGrown(stats, after) || (after.size === stats.size && !sameFile(stats, after))) {
+      if (!prefixIntact || !sameInodeUnchangedOrGrown(stats, after)) {
         dropEntry(st, file); continue;
       }
       commitFullIndex(st, candidate, stats, ctx,
         builtInfo || sessionInfoFromEntries([], stats.mtime, candidate, ctx.cacheConfig), usage, search,
         { records, state: skillState || mineSkillsFromEntries([], { sessionId: skillSessionId, skillCtx }).state },
         endsNl, candidate.harnessId === 'agy' ? cacheEntries : null, rateSamples, true);
-      st.reindexFailed.delete(file);
       if (candidate.harnessId !== 'agy') {
         let dl = performance.now() + REINDEX_YIELD_MS;
         for (let i = 0; i < cacheEntries.length || i === 0; i += 256) {
@@ -825,15 +863,15 @@ async function runAsyncReindex(st: IndexState, candidate: SessionSource): Promis
           if (i === 0) observeCacheLifetimeFromEntries(sl, file, candidate.profileId);
           else extendCacheLifetimeFromEntries(sl, file, candidate.profileId);
           if (i + 256 < cacheEntries.length && performance.now() >= dl) {
-            await new Promise<void>(r => setImmediate(r));
-            if (states.get(st.dir) !== st || st.meta.get(file)?.ino !== stats.ino) return;
+            if (!await yieldReindex(active) || st.meta.get(file)?.ino !== stats.ino) return;
             dl = performance.now() + REINDEX_YIELD_MS;
           }
         }
       }
       flushCacheLifetime(); flushPlanLimits();
-      if (after.size === stats.size ||
-          (after.size - stats.size < asyncIndexBytes() && tryExtendIndexEntry(st, candidate, after, scanContext()))) return;
+      try { after = fs.statSync(file); } catch { dropEntry(st, file); return; }
+      if (sameFile(stats, after) ||
+          (sameInodeUnchangedOrGrown(stats, after) && after.size - stats.size < asyncIndexBytes() && tryExtendIndexEntry(st, candidate, after, scanContext()))) return;
     } catch (error) {
       const count = (st.reindexFailed.get(file)?.count || 0) + 1;
       let curStats = stats; if (!curStats) try { curStats = fs.statSync(file); } catch {}
@@ -996,6 +1034,7 @@ export function getSessionInfo(input: SessionSource): SessionInfo {
 }
 
 export const isReindexing = (file?: string): boolean => file ? getState().reindexing.has(file) : getState().reindexing.size > 0;
+export const isReindexDeferred = (file: string): boolean => { const st = getState(); return st.reindexing.has(file) || st.reindexFailed.has(file); };
 export const waitForReindex = (file?: string): Promise<void> =>
   file ? (getState().reindexing.get(file) ?? Promise.resolve()) : Promise.all(getState().reindexing.values()).then(() => {});
 

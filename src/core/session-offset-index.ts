@@ -81,6 +81,8 @@ export function resetOffsetIndexCache(): void {
   buildCountForTest = 0;
 }
 
+export const isOffsetIndexBuilding = (): boolean => inFlight.size > 0;
+
 export function offsetIndexMetrics(): { readonly cachedFiles: number; readonly builds: number; readonly inFlight: number; readonly slowParseFiles: number } {
   return { cachedFiles: indexCache.size, builds: buildCountForTest, inFlight: inFlight.size, slowParseFiles: slowParseFiles.size };
 }

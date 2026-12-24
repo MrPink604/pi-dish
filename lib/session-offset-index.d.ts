@@ -32,6 +32,7 @@ export interface IndexedPageResult {
     }[];
 }
 export declare function resetOffsetIndexCache(): void;
+export declare const isOffsetIndexBuilding: () => boolean;
 export declare function offsetIndexMetrics(): {
     readonly cachedFiles: number;
     readonly builds: number;

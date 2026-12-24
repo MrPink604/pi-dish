@@ -26,6 +26,7 @@ export declare function getSearchText(input: SessionSource): string;
 /** Throws when the file is unreadable. Large stale files queue an async re-index and return saved/header info. */
 export declare function getSessionInfo(input: SessionSource): SessionInfo;
 export declare const isReindexing: (file?: string) => boolean;
+export declare const isReindexDeferred: (file: string) => boolean;
 export declare const waitForReindex: (file?: string) => Promise<void>;
 /**
  * Filtered skill-activation records from the in-memory index only; files
