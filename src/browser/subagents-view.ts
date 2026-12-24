@@ -1857,7 +1857,9 @@ export function createSubagentsView(options: {
       if (reset && !messages.length) {
         const empty = document.createElement('div');
         empty.className = 'subagents-state';
-        empty.textContent = 'No messages yet.';
+        empty.textContent = payload.emptyBranch === true
+          ? 'This session’s current branch is empty. Its earlier messages are still saved.'
+          : 'No messages yet.';
         trace.appendChild(empty);
       }
       const stickToTail = trace.scrollHeight - trace.scrollTop - trace.clientHeight < 80;

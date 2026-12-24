@@ -159,6 +159,10 @@ export declare function anchoredDigest(fd: number, size: number): Buffer | undef
 export declare function stableAnchoredDigest(file: string, stats: fs.Stats, expected?: Buffer): Buffer | undefined;
 export declare function readSessionMessages(filePath: string | SessionFileSource): readonly SessionMessage[];
 export declare function readSessionMessagesAtLeaf(filePath: string | SessionFileSource, leafId: unknown): readonly SessionMessage[];
+export declare function readSessionBranch(filePath: string | SessionFileSource, leafId?: unknown): {
+    readonly messages: readonly SessionMessage[];
+    readonly emptyBranch: boolean;
+};
 export declare function readSessionMessageById(filePath: string | SessionFileSource, entryId: unknown): SessionMessage | null;
 /**
  * Lowercased text index-aligned with readSessionMessages, memoized on the shared

@@ -943,6 +943,14 @@ export function readSessionMessagesAtLeaf(filePath: string | SessionFileSource, 
   return messageData(filePath, leafId).messages;
 }
 
+export function readSessionBranch(filePath: string | SessionFileSource, leafId?: unknown): {
+  readonly messages: readonly SessionMessage[];
+  readonly emptyBranch: boolean;
+} {
+  const data = messageData(filePath, leafId);
+  return { messages: data.messages, emptyBranch: data.messages.length === 0 && data.byId.size > 0 };
+}
+
 export function readSessionMessageById(filePath: string | SessionFileSource, entryId: unknown): SessionMessage | null {
   return messageData(filePath, undefined, true).byId.get(entryId) || null;
 }

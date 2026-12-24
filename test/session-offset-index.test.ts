@@ -1713,4 +1713,123 @@ test('Part B Round 1 guards: single accumulating search, mid-search branch switc
   }
 });
 
+test('pd-qdou (c): /messages signals emptyBranch only when saved entries exist off an empty active branch', async () => {
+  const { createSessionReadHandlers }: typeof import('../lib/session-read-handlers.js') = require('../lib/session-read-handlers.js');
+  const { BridgeSession }: typeof import('../lib/bridge-session.js') = require('../lib/bridge-session.js');
+  const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  const dir = fs.mkdtempSync(path.join(tmpDir, 'pd-qdou-'));
+  const u = (id: string, parentId: string | null, text: string) =>
+    jline({ type: 'message', id, parentId, message: { role: 'user', content: [{ type: 'text', text }] } });
+  const a = (id: string, parentId: string | null, text: string) =>
+    jline({ type: 'message', id, parentId, message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  const sideNull = (id: string, parentId: string | null) =>
+    jline({ type: 'model_usage', id, parentId, purpose: 'composer-prediction', activeLeafId: null });
+
+  const emptyBranchFile = path.join(dir, 'empty-branch.jsonl');
+  fs.writeFileSync(emptyBranchFile, [
+    jline({ type: 'session', version: 3, id: 'empty-branch', cwd: '/tmp' }),
+    u('u1', null, 'earlier prompt'),
+    a('a1', 'u1', 'earlier reply'),
+    sideNull('mu1', 'a1'),
+  ].join(''));
+
+  const newOnlyHeaderFile = path.join(dir, 'new-header.jsonl');
+  fs.writeFileSync(newOnlyHeaderFile, [
+    jline({ type: 'session', version: 3, id: 'new-header', cwd: '/tmp' }),
+  ].join(''));
+
+  const newNoMessagesNullLeafFile = path.join(dir, 'new-null-leaf.jsonl');
+  fs.writeFileSync(newNoMessagesNullLeafFile, [
+    jline({ type: 'session', version: 3, id: 'new-null-leaf', cwd: '/tmp' }),
+    jline({ type: 'model_change', id: 'mc1', parentId: null, model: 'test/m' }),
+    sideNull('mu0', 'mc1'),
+  ].join(''));
+
+  const normalFile = path.join(dir, 'normal.jsonl');
+  fs.writeFileSync(normalFile, [
+    jline({ type: 'session', version: 3, id: 'normal', cwd: '/tmp' }),
+    u('u1', null, 'hello'),
+    a('a1', 'u1', 'world'),
+  ].join(''));
+
+  async function callMessages(filePath: string | null, query: Record<string, string> = {}, opts: { liveNullLeaf?: boolean; privateRefused?: boolean } = {}) {
+    SF.resetCaches();
+    const fakeBridge = Object.create(BridgeSession.prototype) as Record<string, unknown>;
+    fakeBridge.capabilities = { treeRead: true };
+    fakeBridge.readTreeLeaf = async () => ({ leafId: null });
+    const source = filePath ? {
+      file: filePath, profileId: 'omp-v1', profileVersion: 1, harnessId: 'omp',
+      nativeSessionId: path.basename(filePath, '.jsonl'), routeId: path.basename(filePath, '.jsonl'),
+      sessionKey: path.basename(filePath, '.jsonl'), parentSession: null,
+    } : null;
+    const handlers = createSessionReadHandlers({
+      ownership: {
+        liveSessionHistoryPending: () => false,
+        getRegisteredSession: () => opts.liveNullLeaf && source ? { id: source.routeId, capabilities: { treeRead: true } } : undefined,
+        getRPCSession: () => undefined,
+        getLiveSession: async () => opts.liveNullLeaf ? fakeBridge : null,
+        describeRuntime: () => ({}),
+        liveSourceObservations: () => [],
+      } as never,
+      catalog: { parseSessionFile: () => ({ name: 'test', model: null, cwd: '/tmp' }) } as never,
+      findSessionSource: () => source as never,
+      privateRefused: () => opts.privateRefused === true,
+    });
+    let statusCode = 200, body: Record<string, unknown> = {};
+    const res = {
+      writableEnded: false, on() {}, off() {},
+      status(c: number) { statusCode = c; return res; },
+      json(b: Record<string, unknown>) { body = b; res.writableEnded = true; },
+    };
+    await handlers.messages({ params: { id: source?.routeId ?? 'missing' }, query: { limit: '50', view: 'client', ...query } } as never, res as never, (() => {}) as never);
+    return { statusCode, body };
+  }
+
+  try {
+    for (const [mode, minBytes] of [['sync', '16777216'], ['indexed', '1']] as const) {
+      process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = minBytes;
+      assert.equal(OI.isOffsetIndexCandidate(makeSource(emptyBranchFile, true)), mode === 'indexed', `${mode} path selection`);
+
+      const emptyRes = await callMessages(emptyBranchFile);
+      assert.equal(emptyRes.statusCode, 200);
+      assert.equal(emptyRes.body.totalMessages, 0);
+      assert.deepEqual(emptyRes.body.messages, []);
+      assert.equal(emptyRes.body.emptyBranch, true, `${mode}: empty branch with saved messages sets emptyBranch: true`);
+
+      const liveNullRes = await callMessages(normalFile, {}, { liveNullLeaf: true });
+      assert.equal(liveNullRes.statusCode, 200);
+      assert.equal(liveNullRes.body.totalMessages, 0);
+      assert.equal(liveNullRes.body.emptyBranch, true, `${mode}: live treeRead leafId=null with saved messages sets emptyBranch: true`);
+
+      const newHeaderRes = await callMessages(newOnlyHeaderFile);
+      assert.equal(newHeaderRes.body.emptyBranch, undefined, `${mode}: header-only new session omits emptyBranch`);
+
+      const newNullLeafRes = await callMessages(newNoMessagesNullLeafFile);
+      assert.equal(newNullLeafRes.body.emptyBranch, undefined, `${mode}: session with activeLeafId:null but zero saved messages omits emptyBranch`);
+
+      const missingRes = await callMessages(null);
+      assert.equal(missingRes.body.emptyBranch, undefined, `${mode}: missing source omits emptyBranch`);
+
+      const emptySliceBefore = await callMessages(normalFile, { before: '0' });
+      assert.equal(emptySliceBefore.body.totalMessages, 2);
+      assert.deepEqual(emptySliceBefore.body.messages, []);
+      assert.equal(emptySliceBefore.body.emptyBranch, undefined, `${mode}: empty slice of non-empty branch omits emptyBranch`);
+
+      const emptySliceAfter = await callMessages(normalFile, { after: '1' });
+      assert.equal(emptySliceAfter.body.totalMessages, 2);
+      assert.deepEqual(emptySliceAfter.body.messages, []);
+      assert.equal(emptySliceAfter.body.emptyBranch, undefined, `${mode}: catchup past end of non-empty branch omits emptyBranch`);
+
+      const privateLockedRes = await callMessages(emptyBranchFile, {}, { privateRefused: true });
+      assert.equal(privateLockedRes.statusCode, 404, `${mode}: locked private session returns 404`);
+      assert.equal(privateLockedRes.body.emptyBranch, undefined, `${mode}: locked private session never leaks emptyBranch`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (prevMin === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    else process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+    SF.resetCaches();
+  }
+});
+
 export {};

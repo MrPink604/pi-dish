@@ -29,6 +29,7 @@ export interface IndexedPageResult {
     readonly startIdx: number;
     readonly endIdx: number;
     readonly pageMessages: readonly SessionMessage[];
+    readonly emptyBranch?: boolean;
     readonly catchup?: {
         afterId: string | null;
         skipped?: CatchupEffects;

@@ -19,6 +19,7 @@ export interface TranscriptPage {
   readonly lastIndex: number | null;
   readonly hasMore: boolean;
   readonly totalMessages: number | null;
+  readonly emptyBranch?: boolean;
   readonly view?: 'client';
 }
 const cursor = (value: unknown) => finite(value) && Number.isInteger(value) && value >= 0 ? value : null;
@@ -30,6 +31,7 @@ export function decodeTranscriptPage(value: unknown): TranscriptPage {
     messages: value.messages.map(message => decodeRenderMessage(message)),
     session, firstIndex: cursor(value.firstIndex), lastIndex: cursor(value.lastIndex),
     hasMore: value.hasMore === true, totalMessages: cursor(value.totalMessages),
+    ...(value.emptyBranch === true ? { emptyBranch: true as const } : {}),
     ...(view ? { view } : {}),
   };
 }
@@ -295,9 +297,15 @@ export function createTranscript(options: {
     cursors = { oldestIndex: entry.oldestIndex, lastIndex: entry.lastIndex, lastId: entry.lastId, hasOlder: entry.hasOlder, total: entry.total }; loaded = { key, base: owner.endpoint.base };
     options.mood(entry.moodDescription, entry.moodFace); refreshPaging(); options.jump(container); return true;
   }
-  function render(messages: readonly RenderMessage[]) {
+  function render(messages: readonly RenderMessage[], emptyBranch = false) {
     if (disposed) return; options.updateMood(messages);
-    if (!messages.length) { container.innerHTML = '<div class="empty-state" style="padding: 48px;"><p style="color: var(--text-muted);">No messages yet</p></div>'; barEvents.abort(); return; }
+    if (!messages.length) {
+      container.innerHTML = emptyBranch
+        ? '<div class="empty-state empty-branch-state" style="padding: 48px 24px; text-align: center;"><p style="color: var(--text-muted); max-width: 36ch; line-height: 1.5;">This session’s current branch is empty. Its earlier messages are still saved.</p></div>'
+        : '<div class="empty-state" style="padding: 48px;"><p style="color: var(--text-muted);">No messages yet</p></div>';
+      barEvents.abort();
+      return;
+    }
     container.innerHTML = barHtml() + messages.map(renderMessage).join(''); bindBar(); options.finalize(container); options.scroll(container);
   }
   async function load(selection = sessionState.captureSelection()) {
@@ -311,7 +319,7 @@ export function createTranscript(options: {
     try {
       const data = await page(owner, 'limit=50'); if (!owns(owner)) return;
       sessionState.mergeCurrentSession(owner.selection, data.session); loaded = { key: sessionRefKey(owner.selection), base: owner.endpoint.base };
-      cursors = { oldestIndex: data.firstIndex, lastIndex: data.lastIndex, lastId: data.messages.at(-1)?.id, hasOlder: data.hasMore, total: data.totalMessages || 0 }; render(data.messages);
+      cursors = { oldestIndex: data.firstIndex, lastIndex: data.lastIndex, lastId: data.messages.at(-1)?.id, hasOlder: data.hasMore, total: data.totalMessages || 0 }; render(data.messages, data.emptyBranch === true);
       if (retryTimer !== undefined) {
         retryTimer = undefined;
         options.originFailure?.(null);

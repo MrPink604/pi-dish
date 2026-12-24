@@ -72,6 +72,7 @@ export interface IndexedPageOptions {
 export interface IndexedPageResult {
   readonly totalMessages: number; readonly startIdx: number; readonly endIdx: number;
   readonly pageMessages: readonly SessionMessage[];
+  readonly emptyBranch?: boolean;
   readonly catchup?: { afterId: string | null; skipped?: CatchupEffects };
   readonly sparseTaskEntries?: readonly { readonly msgIdx: number; readonly msg: SessionMessage }[];
 }
@@ -655,7 +656,12 @@ export async function readSessionPageAsync(filePath: string | SessionFileSource,
     } else {
       endIdx = totalMessages - 1; startIdx = Math.max(0, endIdx - options.limit + 1);
     }
-    if (startIdx > endIdx || totalMessages === 0) return { totalMessages, startIdx, endIdx, pageMessages: [], catchup };
+    if (startIdx > endIdx || totalMessages === 0) {
+      return {
+        totalMessages, startIdx, endIdx, pageMessages: [], catchup,
+        ...(totalMessages === 0 && index.msgById.size > 0 ? { emptyBranch: true as const } : {}),
+      };
+    }
     const pageNodes = activeNodes.slice(startIdx, endIdx + 1);
     const fd = openFd();
     if (skippedRange && catchup) {

@@ -16,3 +16,8 @@ Follow-up nits from pd-v5p6 review (1072580f):
 (b) src/core/session-index.ts:532 — a passed hasStaleOmpLeaf check sets activeLeafChecked only in memory, so every restart re-reads all healthy OMP tails (~60-70 ms for ~1,300 files). Fix: persist the al: 1 flag at the next flush.
 (c) UI — a session whose active branch is empty (activeLeafId: null, matching omp) shows no messages. Add a short 'active branch is empty' note in the UI.
 
+## Progress
+
+- Only (c) is done: `/api/sessions/:id/messages` emits an optional `emptyBranch: true` flag when `totalMessages === 0` and saved off-branch entries exist, and the transcript UI shows a plain empty-branch note.
+- Parts (a) and (b) in `src/core/session-index.ts` remain open for the separate worker.
+

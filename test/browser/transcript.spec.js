@@ -895,3 +895,88 @@ for (const change of ['query', 'host', 'selection', 'endpoint', 'token']) {
         (0, node_fs_1.rmSync)(sessionFile, { force: true });
     }
 });
+(0, fixtures_js_1.test)('OMP empty active branch shows a plain note only when saved entries exist, never while loading, for new sessions, errors, or locked private sessions (pd-qdou)', async ({ page, fleet }) => {
+    const NOTE = 'This session’s current branch is empty. Its earlier messages are still saved.';
+    const ompDir = (0, node_path_1.join)(fleet.self.home, '.omp/agent/sessions/proj-empty-branch');
+    const privateOmpDir = (0, node_path_1.join)(fleet.self.home, '.local/state/pi-dish/private-sessions/omp');
+    const emptyId = '2026-12-24T01-00-00-omp-empty-branch';
+    const freshId = '2026-12-24T01-01-00-omp-fresh-session';
+    const privateId = '2026-12-24T01-02-00-omp-private-empty';
+    const routeFor = (id) => `~sk1_${Buffer.from(JSON.stringify(['omp', id])).toString('base64url')}`;
+    const emptyRoute = routeFor(emptyId);
+    const freshRoute = routeFor(freshId);
+    const privateRoute = routeFor(privateId);
+    (0, node_fs_1.mkdirSync)(ompDir, { recursive: true });
+    (0, node_fs_1.mkdirSync)(privateOmpDir, { recursive: true });
+    const emptyFile = (0, node_path_1.join)(ompDir, `${emptyId}.jsonl`);
+    const freshFile = (0, node_path_1.join)(ompDir, `${freshId}.jsonl`);
+    const privateFile = (0, node_path_1.join)(privateOmpDir, `${privateId}.jsonl`);
+    const emptyBranchLines = [
+        { type: 'session', version: 3, id: emptyId, cwd: '/fixture/omp-empty', timestamp: '2026-12-24T01:00:00.000Z' },
+        { type: 'message', id: 'u1', parentId: null, timestamp: '2026-12-24T01:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'earlier question' }] } },
+        { type: 'message', id: 'a1', parentId: 'u1', timestamp: '2026-12-24T01:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'earlier answer' }] } },
+        { type: 'model_usage', id: 'mu1', parentId: 'a1', timestamp: '2026-12-24T01:00:03.000Z', purpose: 'composer-prediction', activeLeafId: null },
+    ].map(e => JSON.stringify(e)).join('\n') + '\n';
+    (0, node_fs_1.writeFileSync)(emptyFile, emptyBranchLines);
+    (0, node_fs_1.writeFileSync)(freshFile, [
+        { type: 'session', version: 3, id: freshId, cwd: '/fixture/omp-empty', timestamp: '2026-12-24T01:01:00.000Z' },
+        { type: 'model_change', id: 'mc1', parentId: null, timestamp: '2026-12-24T01:01:01.000Z', model: 'test/fake-model' },
+    ].map(e => JSON.stringify(e)).join('\n') + '\n');
+    (0, node_fs_1.writeFileSync)(privateFile, emptyBranchLines.replace(emptyId, privateId));
+    try {
+        // Locked private empty-branch session must return 404 without leaking emptyBranch.
+        const lockedRes = await fetch(`${fleet.self.base}/api/sessions/${encodeURIComponent(privateRoute)}/messages?limit=50&view=client`);
+        (0, fixtures_js_1.expect)(lockedRes.status).toBe(404);
+        (0, fixtures_js_1.expect)(await lockedRes.json()).toEqual({ error: 'Session not found' });
+        await page.reload();
+        await page.locator('#tabAll').click();
+        await (0, fixtures_js_1.expect)(fleet.row(fleet.self, emptyRoute)).toBeVisible();
+        await (0, fixtures_js_1.expect)(fleet.row(fleet.self, freshRoute)).toBeVisible();
+        // While loading: shows Loading..., never the empty-branch note.
+        let releaseMessages;
+        const heldMessages = new Promise(resolve => { releaseMessages = resolve; });
+        const messagesPattern = `${fleet.self.base}/api/sessions/${encodeURIComponent(emptyRoute)}/messages?*`;
+        await page.route(messagesPattern, async (route) => {
+            await heldMessages;
+            await route.continue();
+        });
+        const selectPending = fleet.select(fleet.self, emptyRoute);
+        await (0, fixtures_js_1.expect)(page.locator('#messages .loading')).toHaveText('Loading...');
+        await (0, fixtures_js_1.expect)(page.locator('#messages')).not.toContainText(NOTE);
+        releaseMessages();
+        await selectPending;
+        await page.unroute(messagesPattern);
+        // Loaded empty active branch with saved entries: shows plain note.
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-branch-state')).toHaveText(NOTE);
+        await (0, fixtures_js_1.expect)(page.locator('#messages')).not.toContainText('No messages yet');
+        // Brand-new session without messages: shows "No messages yet", never empty-branch note.
+        await fleet.select(fleet.self, freshRoute);
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-state')).toHaveText('No messages yet');
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-branch-state')).toHaveCount(0);
+        // HTTP error (e.g. 500): shows error state, never empty-branch note.
+        await page.route(messagesPattern, route => route.fulfill({ status: 500, json: { error: 'disk error' } }));
+        await fleet.select(fleet.self, emptyRoute);
+        await (0, fixtures_js_1.expect)(page.locator('#messages .error')).toHaveText('Couldn’t load messages. Retrying…');
+        await (0, fixtures_js_1.expect)(page.locator('#messages')).not.toContainText(NOTE);
+        await page.unroute(messagesPattern);
+        // Locked private session 404 in transcript view: shows error, never empty-branch note.
+        await page.route(messagesPattern, route => route.fulfill({ status: 404, json: { error: 'Session not found' } }));
+        await fleet.select(fleet.self, emptyRoute);
+        await (0, fixtures_js_1.expect)(page.locator('#messages .error')).toContainText('Session not found');
+        await (0, fixtures_js_1.expect)(page.locator('#messages')).not.toContainText(NOTE);
+        await page.unroute(messagesPattern);
+        // Old server without emptyBranch field: falls back cleanly to "No messages yet".
+        await page.route(messagesPattern, route => route.fulfill({
+            json: { messages: [], totalMessages: 0, firstIndex: null, lastIndex: null, hasMore: false, session: { isActive: false } },
+        }));
+        await fleet.select(fleet.self, emptyRoute);
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-state')).toHaveText('No messages yet');
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-branch-state')).toHaveCount(0);
+        await page.unroute(messagesPattern);
+    }
+    finally {
+        (0, node_fs_1.rmSync)(emptyFile, { force: true });
+        (0, node_fs_1.rmSync)(freshFile, { force: true });
+        (0, node_fs_1.rmSync)(privateFile, { force: true });
+    }
+});

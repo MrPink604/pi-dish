@@ -25,7 +25,7 @@ import {
   extractTaskSubagents, projectToolDetails, stripUntrustedTaskCallBlock, type TaskSubagentProjection,
 } from './tool-event-stream';
 import {
-  getSessionStats, readSessionMessageById, readSessionMessages, readSessionMessagesAtLeaf, readSessionSearchText,
+  getSessionStats, readSessionBranch, readSessionMessageById, readSessionMessages, readSessionSearchText,
 } from './session-files';
 import type { SessionMessage, SessionStats } from './session-files';
 import {
@@ -586,6 +586,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       }
     }
     let totalMessages: number, startIdx: number, endIdx: number;
+    let emptyBranch = false;
     let catchup: { afterId: string | null; skipped?: CatchupEffects } | undefined;
     let pageMessages: readonly SessionMessage[];
     let all: readonly SessionMessage[] | undefined;
@@ -605,12 +606,13 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       });
       if (outcome.aborted) return;
       ({ totalMessages, startIdx, endIdx, pageMessages, catchup, sparseTaskEntries } = outcome.value);
+      emptyBranch = outcome.value.emptyBranch === true;
       if (sparseTaskEntries) sparseTaskByIdx = new Map(sparseTaskEntries.map(entry => [entry.msgIdx, entry.msg]));
     } else {
       if (hasLiveLeaf) {
-        try { all = readSessionMessagesAtLeaf(source, liveLeaf); } catch {}
+        try { ({ messages: all, emptyBranch } = readSessionBranch(source, liveLeaf)); } catch {}
       }
-      if (!all) all = readSessionMessages(source);
+      if (!all) ({ messages: all, emptyBranch } = readSessionBranch(source));
       totalMessages = all.length;
       if (after != null) {
         startIdx = Math.max(0, after + 1); endIdx = totalMessages - 1;
@@ -633,7 +635,8 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     if (accessDenied(req, sessionId, source.file)) { res.status(404).json({ error: 'Session not found' }); return; }
     if (startIdx > endIdx || totalMessages === 0) {
       res.json({ ...viewField, catchup, messages: [], session: { ...identity, isActive, ...info }, totalMessages,
-        firstIndex: null, lastIndex: null, hasMore: startIdx > 0 && totalMessages > 0 });
+        firstIndex: null, lastIndex: null, hasMore: startIdx > 0 && totalMessages > 0,
+        ...(totalMessages === 0 && emptyBranch ? { emptyBranch: true } : {}) });
       return;
     }
     const descriptor = getHarness(source.harnessId);
