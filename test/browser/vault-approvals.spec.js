@@ -987,6 +987,9 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
                 h.hold(route);
                 return;
             }
+            if (nextDecisionStatus === 400) {
+                return route.fulfill({ status: 400, json: { error: 'At most 100 vault attachments are allowed' } });
+            }
             if (nextDecisionStatus === 409) {
                 pending = pending.filter(r => r.id !== id);
                 return route.fulfill({ status: 409, json: { error: 'This request is already approved' } });
@@ -1035,6 +1038,12 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
             fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId, label: s.label, version: s.version, capabilities: caps });
             fixtureApp.features.vaultApprovals.render();
         }, savedCaps);
+        // 100-attachment limit (400): shows the real limit message (not the 409 message) and keeps the card usable.
+        nextDecisionStatus = 400;
+        await panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]').click();
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-notice')).toContainText('At most 100 vault attachments are allowed');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-notice')).not.toContainText('already decided or expired');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]')).toBeEnabled();
         // Save failure (500): shows notice, re-enables buttons, keeps request pending.
         nextDecisionStatus = 500;
         await panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]').click();

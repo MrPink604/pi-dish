@@ -130,7 +130,7 @@ reads it.
 | `POST` | `/api/vault/items/search` | `{ text }` (0–200 chars, no control chars) → `{ results: [{ id, name, kind, uris, fields }], truncated }` (hub's own `pi-dish-vault search --json`; 409 locked, 503 offline, 429 busy, 502 CLI failure). |
 | `POST` | `/api/vault/attachments` | `{ hostId, sessionId, sessionName?, device: "<fingerprint>", itemId, item, fields, ttlSec: 3600 \| 86400 \| null }` → `201 { attachment }` (400 invalid/unsupported harness/short id, 403 policy or private, 409 full or unknown device, 500 save failure). |
 | `DELETE` | `/api/vault/attachments/:id` | Remove a session attachment in memory first, then persist → 204 (404 unknown, 500 save failure after memory removal). |
-| `POST` | `/api/vault/requests/:id/decision` | `{ decision: "approve"\|"approve-window"\|"deny" }` → `{ request }`; `409` when no longer pending. |
+| `POST` | `/api/vault/requests/:id/decision` | `{ decision: "approve"\|"approve-window"\|"approve-session"\|"deny", hostId?, sessionId?, sessionName? }` → `{ request }`; `409` when no longer pending (`approve-session` attaches or merges the requested fields for 24 h). |
 | `DELETE` | `/api/vault/grants/:id` | Revoke a window → 204. |
 
 `approve-window` approves and creates a 15-minute grant keyed by device fingerprint +

@@ -1212,7 +1212,7 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
         const claimed = request.session ? request.session.ref.slice(request.session.ref.lastIndexOf('/') + 1) : '';
         if (claimed.length <= 8 || parsed.value.nativeId !== claimed) return fail(400, 'Session does not match the request');
         if (ports.isPrivateSession?.(parsed.value.sessionId)) return fail(403, 'Private sessions cannot hold vault attachments');
-        if (!attachments.canFit(parsed.value.nativeId, request.device.fingerprint, parsed.value.itemId)) return fail(409, `At most ${MAX_VAULT_ATTACHMENTS} vault attachments are allowed`);
+        if (!attachments.canFit(parsed.value.nativeId, request.device.fingerprint, parsed.value.itemId)) return fail(400, `At most ${MAX_VAULT_ATTACHMENTS} vault attachments are allowed`);
         sessionAttach = parsed.value;
       }
 

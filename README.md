@@ -1779,7 +1779,10 @@ The approval card docks above the requesting session's composer, like an ask
 dialog; while you view another session, a toast says that session is waiting
 for vault approval and opens it. The card shows the item, fields, requesting
 host (verified by pairing) and the reason the agent reports. **Allow for 15 min**
-also approves the same host, item, fields and session until the window ends.
+also approves the same host, item, fields and session until the window ends, and
+**Allow for this session (24 h)** approves and attaches those exact fields for 24 h
+(merging into an existing attachment when present) when the request matches an
+eligible session by full id.
 The lock button in the sidebar header (shown once the host's listener reports;
 on a phone the top bar also shows it while a request waits)
 opens the vault panel: listener status, every pending request with a link to

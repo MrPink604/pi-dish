@@ -1307,6 +1307,12 @@ test('approve-session approves, attaches exact requested fields for 24h, merges 
   const rMismatch = ctx.instance.decide(reqMismatch.id, 'approve-session', { hostId, sessionId: fullPi });
   assert.equal(rMismatch.ok, false); if (!rMismatch.ok) assert.equal(rMismatch.status, 400);
 
+  const reqCtrlDev = created(ctx.instance, { device: { name: 'desk\ntop', fingerprint: device.fingerprint }, itemId: 'bw-ctrl', fields: ['password'], session: { ref: `desktop/${fullPi}` }, expiresAt: ctx.clock.now + 60_000 });
+  const rCtrlDev = ctx.instance.decide(reqCtrlDev.id, 'approve-session', { hostId, sessionId: fullPi });
+  assert.equal(rCtrlDev.ok, false); if (!rCtrlDev.ok) assert.equal(rCtrlDev.status, 400);
+  const ctrlSt = ctx.instance.requestStatus(reqCtrlDev.id);
+  assert.ok(ctrlSt.ok && ctrlSt.value.status === 'pending');
+
   const reqPriv = created(ctx.instance, { itemId: 'bw-p', fields: ['password'], session: { ref: `desktop/${privatePi}` }, expiresAt: ctx.clock.now + 60_000 });
   const rPriv = ctx.instance.decide(reqPriv.id, 'approve-session', { hostId, sessionId: privatePi });
   assert.equal(rPriv.ok, false); if (!rPriv.ok) assert.equal(rPriv.status, 403);
@@ -1339,7 +1345,8 @@ test('approve-session approves, attaches exact requested fields for 24h, merges 
   const rBroken = brokenPol.instance.decide(reqBroken.id, 'approve-session', { hostId, sessionId: fullPi });
   assert.equal(rBroken.ok, false); if (!rBroken.ok) assert.equal(rBroken.status, 403);
 
-  // 5. 100-entry cap fails 409 BEFORE writing audit, while merging into an existing entry at 100 cap succeeds.
+  // 5. 100-entry cap fails 400 BEFORE writing audit (so the browser shows the real limit message), while merging at 100 cap succeeds,
+  //    and expired attachments are swept before both cap checks and merges (fresh fields + uses: 0).
   const capCtx = vault();
   capCtx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] });
   for (let i = 0; i < 100; i += 1) {
@@ -1349,11 +1356,35 @@ test('approve-session approves, attaches exact requested fields for 24h, merges 
   }
   const reqCapNew = created(capCtx.instance, { itemId: 'bw-cap-overflow', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
   const rCap = capCtx.instance.decide(reqCapNew.id, 'approve-session', { hostId, sessionId: fullPi });
-  assert.equal(rCap.ok, false); if (!rCap.ok) assert.equal(rCap.status, 409);
+  assert.equal(rCap.ok, false); if (!rCap.ok) assert.equal(rCap.status, 400);
   assert.equal(capCtx.instance.audit({ decision: 'approved-session' }).length, 0, 'cap failure must happen before strict audit');
   const reqCapMerge = created(capCtx.instance, { itemId: 'bw-cap-0', fields: ['password'], session: { ref: `desktop/${fullPi}` } });
   assert.equal(capCtx.instance.decide(reqCapMerge.id, 'approve-session', { hostId, sessionId: fullPi }).ok, true);
   assert.deepEqual(capCtx.instance.overview().attachments.find(a => a.itemId === 'bw-cap-0')?.fields, ['username', 'password']);
+
+  // Expired attachment sweep: request created while live, clock moves past expiry -> fresh attachment with only new fields and uses === 0,
+  // and expired entries free up space under the 100-attachment cap.
+  const expCtx = vault();
+  expCtx.instance.reportStatus({ state: 'ready', account: 'me@example.com', devices: [device] });
+  assert.equal(expCtx.instance.attach({
+    hostId, sessionId: fullPi, device: device.fingerprint, itemId: 'bw-exp-1', item: 'Expiring', fields: ['username'], ttlSec: 3600,
+  }).ok, true);
+  assert.equal(created(expCtx.instance, { itemId: 'bw-exp-1', item: 'Expiring', fields: ['username'], session: { ref: `desktop/${fullPi}` } }).status, 'approved');
+  for (let i = 1; i < 100; i += 1) {
+    assert.equal(expCtx.instance.attach({
+      hostId, sessionId: fullPi, device: device.fingerprint, itemId: `bw-exp-fill-${i}`, item: `Fill ${i}`, fields: ['username'], ttlSec: 3600,
+    }).ok, true);
+  }
+  expCtx.clock.now = T0 + 3599_000;
+  const reqExpAtt = created(expCtx.instance, { itemId: 'bw-exp-1', item: 'Expiring', fields: ['password'], session: { ref: `desktop/${fullPi}` }, expiresAt: expCtx.clock.now + 60_000 });
+  const reqExpCap = created(expCtx.instance, { itemId: 'bw-exp-new', item: 'NewAfterExp', fields: ['password'], session: { ref: `desktop/${fullPi}` }, expiresAt: expCtx.clock.now + 60_000 });
+  expCtx.clock.now = T0 + 3601_000;
+  assert.equal(expCtx.instance.decide(reqExpAtt.id, 'approve-session', { hostId, sessionId: fullPi }).ok, true);
+  assert.equal(expCtx.instance.decide(reqExpCap.id, 'approve-session', { hostId, sessionId: fullPi }).ok, true);
+  const freshAtt = expCtx.instance.overview().attachments.find(a => a.itemId === 'bw-exp-1')!;
+  assert.deepEqual(freshAtt.fields, ['password']);
+  assert.equal(freshAtt.uses, 0);
+  assert.equal(freshAtt.lastUsedAt, null);
 
   // 6. Strict order on audit write failure: returns 500, no attachment saved, request stays pending.
   const auditFailDir = fs.mkdtempSync(path.join(tmpHome, 'as-audit-fail-'));
