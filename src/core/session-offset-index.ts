@@ -16,11 +16,12 @@ import { catchupEffects } from './transcript-catchup.js';
 import type { CatchupEffects } from './transcript-catchup.js';
 import { TURN_ERROR_ENTRY_TYPE, turnErrorData } from './turn-error-entry.js';
 import {
-  MESSAGE_BUFFER_LIMIT, anchoredDigest, createProjectionState, entryActiveLeaf, messageVariant,
+  MESSAGE_BUFFER_LIMIT, ROLLOVER_DRAFT_ENTRY_TYPE, anchoredDigest, createProjectionState,
+  createSessionStatsAccumulator, entryActiveLeaf, messageSearchSlice, messageVariant,
   normalizeSessionSource, onResetCaches, parseSessionEntry, projectSessionEntry, readExact,
   resolveTipLeaf, sameFile, sameInodeUnchangedOrGrown, stableAnchoredDigest, stepProjectionState,
 } from './session-files.js';
-import type { ProjectionState, SessionFileSource, SessionMessage } from './session-files.js';
+import type { ProjectionState, SessionFileSource, SessionMessage, SessionStats } from './session-files.js';
 
 const READ_CHUNK_BYTES = 512 * 1024;
 const YIELD_SLICE_MS = 6;
@@ -28,9 +29,15 @@ const CHECKPOINT_STRIDE = 256;
 const INDEX_CACHE_MAX_ENTRIES = 8;
 const INDEX_CACHE_DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
 const MAX_CATCHUP_EXTENDS = 2;
+const STATS_FLAGS_VERSION = 1;
+const SEARCH_TEXT_CACHE_MAX_ENTRIES = 4;
+const SEARCH_TEXT_CACHE_DEFAULT_MAX_BYTES = 256 * 1024 * 1024;
+const SEARCH_TEXT_CACHE_OVERSIZE_CAP = 768 * 1024 * 1024;
+const SEARCH_TEXT_CACHE_IDLE_MS = 2 * 60_000;
 
 const FLAG_VISIBLE = 1 << 0, FLAG_CONTINUITY = 1 << 1, FLAG_ASSISTANT = 1 << 2, FLAG_USER = 1 << 3;
 const FLAG_SET_MOOD = 1 << 4, FLAG_TASK_CALL = 1 << 5, FLAG_TASK_RESULT = 1 << 6, FLAG_CONTEXT_RESET = 1 << 7;
+const FLAG_STATS_USER = 1 << 8, FLAG_STATS_TOOL_RES = 1 << 9, FLAG_STATS_COMPACT = 1 << 10, FLAG_STATS_READ = 1 << 11;
 
 // Strictly anchored prefix match for bulky non-task toolResult lines (majority of bytes in long
 // OMP/Pi transcripts): never matches nested fields or non-canonical JSON; disabled on torn EOF lines.
@@ -43,11 +50,19 @@ interface ScannedLine {
 }
 interface OffsetIndex {
   file: string; variant: string; stats: fs.Stats; digest: Buffer | undefined; endsNl: boolean;
+  statsFlagsVersion?: number; cachedStats?: { stats: fs.Stats; value: SessionStats };
   capacity: number; count: number; offsets: Float64Array; lengths: Uint32Array; flags: Uint16Array;
   ids: unknown[]; parentIds: unknown[]; treeById: Map<unknown, number>; msgById: Map<unknown, number>;
   tipLeafId: unknown; lastOwnLeafId: unknown; preTree: boolean; checkpoints: Checkpoint[]; taskNodes: number[];
   endState: ProjectionState; activeValid: boolean; activeLeafId: unknown; activeAtTip: boolean;
   activeMsgNodes: number[]; approxBytes: number;
+}
+interface CachedSearchText {
+  stats: fs.Stats; profileId: string; leafId: unknown; roles: unknown[]; texts: string[]; bytes: number;
+}
+export interface IndexedSearchResult {
+  readonly matches: readonly { readonly index: number; readonly role: unknown }[];
+  readonly totalMessages: number;
 }
 
 export interface IndexedPageOptions {
@@ -67,24 +82,72 @@ class StaleIndexReadError extends Error {}
 const MAX_ASSISTANT_PREVIEW_SCAN = 64;
 const SLOW_PARSE_FILES_MAX = 64;
 const indexCache = new Map<string, OffsetIndex>();
+const searchTextCache = new Map<string, CachedSearchText>();
 const inFlight = new Map<string, InFlightBuild>();
 const slowParseFiles = new Set<string>();
+let searchIdleTimer: NodeJS.Timeout | undefined;
 let buildChain: Promise<void> = Promise.resolve();
-let buildCountForTest = 0;
+let buildCountForTest = 0, searchCacheHitsForTest = 0, statsCacheHitsForTest = 0;
 
 onResetCaches(() => resetOffsetIndexCache());
 
 export function resetOffsetIndexCache(): void {
   indexCache.clear();
+  searchTextCache.clear();
+  clearTimeout(searchIdleTimer);
+  searchIdleTimer = undefined;
   inFlight.clear();
   slowParseFiles.clear();
-  buildCountForTest = 0;
+  buildCountForTest = 0; searchCacheHitsForTest = 0; statsCacheHitsForTest = 0;
 }
 
 export const isOffsetIndexBuilding = (): boolean => inFlight.size > 0;
 
-export function offsetIndexMetrics(): { readonly cachedFiles: number; readonly builds: number; readonly inFlight: number; readonly slowParseFiles: number } {
-  return { cachedFiles: indexCache.size, builds: buildCountForTest, inFlight: inFlight.size, slowParseFiles: slowParseFiles.size };
+export function offsetIndexMetrics() {
+  return {
+    cachedFiles: indexCache.size, builds: buildCountForTest, inFlight: inFlight.size, slowParseFiles: slowParseFiles.size,
+    searchTextCacheFiles: searchTextCache.size, searchCacheHits: searchCacheHitsForTest, statsCacheHits: statsCacheHitsForTest,
+  };
+}
+
+const abortError = () => Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+
+async function yieldSlice(signal?: AbortSignal): Promise<number> {
+  if (signal?.aborted) throw abortError();
+  await new Promise<void>(r => setImmediate(r));
+  if (signal?.aborted) throw abortError();
+  return performance.now();
+}
+
+function searchTextBudget(): { limit: number; maxSingle: number } {
+  const env = parseInt(process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES || '', 10);
+  return Number.isFinite(env) && env >= 0 ? { limit: env, maxSingle: env } : { limit: SEARCH_TEXT_CACHE_DEFAULT_MAX_BYTES, maxSingle: SEARCH_TEXT_CACHE_OVERSIZE_CAP };
+}
+
+function touchSearchIdleTimer(): void {
+  if (searchIdleTimer) searchIdleTimer.refresh();
+  else searchIdleTimer = setTimeout(() => { searchTextCache.clear(); searchIdleTimer = undefined; }, SEARCH_TEXT_CACHE_IDLE_MS).unref();
+}
+
+function putSearchTextCache(file: string, entry: CachedSearchText): void {
+  const { limit, maxSingle } = searchTextBudget();
+  if (limit === 0 || entry.bytes > maxSingle) return;
+  searchTextCache.delete(file);
+  const incomingOversize = entry.bytes > limit;
+  let normalBytes = incomingOversize ? 0 : entry.bytes;
+  for (const [k, e] of searchTextCache) {
+    if (e.bytes > limit) { if (incomingOversize) searchTextCache.delete(k); }
+    else normalBytes += e.bytes;
+  }
+  const maxOthers = SEARCH_TEXT_CACHE_MAX_ENTRIES - 1;
+  for (const [k, e] of searchTextCache) {
+    if (e.bytes > limit) continue;
+    if (searchTextCache.size <= maxOthers && normalBytes <= limit) break;
+    normalBytes -= e.bytes; searchTextCache.delete(k);
+  }
+  for (const k of searchTextCache.keys()) { if (searchTextCache.size <= maxOthers) break; searchTextCache.delete(k); }
+  searchTextCache.set(file, entry);
+  touchSearchIdleTimer();
 }
 
 function markSlowParse(file: string): void {
@@ -126,14 +189,13 @@ function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 function awaitFlightEntry(entry: InFlightBuild, signal?: AbortSignal): Promise<OffsetIndex> {
-  const abortErr = () => Object.assign(new Error('Request aborted'), { name: 'AbortError' });
-  if (signal?.aborted) return Promise.reject(abortErr());
+  if (signal?.aborted) return Promise.reject(abortError());
   entry.waiters++;
   let released = false;
   const release = () => { if (!released) { released = true; entry.waiters = Math.max(0, entry.waiters - 1); } };
   if (!signal) return entry.promise.finally(release);
   return new Promise<OffsetIndex>((resolve, reject) => {
-    const onAbort = () => { release(); reject(abortErr()); };
+    const onAbort = () => { release(); reject(abortError()); };
     signal.addEventListener('abort', onAbort, { once: true });
     entry.promise.then(
       value => { signal.removeEventListener('abort', onAbort); release(); resolve(value); },
@@ -164,13 +226,21 @@ function classifyAndStepLine(
   if (!len) return null;
   if (allowFast) {
     const m = matchFastToolResult(lineBuf);
-    if (m) return { offset, length: len, flags: FLAG_VISIBLE, id: m[1], parentId: m[2] === 'null' ? null : m[2].slice(1, -1), isSession: false };
+    if (m) return { offset, length: len, flags: FLAG_VISIBLE | FLAG_STATS_TOOL_RES, id: m[1], parentId: m[2] === 'null' ? null : m[2].slice(1, -1), isSession: false };
   }
   let raw: unknown;
   try { raw = parseSessionEntry(lineBuf.toString('utf8')); }
   catch { if (onFastFooled && matchFastToolResult(lineBuf)) onFastFooled(); return null; }
   if (!isRecord(raw)) return null;
   let flags = 0;
+  if (raw.type === 'compaction') flags |= FLAG_STATS_COMPACT;
+  else if (raw.type === 'model_change' || raw.type === 'service_tier_change' ||
+      (raw.type === 'custom' && raw.customType === ROLLOVER_DRAFT_ENTRY_TYPE)) flags |= FLAG_STATS_READ;
+  else if (raw.type === 'message' && isRecord(raw.message)) {
+    if (raw.message.role === 'user') flags |= FLAG_STATS_USER;
+    else if (raw.message.role === 'toolResult') flags |= FLAG_STATS_TOOL_RES;
+    else if (raw.message.role === 'assistant') flags |= FLAG_STATS_READ;
+  }
   try {
     const prevExpiry = state.cacheExpiry;
     const expiry = stepProjectionState(raw, candidate, state, cacheConfig);
@@ -357,7 +427,8 @@ async function extendOffsetIndex(index: OffsetIndex, candidate: SessionFileSourc
       nextDigest = d;
     }
     appendScannedLines(index, lines, nextState, candidate.profileId);
-    index.stats = stats; index.digest = nextDigest; index.endsNl = endsNl;
+    index.stats = stats; index.digest = nextDigest; index.endsNl = endsNl; index.cachedStats = undefined;
+    searchTextCache.delete(index.file);
     return true;
   } finally { fs.closeSync(fd); }
 }
@@ -371,7 +442,7 @@ async function buildOffsetIndex(candidate: SessionFileSource, variant: string): 
     if (!preDigest) continue;
     const cap = 1024;
     const index: OffsetIndex = {
-      file, variant, stats, digest: undefined, endsNl: false,
+      file, variant, stats, digest: undefined, endsNl: false, statsFlagsVersion: STATS_FLAGS_VERSION,
       capacity: cap, count: 0, offsets: new Float64Array(cap), lengths: new Uint32Array(cap), flags: new Uint16Array(cap),
       ids: [], parentIds: [], treeById: new Map(), msgById: new Map(), tipLeafId: null, lastOwnLeafId: null, preTree: false,
       checkpoints: [{ nodeIdx: 0, state: createProjectionState() }], taskNodes: [], endState: createProjectionState(),
@@ -406,6 +477,7 @@ async function refreshOrBuild(candidate: SessionFileSource, variant: string): Pr
     if (existing.stats.dev !== stats.dev || existing.stats.ino !== stats.ino) slowParseFiles.delete(file);
     if (await extendOffsetIndex(existing, candidate, stats)) { pruneIndexCache(0, file); return existing; }
     indexCache.delete(file);
+    searchTextCache.delete(file);
   }
   const index = await buildOffsetIndex(candidate, variant);
   // Bounded catch-up for appends that landed during the async build so nonstop writers still answer.
@@ -514,14 +586,17 @@ async function materializeNodes(fd: number, index: OffsetIndex, candidate: Sessi
 async function withValidatedRead<T>(
   candidate: SessionFileSource, signal: AbortSignal | undefined,
   read: (index: OffsetIndex, openFd: () => number) => Promise<T>,
+  onValid?: (index: OffsetIndex, value: T) => void,
 ): Promise<T> {
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal?.aborted) throw abortError();
     const index = await ensureFreshIndex(candidate, signal);
+    if (signal?.aborted) throw abortError();
     let fd = -1, stale = false;
     const isStaleFd = (f: number) => {
       const st = fs.fstatSync(f);
       if (!sameInodeUnchangedOrGrown(index.stats, st)) return true;
-      return !sameFile(index.stats, st) && !!index.digest && !anchoredDigest(f, index.stats.size)?.equals(index.digest);
+      return !sameFile(index.stats, st) && (!index.digest || !anchoredDigest(f, index.stats.size)?.equals(index.digest));
     };
     const openFd = () => {
       if (fd < 0) {
@@ -533,10 +608,13 @@ async function withValidatedRead<T>(
     try {
       const value = await read(index, openFd);
       if (fd >= 0 && isStaleFd(fd)) stale = true;
-      if (!stale) return value;
+      if (!stale) { onValid?.(index, value); return value; }
       indexCache.delete(index.file);
+      searchTextCache.delete(index.file);
     } catch (error) {
-      if (error instanceof StaleIndexReadError) { markSlowParse(index.file); indexCache.delete(index.file); continue; }
+      if (error instanceof StaleIndexReadError) {
+        markSlowParse(index.file); indexCache.delete(index.file); searchTextCache.delete(index.file); continue;
+      }
       throw error;
     } finally { if (fd >= 0) fs.closeSync(fd); }
   }
@@ -655,4 +733,96 @@ export function getCachedOffsetMessageCount(filePath: string | SessionFileSource
   let stats: fs.Stats;
   try { stats = fs.statSync(candidate.file); } catch { return null; }
   return sameFile(cached.stats, stats) ? resolveActiveNodes(cached).length : null;
+}
+
+function parseIndexedRow(lineBuf: Buffer, expectedId: unknown): Record<string, unknown> {
+  let raw: unknown;
+  try { raw = parseSessionEntry(lineBuf.toString('utf8')); }
+  catch { throw new StaleIndexReadError('Corrupt row at offset'); }
+  if (!isRecord(raw) || raw.id !== expectedId) throw new StaleIndexReadError('Row id mismatch');
+  return raw;
+}
+
+/** Non-blocking session stats using offset-index flag bits; falls back to full scan if stats flags are absent. */
+export async function readSessionStatsAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<Readonly<SessionStats>> {
+  const candidate = normalizeSessionSource(filePath);
+  return withValidatedRead(candidate, signal, async (index, openFd) => {
+    if (index.cachedStats && sameFile(index.cachedStats.stats, index.stats)) { statsCacheHitsForTest++; return index.cachedStats.value; }
+    const acc = createSessionStatsAccumulator(candidate), useFlags = index.statsFlagsVersion === STATS_FLAGS_VERSION;
+    let userMessages = 0, toolResults = 0, compactions = 0, fd = -1, sliceStart = performance.now();
+    for (let i = 0; i < index.count; i++) {
+      const f = index.flags[i]!;
+      if (useFlags && (f & FLAG_STATS_USER)) userMessages++;
+      else if (useFlags && (f & FLAG_STATS_TOOL_RES)) toolResults++;
+      else if (useFlags && (f & FLAG_STATS_COMPACT)) compactions++;
+      else if (!useFlags || (f & FLAG_STATS_READ)) {
+        if (fd < 0) fd = openFd();
+        const len = index.lengths[i]!, buf = Buffer.allocUnsafe(len);
+        if (readExact(fd, buf, len, index.offsets[i]!) !== len) throw new StaleIndexReadError('Short read');
+        acc.addEntry(parseIndexedRow(buf, index.ids[i]));
+      }
+      if (((i & 31) === 31 || !useFlags) && performance.now() - sliceStart >= YIELD_SLICE_MS) sliceStart = await yieldSlice(signal);
+    }
+    acc.addCounts({ userMessages, toolResults, compactions });
+    return acc.finish();
+  }, (index, value) => { index.cachedStats = { stats: index.stats, value }; });
+}
+
+const matchesSearchTokens = (text: string, tokens: readonly string[], mode: 'message' | 'any'): boolean =>
+  !!text && (mode === 'any' ? tokens.some(t => text.includes(t)) : tokens.every(t => text.includes(t)));
+
+/** Non-blocking chunked in-session search over active messages, backed by a size-bounded text cache for repeat queries. */
+export async function searchSessionMessagesAsync(
+  filePath: string | SessionFileSource, tokens: readonly string[], mode: 'message' | 'any', signal?: AbortSignal,
+): Promise<IndexedSearchResult> {
+  const candidate = normalizeSessionSource(filePath), profileId = candidate.profileId || 'pi-v3';
+  let pendingCache: CachedSearchText | undefined;
+  return withValidatedRead(candidate, signal, async (index, openFd) => {
+    pendingCache = undefined;
+    const activeNodes = resolveActiveNodes(index), totalMessages = activeNodes.length;
+    if (totalMessages === 0 || !tokens.length) return { matches: [], totalMessages };
+    const cached = searchTextCache.get(index.file);
+    if (cached && sameFile(cached.stats, index.stats) && cached.profileId === profileId &&
+        cached.leafId === index.activeLeafId && cached.texts.length === totalMessages) {
+      searchTextCache.delete(index.file); searchTextCache.set(index.file, cached);
+      touchSearchIdleTimer(); searchCacheHitsForTest++;
+      const matches: { index: number; role: unknown }[] = [];
+      let sliceStart = performance.now();
+      for (let i = 0; i < totalMessages; i++) {
+        if (matchesSearchTokens(cached.texts[i]!, tokens, mode)) matches.push({ index: i, role: cached.roles[i] });
+        if ((i & 31) === 31 && performance.now() - sliceStart >= YIELD_SLICE_MS) sliceStart = await yieldSlice(signal);
+      }
+      return { matches, totalMessages };
+    }
+    if (cached) searchTextCache.delete(index.file);
+    const fd = openFd(), { maxSingle } = searchTextBudget(), chunkBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    let canCache = maxSingle > 0, cacheBytes = 0, chunkStart = 0, chunkEnd = 0, sliceStart = performance.now();
+    let roles: unknown[] | null = canCache ? [] : null, texts: string[] | null = canCache ? [] : null;
+    const matches: { index: number; role: unknown }[] = [];
+    for (let i = 0; i < totalMessages; i++) {
+      const nodeIdx = activeNodes[i]!, off = index.offsets[nodeIdx]!, len = index.lengths[nodeIdx]!;
+      let lineBuf: Buffer;
+      if (off >= chunkStart && off + len <= chunkEnd) {
+        lineBuf = chunkBuf.subarray(off - chunkStart, off - chunkStart + len);
+      } else if (len <= READ_CHUNK_BYTES) {
+        const n = readExact(fd, chunkBuf, Math.min(READ_CHUNK_BYTES, index.stats.size - off), off);
+        if (n < len) throw new StaleIndexReadError('Short read');
+        chunkStart = off; chunkEnd = off + n; lineBuf = chunkBuf.subarray(0, len);
+      } else {
+        lineBuf = Buffer.allocUnsafe(len);
+        if (readExact(fd, lineBuf, len, off) !== len) throw new StaleIndexReadError('Short read');
+      }
+      const slice = messageSearchSlice(parseIndexedRow(lineBuf, index.ids[nodeIdx]));
+      if (!slice) throw new StaleIndexReadError('Visible row disappeared');
+      if (matchesSearchTokens(slice.text, tokens, mode)) matches.push({ index: i, role: slice.role });
+      if (canCache) {
+        cacheBytes += slice.text.length + 32;
+        if (cacheBytes > maxSingle) { canCache = false; roles = null; texts = null; }
+        else { roles!.push(slice.role); texts!.push(slice.text); }
+      }
+      if (((i & 15) === 15 || len > 32768) && performance.now() - sliceStart >= YIELD_SLICE_MS) sliceStart = await yieldSlice(signal);
+    }
+    if (canCache && roles && texts) pendingCache = { stats: index.stats, profileId, leafId: index.activeLeafId, roles, texts, bytes: cacheBytes };
+    return { matches, totalMessages };
+  }, index => { if (pendingCache) putSearchTextCache(index.file, pendingCache); });
 }

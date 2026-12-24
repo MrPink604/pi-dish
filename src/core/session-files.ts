@@ -534,6 +534,22 @@ function messageFromEntry(entry: Record<string, unknown>, candidate: SessionFile
   return null;
 }
 
+export function messageSearchSlice(raw: unknown): { role: unknown; text: string } | null {
+  const e = fields(raw);
+  if (e.type === 'message' && e.message) {
+    const m = fields(e.message);
+    return m.role === 'custom' && m.display === false ? null : { role: m.role, text: extractTextContent(m.content || []).toLowerCase() };
+  }
+  if (e.type === 'custom_message') {
+    if (e.customType === 'session-message') return { role: 'user', text: extractTextContent([{ type: 'text', text: e.content }]).toLowerCase() };
+    if (e.customType === 'interrupted-thinking') return { role: 'custom', text: '' };
+    return e.display === false ? null : { role: 'custom', text: extractTextContent(e.content || []).toLowerCase() };
+  }
+  if (e.type === 'custom' && e.customType === TURN_ERROR_ENTRY_TYPE) return turnErrorData(e.data) ? { role: 'assistant', text: '' } : null;
+  if (e.type === 'branch_summary') return { role: 'branchSummary', text: extractTextContent([{ type: 'text', text: e.summary || '' }]).toLowerCase() };
+  return null;
+}
+
 export interface ProjectionState {
   model: ModelContinuity;
   tiers: { value: ServiceTierContinuity };
@@ -1238,7 +1254,14 @@ function rolloverDraftFromEntry(e: Record<string, unknown>): { provider: string 
   return { provider, model, usage: e.data.usage };
 }
 
-function computeSessionStats(filePath: string, stats: fs.Stats, candidate: SessionFileProfile = {}): SessionStats {
+export interface SessionStatsAccumulator {
+  addEntry(raw: unknown): void;
+  addCounts(counts: { userMessages?: number; toolResults?: number; compactions?: number }): void;
+  finish(): SessionStats;
+}
+
+/** Shared stats accumulator used by both sync getSessionStats and indexed readSessionStatsAsync. */
+export function createSessionStatsAccumulator(candidate: SessionFileProfile = {}): SessionStatsAccumulator {
   const estimateCost = createUsageCostEstimator(candidate.harnessId);
   const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   const costBucket = { costs: emptyCosts(), costUnavailable: emptyCosts() };
@@ -1268,81 +1291,96 @@ function computeSessionStats(filePath: string, stats: fs.Stats, candidate: Sessi
     else if (tier === 'ultrafast') row.ultrafastCostUsd += amount;
     recordPlanSlot(row.slots, tsMs, costTotal == null ? null : amount, isRollover, tier);
   };
-  for (const raw of readSessionFileEntries(filePath, stats, candidate.profileId).entries) {
-    const entry = fields(raw);
-    if (entry.type === 'model_change') advanceModelChange(entry, model, candidate.profileId, 'display');
-    advanceServiceTierChange(entry, tiers);
-    const draft = rolloverDraftFromEntry(entry);
-    if (draft) {
-      const p = draft.provider || (typeof model.provider === 'string' ? model.provider : null);
-      const mid = draft.model || (typeof model.model === 'string' ? model.model : 'unknown');
-      const u = draft.usage;
-      tokens.input += tokenAmount(u.input);
-      tokens.output += tokenAmount(u.output);
-      tokens.cacheRead += tokenAmount(u.cacheRead);
-      tokens.cacheWrite += tokenAmount(u.cacheWrite);
-      reasoningTokens += tokenAmount(u.reasoning);
-      const c = usageCost(candidate, p, mid, u, estimateCost, false);
-      addReportedCosts(costBucket, c);
-      addPlanSpend(p, mid, c?.total ?? null, entryDate(entry.timestamp).getTime(), true);
-      continue;
-    }
-    if (entry.type === 'compaction') { compactions++; continue; }
-    if (entry.type !== 'message' || !entry.message) continue;
-    const m = fields(entry.message);
-    if (m.role === 'user') userMessages++;
-    else if (m.role === 'toolResult') toolResults++;
-    else if (m.role === 'assistant') {
-      const tsMs = entryDate(entry.timestamp || m.timestamp).getTime();
-      assistantMessages++;
-      if (Array.isArray(m.content)) toolCalls += m.content.filter(c => fields(c).type === 'toolCall').length;
-      const provider = typeof m.provider === 'string' && m.provider
-        ? m.provider
-        : (typeof model.provider === 'string' && model.provider ? model.provider : null);
-      if (provider && providers.size < 16) providers.add(provider);
-      const api = assistantApiName(m, provider);
-      if (api && apis.size < 16) apis.add(api);
-      if (providerUnderFastTier(provider, tiers.value)) fastCalls++;
-      const u = m.usage ? fields(m.usage) : null;
-      if (u) {
+  return {
+    addCounts(counts) {
+      if (counts.userMessages) userMessages += counts.userMessages;
+      if (counts.toolResults) toolResults += counts.toolResults;
+      if (counts.compactions) compactions += counts.compactions;
+    },
+    addEntry(raw) {
+      const entry = fields(raw);
+      if (entry.type === 'model_change') advanceModelChange(entry, model, candidate.profileId, 'display');
+      advanceServiceTierChange(entry, tiers);
+      const draft = rolloverDraftFromEntry(entry);
+      if (draft) {
+        const p = draft.provider || (typeof model.provider === 'string' ? model.provider : null);
+        const mid = draft.model || (typeof model.model === 'string' ? model.model : 'unknown');
+        const u = draft.usage;
         tokens.input += tokenAmount(u.input);
         tokens.output += tokenAmount(u.output);
         tokens.cacheRead += tokenAmount(u.cacheRead);
         tokens.cacheWrite += tokenAmount(u.cacheWrite);
         reasoningTokens += tokenAmount(u.reasoning);
-        if (isHardCacheMiss(u)) hardCacheMisses++;
+        const c = usageCost(candidate, p, mid, u, estimateCost, false);
+        addReportedCosts(costBucket, c);
+        addPlanSpend(p, mid, c?.total ?? null, entryDate(entry.timestamp).getTime(), true);
+        return;
       }
-      const c = messageUsageCost(candidate, m, model, estimateCost, tiers.value);
-      addReportedCosts(costBucket, c);
-      const planModel = m.responseModel || m.model || model.model;
-      const tier = assistantPlanTier(m, provider, tiers.value);
-      addPlanSpend(provider, planModel, planStandardCost(candidate, provider, planModel, m.usage, estimateCost, tier), tsMs, false, tier);
-      const gen = assistantGenStats(entry);
-      const out = tokenAmount(gen.outputTokens);
-      if (gen.durationMs && gen.outputTokens) {
-        genMs += gen.durationMs;
-        genOutput += out;
+      if (entry.type === 'compaction') { compactions++; return; }
+      if (entry.type !== 'message' || !entry.message) return;
+      const m = fields(entry.message);
+      if (m.role === 'user') userMessages++;
+      else if (m.role === 'toolResult') toolResults++;
+      else if (m.role === 'assistant') {
+        const tsMs = entryDate(entry.timestamp || m.timestamp).getTime();
+        assistantMessages++;
+        if (Array.isArray(m.content)) toolCalls += m.content.filter(c => fields(c).type === 'toolCall').length;
+        const provider = typeof m.provider === 'string' && m.provider
+          ? m.provider
+          : (typeof model.provider === 'string' && model.provider ? model.provider : null);
+        if (provider && providers.size < 16) providers.add(provider);
+        const api = assistantApiName(m, provider);
+        if (api && apis.size < 16) apis.add(api);
+        if (providerUnderFastTier(provider, tiers.value)) fastCalls++;
+        const u = m.usage ? fields(m.usage) : null;
+        if (u) {
+          tokens.input += tokenAmount(u.input);
+          tokens.output += tokenAmount(u.output);
+          tokens.cacheRead += tokenAmount(u.cacheRead);
+          tokens.cacheWrite += tokenAmount(u.cacheWrite);
+          reasoningTokens += tokenAmount(u.reasoning);
+          if (isHardCacheMiss(u)) hardCacheMisses++;
+        }
+        const c = messageUsageCost(candidate, m, model, estimateCost, tiers.value);
+        addReportedCosts(costBucket, c);
+        const planModel = m.responseModel || m.model || model.model;
+        const tier = assistantPlanTier(m, provider, tiers.value);
+        addPlanSpend(provider, planModel, planStandardCost(candidate, provider, planModel, m.usage, estimateCost, tier), tsMs, false, tier);
+        const gen = assistantGenStats(entry);
+        const out = tokenAmount(gen.outputTokens);
+        if (gen.durationMs && gen.outputTokens) {
+          genMs += gen.durationMs;
+          genOutput += out;
+        }
+        if (gen.streamMs && out) {
+          streamMs += gen.streamMs;
+          streamOutput += out;
+        }
+        const stepMs = assistantStepDurationMs(entry);
+        if (stepMs) responseDurations.push(stepMs);
+        const stepTtft = assistantStepTtftMs(entry, stepMs);
+        if (stepTtft !== undefined) ttftDurations.push(stepTtft);
       }
-      if (gen.streamMs && out) {
-        streamMs += gen.streamMs;
-        streamOutput += out;
-      }
-      const stepMs = assistantStepDurationMs(entry);
-      if (stepMs) responseDurations.push(stepMs);
-      const stepTtft = assistantStepTtftMs(entry, stepMs);
-      if (stepTtft !== undefined) ttftDurations.push(stepTtft);
-    }
-  }
-  for (const row of planSpends.values()) prunePlanSlots(row.slots);
-  const responseTiming = summarizeDurations(responseDurations);
-  const ttftTiming = summarizeDurations(ttftDurations);
-  const { costs, costUnavailable } = costBucket;
-  return {
-    tokens, reasoningTokens, hardCacheMisses, cost: costs.total, costs, costUnavailable,
-    responseTiming, ttftTiming, userMessages, assistantMessages, toolCalls, toolResults, compactions,
-    genMs, genOutput, streamMs, streamOutput, providers: [...providers], apis: [...apis], fastCalls,
-    ...(planSpends.size ? { planModelSpends: [...planSpends.values()] } : {}),
+    },
+    finish() {
+      for (const row of planSpends.values()) prunePlanSlots(row.slots);
+      const responseTiming = summarizeDurations(responseDurations);
+      const ttftTiming = summarizeDurations(ttftDurations);
+      const { costs, costUnavailable } = costBucket;
+      return {
+        tokens, reasoningTokens, hardCacheMisses, cost: costs.total, costs, costUnavailable,
+        responseTiming, ttftTiming, userMessages, assistantMessages, toolCalls, toolResults, compactions,
+        genMs, genOutput, streamMs, streamOutput, providers: [...providers], apis: [...apis], fastCalls,
+        ...(planSpends.size ? { planModelSpends: [...planSpends.values()] } : {}),
+      };
+    },
   };
+}
+
+function computeSessionStats(filePath: string, stats: fs.Stats, candidate: SessionFileProfile = {}): SessionStats {
+  const acc = createSessionStatsAccumulator(candidate);
+  for (const raw of readSessionFileEntries(filePath, stats, candidate.profileId).entries) acc.addEntry(raw);
+  return acc.finish();
 }
 
 /** Derived during the same read as metadata/text. */

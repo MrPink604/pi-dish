@@ -133,6 +133,10 @@ type ServiceTierContinuity = Partial<Record<ServiceTierFamily, string>> | null;
  * it fall back to the /fast continuity (`service_tier_change`); unknown is normal.
  */
 export declare function assistantPlanTier(message: Record<string, unknown>, provider: unknown, tiers: ServiceTierContinuity): PlanServiceTier;
+export declare function messageSearchSlice(raw: unknown): {
+    role: unknown;
+    text: string;
+} | null;
 export interface ProjectionState {
     model: ModelContinuity;
     tiers: {
@@ -173,6 +177,17 @@ export declare function createSearchIndexBuilder(trackTree?: boolean, profileId?
 export declare function buildSearchTextFromContent(content: string, profileId?: string): string;
 export declare function buildSearchIndexFromEntries(entries: SessionEntries, profileId?: string): SessionSearchProjection;
 export declare function extendSearchIndexFromEntries(entries: SessionEntries, tree: boolean, leafId: string | null, profileId?: string): SessionSearchProjection | null;
+export interface SessionStatsAccumulator {
+    addEntry(raw: unknown): void;
+    addCounts(counts: {
+        userMessages?: number;
+        toolResults?: number;
+        compactions?: number;
+    }): void;
+    finish(): SessionStats;
+}
+/** Shared stats accumulator used by both sync getSessionStats and indexed readSessionStatsAsync. */
+export declare function createSessionStatsAccumulator(candidate?: SessionFileProfile): SessionStatsAccumulator;
 export declare function buildIndexedUsageFromContent(content: string, candidate?: SessionFileProfile): IndexedUsage;
 export declare function buildIndexedUsageFromEntries(entries: SessionEntries, candidate?: SessionFileProfile, estimateCost?: UsageCostEstimator): IndexedUsage;
 /** O(delta) for append-only files; requires `state` and mutates `usage`. */

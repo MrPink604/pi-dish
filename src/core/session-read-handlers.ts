@@ -27,9 +27,10 @@ import {
 import {
   getSessionStats, readSessionMessageById, readSessionMessages, readSessionMessagesAtLeaf, readSessionSearchText,
 } from './session-files';
-import type { SessionMessage } from './session-files';
+import type { SessionMessage, SessionStats } from './session-files';
 import {
   isOffsetIndexCandidate, readSessionMessageByIdAsync, readSessionPageAsync,
+  readSessionStatsAsync, searchSessionMessagesAsync,
 } from './session-offset-index';
 import { estimateSessionPlanLimits, isPlanLimitsHub, quotaSpend, sumSlotsInRange, WEEK_MS } from './plan-limits';
 import { readDishSettings } from './dish-store';
@@ -680,7 +681,13 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       firstIndex: startIdx, lastIndex: endIdx, hasMore: startIdx > 0 });
   }
 
-  const search: ReadHandler = (req, res) => {
+  const search: ReadHandler = async (req, res) => {
+    try { await sendSearch(req, res); }
+    catch (error) { sendAsyncError(req, res, error); }
+  };
+
+  async function sendSearch(req: Parameters<ReadHandler>[0], res: Parameters<ReadHandler>[1]) {
+    const sessionId = req.params.id;
     const rawQuery = req.query.q || '';
     // Express permits structured query values; those fail like a string method call would.
     if (typeof rawQuery !== 'string') throw new TypeError('query.trim is not a function');
@@ -690,9 +697,16 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     if (mode !== 'message' && mode !== 'any') {
       res.status(400).json({ error: 'mode must be message or any' }); return;
     }
-    const source = findSessionSource(req.params.id);
+    const source = findSessionSource(sessionId);
     if (!source) { res.status(404).json({ error: 'Session not found' }); return; }
     const tokens = query.split(/\s+/).filter(Boolean);
+    if (isOffsetIndexCandidate(source)) {
+      const outcome = await withResAbort(res, signal => searchSessionMessagesAsync(source, tokens, mode, signal));
+      if (outcome.aborted) return;
+      if (accessDenied(req, sessionId, source.file)) { res.status(404).json({ error: 'Session not found' }); return; }
+      res.json(outcome.value);
+      return;
+    }
     // Per-message text is memoized with the parsed messages, so a repeat search
     // over an unchanged session only scans strings.
     const { messages: all, texts } = readSessionSearchText(source);
@@ -703,7 +717,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       if (text && matched) matches.push({ index: i, role: all[i].role });
     }
     res.json({ matches, totalMessages: all.length });
-  };
+  }
 
   const stats: ReadHandler = async (req, res) => {
     const sessionId = req.params.id;
@@ -716,11 +730,21 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
         res.status(404).json({ error: 'Session not found' }); return;
       }
       if (source.harnessId === 'pi' || source.harnessId === 'omp') await refreshHarnessPricing(source.harnessId);
+      let sessionStats: Readonly<SessionStats>;
+      if (isOffsetIndexCandidate(source)) {
+        const outcome = await withResAbort(res, signal => readSessionStatsAsync(source, signal));
+        if (outcome.aborted) return;
+        sessionStats = outcome.value;
+      } else {
+        sessionStats = getSessionStats(source);
+      }
+      const runtime = await describeRuntime(sessionId);
+      if (accessDenied(req, sessionId, source.file)) { res.status(404).json({ error: 'Session not found' }); return; }
       const {
         tokens, reasoningTokens, hardCacheMisses, cost, costs, costUnavailable, responseTiming, ttftTiming,
         userMessages, assistantMessages, toolCalls, toolResults, compactions,
         genMs, genOutput, streamMs, streamOutput, providers, apis, fastCalls, planModelSpends,
-      } = getSessionStats(source);
+      } = sessionStats;
       const now = Date.now();
       const planModelSpendsWire = planModelSpends?.length
         ? planModelSpends.map(m => {
@@ -751,7 +775,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
         sessionFile: source.file,
         sessionId: source.routeId,
         ...sessionIdentityFields(source.harnessId, source.nativeSessionId),
-        runtime: await describeRuntime(sessionId),
+        runtime,
         cwd: reg?.cwd || info.cwd || null,
         model: reg?.model || info.model || null,
         thinkingLevel: reg?.thinkingLevel || null,
@@ -768,7 +792,7 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
           percent: info.contextPercent ?? null,
         },
       });
-    } catch (error) { res.status(500).json({ error: errorMessage(error) }); }
+    } catch (error) { sendAsyncError(req, res, error); }
   };
 
   const tree: ReadHandler = async (req, res) => {

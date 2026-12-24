@@ -7,7 +7,14 @@
  */
 import fs from 'node:fs';
 import type { CatchupEffects } from './transcript-catchup.js';
-import type { SessionFileSource, SessionMessage } from './session-files.js';
+import type { SessionFileSource, SessionMessage, SessionStats } from './session-files.js';
+export interface IndexedSearchResult {
+    readonly matches: readonly {
+        readonly index: number;
+        readonly role: unknown;
+    }[];
+    readonly totalMessages: number;
+}
 export interface IndexedPageOptions {
     leafId?: unknown;
     limit: number;
@@ -34,10 +41,13 @@ export interface IndexedPageResult {
 export declare function resetOffsetIndexCache(): void;
 export declare const isOffsetIndexBuilding: () => boolean;
 export declare function offsetIndexMetrics(): {
-    readonly cachedFiles: number;
-    readonly builds: number;
-    readonly inFlight: number;
-    readonly slowParseFiles: number;
+    cachedFiles: number;
+    builds: number;
+    inFlight: number;
+    slowParseFiles: number;
+    searchTextCacheFiles: number;
+    searchCacheHits: number;
+    statsCacheHits: number;
 };
 export declare function isOffsetIndexCandidate(filePath: string | SessionFileSource, stats?: fs.Stats): boolean;
 export declare function readSessionPageAsync(filePath: string | SessionFileSource, options: IndexedPageOptions): Promise<IndexedPageResult>;
@@ -48,3 +58,7 @@ export declare function readLastAssistantMessageAsync(filePath: string | Session
 export declare function readSessionMessageCountAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<number>;
 /** O(1) count when the offset index is warm and fresh; null otherwise. */
 export declare function getCachedOffsetMessageCount(filePath: string | SessionFileSource): number | null;
+/** Non-blocking session stats using offset-index flag bits; falls back to full scan if stats flags are absent. */
+export declare function readSessionStatsAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<Readonly<SessionStats>>;
+/** Non-blocking chunked in-session search over active messages, backed by a size-bounded text cache for repeat queries. */
+export declare function searchSessionMessagesAsync(filePath: string | SessionFileSource, tokens: readonly string[], mode: 'message' | 'any', signal?: AbortSignal): Promise<IndexedSearchResult>;

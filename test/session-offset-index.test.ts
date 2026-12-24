@@ -1184,4 +1184,373 @@ test('pd-v5p6: offset index & HTTP /messages preserve OMP activeLeafId across sm
   }
 });
 
+test('Part B parity: readSessionStatsAsync and searchSessionMessagesAsync match sync across pi, omp, branches, side entries, >512KiB rows, and torn tails', async () => {
+  const { TURN_ERROR_ENTRY_TYPE }: typeof import('../lib/turn-error-entry.js') = require('../lib/turn-error-entry.js');
+  const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+
+  const syncSearch = (src: ReturnType<typeof makeSource>, tokens: readonly string[], mode: 'message' | 'any') => {
+    const { messages: all, texts } = SF.readSessionSearchText(src);
+    if (!tokens.length) return { matches: [], totalMessages: all.length };
+    const matches: { index: number; role: unknown }[] = [];
+    for (let i = 0; i < all.length; i++) {
+      const t = texts[i] || '';
+      const ok = mode === 'any' ? tokens.some(tok => t.includes(tok)) : tokens.every(tok => t.includes(tok));
+      if (t && ok) matches.push({ index: i, role: all[i]!.role });
+    }
+    return { matches, totalMessages: all.length };
+  };
+
+  const assertStatsAndSearchParity = async (src: ReturnType<typeof makeSource>, label: string) => {
+    const refStats = SF.getSessionStats(src);
+    const gotStats = await OI.readSessionStatsAsync(src);
+    assert.deepEqual(gotStats, refStats, `${label}: stats parity`);
+    for (const [tokens, mode] of [
+      [['alpha'], 'message'],
+      [['alpha', 'bravo'], 'message'],
+      [['alpha', 'bravo'], 'any'],
+      [['café'], 'message'],
+      [['giant_tail_marker'], 'message'],
+      [['abandoned_only'], 'message'],
+      [['offbranch_only'], 'message'],
+      [['missing_xyz'], 'message'],
+      [[], 'message'],
+    ] as const) {
+      const ref = syncSearch(src, tokens, mode);
+      const got = await OI.searchSessionMessagesAsync(src, tokens, mode);
+      assert.deepEqual(got, ref, `${label}: search(${tokens.join(',')}, ${mode}) parity`);
+    }
+  };
+
+  try {
+    for (const omp of [false, true]) {
+      SF.resetCaches();
+      const file = path.join(tmpDir, `partb-parity-${omp ? 'omp' : 'pi'}.jsonl`);
+      const src = makeSource(file, omp);
+      const hugeText = 'h'.repeat(540 * 1024) + ' GIANT_TAIL_MARKER';
+      const rows = [
+        jline({ type: 'session', version: 3, id: `p-${omp ? 'omp' : 'pi'}`, cwd: '/tmp' }),
+        jline({ type: 'model_change', id: 'mc1', parentId: null, ...(omp ? { model: 'anthropic/claude-tiered' } : { provider: 'anthropic', modelId: 'claude-tiered' }), timestamp: '2026-12-24T10:00:00.000Z' }),
+        jline({ type: 'service_tier_change', id: 'st1', parentId: 'mc1', serviceTier: { anthropic: 'priority' }, timestamp: '2026-12-24T10:00:01.000Z' }),
+        jline({ type: 'message', id: 'u1', parentId: 'st1', timestamp: '2026-12-24T10:00:02.000Z', message: { role: 'user', content: [{ type: 'text', text: 'Alpha prompt Café' }] } }),
+        jline({ type: 'message', id: 'a1', parentId: 'u1', timestamp: '2026-12-24T10:00:04.000Z', message: { role: 'assistant', provider: 'anthropic', model: 'claude-tiered', timestamp: Date.parse('2026-12-24T10:00:02.500Z'), ttft: 120, content: [{ type: 'thinking', thinking: 'internal' }, { type: 'text', text: 'Bravo reply ALPHA' }, { type: 'toolCall', id: 'tc1', name: 'bash', arguments: { command: 'ls' } }, { type: 'toolCall', id: 'tc2', name: 'task', arguments: { prompt: 'sub' } }], usage: { input: 200, output: 50, cacheRead: 100, cacheWrite: 20, reasoning: 15, totalTokens: 370 } } }),
+        // Bulky toolResult (hits fast path) + task toolResult (slow path)
+        jline({ type: 'message', id: 'tr1', parentId: 'a1', timestamp: '2026-12-24T10:00:05.000Z', message: { role: 'toolResult', toolCallId: 'tc1', toolName: 'bash', content: [{ type: 'text', text: 'alpha tool ' + 'x'.repeat(700) }] } }),
+        jline({ type: 'message', id: 'tr2', parentId: 'tr1', timestamp: '2026-12-24T10:00:06.000Z', message: { role: 'toolResult', toolCallId: 'tc2', toolName: 'task', content: [{ type: 'text', text: 'task bravo result' }] } }),
+        // Abandoned branch (counted in stats, excluded from search)
+        jline({ type: 'message', id: 'ab1', parentId: 'u1', timestamp: '2026-12-24T10:00:06.500Z', message: { role: 'assistant', provider: 'anthropic', model: 'claude-tiered', content: [{ type: 'text', text: 'abandoned_only branch' }], usage: { input: 10, output: 5, totalTokens: 15 } } }),
+        // Resume main chain + custom_message variants + turn error + branch_summary + compaction + rollover draft + >512KiB line
+        jline({ type: 'custom_message', id: 'cm1', parentId: 'tr2', customType: 'session-message', content: 'session msg alpha', timestamp: '2026-12-24T10:00:07.000Z' }),
+        jline({ type: 'custom_message', id: 'cm2', parentId: 'cm1', customType: 'interrupted-thinking', content: 'secret', timestamp: '2026-12-24T10:00:07.500Z' }),
+        jline({ type: 'custom_message', id: 'cm3', parentId: 'cm2', customType: 'hidden-note', display: false, content: 'alpha hidden', timestamp: '2026-12-24T10:00:08.000Z' }),
+        jline({ type: 'custom_message', id: 'cm4', parentId: 'cm3', customType: 'note', display: true, content: 'visible custom bravo', timestamp: '2026-12-24T10:00:08.500Z' }),
+        jline({ type: 'message', id: 'cm5', parentId: 'cm4', message: { role: 'custom', display: false, content: 'hidden msg alpha' }, timestamp: '2026-12-24T10:00:08.600Z' }),
+        jline({ type: 'custom', id: 'te1', parentId: 'cm5', customType: TURN_ERROR_ENTRY_TYPE, data: { errorMessage: 'boom', timestamp: Date.parse('2026-12-24T10:00:09.000Z'), model: 'claude-tiered', provider: 'anthropic' }, timestamp: '2026-12-24T10:00:09.000Z' }),
+        jline({ type: 'branch_summary', id: 'bs1', parentId: 'te1', summary: 'Branch Alpha Summary', timestamp: '2026-12-24T10:00:09.500Z' }),
+        jline({ type: 'compaction', id: 'cmp1', parentId: 'bs1', summary: 'compacted', timestamp: '2026-12-24T10:00:10.000Z' }),
+        jline({ type: 'custom', id: 'rd1', parentId: 'cmp1', customType: SF.ROLLOVER_DRAFT_ENTRY_TYPE, data: { provider: 'anthropic', model: 'claude-tiered', usage: { input: 50, output: 25, cacheRead: 10, cacheWrite: 5, reasoning: 3 } }, timestamp: '2026-12-24T10:00:10.500Z' }),
+        jline({ type: 'message', id: 'big1', parentId: 'rd1', timestamp: '2026-12-24T10:00:11.000Z', message: { role: 'user', content: [{ type: 'text', text: hugeText }] } }),
+        // Side entry preserving active leaf (OMP ignores it as leaf; Pi treats it as leaf)
+        jline({ type: 'message', id: 'side1', parentId: 'u1', activeLeafId: 'big1', timestamp: '2026-12-24T10:00:12.000Z', message: { role: 'user', content: [{ type: 'text', text: 'offbranch_only side' }] } }),
+      ];
+      fs.writeFileSync(file, rows.join(''));
+      await assertStatsAndSearchParity(src, `${omp ? 'omp' : 'pi'}-base`);
+
+      // Verify repeat stats + repeat search hit in-memory caches with zero file opens on repeat search.
+      const beforeHits = OI.offsetIndexMetrics();
+      const origOpen = fs.openSync;
+      let fileOpens = 0;
+      fs.openSync = ((...args: Parameters<typeof fs.openSync>) => {
+        if (args[0] === file) fileOpens++;
+        return origOpen(...args);
+      }) as typeof fs.openSync;
+      try {
+        await OI.readSessionStatsAsync(src);
+        await OI.searchSessionMessagesAsync(src, ['bravo'], 'message');
+      } finally { fs.openSync = origOpen; }
+      const afterHits = OI.offsetIndexMetrics();
+      assert.equal(afterHits.statsCacheHits, beforeHits.statsCacheHits + 1, 'repeat stats hits stats cache');
+      assert.equal(afterHits.searchCacheHits, beforeHits.searchCacheHits + 1, 'repeat search hits search text cache');
+      assert.equal(fileOpens, 0, 'repeat stats and search do zero disk opens');
+
+      // Append normal message + torn incomplete JSON tail -> caches invalidate and parity holds.
+      fs.appendFileSync(file, jline({ type: 'message', id: 'u-app', parentId: omp ? 'big1' : 'side1', timestamp: '2026-12-24T10:00:13.000Z', message: { role: 'user', content: [{ type: 'text', text: 'appended alpha bravo' }] } }) + '{"type":"message","id":"torn"');
+      await assertStatsAndSearchParity(src, `${omp ? 'omp' : 'pi'}-appended-torn`);
+
+      // OMP activeLeafId: null (empty active branch) + unknown activeLeafId + real move.
+      if (omp) {
+        fs.writeFileSync(file, rows.join('') + jline({ type: 'model_usage', id: 'mu-null', parentId: 'big1', activeLeafId: null, purpose: 'title' }));
+        await assertStatsAndSearchParity(src, 'omp-null-leaf');
+        fs.appendFileSync(file, jline({ type: 'model_usage', id: 'mu-unk', parentId: 'big1', activeLeafId: 'missing-leaf', purpose: 'title' }));
+        await assertStatsAndSearchParity(src, 'omp-unknown-leaf');
+        fs.appendFileSync(file, jline({ type: 'model_usage', id: 'mu-move', parentId: 'big1', activeLeafId: 'ab1', purpose: 'title' }));
+        await assertStatsAndSearchParity(src, 'omp-real-move');
+      }
+    }
+
+    // Damaged toolResult cut off at "}" recovers via StaleIndexReadError -> slow parse in searchSessionMessagesAsync.
+    SF.resetCaches();
+    const dmgFile = path.join(tmpDir, 'partb-damaged.jsonl');
+    const dmgSrc = makeSource(dmgFile, true);
+    fs.writeFileSync(dmgFile, [
+      jline({ type: 'session', version: 3, id: 'partb-dmg', cwd: '/tmp' }),
+      jline({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'alpha ok' }] } }),
+      `{"type":"message","id":"bad1","parentId":"u1","message":{"role":"toolResult","toolCallId":"tc_bad","toolName":"bash","content":[{"type":"text","text":"${'z'.repeat(600)}"}\n`,
+      jline({ type: 'message', id: 'u2', parentId: 'bad1', message: { role: 'user', content: [{ type: 'text', text: 'alpha two' }] } }),
+    ].join(''));
+    const dmgGot = await OI.searchSessionMessagesAsync(dmgSrc, ['alpha'], 'message');
+    assert.deepEqual(dmgGot, syncSearch(dmgSrc, ['alpha'], 'message'));
+    assert.equal(OI.offsetIndexMetrics().slowParseFiles, 1);
+  } finally {
+    if (prevMin === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    else process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+    SF.resetCaches();
+  }
+});
+
+test('Part B guards: search text cache bounds, client abort, mid-read rewrite/torn-tail, and post-await HTTP privacy/existence checks', async () => {
+  const { createSessionReadHandlers }: typeof import('../lib/session-read-handlers.js') = require('../lib/session-read-handlers.js');
+  const { performance } = require('node:perf_hooks') as typeof import('node:perf_hooks');
+  const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  const prevSearchCap = process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES;
+  process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+
+  const writeTiny = (name: string, n: number, bodyLen = 40) => {
+    const f = path.join(tmpDir, name);
+    let out = jline({ type: 'session', version: 3, id: name, cwd: '/tmp' });
+    let p: string | null = null;
+    for (let i = 0; i < n; i++) {
+      const id = `m${i}`;
+      out += jline({ type: 'message', id, parentId: p, message: { role: i % 2 ? 'assistant' : 'user', provider: 'anthropic', model: 'claude-tiered', content: [{ type: 'text', text: `row_${i} needle ` + 'a'.repeat(bodyLen) }], ...(i % 2 ? { usage: { input: 10, output: 5, totalTokens: 15 } } : {}) } });
+      p = id;
+    }
+    fs.writeFileSync(f, out);
+    return f;
+  };
+
+  try {
+    // 1. Search text cache byte cap (0 disables caching; small cap drops oversize mid-scan & bounds multiple files).
+    SF.resetCaches();
+    process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES = '0';
+    const f0 = writeTiny('partb-cap0.jsonl', 4, 20);
+    const r0 = await OI.searchSessionMessagesAsync(makeSource(f0, true), ['needle'], 'message');
+    assert.equal(r0.matches.length, 4);
+    assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 0, 'cap=0 keeps search text cache empty');
+
+    process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES = '900';
+    const fBig = writeTiny('partb-overcap.jsonl', 8, 200);
+    const rBig = await OI.searchSessionMessagesAsync(makeSource(fBig, true), ['needle'], 'message');
+    assert.equal(rBig.matches.length, 8);
+    assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 0, 'oversize session streams without entering bounded cache');
+    const fSmallFiles = [0, 1, 2, 3, 4].map(i => writeTiny(`partb-lru-${i}.jsonl`, 2, 60));
+    for (const sf of fSmallFiles) await OI.searchSessionMessagesAsync(makeSource(sf, true), ['needle'], 'message');
+    assert.ok(OI.offsetIndexMetrics().searchTextCacheFiles <= 4, 'search text cache enforces max entry count & byte budget');
+    // Byte-budget eviction below entry count: 3 files of ~220 B each cannot all fit in 460 B.
+    SF.resetCaches();
+    process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES = '460';
+    for (const sf of fSmallFiles.slice(0, 3)) await OI.searchSessionMessagesAsync(makeSource(sf, true), ['needle'], 'message');
+    assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 2, 'search text cache evicts oldest entries to honor byte budget');
+    // Growing a cached file eagerly drops its stale searchTextCache entry on extend.
+    const fGrow = fSmallFiles[2]!;
+    fs.appendFileSync(fGrow, jline({ type: 'message', id: 'm-grow', parentId: 'm1', message: { role: 'user', content: [{ type: 'text', text: 'grown' }] } }));
+    await OI.readSessionPageAsync(makeSource(fGrow, true), { limit: 5 });
+    assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 1, 'extending offset index eagerly drops stale searchTextCache entry');
+    delete process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES;
+
+    // 2. Client disconnect aborts stats, uncached search, and cached search mid-loop without poisoning cache.
+    SF.resetCaches();
+    const fAbort = writeTiny('partb-abort.jsonl', 100, 40);
+    const srcAbort = makeSource(fAbort, true);
+    const preAborted = new AbortController(); preAborted.abort();
+    await assert.rejects(() => OI.readSessionStatsAsync(srcAbort, preAborted.signal), { name: 'AbortError' });
+    await assert.rejects(() => OI.searchSessionMessagesAsync(srcAbort, ['needle'], 'message', preAborted.signal), { name: 'AbortError' });
+
+    // Force yield after first slice during uncached search, stats, and cached search, and abort mid-way.
+    await OI.readSessionPageAsync(srcAbort, { limit: 5 }); // warm index
+    await assert.rejects(() => OI.readSessionStatsAsync(srcAbort, preAborted.signal), { name: 'AbortError' });
+    await assert.rejects(() => OI.searchSessionMessagesAsync(srcAbort, ['needle'], 'message', preAborted.signal), { name: 'AbortError' });
+    const origNow = performance.now;
+    let fakeNow = 1000;
+    const withFakeYields = async (fn: () => Promise<void>) => {
+      performance.now = () => (fakeNow += 10);
+      try { await fn(); } finally { performance.now = origNow; }
+    };
+    await withFakeYields(async () => {
+      const acStats = new AbortController();
+      setImmediate(() => acStats.abort());
+      await assert.rejects(() => OI.readSessionStatsAsync(srcAbort, acStats.signal), { name: 'AbortError' });
+      const acDisk = new AbortController();
+      setImmediate(() => acDisk.abort());
+      await assert.rejects(() => OI.searchSessionMessagesAsync(srcAbort, ['needle'], 'message', acDisk.signal), { name: 'AbortError' });
+      assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 0, 'aborted disk search must not commit partial cache');
+    });
+    // Populate cache, then abort mid-scan of cached text.
+    assert.equal((await OI.searchSessionMessagesAsync(srcAbort, ['needle'], 'message')).matches.length, 100);
+    assert.equal(OI.offsetIndexMetrics().searchTextCacheFiles, 1);
+    await withFakeYields(async () => {
+      const acCached = new AbortController();
+      setImmediate(() => acCached.abort());
+      await assert.rejects(() => OI.searchSessionMessagesAsync(srcAbort, ['needle'], 'message', acCached.signal), { name: 'AbortError' });
+    });
+
+    // 3. Never mixes two file versions: rewrite to larger size mid-read (stats & search) AND torn-tail growth mid-read.
+    SF.resetCaches();
+    const fMix = writeTiny('partb-mix.jsonl', 20, 80);
+    const srcMix = makeSource(fMix, true);
+    await OI.readSessionPageAsync(srcMix, { limit: 5 });
+    const origRead = fs.readSync;
+    let rewritten = false;
+    fs.readSync = ((...args: unknown[]) => {
+      const n = Reflect.apply(origRead, fs, args) as number;
+      if (!rewritten) {
+        rewritten = true;
+        let grown = jline({ type: 'session', version: 3, id: 'rewritten', cwd: '/tmp' });
+        let p: string | null = null;
+        for (let i = 0; i < 25; i++) {
+          const id = `r${i}`;
+          grown += jline({ type: 'message', id, parentId: p, message: { role: i % 2 ? 'assistant' : 'user', provider: 'anthropic', model: 'claude-tiered', content: [{ type: 'text', text: `fresh_${i} ` + 'b'.repeat(120) }], ...(i % 2 ? { usage: { input: 20, output: 10, totalTokens: 30 } } : {}) } });
+          p = id;
+        }
+        const wfd = fs.openSync(fMix, 'r+');
+        try { fs.writeSync(wfd, grown, 0, 'utf8'); } finally { fs.closeSync(wfd); }
+      }
+      return n;
+    }) as typeof fs.readSync;
+    try {
+      const statsRes = await OI.readSessionStatsAsync(srcMix);
+      assert.equal(rewritten, true);
+      assert.deepEqual(statsRes, SF.getSessionStats(srcMix), 'mid-read rewrite retries cleanly for stats');
+    } finally { fs.readSync = origRead; }
+
+    // Torn-tail (no digest) growing mid-read during searchSessionMessagesAsync triggers isStaleFd retry.
+    SF.resetCaches();
+    const fTorn = path.join(tmpDir, 'partb-torn-grow.jsonl');
+    const srcTorn = makeSource(fTorn, true);
+    fs.writeFileSync(fTorn, [
+      jline({ type: 'session', version: 3, id: 'torn-grow', cwd: '/tmp' }),
+      jline({ type: 'message', id: 't0', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'first_v1 ' + 'x'.repeat(100) }] } }),
+      '{"type":"message","id":"half"',
+    ].join(''));
+    await OI.readSessionPageAsync(srcTorn, { limit: 5 });
+    let grewTorn = false;
+    fs.readSync = ((...args: unknown[]) => {
+      const n = Reflect.apply(origRead, fs, args) as number;
+      if (!grewTorn) {
+        grewTorn = true;
+        // Overwrite prefix AND grow so size increases while digest is undefined (torn tail).
+        fs.writeFileSync(fTorn, [
+          jline({ type: 'session', version: 3, id: 'torn-grow', cwd: '/tmp' }),
+          jline({ type: 'message', id: 't0', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'first_v2 ' + 'y'.repeat(100) }] } }),
+          jline({ type: 'message', id: 't1', parentId: 't0', message: { role: 'user', content: [{ type: 'text', text: 'second_v2' }] } }),
+        ].join(''));
+      }
+      return n;
+    }) as typeof fs.readSync;
+    try {
+      const tornSearch = await OI.searchSessionMessagesAsync(srcTorn, ['first_v2'], 'message');
+      assert.equal(grewTorn, true);
+      assert.deepEqual(tornSearch, { matches: [{ index: 0, role: 'user' }], totalMessages: 2 }, 'torn-tail growth mid-read retries without returning stale v1');
+    } finally { fs.readSync = origRead; }
+
+    // 4. HTTP /search and /stats handlers: parity, disconnect abort, and fail-closed post-await privacy/existence/move/error guards.
+    const fHttpA = writeTiny('partb-http-a.jsonl', 6, 40);
+    const fHttpB = writeTiny('partb-http-b.jsonl', 6, 40);
+    const srcHttpA = { file: fHttpA, profileId: 'omp-v1', profileVersion: 1, harnessId: 'omp', nativeSessionId: 'partb-http-1', routeId: 'partb-http-1', sessionKey: 'partb-http-1', parentSession: null };
+    const srcHttpB = { ...srcHttpA, file: fHttpB };
+    let privMode: 'allow' | 'lock-after-first' | 'throw' = 'allow';
+    let moveAfterFirst = false, deleteDuringWait = false, runtimeThrows = false;
+    let findCalls = 0, privCalls = 0;
+    const handlers = createSessionReadHandlers({
+      ownership: {
+        liveSessionHistoryPending: () => false, getRegisteredSession: () => undefined,
+        getRPCSession: () => undefined, getLiveSession: async () => null,
+        describeRuntime: async () => {
+          await new Promise(r => setImmediate(r));
+          if (deleteDuringWait) fs.rmSync(fHttpA, { force: true });
+          if (runtimeThrows) throw new Error('runtime boom');
+          return null;
+        },
+        liveSourceObservations: () => [],
+      } as never,
+      catalog: { parseSessionFile: () => ({ name: 'partb', model: 'claude-tiered', cwd: '/tmp', contextTokens: 0 }) } as never,
+      findSessionSource: () => (moveAfterFirst && ++findCalls > 1 ? srcHttpB : srcHttpA) as never,
+      privateRefused: () => {
+        privCalls++;
+        if (privMode === 'throw') throw new Error('privacy unreadable');
+        return privMode === 'lock-after-first';
+      },
+    });
+    const invoke = async (fn: typeof handlers.search, query: Record<string, unknown> = {}, onRes?: (emitClose: () => void) => void) => {
+      let statusCode = 200, body: Record<string, unknown> = {};
+      const listeners = new Map<string, (() => void)[]>();
+      const res = {
+        writableEnded: false,
+        on(ev: string, cb: () => void) { listeners.set(ev, [...(listeners.get(ev) || []), cb]); },
+        off(ev: string, cb: () => void) { listeners.set(ev, (listeners.get(ev) || []).filter(c => c !== cb)); },
+        status(c: number) { statusCode = c; return res; },
+        json(b: Record<string, unknown>) { body = b; res.writableEnded = true; },
+      };
+      onRes?.(() => { for (const cb of listeners.get('close') || []) cb(); });
+      await fn({ params: { id: srcHttpA.routeId }, query } as never, res as never, (() => {}) as never);
+      return { statusCode, body, ended: res.writableEnded };
+    };
+
+    // Normal 200 on >threshold matches sync path.
+    SF.resetCaches();
+    const okSearch = await invoke(handlers.search, { q: 'row_2 needle', mode: 'message' });
+    assert.equal(okSearch.statusCode, 200);
+    assert.deepEqual(okSearch.body, { matches: [{ index: 2, role: 'user' }], totalMessages: 6 });
+    const okStats = await invoke(handlers.stats);
+    assert.equal(okStats.statusCode, 200);
+    assert.equal(okStats.body.userMessages, 3);
+    assert.equal(okStats.body.assistantMessages, 3);
+
+    // Invalid mode -> 400; empty query -> empty; structured q -> 500 via sendAsyncError.
+    assert.equal((await invoke(handlers.search, { q: 'x', mode: 'bad' })).statusCode, 400);
+    assert.deepEqual((await invoke(handlers.search, { q: '   ' })).body, { matches: [], totalMessages: 0 });
+    assert.equal((await invoke(handlers.search, { q: ['bad'] })).statusCode, 500);
+
+    // Locked during wait -> 404 for both /search and /stats.
+    SF.resetCaches(); privMode = 'lock-after-first';
+    assert.equal((await invoke(handlers.search, { q: 'needle' })).statusCode, 404, '/search refuses locked session post-await');
+    assert.equal((await invoke(handlers.stats)).statusCode, 404, '/stats refuses locked session post-await');
+
+    // Throwing privacy check -> 404 (fail-closed) for both /search and /stats.
+    privMode = 'throw';
+    assert.equal((await invoke(handlers.search, { q: 'needle' })).statusCode, 404, '/search refuses when privacy check throws');
+    assert.equal((await invoke(handlers.stats)).statusCode, 404, '/stats refuses when privacy check throws');
+
+    // Moved file during wait -> 404 for both /search and /stats.
+    privMode = 'allow'; moveAfterFirst = true; findCalls = 0;
+    assert.equal((await invoke(handlers.search, { q: 'needle' })).statusCode, 404, '/search refuses moved session file');
+    findCalls = 0;
+    assert.equal((await invoke(handlers.stats)).statusCode, 404, '/stats refuses moved session file');
+    moveAfterFirst = false;
+
+    // Runtime error -> 500 when accessible, 404 fail-closed when locked; client disconnect -> no response written.
+    runtimeThrows = true;
+    assert.equal((await invoke(handlers.stats)).statusCode, 500, '/stats catches async errors');
+    privMode = 'lock-after-first';
+    assert.equal((await invoke(handlers.stats)).statusCode, 404, '/stats sendAsyncError fails closed on locked session');
+    privMode = 'allow';
+    runtimeThrows = false;
+    SF.resetCaches();
+    const abortedHttp = await invoke(handlers.search, { q: 'needle' }, emitClose => setImmediate(emitClose));
+    assert.equal(abortedHttp.ended, false, 'disconnected /search writes no response');
+
+    // Deleted during wait -> 404 for /stats (and /search when file vanishes).
+    deleteDuringWait = true;
+    assert.equal((await invoke(handlers.stats)).statusCode, 404, '/stats refuses session deleted during wait');
+    deleteDuringWait = false;
+    assert.equal((await invoke(handlers.search, { q: 'needle' })).statusCode, 404, '/search refuses deleted session');
+    assert.ok(privCalls > 0);
+  } finally {
+    if (prevMin === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    else process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+    if (prevSearchCap === undefined) delete process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES;
+    else process.env.PI_DISH_SEARCH_TEXT_CACHE_MAX_BYTES = prevSearchCap;
+    SF.resetCaches();
+  }
+});
+
 export {};
