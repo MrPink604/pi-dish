@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { cacheRetentionRevision, loadCacheRetentionConfig } from './cache-retention.js';
+import type { CacheRetentionConfig } from './cache-retention.js';
 import { cacheExpiryForMessage, hasCacheActivity, isContextReset, isHardCacheMiss, sessionInfoFromEntries } from './session-metadata.js';
 import { record as isRecord } from './helper-values.js';
 import { applyLearnedCacheExpiry } from './cache-lifetime.js';
@@ -148,13 +149,18 @@ const TOLERATED_NON_MESSAGE_ENTRY_TYPES = new Set([
 function source(candidate: string | SessionFileSource): SessionFileSource {
   return typeof candidate === 'string' ? { file: candidate, profileId: 'pi-v3', profileVersion: 1, harnessId: 'pi' } : candidate;
 }
+export { source as normalizeSessionSource };
 
-function sameFile(left: fs.Stats, right: fs.Stats): boolean {
+export function messageVariant(candidate: SessionFileSource): string {
+  return `${candidate.profileId || 'pi-v3'}\0${candidate.profileVersion ?? 1}\0${pricingRevision(candidate.harnessId)}\0cache:${cacheRetentionRevision()}`;
+}
+
+export function sameFile(left: fs.Stats, right: fs.Stats): boolean {
   return left.mtimeMs === right.mtimeMs && left.size === right.size &&
     left.ctimeMs === right.ctimeMs && left.dev === right.dev && left.ino === right.ino;
 }
 
-function sameInodeUnchangedOrGrown(left: fs.Stats, right: fs.Stats): boolean {
+export function sameInodeUnchangedOrGrown(left: fs.Stats, right: fs.Stats): boolean {
   return sameFile(left, right) || (left.dev === right.dev && left.ino === right.ino && right.size > left.size);
 }
 
@@ -268,7 +274,7 @@ function activeTree(entries: SessionEntries, leafOverride?: unknown): ActiveTree
 // Snapcompact compaction records can carry tens of MB of base64 preserveData no
 // projection uses. OMP serializes it last, so parse the prefix; else full parse.
 const LARGE_COMPACTION_RECORD = 64 * 1024;
-function parseEntry(line: string): unknown {
+export function parseSessionEntry(line: string): unknown {
   if (line.length >= LARGE_COMPACTION_RECORD && line.startsWith('{"type":"compaction",')) {
     const preserveAt = line.indexOf(',"preserveData":');
     if (preserveAt > 0 && line.endsWith('}}')) {
@@ -339,7 +345,7 @@ export function readPromptPrediction(file: string, leaf?: unknown): PromptPredic
 /** One physical line of a Pi transcript; an unparsable line is skipped. */
 function addSessionLine(entries: unknown[] & { firstEntryOnFirstLine?: boolean }, line: string, index: number): void {
   try {
-    entries.push(parseEntry(line));
+    entries.push(parseSessionEntry(line));
     // Only physical line zero can be the header/title line.
     if (index === 0) entries.firstEntryOnFirstLine = true;
   } catch {}
@@ -513,6 +519,62 @@ function messageFromEntry(entry: Record<string, unknown>, candidate: SessionFile
   return null;
 }
 
+export interface ProjectionState {
+  model: ModelContinuity;
+  tiers: { value: ServiceTierContinuity };
+  cacheExpiry: CacheExpiry | null;
+}
+
+export function createProjectionState(from?: ProjectionState): ProjectionState {
+  return {
+    model: { provider: from?.model.provider ?? null, model: from?.model.model ?? null },
+    tiers: { value: from?.tiers.value ?? null },
+    cacheExpiry: from?.cacheExpiry ?? null,
+  };
+}
+
+export function stepProjectionState(
+  entry: Record<string, unknown>,
+  candidate: SessionFileProfile,
+  state: ProjectionState,
+  cacheConfig: CacheRetentionConfig,
+): CacheExpiry | null {
+  if (entry.type === 'model_change') {
+    advanceModelChange(entry, state.model, candidate?.profileId, 'display');
+    state.cacheExpiry = null;
+  }
+  advanceServiceTierChange(entry, state.tiers);
+  if (isContextReset(entry)) state.cacheExpiry = null;
+  const rawMessage = entry.type === 'message' && entry.message ? fields(entry.message) : null;
+  if (rawMessage?.role === 'assistant') {
+    const cacheMessage = {
+      ...rawMessage,
+      provider: rawMessage.provider ?? state.model.provider,
+      model: rawMessage.model ?? state.model.model,
+    };
+    if (hasCacheActivity(cacheMessage)) {
+      const responseCacheExpiry = cacheExpiryForMessage(cacheMessage, state.cacheExpiry, entry.timestamp, cacheConfig);
+      state.cacheExpiry = responseCacheExpiry;
+      return responseCacheExpiry;
+    }
+  }
+  return null;
+}
+
+export function projectSessionEntry(
+  raw: unknown,
+  candidate: SessionFileProfile,
+  state: ProjectionState,
+  estimateCost: UsageCostEstimator,
+  cacheConfig: CacheRetentionConfig,
+): { entry: Record<string, unknown>; message: SessionMessage | null; responseCacheExpiry: CacheExpiry | null; served: CacheExpiry | null } {
+  const entry = fields(raw);
+  const responseCacheExpiry = stepProjectionState(entry, candidate, state, cacheConfig);
+  const served = applyLearnedCacheExpiry(responseCacheExpiry, cacheConfig);
+  const message = messageFromEntry(entry, candidate, estimateCost, state.model, served, state.tiers.value);
+  return { entry, message, responseCacheExpiry, served };
+}
+
 /**
  * The stream /messages paginates over (array index is stream index), active
  * tree path only.
@@ -527,43 +589,20 @@ function parseMessageData(entries: SessionEntries, candidate: SessionFileProfile
   // Reuse private lookup/cursor collections in place on validated extends;
   // `messages` stays immutable via concat and `searchText` is omitted.
   const byId = previous ? previous.byId : new Map<unknown, SessionMessage>();
-  const model: ModelContinuity = { provider: null, model: null, ...previous?.cursor?.model };
-  let cacheExpiry = previous?.cursor?.cacheExpiry ?? null;
-  const tiers = { value: previous?.cursor?.tiers.value ?? null };
+  const state = createProjectionState(previous?.cursor);
   const resolvedLeaf = previous ? leafOverride : tree?.leafId;
   const cursor: MessageCursor | undefined = digest ? {
     digest, anchored, ids: previous?.cursor ? previous.cursor.ids : new Set<unknown>(),
-    leaf: resolvedLeaf, model, tiers, cacheExpiry,
+    leaf: resolvedLeaf, model: state.model, tiers: state.tiers, cacheExpiry: state.cacheExpiry,
     policies: previous?.cursor ? previous.cursor.policies : new Map(),
   } : undefined;
   for (const raw of entries) {
     try {
-      const entry = fields(raw);
+      const { entry, message, responseCacheExpiry, served } = projectSessionEntry(raw, candidate, state, estimateCost, cacheConfig);
       if (cursor && entry.type !== 'session' && entry.id) cursor.ids.add(entry.id);
-      if (entry.type === 'model_change') {
-        advanceModelChange(entry, model, candidate?.profileId, 'display');
-        cacheExpiry = null;
-      }
-      advanceServiceTierChange(entry, tiers);
-      if (isContextReset(entry)) cacheExpiry = null;
-      let responseCacheExpiry: CacheExpiry | null = null;
-      const rawMessage = entry.type === 'message' && entry.message ? fields(entry.message) : null;
-      if (rawMessage?.role === 'assistant') {
-        const cacheMessage = {
-          ...rawMessage,
-          provider: rawMessage.provider ?? model.provider,
-          model: rawMessage.model ?? model.model,
-        };
-        if (hasCacheActivity(cacheMessage)) {
-          responseCacheExpiry = cacheExpiryForMessage(cacheMessage, cacheExpiry, entry.timestamp, cacheConfig);
-          cacheExpiry = responseCacheExpiry;
-        }
-      }
-      const served = applyLearnedCacheExpiry(responseCacheExpiry, cacheConfig);
       if (cursor && responseCacheExpiry && responseCacheExpiry.basis !== 'fixed') {
         cursor.policies.set(`${responseCacheExpiry.identity}\0${responseCacheExpiry.tier ?? ''}`, { raw: responseCacheExpiry, served });
       }
-      const message = messageFromEntry(entry, candidate, estimateCost, model, served, tiers.value);
       if (message) {
         // Abandoned entries stay addressable so a rendered lazy image URL can't
         // change meaning after /tree navigation.
@@ -573,7 +612,7 @@ function parseMessageData(entries: SessionEntries, candidate: SessionFileProfile
     } catch (e) {}
     if (slice && isRecord(raw) && raw.id === slice.leaf) slice.len = (previous?.messages.length ?? 0) + messages.length;
   }
-  if (cursor) cursor.cacheExpiry = cacheExpiry;
+  if (cursor) cursor.cacheExpiry = state.cacheExpiry;
   return { messages: previous ? previous.messages.concat(messages) : messages, byId, leafId: resolvedLeaf, atTip: previous || !tree ? true : tree.atTip, cursor };
 }
 
@@ -656,7 +695,7 @@ const messagesCache = new Map<string, CachedMessageData>();
 const MESSAGES_CACHE_MAX_ENTRIES = 8;
 const MESSAGES_CACHE_DEFAULT_MAX_BYTES = 256 * 1024 * 1024;
 // Bound temporary full/delta read buffers so large transcripts stay on bounded reads.
-const MESSAGE_BUFFER_LIMIT = 16 * 1024 * 1024;
+export const MESSAGE_BUFFER_LIMIT = 16 * 1024 * 1024;
 const ANCHOR_EDGE = 64 * 1024, ANCHOR_SLICE = 4 * 1024, ANCHOR_SLICES = 16;
 
 // Measured retained heap is ~1.05x–1.26x file size (~1.7x with lowercased searchText);
@@ -695,14 +734,14 @@ function pruneMessagesCache(incoming: number, skipFile?: string): void {
   }
 }
 
-function readExact(fd: number, buf: Buffer, len: number, pos: number): number {
+export function readExact(fd: number, buf: Buffer, len: number, pos: number): number {
   let off = 0, n = 0;
   while (off < len && (n = fs.readSync(fd, buf, off, len - off, pos + off)) > 0) off += n;
   return off;
 }
 
 // Bounded prefix fingerprint (>16 MiB): size + head/tail 64 KiB + 16x4 KiB interior (~192 KiB).
-function anchoredDigest(fd: number, size: number): Buffer | undefined {
+export function anchoredDigest(fd: number, size: number): Buffer | undefined {
   const hash = createHash('sha1').update(String(size));
   const buf = Buffer.allocUnsafe(ANCHOR_EDGE);
   const slice = (off: number, len: number) => readExact(fd, buf, len, off) === len && (hash.update(buf.subarray(0, len)), true);
@@ -715,7 +754,7 @@ function anchoredDigest(fd: number, size: number): Buffer | undefined {
   return slice(tail, size - tail) ? hash.digest() : undefined;
 }
 
-function stableAnchoredDigest(file: string, stats: fs.Stats, expected?: Buffer): Buffer | undefined {
+export function stableAnchoredDigest(file: string, stats: fs.Stats, expected?: Buffer): Buffer | undefined {
   const fd = fs.openSync(file, 'r');
   try {
     const d = sameInodeUnchangedOrGrown(stats, fs.fstatSync(fd)) ? anchoredDigest(fd, stats.size) : undefined;
@@ -749,7 +788,7 @@ function extendMessages(delta: Buffer, digest: Buffer, anchored: boolean, candid
   for (let pos = 0; pos < delta.length - 1;) {
     const nl = delta.indexOf(10, pos), end = nl < 0 || nl >= delta.length - 1 ? delta.length - 1 : nl;
     let e: unknown;
-    try { e = parseEntry(delta.toString('utf8', pos, end)); } catch { return; }
+    try { e = parseSessionEntry(delta.toString('utf8', pos, end)); } catch { return; }
     pos = end + 1;
     if (!isRecord(e) || typeof e.type !== 'string' || e.type === 'session') return;
     if (e.type === 'message' && e.message !== undefined && !isRecord(e.message)) return;
@@ -831,7 +870,7 @@ function loadMessageData(file: string, stats: fs.Stats, candidate: SessionFileSo
 function messageData(filePath: string | SessionFileSource, leafOverride?: unknown, anyLeaf = false): MessageData {
   const candidate = source(filePath);
   const file = candidate.file;
-  const variant = `${candidate.profileId || 'pi-v3'}\0${candidate.profileVersion ?? 1}\0${pricingRevision(candidate.harnessId)}\0cache:${cacheRetentionRevision()}`;
+  const variant = messageVariant(candidate);
   const stats = fs.statSync(file);
   let cached = messagesCache.get(file);
   if (cached && cached.variant === variant && sameFile(cached.stats, stats) &&
@@ -1433,6 +1472,9 @@ export function readSessionTailEntry(input: string | SessionFileSource): unknown
   });
 }
 
+const cacheResetHooks: (() => void)[] = [];
+export function onResetCaches(hook: () => void): void { cacheResetHooks.push(hook); }
+
 /** Test hook: fixtures rewritten in place are re-read. */
 export function resetCaches(): void {
   infoCache.clear();
@@ -1440,5 +1482,6 @@ export function resetCaches(): void {
   statsCache.clear();
   tailCache.clear();
   parsedFile = undefined;
+  for (const hook of cacheResetHooks) hook();
 }
 

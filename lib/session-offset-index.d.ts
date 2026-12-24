@@ -1,0 +1,45 @@
+// Generated from src/core/session-offset-index.ts; edit that source and run npm run build:core.
+/**
+ * Non-blocking in-memory byte-offset & tree index for large (>16 MiB) Pi/OMP transcripts.
+ * Keeps no full parsed transcript copy in memory and yields between bounded read slices so
+ * cold opens, live appends, branch switches, older pages and attachment lookups never stall
+ * the event loop. Smaller transcripts and agy-brain transcripts stay on session-files.ts.
+ */
+import fs from 'node:fs';
+import type { CatchupEffects } from './transcript-catchup.js';
+import type { SessionFileSource, SessionMessage } from './session-files.js';
+export interface IndexedPageOptions {
+    leafId?: unknown;
+    limit: number;
+    before?: number | null;
+    after?: number | null;
+    tailLimit?: number | null;
+    collectEchoes?: boolean;
+    signal?: AbortSignal;
+}
+export interface IndexedPageResult {
+    readonly totalMessages: number;
+    readonly startIdx: number;
+    readonly endIdx: number;
+    readonly pageMessages: readonly SessionMessage[];
+    readonly catchup?: {
+        afterId: string | null;
+        skipped?: CatchupEffects;
+    };
+    readonly sparseTaskEntries?: readonly {
+        readonly msgIdx: number;
+        readonly msg: SessionMessage;
+    }[];
+}
+export declare function resetOffsetIndexCache(): void;
+export declare function offsetIndexMetrics(): {
+    readonly cachedFiles: number;
+    readonly builds: number;
+    readonly inFlight: number;
+};
+export declare function isOffsetIndexCandidate(filePath: string | SessionFileSource, stats?: fs.Stats): boolean;
+export declare function readSessionPageAsync(filePath: string | SessionFileSource, options: IndexedPageOptions): Promise<IndexedPageResult>;
+export declare function readSessionMessageByIdAsync(filePath: string | SessionFileSource, entryId: unknown, legacyIndex?: number | null, signal?: AbortSignal): Promise<SessionMessage | null>;
+export declare function readLastAssistantMessageAsync(filePath: string | SessionFileSource, signal?: AbortSignal): Promise<SessionMessage | null>;
+/** O(1) count when the offset index is warm and fresh; null otherwise. */
+export declare function getCachedOffsetMessageCount(filePath: string | SessionFileSource): number | null;

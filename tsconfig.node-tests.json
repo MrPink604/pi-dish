@@ -51,6 +51,7 @@
     "test/rpc-session.test.ts",
     "test/server.test.ts",
     "test/session-files.test.ts",
+    "test/session-offset-index.test.ts",
     "test/listener-lifecycle.test.ts",
     "test/skill-client-ingress.test.ts",
     "test/skills-cli.test.ts",

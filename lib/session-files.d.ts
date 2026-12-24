@@ -1,5 +1,6 @@
 // Generated from src/core/session-files.ts; edit that source and run npm run build:core.
 import fs from 'node:fs';
+import type { CacheRetentionConfig } from './cache-retention.js';
 import type { CacheExpiry, SessionEntries, SessionInfo } from './session-metadata.js';
 import type { IndexedUsage, UsageCosts, UsageTokens } from './session-index-data.js';
 import type { UsageCostEstimator } from './harness-pricing.js';
@@ -92,11 +93,21 @@ export interface SessionSearchProjection {
     tree: boolean;
     leafId: unknown;
 }
+interface ModelContinuity {
+    provider: unknown;
+    model: unknown;
+}
+declare function source(candidate: string | SessionFileSource): SessionFileSource;
+export { source as normalizeSessionSource };
+export declare function messageVariant(candidate: SessionFileSource): string;
+export declare function sameFile(left: fs.Stats, right: fs.Stats): boolean;
+export declare function sameInodeUnchangedOrGrown(left: fs.Stats, right: fs.Stats): boolean;
 export declare function readSessionFileEntries(file: string, stats?: fs.Stats, profileId?: string): {
     entries: SessionEntries;
     endsNl: boolean;
 };
 export declare function getSessionInfo(filePath: string | SessionFileSource): SessionInfo;
+export declare function parseSessionEntry(line: string): unknown;
 /** The next prompt omp predicted for its latest finished turn; `text` is null when that turn has none to offer. */
 export interface PromptPrediction {
     readonly id: string;
@@ -115,7 +126,26 @@ type ServiceTierContinuity = Partial<Record<ServiceTierFamily, string>> | null;
  * it fall back to the /fast continuity (`service_tier_change`); unknown is normal.
  */
 export declare function assistantPlanTier(message: Record<string, unknown>, provider: unknown, tiers: ServiceTierContinuity): PlanServiceTier;
+export interface ProjectionState {
+    model: ModelContinuity;
+    tiers: {
+        value: ServiceTierContinuity;
+    };
+    cacheExpiry: CacheExpiry | null;
+}
+export declare function createProjectionState(from?: ProjectionState): ProjectionState;
+export declare function stepProjectionState(entry: Record<string, unknown>, candidate: SessionFileProfile, state: ProjectionState, cacheConfig: CacheRetentionConfig): CacheExpiry | null;
+export declare function projectSessionEntry(raw: unknown, candidate: SessionFileProfile, state: ProjectionState, estimateCost: UsageCostEstimator, cacheConfig: CacheRetentionConfig): {
+    entry: Record<string, unknown>;
+    message: SessionMessage | null;
+    responseCacheExpiry: CacheExpiry | null;
+    served: CacheExpiry | null;
+};
 export declare function sanitizeUsage(usage: unknown): SanitizedUsage | undefined;
+export declare const MESSAGE_BUFFER_LIMIT: number;
+export declare function readExact(fd: number, buf: Buffer, len: number, pos: number): number;
+export declare function anchoredDigest(fd: number, size: number): Buffer | undefined;
+export declare function stableAnchoredDigest(file: string, stats: fs.Stats, expected?: Buffer): Buffer | undefined;
 export declare function readSessionMessages(filePath: string | SessionFileSource): readonly SessionMessage[];
 export declare function readSessionMessagesAtLeaf(filePath: string | SessionFileSource, leafId: unknown): readonly SessionMessage[];
 export declare function readSessionMessageById(filePath: string | SessionFileSource, entryId: unknown): SessionMessage | null;
@@ -144,6 +174,6 @@ export declare function readSessionCwd(filePath: string | SessionFileSource): un
  * transcript may discuss it, and a revived session appends past its exit entry.
  */
 export declare function readSessionTailEntry(input: string | SessionFileSource): unknown;
+export declare function onResetCaches(hook: () => void): void;
 /** Test hook: fixtures rewritten in place are re-read. */
 export declare function resetCaches(): void;
-export {};
