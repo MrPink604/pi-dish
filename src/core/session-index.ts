@@ -19,9 +19,10 @@ import type { IndexedUsage, SkillActivation, SkillState } from './session-index-
 import { encodeSessionKey, canonicalSessionId, resolveSessionRoute } from './session-key';
 
 import {
-  parseSessionEntries, parseSessionEntry, readSessionFileEntries, buildSearchIndexFromEntries,
-  extendSearchIndexFromEntries, createSearchIndexBuilder, buildIndexedUsageFromEntries,
-  extendIndexedUsageFromEntries, anchoredDigest, sameFile, sameInodeUnchangedOrGrown, SEARCH_TEXT_SESSION_CAP,
+  parseSessionEntries, parseSessionEntry, readSessionFileEntries, readSessionTailEntry,
+  buildSearchIndexFromEntries, extendSearchIndexFromEntries, createSearchIndexBuilder,
+  buildIndexedUsageFromEntries, extendIndexedUsageFromEntries, entryActiveLeaf,
+  anchoredDigest, sameFile, sameInodeUnchangedOrGrown, SEARCH_TEXT_SESSION_CAP,
 } from './session-files.js';
 import { readSessionHeader } from './session-discovery.js';
 import { isOffsetIndexBuilding } from './session-offset-index.js';
@@ -73,7 +74,7 @@ interface MetaEntry extends CacheStamp {
   info: IndexedSessionInfo; profileId: string; profileVersion: number; pricingRevision: string; cacheRetentionRevision: string;
   ctimeMs?: number; dev?: number; ino?: number; persistedSize?: number; lastAttemptSize?: number;
 }
-interface TextEntry extends CacheStamp { text: string | TextRange; endsNl: boolean; tree: boolean; leafId: string | null }
+interface TextEntry extends CacheStamp { text: string | TextRange; endsNl: boolean; tree: boolean; leafId: string | null; activeLeafChecked?: boolean }
 interface SkillsEntry extends CacheStamp { records: SkillActivation[]; state: SkillState | null }
 type IndexEntry = MetaEntry | TextEntry | SkillsEntry;
 interface ReindexFailure { until: number; count: number; mtimeMs: number; size: number }
@@ -403,7 +404,7 @@ function getState(): IndexState {
       st.text.set(f, {
         mtimeMs: e.m, size: e.s, text: e.t, endsNl: !!e.nl,
         version: finite(e.ver) ? e.ver : 0, tree: !!e.tr,
-        leafId: typeof e.l === 'string' ? e.l : null, _bytes: e._bytes,
+        leafId: typeof e.l === 'string' ? e.l : null, activeLeafChecked: e.al === 1, _bytes: e._bytes,
       });
     }
     for (const [f, e] of st.skillsLog.load(false, metaStamp)) {
@@ -427,6 +428,7 @@ const encodeMeta = (f: string, e: MetaEntry) => ({ f, m: e.mtimeMs, s: e.size, c
 const encodeText = (f: string, e: TextEntry) => ({
   f, m: e.mtimeMs, s: e.size, ver: e.version,
   nl: e.endsNl ? 1 : 0, tr: e.tree ? 1 : 0, l: e.leafId || undefined,
+  ...(e.activeLeafChecked ? { al: 1 } : {}),
   t: typeof e.text === 'string' ? e.text : e.text.read(f, e),
 });
 const encodeSkills = (f: string, e: SkillsEntry) => ({ f, m: e.mtimeMs, s: e.size, ver: SKILLS_SCHEMA_VERSION, st: e.state || undefined, r: e.records });
@@ -500,7 +502,7 @@ function commitFullIndex(st: IndexState, candidate: SessionSource, stats: fs.Sta
   };
   persistEntries(st, candidate.file,
     { mtimeMs: stats.mtimeMs, size: stats.size, persistedSize: stats.size, ctimeMs: stats.ctimeMs, dev: stats.dev, ino: stats.ino, version: META_SCHEMA_VERSION, profileId: candidate.profileId, profileVersion: candidate.profileVersion, pricingRevision: ctx.harnessRevision(candidate.harnessId), cacheRetentionRevision: ctx.cacheConfig.revision, info },
-    { mtimeMs: stats.mtimeMs, size: stats.size, version: TEXT_SCHEMA_VERSION, text: search.text, tree: search.tree, leafId: search.leafId, endsNl },
+    { mtimeMs: stats.mtimeMs, size: stats.size, version: TEXT_SCHEMA_VERSION, text: search.text, tree: search.tree, leafId: search.leafId, endsNl, activeLeafChecked: true },
     { mtimeMs: stats.mtimeMs, size: stats.size, version: SKILLS_SCHEMA_VERSION, records: mined.records, state: mined.state },
     flushNow);
   st.reindexFailed.delete(candidate.file);
@@ -511,7 +513,7 @@ function commitFullIndex(st: IndexState, candidate: SessionSource, stats: fs.Sta
 function indexFile(st: IndexState, candidate: SessionSource, stats: fs.Stats,
   ctx: ScanContext): IndexedSessionInfo {
   const { entries, endsNl } = readSessionFileEntries(candidate.file, stats, candidate.profileId);
-  const search = buildSearchIndexFromEntries(entries);
+  const search = buildSearchIndexFromEntries(entries, candidate.profileId);
   checkSearchLeaf(search);
   return commitFullIndex(st, candidate, stats, ctx,
     sessionInfoFromEntries(entries, stats.mtime, candidate, ctx.cacheConfig),
@@ -519,6 +521,16 @@ function indexFile(st: IndexState, candidate: SessionSource, stats: fs.Stats,
     // Public Pi routes stay raw ids; alternate harnesses need the encoded tuple to avoid cross-corpus clashes.
     mineSkillsFromEntries(entries, { sessionId: candidate.harnessId === 'pi' ? candidate.nativeSessionId : candidate.sessionKey, skillCtx }),
     endsNl, entries, extractRateLimitSamples(entries));
+}
+
+/** Detect pre-deploy OMP rows saved with an activeLeafId side entry as leafId without bumping schema versions. */
+function hasStaleOmpLeaf(candidate: SessionSource, cachedText: TextEntry): boolean {
+  if (candidate.profileId !== 'omp-v1' || !cachedText.tree || !cachedText.leafId || cachedText.activeLeafChecked) return false;
+  let tail: unknown;
+  try { tail = readSessionTailEntry(candidate); } catch { return false; }
+  if (isRecord(tail) && tail.id === cachedText.leafId && entryActiveLeaf(tail, candidate.profileId) !== tail.id) return true;
+  cachedText.activeLeafChecked = true;
+  return false;
 }
 
 function isEntryFresh(st: IndexState, file: string, candidate: SessionSource, stats: fs.Stats,
@@ -538,7 +550,8 @@ function isEntryFresh(st: IndexState, file: string, candidate: SessionSource, st
     cached.mtimeMs === stats.mtimeMs && cached.size === stats.size &&
     cached.ctimeMs === stats.ctimeMs && cached.dev === stats.dev && cached.ino === stats.ino &&
     cachedText.mtimeMs === stats.mtimeMs && cachedText.size === stats.size &&
-    cachedSkills.mtimeMs === stats.mtimeMs && cachedSkills.size === stats.size);
+    cachedSkills.mtimeMs === stats.mtimeMs && cachedSkills.size === stats.size &&
+    !hasStaleOmpLeaf(candidate, cachedText));
 }
 
 /**
@@ -569,7 +582,7 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
   try {
     delta = readByteRange(file, meta.size, stats.size);
     entries = parseSessionEntries(delta);
-    extension = extendSearchIndexFromEntries(entries, text.tree, text.leafId);
+    extension = extendSearchIndexFromEntries(entries, text.tree, text.leafId, candidate.profileId);
     if (!extension) return null;
     checkSearchLeaf(extension);
     // An extension stays in memory until threshold, so retain its base even for a text-free delta.
@@ -606,6 +619,7 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
   text.endsNl = delta.endsWith('\n');
   text.tree = extension.tree;
   text.leafId = extension.leafId;
+  text.activeLeafChecked = true;
   meta.ctimeMs = stats.ctimeMs;
   for (const entry of [meta, text, skills]) {
     entry.mtimeMs = stats.mtimeMs;
@@ -812,7 +826,7 @@ async function runAsyncReindex(st: IndexState, candidate: SessionSource): Promis
       stats = fs.fstatSync(fd);
       if (isEntryFresh(st, file, candidate, stats, ctx)) { st.reindexFailed.delete(file); return; }
       const preDigest = anchoredDigest(fd, stats.size), est = ctx.estimateCost(candidate.harnessId);
-      const usage = buildIndexedUsageFromEntries([], candidate, est), searchBuilder = createSearchIndexBuilder();
+      const usage = buildIndexedUsageFromEntries([], candidate, est), searchBuilder = createSearchIndexBuilder(true, candidate.profileId);
       let builtInfo: SessionInfo | null = null, skillState: SkillState | null = null, pendingSkill: unknown[] = [];
       const records: SkillActivation[] = [], rateSamples: ReturnType<typeof extractRateLimitSamples> = [], cacheEntries: unknown[] = [];
       const cacheModel = { cur: null as string | null };
@@ -1005,7 +1019,7 @@ export function getSearchText(input: SessionSource): string {
       meta.info.sessionKey === candidate.sessionKey && meta.info.nativeSessionId === candidate.nativeSessionId &&
       meta.profileId === candidate.profileId && meta.profileVersion === candidate.profileVersion &&
       meta.ctimeMs === stats.ctimeMs && meta.dev === stats.dev && meta.ino === stats.ino &&
-      cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
+      cached.mtimeMs === stats.mtimeMs && cached.size === stats.size && !hasStaleOmpLeaf(candidate, cached)) {
     try { return searchText(file, cached); } catch { st.text.delete(file); /* Log removed/replaced: rebuild. */ }
   }
   if (st.reindexing.has(file) || isReindexBackedOff(st, file, stats)) return sameInodeText();

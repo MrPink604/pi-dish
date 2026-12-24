@@ -238,21 +238,34 @@ export function getSessionInfo(filePath: string | SessionFileSource): SessionInf
     (fp, stats, candidate) => sessionInfoFromEntries(readSessionFileEntries(fp, stats, candidate.profileId).entries, stats.mtime, candidate), `cache:${cacheRetentionRevision()}`) };
 }
 
+/** OMP's active leaf after `entry` (`PQ` in omp SessionTree); non-OMP profiles always advance to `entry.id`. */
+export function entryActiveLeaf(entry: { readonly id?: unknown; readonly activeLeafId?: unknown }, profileId?: string): unknown {
+  return profileId === 'omp-v1' && entry.activeLeafId !== undefined ? entry.activeLeafId : entry.id;
+}
+
+/** Fallback when an OMP side entry's activeLeafId does not exist in the tree (`QMe` in omp SessionTree). */
+export function resolveTipLeaf(tipLeafId: unknown, lastOwnLeafId: unknown, hasId: (id: unknown) => boolean): unknown {
+  return tipLeafId !== null && !hasId(tipLeafId) ? lastOwnLeafId : tipLeafId;
+}
+
 /**
- * Parent chain from the leaf (the *last* entry, as pi's SessionManager does on
- * reopen) to the root; off-chain entries are abandoned /tree branches. Null for
- * pre-tree files (no parentId), where every entry is active.
+ * Parent chain from the leaf (the *last* entry, or OMP's `activeLeafId`, as the
+ * harness's SessionManager does on reopen) to the root; off-chain entries are
+ * abandoned /tree branches. Null for pre-tree files (no parentId).
  */
-function activeTree(entries: SessionEntries, leafOverride?: unknown): ActiveTree | null {
+function activeTree(entries: SessionEntries, leafOverride?: unknown, profileId?: string): ActiveTree | null {
   const byId = new Map<unknown, Record<string, unknown>>();
-  let tipLeafId: unknown = null;
+  let tipLeafId: unknown = null, lastOwnLeafId: unknown = null;
   for (const raw of entries) {
     const e = fields(raw);
     if (e.type === 'session' || !e.id) continue;
     if (e.parentId === undefined) return null; // pre-tree linear file
     byId.set(e.id, e);
-    tipLeafId = e.id;
+    const next = entryActiveLeaf(e, profileId);
+    tipLeafId = next;
+    if (next === e.id) lastOwnLeafId = e.id;
   }
+  tipLeafId = resolveTipLeaf(tipLeafId, lastOwnLeafId, id => byId.has(id));
   let leafId = tipLeafId;
   if (leafOverride !== undefined) {
     if (leafOverride !== null && !byId.has(leafOverride)) {
@@ -260,7 +273,9 @@ function activeTree(entries: SessionEntries, leafOverride?: unknown): ActiveTree
     }
     leafId = leafOverride;
   }
-  if (leafId === null && leafOverride === null) return { ids: new Set(), leafId: null, atTip: tipLeafId === null };
+  if (leafId === null && (leafOverride === null || byId.size > 0)) {
+    return { ids: new Set(), leafId: null, atTip: leafId === tipLeafId };
+  }
   if (!leafId) return null;
   const active = new Set<unknown>();
   let cur: unknown = leafId;
@@ -580,10 +595,11 @@ export function projectSessionEntry(
  * tree path only.
  */
 function parseMessageData(entries: SessionEntries, candidate: SessionFileProfile, leafOverride?: unknown,
-  digest?: Buffer, anchored = false, previous?: MessageData, slice?: { leaf: unknown; len: number }): MessageData {
+  digest?: Buffer, anchored = false, previous?: MessageData, slice?: { leaf: unknown; len: number },
+  skipIds?: ReadonlySet<unknown>): MessageData {
   const cacheConfig = loadCacheRetentionConfig();
   const estimateCost = createUsageCostEstimator(candidate?.harnessId);
-  const tree = previous ? null : activeTree(entries, leafOverride);
+  const tree = previous ? null : activeTree(entries, leafOverride, candidate?.profileId);
   const active = tree?.ids;
   const messages: SessionMessage[] = [];
   // Reuse private lookup/cursor collections in place on validated extends;
@@ -607,7 +623,7 @@ function parseMessageData(entries: SessionEntries, candidate: SessionFileProfile
         // Abandoned entries stay addressable so a rendered lazy image URL can't
         // change meaning after /tree navigation.
         if (entry.id) byId.set(entry.id, message);
-        if (!active || !entry.id || active.has(entry.id)) messages.push(message);
+        if ((!active || !entry.id || active.has(entry.id)) && (!skipIds || !skipIds.has(entry.id))) messages.push(message);
       }
     } catch (e) {}
     if (slice && isRecord(raw) && raw.id === slice.leaf) slice.len = (previous?.messages.length ?? 0) + messages.length;
@@ -784,7 +800,7 @@ function extendMessages(delta: Buffer, digest: Buffer, anchored: boolean, candid
   const cursor = previous.cursor;
   if (!cursor || !delta.length || delta.at(-1) !== 10) return;
   let leaf = cursor.leaf;
-  const entries: unknown[] = [], ids = new Set<string>();
+  const entries: unknown[] = [], ids = new Set<string>(), sideIds = new Set<string>();
   for (let pos = 0; pos < delta.length - 1;) {
     const nl = delta.indexOf(10, pos), end = nl < 0 || nl >= delta.length - 1 ? delta.length - 1 : nl;
     let e: unknown;
@@ -792,17 +808,20 @@ function extendMessages(delta: Buffer, digest: Buffer, anchored: boolean, candid
     pos = end + 1;
     if (!isRecord(e) || typeof e.type !== 'string' || e.type === 'session') return;
     if (e.type === 'message' && e.message !== undefined && !isRecord(e.message)) return;
-    if (e.parentId !== leaf) return;
+    const next = entryActiveLeaf(e, candidate.profileId);
+    const isSide = next !== e.id;
+    if (isSide ? (e.parentId === undefined || leaf === undefined || next !== leaf) : e.parentId !== leaf) return;
     if (e.id !== undefined || leaf !== undefined) {
       if (typeof e.id !== 'string' || !e.id || cursor.ids.has(e.id) || ids.has(e.id)) return;
       ids.add(e.id);
-      if (leaf !== undefined) leaf = e.id;
+      if (isSide) sideIds.add(e.id);
+      else if (leaf !== undefined) leaf = e.id;
     }
     entries.push(e);
   }
   if (!entries.length) return;
   const lagging = leafOverride !== undefined && leafOverride !== leaf;
-  if (lagging && (cursor.leaf === undefined || (leafOverride !== cursor.leaf && !(typeof leafOverride === 'string' && ids.has(leafOverride))))) return;
+  if (lagging && (cursor.leaf === undefined || (leafOverride !== cursor.leaf && !(typeof leafOverride === 'string' && ids.has(leafOverride) && !sideIds.has(leafOverride))))) return;
   // Learned expiry can change without a settings revision. A full parse would
   // reprice those earlier rows too; don't reuse them if their policy moved.
   for (const { raw, served } of cursor.policies.values()) {
@@ -810,7 +829,7 @@ function extendMessages(delta: Buffer, digest: Buffer, anchored: boolean, candid
     if (now?.basis !== served?.basis || now?.retentionMs !== served?.retentionMs || now?.retention !== served?.retention) return;
   }
   const slice = lagging ? { leaf: leafOverride, len: previous.messages.length } : undefined;
-  const extended = parseMessageData(entries, candidate, leaf, digest, anchored, previous, slice);
+  const extended = parseMessageData(entries, candidate, leaf, digest, anchored, previous, slice, sideIds.size ? sideIds : undefined);
   if (slice && view) view.sliceLen = slice.len;
   return extended;
 }
@@ -1001,8 +1020,8 @@ function searchTextPartsForEntry(raw: unknown): string[] {
 }
 
 /** Streaming search-text accumulator shared by sync, delta, and chunked full indexing. */
-export function createSearchIndexBuilder(trackTree = true) {
-  let isTree = trackTree, inOrder = trackTree, tipLeafId: unknown = null;
+export function createSearchIndexBuilder(trackTree = true, profileId?: string) {
+  let isTree = trackTree, inOrder = trackTree, hasTreeEntry = false, tipLeafId: unknown = null, lastOwnLeafId: unknown = null;
   const byId = new Map<unknown, { p: unknown; t: string | string[] | null }>();
   const rows: { id: unknown; t: string | string[] }[] = [];
   return {
@@ -1017,7 +1036,11 @@ export function createSearchIndexBuilder(trackTree = true) {
           if (entry.parentId === undefined) isTree = false;
           else if (isTree) {
             if (byId.has(entry.id) || (entry.parentId !== null && !byId.has(entry.parentId))) inOrder = false;
-            byId.set(entry.id, { p: entry.parentId, t }); tipLeafId = entry.id;
+            byId.set(entry.id, { p: entry.parentId, t });
+            hasTreeEntry = true;
+            const next = entryActiveLeaf(entry, profileId);
+            tipLeafId = next;
+            if (next === entry.id) lastOwnLeafId = entry.id;
           }
         } else if (t) inOrder = false;
       }
@@ -1034,7 +1057,8 @@ export function createSearchIndexBuilder(trackTree = true) {
         }
         return true;
       };
-      const tree = !!(isTree && tipLeafId), leafId = tree ? tipLeafId : null;
+      const tree = !!(isTree && hasTreeEntry);
+      const leafId = tree ? resolveTipLeaf(tipLeafId, lastOwnLeafId, id => byId.has(id)) : null;
       if (tree && inOrder) {
         for (let cur: unknown = leafId; cur != null;) { const n = byId.get(cur); if (!n || !take(n.t)) break; cur = n.p; }
       } else {
@@ -1049,24 +1073,32 @@ export function createSearchIndexBuilder(trackTree = true) {
   };
 }
 
-export function buildSearchTextFromContent(content: string): string {
-  return buildSearchIndexFromEntries(parseSessionEntries(content)).text;
+export function buildSearchTextFromContent(content: string, profileId?: string): string {
+  return buildSearchIndexFromEntries(parseSessionEntries(content), profileId).text;
 }
 
-export function buildSearchIndexFromEntries(entries: SessionEntries): SessionSearchProjection {
-  const builder = createSearchIndexBuilder();
+export function buildSearchIndexFromEntries(entries: SessionEntries, profileId?: string): SessionSearchProjection {
+  const builder = createSearchIndexBuilder(true, profileId);
   for (const raw of entries) builder.add(raw);
   return builder.finish();
 }
 
-export function extendSearchIndexFromEntries(entries: SessionEntries, tree: boolean, leafId: string | null): SessionSearchProjection | null {
+export function extendSearchIndexFromEntries(entries: SessionEntries, tree: boolean, leafId: string | null, profileId?: string): SessionSearchProjection | null {
   let nextLeafId: unknown = leafId;
+  const activeEntries: unknown[] = [];
   if (tree) {
     for (const raw of entries) {
       const entry = fields(raw);
-      if (entry.type === 'session' || !entry.id) continue;
-      if (entry.parentId === undefined || entry.parentId !== nextLeafId) return null;
+      if (entry.type === 'session' || !entry.id) { activeEntries.push(raw); continue; }
+      if (entry.parentId === undefined) return null;
+      const next = entryActiveLeaf(entry, profileId);
+      if (next !== entry.id) {
+        if (next !== nextLeafId) return null;
+        continue;
+      }
+      if (entry.parentId !== nextLeafId) return null;
       nextLeafId = entry.id;
+      activeEntries.push(raw);
     }
   } else if (entries.some(raw => {
     const entry = fields(raw);
@@ -1076,7 +1108,7 @@ export function extendSearchIndexFromEntries(entries: SessionEntries, tree: bool
     return null;
   }
   const builder = createSearchIndexBuilder(false);
-  for (const raw of entries) builder.add(raw);
+  for (const raw of tree ? activeEntries : entries) builder.add(raw);
   return { text: builder.finish().text, tree, leafId: nextLeafId };
 }
 

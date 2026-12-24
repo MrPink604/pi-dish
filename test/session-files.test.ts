@@ -1465,4 +1465,185 @@ test('a transcript read stops at the size its stats recorded: a message appended
   assert.equal(endsNl, true);
 });
 
+test('pd-v5p6: OMP activeLeafId side entries preserve active messages, incremental extend, and search text', () => {
+  const { sessionInfoFromEntries, extendSessionInfoFromEntries }: typeof import('../lib/session-metadata.js') = require('../lib/session-metadata.js');
+  const line = (entry: Record<string, unknown>) => JSON.stringify(entry) + '\n';
+  const ompProfile = { profileId: 'omp-v1', harnessId: 'omp' } as const;
+  const piProfile = { profileId: 'pi-v3', harnessId: 'pi' } as const;
+  const agyProfile = { profileId: 'acp-v1', harnessId: 'agy' } as const;
+
+  const u = (id: string, parentId: string | null, text: string, extra: Record<string, unknown> = {}) =>
+    ({ type: 'message', id, parentId, timestamp: '2026-12-24T10:00:00.000Z', message: { role: 'user', content: [{ type: 'text', text }] }, ...extra });
+  const a = (id: string, parentId: string | null, text: string, extra: Record<string, unknown> = {}) =>
+    ({ type: 'message', id, parentId, timestamp: '2026-12-24T10:00:01.000Z', message: { role: 'assistant', provider: 'anthropic', model: 'claude-tiered', content: [{ type: 'text', text }], usage: { input: 10, output: 5, totalTokens: 15 } }, ...extra });
+  const sideUsage = (id: string, parentId: string | null, activeLeafId: unknown, purpose = 'composer-prediction') =>
+    ({ type: 'model_usage', id, parentId, timestamp: '2026-12-24T10:00:02.000Z', purpose, activeLeafId });
+  const sampling = (id: string, parentId: string | null, activeLeafId: unknown) =>
+    ({ type: 'sampling_change', id, parentId, timestamp: '2026-12-24T10:00:02.000Z', activeLeafId });
+
+  // 1. Side entry last, in the middle, several in a row, followed by normal message;
+  //    plus title_change, recap, and custom advancing leaf while side request was in flight;
+  //    plus appendMessageToBranch (visible message with activeLeafId) and sampling_change.
+  const file = path.join(tmpDir, 'pd-v5p6-omp-chain.jsonl');
+  const ompSrc = { file, ...ompProfile };
+  const base = [
+    { type: 'session', version: 3, id: 'omp-chain', cwd: '/tmp' },
+    u('u1', null, 'turn one question'),
+    a('a1', 'u1', 'turn one answer'),
+    { type: 'title_change', id: 'tc1', parentId: 'a1', title: 'Named session' },
+  ];
+  fs.writeFileSync(file, base.map(line).join(''));
+  SF.resetCaches();
+  const m0 = SF.readSessionMessages(ompSrc);
+  assert.deepEqual(m0.map(m => m.id), ['u1', 'a1']);
+
+  // Append side entry (prediction anchored to a1 while title_change moved leaf to tc1), plus sampling_change, plus off-branch message.
+  const delta1 = [
+    sideUsage('mu1', 'a1', 'tc1'),
+    sampling('sc1', 'a1', 'tc1'),
+    u('branch-msg', 'u1', 'off-branch note', { activeLeafId: 'tc1' }),
+  ];
+  fs.appendFileSync(file, delta1.map(line).join(''));
+  const m1 = SF.readSessionMessages(ompSrc);
+  assert.deepEqual(m1.map(m => m.id), ['u1', 'a1'], 'side entries at EOF must not hide messages or enter active stream');
+  assert.strictEqual(m1[0], m0[0], 'same-leaf side entries must extend incrementally without full re-parse');
+  assert.equal(SF.readSessionMessageById(ompSrc, 'branch-msg')?.id, 'branch-msg', 'off-branch appendMessageToBranch remains addressable by id');
+
+  // Append recap + side entry, custom + several side entries in a row, then a normal user/assistant turn.
+  const delta2 = [
+    { type: 'recap', id: 'rc1', parentId: 'tc1' },
+    sideUsage('mu2', 'a1', 'rc1', 'title'),
+    { type: 'custom', id: 'cu1', parentId: 'rc1', customType: 'meta', data: {} },
+    sideUsage('mu3', 'a1', 'cu1', 'task-label'),
+    sideUsage('mu4', 'rc1', 'cu1', 'auto-thinking'),
+    u('u2', 'cu1', 'turn two question'),
+    a('a2', 'u2', 'turn two answer'),
+    sideUsage('mu5', 'u2', 'a2'),
+  ];
+  fs.appendFileSync(file, delta2.map(line).join(''));
+  const m2 = SF.readSessionMessages(ompSrc);
+  assert.deepEqual(m2.map(m => m.id), ['u1', 'a1', 'u2', 'a2']);
+  assert.strictEqual(m2[0], m0[0], 'title_change/recap/custom + side entries + normal messages extend incrementally');
+
+  // Verify lagging leafOverride on extendMessages: on-chain leaf slices cleanly; side-entry leafOverride in the same delta falls back to full parse.
+  fs.appendFileSync(file, [
+    u('u3', 'a2', 'turn three'),
+    sideUsage('mu6', 'a2', 'u3'),
+    a('a3', 'u3', 'answer three'),
+  ].map(line).join(''));
+  const lagOnChain = SF.readSessionMessagesAtLeaf(ompSrc, 'u3');
+  assert.deepEqual(lagOnChain.map(m => m.id), ['u1', 'a1', 'u2', 'a2', 'u3']);
+  assert.strictEqual(lagOnChain[0], m0[0], 'lagging on-chain leaf slices extended cache');
+  const lagSide = SF.readSessionMessagesAtLeaf(ompSrc, 'branch-msg');
+  assert.deepEqual(lagSide.map(m => m.id), ['u1', 'branch-msg'], 'explicit side-entry leafOverride walks that side branch');
+  // Re-warm at tip, then append a delta containing a side message and immediately ask for that side message as leafOverride.
+  SF.readSessionMessages(ompSrc);
+  fs.appendFileSync(file, [
+    u('same-delta-side', 'u1', 'side in delta', { activeLeafId: 'a3' }),
+    u('u4', 'a3', 'turn four'),
+  ].map(line).join(''));
+  assert.deepEqual(SF.readSessionMessagesAtLeaf(ompSrc, 'same-delta-side').map(m => m.id), ['u1', 'same-delta-side'],
+    'side-entry leafOverride in same delta must not slice active chain');
+
+  // Cold vs incremental equality across messages, search text, info, and usage.
+  const allEntries = SF.parseSessionEntries(fs.readFileSync(file, 'utf8'));
+  SF.resetCaches();
+  const coldMessages = SF.readSessionMessages(ompSrc);
+  assert.deepEqual(coldMessages.map(m => m.id), ['u1', 'a1', 'u2', 'a2', 'u3', 'a3', 'u4']);
+  const coldSearch = SF.buildSearchIndexFromEntries(allEntries, 'omp-v1');
+  assert.equal(coldSearch.leafId, 'u4');
+  assert.ok(coldSearch.text.includes('turn one answer') && coldSearch.text.includes('turn four'));
+  assert.ok(!coldSearch.text.includes('off-branch note') && !coldSearch.text.includes('side in delta'), 'off-branch appendMessageToBranch text excluded from active search text');
+  const split = base.length;
+  const baseSearch = SF.buildSearchIndexFromEntries(allEntries.slice(0, split), 'omp-v1');
+  const extSearch = SF.extendSearchIndexFromEntries(allEntries.slice(split), baseSearch.tree, baseSearch.leafId as string | null, 'omp-v1');
+  assert.ok(extSearch, 'incremental search extension succeeds across side entries');
+  assert.equal(extSearch.leafId, coldSearch.leafId);
+  assert.equal([baseSearch.text, extSearch.text].filter(Boolean).join(' '), coldSearch.text);
+  const coldInfo = sessionInfoFromEntries(allEntries, new Date(1000), ompSrc);
+  const incInfo = sessionInfoFromEntries(allEntries.slice(0, split), new Date(0), ompSrc);
+  extendSessionInfoFromEntries(incInfo, allEntries.slice(split), new Date(1000), ompSrc);
+  assert.deepEqual(incInfo, coldInfo);
+  const coldUsage = SF.buildIndexedUsageFromEntries(allEntries, ompSrc);
+  const incUsage = SF.buildIndexedUsageFromEntries(allEntries.slice(0, split), ompSrc);
+  SF.extendIndexedUsageFromEntries(incUsage, allEntries.slice(split), ompSrc);
+  assert.deepEqual(incUsage, coldUsage);
+
+  // 2. OMP activeLeafId edge cases: null, unknown, abandoned branch move, later entry, real branch.
+  const edgeFile = path.join(tmpDir, 'pd-v5p6-omp-edges.jsonl');
+  const edgeSrc = { file: edgeFile, ...ompProfile };
+  const writeAndRead = (entries: Record<string, unknown>[]) => {
+    SF.resetCaches();
+    fs.writeFileSync(edgeFile, entries.map(line).join(''));
+    return {
+      ids: SF.readSessionMessages(edgeSrc).map(m => m.id),
+      search: SF.buildSearchIndexFromEntries(entries, 'omp-v1'),
+    };
+  };
+  // activeLeafId: null -> empty active branch (0 messages, empty search text); new root entry recovers.
+  const nullLeaf = writeAndRead([u('u1', null, 'first'), sideUsage('mu1', 'u1', null)]);
+  assert.deepEqual(nullLeaf.ids, []);
+  assert.equal(nullLeaf.search.tree, true);
+  assert.equal(nullLeaf.search.leafId, null);
+  assert.equal(nullLeaf.search.text, '');
+  fs.appendFileSync(edgeFile, line(u('u2', null, 'restarted root')));
+  assert.deepEqual(SF.readSessionMessages(edgeSrc).map(m => m.id), ['u2']);
+  assert.deepEqual(SF.extendSearchIndexFromEntries([u('u2', null, 'restarted root')], true, null, 'omp-v1'),
+    { text: 'restarted root', tree: true, leafId: 'u2' });
+
+  // activeLeafId unknown -> falls back to lastOwnLeafId (or null/empty if none).
+  const unknownWithOwn = writeAndRead([u('u1', null, 'keep'), a('a1', 'u1', 'still here'), sideUsage('mu1', 'u1', 'missing-id')]);
+  assert.deepEqual(unknownWithOwn.ids, ['u1', 'a1']);
+  assert.equal(unknownWithOwn.search.leafId, 'a1');
+  const unknownOnly = writeAndRead([sideUsage('mu1', null, 'missing-id')]);
+  assert.deepEqual(unknownOnly.ids, []);
+  assert.equal(unknownOnly.search.leafId, null);
+
+  // activeLeafId pointing to an earlier/abandoned branch -> real move (bails out of incremental extend).
+  const abandonedEntries = [
+    u('root', null, 'root'),
+    a('b1', 'root', 'branch one'),
+    a('b2', 'root', 'branch two'),
+  ];
+  const beforeMove = writeAndRead(abandonedEntries);
+  assert.deepEqual(beforeMove.ids, ['root', 'b2']);
+  const moveEntry = sideUsage('mu-move', 'b2', 'b1');
+  fs.appendFileSync(edgeFile, line(moveEntry));
+  const afterMove = SF.readSessionMessages(edgeSrc);
+  assert.deepEqual(afterMove.map(m => m.id), ['root', 'b1'], 'activeLeafId move switches to abandoned branch b1');
+  assert.equal(SF.extendSearchIndexFromEntries([moveEntry], true, 'b2', 'omp-v1'), null, 'activeLeafId move triggers full search re-index');
+  const moveSearch = SF.buildSearchIndexFromEntries([...abandonedEntries, moveEntry], 'omp-v1');
+  assert.equal(moveSearch.leafId, 'b1');
+  assert.ok(moveSearch.text.includes('branch one') && !moveSearch.text.includes('branch two'));
+
+  // activeLeafId pointing to a later entry: absent falls back to lastOwnLeafId; present later advances normally.
+  const laterEntries = [u('u1', null, 'start'), sideUsage('mu-later', 'u1', 'u2'), u('u2', 'u1', 'arrived')];
+  const withLater = writeAndRead(laterEntries);
+  assert.deepEqual(withLater.ids, ['u1', 'u2']);
+  assert.equal(withLater.search.leafId, 'u2');
+
+  // Real branch (no activeLeafId) still behaves as a branch and rejects incremental search extend.
+  const realBranch = writeAndRead([u('root', null, 'root'), a('b1', 'root', 'first'), a('b2', 'root', 'second')]);
+  assert.deepEqual(realBranch.ids, ['root', 'b2']);
+  assert.equal(SF.extendSearchIndexFromEntries([a('b2', 'root', 'second')], true, 'b1', 'omp-v1'), null);
+
+  // 3. Non-OMP profiles (pi, agy) ignore activeLeafId and remain completely unchanged.
+  const piFile = path.join(tmpDir, 'pd-v5p6-pi-unchanged.jsonl');
+  const piEntries = [
+    { type: 'session', version: 3, id: 'pi-s', cwd: '/tmp' },
+    u('u1', null, 'pi root'),
+    a('a1', 'u1', 'pi answer'),
+    sideUsage('mu1', 'u1', 'a1'),
+  ];
+  fs.writeFileSync(piFile, piEntries.map(line).join(''));
+  for (const prof of [piProfile, agyProfile]) {
+    SF.resetCaches();
+    assert.deepEqual(SF.readSessionMessages({ file: piFile, ...prof }).map(m => m.id), ['u1'],
+      `${prof.profileId} must treat last entry as leaf, ignoring OMP activeLeafId`);
+    const piSearch = SF.buildSearchIndexFromEntries(piEntries, prof.profileId);
+    assert.equal(piSearch.leafId, 'mu1');
+    assert.equal(SF.extendSearchIndexFromEntries([sideUsage('mu1', 'u1', 'a1')], true, 'a1', prof.profileId), null);
+  }
+});
+
 export {};

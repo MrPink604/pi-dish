@@ -16,9 +16,9 @@ import { catchupEffects } from './transcript-catchup.js';
 import type { CatchupEffects } from './transcript-catchup.js';
 import { TURN_ERROR_ENTRY_TYPE, turnErrorData } from './turn-error-entry.js';
 import {
-  MESSAGE_BUFFER_LIMIT, anchoredDigest, createProjectionState, messageVariant, normalizeSessionSource,
-  onResetCaches, parseSessionEntry, projectSessionEntry, readExact, sameFile, sameInodeUnchangedOrGrown,
-  stableAnchoredDigest, stepProjectionState,
+  MESSAGE_BUFFER_LIMIT, anchoredDigest, createProjectionState, entryActiveLeaf, messageVariant,
+  normalizeSessionSource, onResetCaches, parseSessionEntry, projectSessionEntry, readExact,
+  resolveTipLeaf, sameFile, sameInodeUnchangedOrGrown, stableAnchoredDigest, stepProjectionState,
 } from './session-files.js';
 import type { ProjectionState, SessionFileSource, SessionMessage } from './session-files.js';
 
@@ -39,13 +39,13 @@ const TOOL_RESULT_FAST_RE = /^\{"type":"message","id":"([A-Za-z0-9._-]+)","paren
 interface Checkpoint { nodeIdx: number; state: ProjectionState }
 interface ScannedLine {
   offset: number; length: number; flags: number; id: unknown; parentId: unknown;
-  isSession: boolean; checkpoint?: ProjectionState;
+  isSession: boolean; activeLeafId?: unknown; checkpoint?: ProjectionState;
 }
 interface OffsetIndex {
   file: string; variant: string; stats: fs.Stats; digest: Buffer | undefined; endsNl: boolean;
   capacity: number; count: number; offsets: Float64Array; lengths: Uint32Array; flags: Uint16Array;
   ids: unknown[]; parentIds: unknown[]; treeById: Map<unknown, number>; msgById: Map<unknown, number>;
-  tipLeafId: unknown; preTree: boolean; checkpoints: Checkpoint[]; taskNodes: number[];
+  tipLeafId: unknown; lastOwnLeafId: unknown; preTree: boolean; checkpoints: Checkpoint[]; taskNodes: number[];
   endState: ProjectionState; activeValid: boolean; activeLeafId: unknown; activeAtTip: boolean;
   activeMsgNodes: number[]; approxBytes: number;
 }
@@ -150,7 +150,9 @@ function matchFastToolResult(lineBuf: Buffer): RegExpExecArray | null {
   const len = lineBuf.length;
   if (len <= 512 || lineBuf[0] !== 123 || lineBuf[len - 1] !== 125) return null;
   const m = TOOL_RESULT_FAST_RE.exec(lineBuf.toString('utf8', 0, Math.min(len, 512)));
-  return m && m[3] !== 'task' && lineBuf.indexOf('"parentId":', Buffer.byteLength(m[0])) < 0 ? m : null;
+  if (!m || m[3] === 'task') return null;
+  const after = Buffer.byteLength(m[0]);
+  return lineBuf.indexOf('"parentId":', after) < 0 && lineBuf.indexOf('"activeLeafId":', Math.max(after, len - 256)) < 0 ? m : null;
 }
 
 function classifyAndStepLine(
@@ -199,7 +201,9 @@ function classifyAndStepLine(
       flags |= FLAG_VISIBLE;
     }
   } catch { /* Match parseMessageData try/catch semantics per line. */ }
-  return { offset, length: len, flags, id: raw.id, parentId: raw.parentId, isSession: raw.type === 'session' };
+  const out: ScannedLine = { offset, length: len, flags, id: raw.id, parentId: raw.parentId, isSession: raw.type === 'session' };
+  if (raw.activeLeafId !== undefined) out.activeLeafId = raw.activeLeafId;
+  return out;
 }
 
 async function scanRange(
@@ -254,7 +258,7 @@ async function scanRange(
   return { lines: out, endsNl, fastFooled };
 }
 
-function appendScannedLines(index: OffsetIndex, scanned: readonly ScannedLine[], state: ProjectionState): void {
+function appendScannedLines(index: OffsetIndex, scanned: readonly ScannedLine[], state: ProjectionState, profileId?: string): void {
   if (index.count + scanned.length > index.capacity) {
     let cap = index.capacity;
     while (cap < index.count + scanned.length) cap *= 2;
@@ -263,7 +267,7 @@ function appendScannedLines(index: OffsetIndex, scanned: readonly ScannedLine[],
     const f = new Uint16Array(cap); f.set(index.flags); index.flags = f;
     index.capacity = cap;
   }
-  let linearTip = index.activeValid && index.activeAtTip && !index.preTree && index.treeById.size > 0;
+  let linearTip = index.activeValid && index.activeAtTip && !index.preTree && index.treeById.size > 0 && index.tipLeafId === index.activeLeafId;
   let curTip = index.tipLeafId;
   for (const item of scanned) {
     const idx = index.count++;
@@ -272,17 +276,21 @@ function appendScannedLines(index: OffsetIndex, scanned: readonly ScannedLine[],
     if (item.checkpoint) index.checkpoints.push({ nodeIdx: idx + 1, state: item.checkpoint });
     if (item.flags & (FLAG_TASK_CALL | FLAG_TASK_RESULT)) index.taskNodes.push(idx);
     if ((item.flags & FLAG_VISIBLE) && item.id) index.msgById.set(item.id, idx);
+    let sideSameLeaf = false;
     if (!item.isSession && item.id) {
       if (item.parentId === undefined) {
         index.preTree = true; linearTip = false;
       } else {
-        if (linearTip && (item.parentId !== curTip || index.treeById.has(item.id))) linearTip = false;
+        const next = entryActiveLeaf(item, profileId);
+        sideSameLeaf = next !== item.id && next === curTip;
+        if (linearTip && (index.treeById.has(item.id) || (!sideSameLeaf && (next !== item.id || item.parentId !== curTip)))) linearTip = false;
         index.treeById.set(item.id, idx);
-        curTip = item.id;
-        index.tipLeafId = item.id;
+        curTip = next;
+        index.tipLeafId = next;
+        if (next === item.id) index.lastOwnLeafId = item.id;
       }
     }
-    if (linearTip && (item.flags & FLAG_VISIBLE)) index.activeMsgNodes.push(idx);
+    if (linearTip && !sideSameLeaf && (item.flags & FLAG_VISIBLE)) index.activeMsgNodes.push(idx);
   }
   index.endState = state;
   if (linearTip) index.activeLeafId = index.tipLeafId;
@@ -300,13 +308,14 @@ function resolveActiveNodes(index: OffsetIndex, leafOverride?: unknown): number[
     index.activeMsgNodes = out; index.activeLeafId = undefined; index.activeAtTip = true; index.activeValid = true;
     return out;
   }
-  let leafId: unknown = index.tipLeafId;
+  const resolvedTip = resolveTipLeaf(index.tipLeafId, index.lastOwnLeafId, id => index.treeById.has(id));
+  let leafId: unknown = resolvedTip;
   if (leafOverride !== undefined) {
     if (leafOverride !== null && !index.treeById.has(leafOverride)) throw new Error(`Session tree leaf not found: ${leafOverride}`);
     leafId = leafOverride;
   }
   let active: Set<unknown> | null = null;
-  if (leafId === null && leafOverride === null) {
+  if (leafId === null && (leafOverride === null || index.treeById.size > 0)) {
     active = new Set();
   } else if (leafId) {
     active = new Set();
@@ -324,7 +333,7 @@ function resolveActiveNodes(index: OffsetIndex, leafOverride?: unknown): number[
   }
   index.activeMsgNodes = out;
   index.activeLeafId = active ? leafId : undefined;
-  index.activeAtTip = leafOverride === undefined || (leafId !== null && leafId === index.tipLeafId);
+  index.activeAtTip = leafOverride === undefined || leafId === resolvedTip;
   index.activeValid = true;
   return out;
 }
@@ -347,7 +356,7 @@ async function extendOffsetIndex(index: OffsetIndex, candidate: SessionFileSourc
       if (!d || !sameInodeUnchangedOrGrown(stats, fs.fstatSync(fd))) return false;
       nextDigest = d;
     }
-    appendScannedLines(index, lines, nextState);
+    appendScannedLines(index, lines, nextState, candidate.profileId);
     index.stats = stats; index.digest = nextDigest; index.endsNl = endsNl;
     return true;
   } finally { fs.closeSync(fd); }
@@ -364,7 +373,7 @@ async function buildOffsetIndex(candidate: SessionFileSource, variant: string): 
     const index: OffsetIndex = {
       file, variant, stats, digest: undefined, endsNl: false,
       capacity: cap, count: 0, offsets: new Float64Array(cap), lengths: new Uint32Array(cap), flags: new Uint16Array(cap),
-      ids: [], parentIds: [], treeById: new Map(), msgById: new Map(), tipLeafId: null, preTree: false,
+      ids: [], parentIds: [], treeById: new Map(), msgById: new Map(), tipLeafId: null, lastOwnLeafId: null, preTree: false,
       checkpoints: [{ nodeIdx: 0, state: createProjectionState() }], taskNodes: [], endState: createProjectionState(),
       activeValid: false, activeLeafId: undefined, activeAtTip: false, activeMsgNodes: [], approxBytes: 4096,
     };
@@ -374,7 +383,7 @@ async function buildOffsetIndex(candidate: SessionFileSource, variant: string): 
     let endsNl = false, fastFooled = 0;
     try {
       buildCountForTest++;
-      ({ endsNl, fastFooled } = await scanRange(fd, 0, stats.size, 0, candidate, state, cacheConfig, allowFast, (batch, st) => appendScannedLines(index, batch, st)));
+      ({ endsNl, fastFooled } = await scanRange(fd, 0, stats.size, 0, candidate, state, cacheConfig, allowFast, (batch, st) => appendScannedLines(index, batch, st, candidate.profileId)));
     } finally { fs.closeSync(fd); }
     const verified = stableAnchoredDigest(file, stats, preDigest);
     if (!verified || !sameInodeUnchangedOrGrown(stats, fs.statSync(file))) continue;

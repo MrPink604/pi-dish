@@ -2487,4 +2487,200 @@ test('async re-index Round 1 guards: main yield, offset-index pause, post-cache 
   }
 });
 
+test('pd-v5p6: 20 OMP turns with side predictions never full-reindex, real moves do, and pre-deploy saved indexes self-correct without mass re-index', async (t) => {
+  index.resetForTests();
+  sessionFiles.resetCaches();
+  const ompDir = path.join(tmpHome, '.omp', 'agent', 'sessions', '--proj--');
+  fs.mkdirSync(ompDir, { recursive: true });
+  const ompSource = (file: string) => sourceForIdentity('omp', nativeId(path.basename(file, '.jsonl')), file);
+  const line = (entry: Record<string, unknown>) => JSON.stringify(entry) + '\n';
+  const withAsyncBytes = <T>(n: number, fn: () => T): T => {
+    process.env.PI_DISH_INDEX_ASYNC_BYTES = String(n);
+    try { return fn(); } finally { delete process.env.PI_DISH_INDEX_ASYNC_BYTES; }
+  };
+
+  // 1. 20 consecutive OMP turns each with a side-request prediction (parentId = older anchor, activeLeafId = tip after title_change/recap/custom).
+  const turnsFile = path.join(ompDir, 'omp-20-turns.jsonl');
+  const turnsSrc = ompSource(turnsFile);
+  fs.writeFileSync(turnsFile, [
+    line({ type: 'session', version: 3, id: 'omp-20-turns', cwd: '/proj/omp', timestamp: '2026-12-24T10:00:00.000Z' }),
+    line({ type: 'message', id: 'u0', parentId: null, timestamp: '2026-12-24T10:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'seed prompt' }] } }),
+    line({ type: 'message', id: 'a0', parentId: 'u0', timestamp: '2026-12-24T10:00:02.000Z', message: { role: 'assistant', provider: 'anthropic', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: 'seed reply' }], usage: { input: 20, output: 10, totalTokens: 30 } } }),
+  ].join(''));
+  index.scanSessions([turnsSrc]);
+
+  const origOpen = fs.openSync, origRead = fs.readSync, origClose = fs.closeSync;
+  const trackedFds = new Set<number>();
+  let fullReadsFromStart = 0;
+  const openMock = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    const fd = origOpen(...args);
+    if (args[0] === turnsFile && args[1] === 'r') trackedFds.add(fd);
+    return fd;
+  });
+  const readMock = t.mock.method(fs, 'readSync', (fd: number, buf: NodeJS.ArrayBufferView, offset: number, len: number, pos: number | null) => {
+    if (trackedFds.has(fd) && (pos === 0 || pos === null)) fullReadsFromStart++;
+    return origRead(fd, buf, offset, len, pos);
+  });
+  const closeMock = t.mock.method(fs, 'closeSync', (fd: number) => { trackedFds.delete(fd); return origClose(fd); });
+  let leaf = 'a0', anchor = 'a0';
+  try {
+    const leafAdvancers = ['title_change', 'recap', 'custom'] as const;
+    for (let i = 1; i <= 20; i++) {
+      const uid = `u${i}`, aid = `a${i}`, mid = `adv${i}`, pid = `pred${i}`;
+      const advType = leafAdvancers[i % leafAdvancers.length];
+      const turnLines = [
+        line({ type: 'message', id: uid, parentId: leaf, timestamp: `2026-12-24T10:01:${String(i).padStart(2, '0')}.000Z`, message: { role: 'user', content: [{ type: 'text', text: `question_${i}` }] } }),
+        line({ type: 'message', id: aid, parentId: uid, timestamp: `2026-12-24T10:02:${String(i).padStart(2, '0')}.000Z`, message: { role: 'assistant', provider: 'anthropic', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: `answer_${i}` }], usage: { input: 20 + i, output: 10, totalTokens: 30 + i } } }),
+        line({ type: advType, id: mid, parentId: aid, timestamp: `2026-12-24T10:02:${String(i).padStart(2, '0')}.500Z`, ...(advType === 'custom' ? { customType: 'meta', data: {} } : {}) }),
+        line({ type: 'model_usage', id: pid, parentId: anchor, activeLeafId: mid, purpose: 'composer-prediction', timestamp: `2026-12-24T10:02:${String(i).padStart(2, '0')}.900Z` }),
+      ];
+      fs.appendFileSync(turnsFile, turnLines.join(''));
+      const scan = withAsyncBytes(1024, () => index.scanSessions([turnsSrc]));
+      assert.equal(scan.indexing, false, `turn ${i} must extend incrementally without queueing full re-index`);
+      assert.equal(present(scan.infos.get(turnsFile)).messageCount, i + 1);
+      anchor = aid;
+      leaf = mid;
+    }
+    assert.equal(fullReadsFromStart, 0, '20 OMP turns with side predictions must trigger zero full reads from offset 0');
+  } finally {
+    openMock.mock.restore(); readMock.mock.restore(); closeMock.mock.restore();
+  }
+
+  // Incremental info, usage, and search text after 20 turns must deep-equal a cold full re-index.
+  const incInfo = present(index.scanSessions([turnsSrc]).infos.get(turnsFile));
+  const incText = index.getSearchText(turnsSrc);
+  assert.ok(incText.includes('question_20') && incText.includes('answer_20'));
+  const coldHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-idx-cold-'));
+  const prevHome = process.env.HOME;
+  try {
+    process.env.HOME = coldHome;
+    const coldScan = withAsyncBytes(0, () => index.scanSessions([turnsSrc]));
+    const coldInfo = present(coldScan.infos.get(turnsFile));
+    const coldText = index.getSearchText(turnsSrc);
+    assert.deepEqual(incInfo, coldInfo, 'incremental info and usage equal cold full re-index');
+    assert.equal(incText, coldText, 'incremental search text equals cold full re-index');
+    index.resetForTests();
+  } finally {
+    process.env.HOME = prevHome;
+    fs.rmSync(coldHome, { recursive: true, force: true });
+  }
+
+  // Real move via activeLeafId to earlier node (a5) MUST trigger full re-index and update search text.
+  fs.appendFileSync(turnsFile, line({ type: 'model_usage', id: 'mu-move-back', parentId: leaf, activeLeafId: 'a5', purpose: 'title' }));
+  const movedScan = withAsyncBytes(1024, () => index.scanSessions([turnsSrc]));
+  assert.equal(movedScan.indexing, true, 'activeLeafId pointing to another node triggers full re-index');
+  await index.waitForReindex(turnsFile);
+  const movedText = index.getSearchText(turnsSrc);
+  assert.ok(movedText.includes('answer_5') && !movedText.includes('answer_20'), 'activeLeafId move drops messages past target leaf');
+
+  // 2. Pre-deploy saved indexes: stale OMP side-entry leafId self-corrects (sync <8 MiB via scanSessions and getSearchText,
+  //    and async >=8 MiB), healthy pre-deploy OMP and Pi rows do NOT re-index, and downgrade schema versions stay unchanged.
+  index.resetForTests();
+  sessionFiles.resetCaches();
+  const staleSmall = path.join(ompDir, 'predeploy-stale-small.jsonl');
+  const staleDirect = path.join(ompDir, 'predeploy-stale-direct.jsonl');
+  const staleLarge = path.join(ompDir, 'predeploy-stale-large.jsonl');
+  const healthyOmp = path.join(ompDir, 'predeploy-healthy-omp.jsonl');
+  const piFile = path.join(sessionsDir, 'predeploy-pi-activeleaf.jsonl');
+  const staleEntries = (tag: string, pad = '') => [
+    line({ type: 'session', version: 3, id: tag, cwd: '/proj/omp' }),
+    line({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: `${tag}_root ${pad}` }] } }),
+    line({ type: 'message', id: 'a1', parentId: 'u1', message: { role: 'assistant', content: [{ type: 'text', text: `${tag}_missing_before_fix` }] } }),
+    line({ type: 'model_usage', id: 'mu1', parentId: 'u1', activeLeafId: 'a1', purpose: 'composer-prediction' }),
+  ].join('');
+  fs.writeFileSync(staleSmall, staleEntries('small'));
+  fs.writeFileSync(staleDirect, staleEntries('direct'));
+  fs.writeFileSync(staleLarge, staleEntries('large', 'x'.repeat(3000)));
+  fs.writeFileSync(healthyOmp, [
+    line({ type: 'session', version: 3, id: 'healthy', cwd: '/proj/omp' }),
+    line({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'healthy_omp_text' }] } }),
+  ].join(''));
+  fs.writeFileSync(piFile, staleEntries('pi'));
+  const sources = [ompSource(staleSmall), ompSource(staleDirect), ompSource(staleLarge), ompSource(healthyOmp), sourceForFile(piFile)];
+  withAsyncBytes(0, () => index.scanSessions(sources));
+  index.resetForTests();
+
+  // Simulate pre-deploy text.ndjson rows: strip `al`, and corrupt the three stale OMP rows to pre-fix `l: "mu1"` & truncated text.
+  const textPath = path.join(indexDir, 'text.ndjson');
+  const metaPath = path.join(indexDir, 'meta.ndjson');
+  const parseValidRecords = (file: string): TestRecord[] => fs.readFileSync(file, 'utf8').split('\n').flatMap(raw => {
+    if (!raw.trim()) return [];
+    try { return [record(JSON.parse(raw))]; } catch { return []; }
+  });
+  const ourFiles = new Set([staleSmall, staleDirect, staleLarge, healthyOmp, piFile]);
+  const rewrittenText = fs.readFileSync(textPath, 'utf8').split('\n').filter(Boolean).map(raw => {
+    let row: TestRecord;
+    try { row = record(JSON.parse(raw)); } catch { return raw; }
+    if (row.del || !ourFiles.has(String(row.f))) return JSON.stringify(row);
+    assert.equal(row.ver, 3, 'TEXT_SCHEMA_VERSION stays 3 for downgrade safety');
+    assert.equal(row.al, 1, 'new rows record optional al: 1 marker');
+    delete row.al;
+    if (row.f === staleSmall || row.f === staleDirect || row.f === staleLarge) {
+      row.l = 'mu1';
+      row.t = 'truncated_predeploy_only_root';
+    }
+    return JSON.stringify(row);
+  }).join('\n') + '\n';
+  fs.writeFileSync(textPath, rewrittenText);
+  const metaRowsBefore = parseValidRecords(metaPath);
+  assert.equal(lastLiveRecord(metaRowsBefore, healthyOmp).ver, 18, 'META_SCHEMA_VERSION stays 18 (no bump)');
+
+  sessionFiles.resetCaches();
+  // Spy on fs.openSync to prove healthyOmp & piFile never re-index (and healthyOmp checks tail only once).
+  let healthyOpens = 0, piOpens = 0;
+  const openSpy = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (args[0] === healthyOmp) healthyOpens++;
+    if (args[0] === piFile) piOpens++;
+    return origOpen(...args);
+  });
+  try {
+    // 2a. Direct getSearchText on pre-deploy stale row self-corrects without waiting for scanSessions.
+    const directText = withAsyncBytes(0, () => index.getSearchText(ompSource(staleDirect)));
+    assert.ok(directText.includes('direct_missing_before_fix'), 'getSearchText self-corrects pre-deploy stale OMP leaf');
+
+    // 2b. scanSessions self-corrects staleSmall (sync) & staleLarge (async), while skipping healthyOmp & piFile.
+    const scan = withAsyncBytes(2048, () => index.scanSessions([ompSource(staleSmall), ompSource(staleLarge), ompSource(healthyOmp), sourceForFile(piFile)]));
+    assert.equal(scan.indexing, true, 'large stale OMP row queues non-blocking async re-index');
+    assert.ok(index.getSearchText(ompSource(staleSmall)).includes('small_missing_before_fix'), 'small stale OMP row self-corrected synchronously');
+    await index.waitForReindex(staleLarge);
+    assert.ok(index.getSearchText(ompSource(staleLarge)).includes('large_missing_before_fix'), 'large stale OMP row self-corrected asynchronously');
+
+    assert.equal(healthyOpens, 1, 'healthy pre-deploy OMP row reads tail once and does not re-index');
+    assert.equal(piOpens, 0, 'Pi pre-deploy row does zero tail reads and zero re-indexes');
+    // Second scan on healthyOmp must do zero further tail reads even after tailCache eviction (activeLeafChecked = true in memory).
+    sessionFiles.resetCaches();
+    const scan2 = withAsyncBytes(2048, () => withBudget(0, () => index.scanSessions([ompSource(healthyOmp), ompSource(staleSmall), ompSource(staleLarge), sourceForFile(piFile)])));
+    assert.equal(scan2.indexing, false);
+    assert.equal(healthyOpens, 1, 'subsequent scans of healthy pre-deploy OMP row do zero tail reads');
+    assert.equal(index.getSearchText(ompSource(healthyOmp)), 'healthy_omp_text');
+    assert.ok(!index.getSearchText(sourceForFile(piFile)).includes('pi_missing_before_fix'), 'Pi session behavior unchanged');
+  } finally {
+    openSpy.mock.restore();
+  }
+
+  // After flushing and restarting, upgraded rows carry al: 1 and corrected leafId "a1", doing zero tail reads on next start.
+  index.resetForTests();
+  sessionFiles.resetCaches();
+  const upgradedRows = parseValidRecords(textPath);
+  for (const f of [staleSmall, staleDirect, staleLarge]) {
+    const r = lastLiveRecord(upgradedRows, f);
+    assert.equal(r.l, 'a1', `${path.basename(f)} persisted corrected leafId`);
+    assert.equal(r.al, 1, `${path.basename(f)} persisted al: 1`);
+  }
+  let upgradedOpens = 0;
+  const openSpy2 = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (args[0] === staleSmall) upgradedOpens++;
+    return origOpen(...args);
+  });
+  try {
+    const afterRestart = withBudget(0, () => index.scanSessions([ompSource(staleSmall)]));
+    assert.equal(afterRestart.indexing, false);
+    assert.equal(upgradedOpens, 0, 'upgraded al:1 row does zero tail reads after restart');
+  } finally {
+    openSpy2.mock.restore();
+    for (const f of [turnsFile, staleSmall, staleDirect, staleLarge, healthyOmp, piFile]) fs.rmSync(f, { force: true });
+    index.resetForTests();
+  }
+});
+
 export {};

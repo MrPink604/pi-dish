@@ -107,6 +107,13 @@ export declare function readSessionFileEntries(file: string, stats?: fs.Stats, p
     endsNl: boolean;
 };
 export declare function getSessionInfo(filePath: string | SessionFileSource): SessionInfo;
+/** OMP's active leaf after `entry` (`PQ` in omp SessionTree); non-OMP profiles always advance to `entry.id`. */
+export declare function entryActiveLeaf(entry: {
+    readonly id?: unknown;
+    readonly activeLeafId?: unknown;
+}, profileId?: string): unknown;
+/** Fallback when an OMP side entry's activeLeafId does not exist in the tree (`QMe` in omp SessionTree). */
+export declare function resolveTipLeaf(tipLeafId: unknown, lastOwnLeafId: unknown, hasId: (id: unknown) => boolean): unknown;
 export declare function parseSessionEntry(line: string): unknown;
 /** The next prompt omp predicted for its latest finished turn; `text` is null when that turn has none to offer. */
 export interface PromptPrediction {
@@ -159,13 +166,13 @@ export declare function readSessionSearchText(filePath: string | SessionFileSour
 };
 export declare const SEARCH_TEXT_SESSION_CAP = 4000000;
 /** Streaming search-text accumulator shared by sync, delta, and chunked full indexing. */
-export declare function createSearchIndexBuilder(trackTree?: boolean): {
+export declare function createSearchIndexBuilder(trackTree?: boolean, profileId?: string): {
     add(raw: unknown): void;
     finish(): SessionSearchProjection;
 };
-export declare function buildSearchTextFromContent(content: string): string;
-export declare function buildSearchIndexFromEntries(entries: SessionEntries): SessionSearchProjection;
-export declare function extendSearchIndexFromEntries(entries: SessionEntries, tree: boolean, leafId: string | null): SessionSearchProjection | null;
+export declare function buildSearchTextFromContent(content: string, profileId?: string): string;
+export declare function buildSearchIndexFromEntries(entries: SessionEntries, profileId?: string): SessionSearchProjection;
+export declare function extendSearchIndexFromEntries(entries: SessionEntries, tree: boolean, leafId: string | null, profileId?: string): SessionSearchProjection | null;
 export declare function buildIndexedUsageFromContent(content: string, candidate?: SessionFileProfile): IndexedUsage;
 export declare function buildIndexedUsageFromEntries(entries: SessionEntries, candidate?: SessionFileProfile, estimateCost?: UsageCostEstimator): IndexedUsage;
 /** O(delta) for append-only files; requires `state` and mutates `usage`. */

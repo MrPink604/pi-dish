@@ -1010,4 +1010,178 @@ test('pd-8zc6: damaged toolResult cut off at "}" falls back to slow parse for re
   } finally { fs.readSync = origRead; }
 });
 
+test('pd-v5p6: offset index & HTTP /messages preserve OMP activeLeafId across small, >16 MiB, inactive, and live sessions', async () => {
+  const { createSessionReadHandlers }: typeof import('../lib/session-read-handlers.js') = require('../lib/session-read-handlers.js');
+  const { BridgeSession }: typeof import('../lib/bridge-session.js') = require('../lib/bridge-session.js');
+
+  const u = (id: string, parentId: string | null, text: string, extra: Record<string, unknown> = {}) =>
+    jline({ type: 'message', id, parentId, message: { role: 'user', content: [{ type: 'text', text }] }, ...extra });
+  const a = (id: string, parentId: string | null, text: string, extra: Record<string, unknown> = {}) =>
+    jline({ type: 'message', id, parentId, message: { role: 'assistant', provider: 'anthropic', model: 'claude-tiered', content: [{ type: 'text', text }], usage: { input: 10, output: 5, totalTokens: 15 } }, ...extra });
+  const sideUsage = (id: string, parentId: string | null, activeLeafId: unknown, purpose = 'composer-prediction') =>
+    jline({ type: 'model_usage', id, parentId, purpose, activeLeafId });
+  const sampling = (id: string, parentId: string | null, activeLeafId: unknown) =>
+    jline({ type: 'sampling_change', id, parentId, activeLeafId });
+  const bulkyToolBranch = (id: string, parentId: string | null, activeLeafId: unknown) =>
+    jline({ type: 'message', id, parentId, message: { role: 'toolResult', toolCallId: `tc_${id}`, toolName: 'bash', content: [{ type: 'text', text: 'b'.repeat(700) }] }, activeLeafId });
+
+  // 1. Offset-index direct + warm extend + fast-path bulky toolResult guard + real move without rebuild + Pi unchanged.
+  const prevMin = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
+  try {
+    SF.resetCaches();
+    const file = path.join(tmpDir, 'pd-v5p6-oi.jsonl');
+    const src = makeSource(file, true);
+    fs.writeFileSync(file, [
+      jline({ type: 'session', version: 3, id: 'pd-v5p6-oi', cwd: '/tmp' }),
+      u('u1', null, 'turn 1'),
+      a('a1', 'u1', 'reply 1'),
+      jline({ type: 'title_change', id: 'tc1', parentId: 'a1' }),
+      sideUsage('mu1', 'a1', 'tc1'),
+    ].join(''));
+    await assertFullParity(src, [undefined, 'a1', 'tc1'], ['u1', 'a1']);
+    assert.equal(OI.offsetIndexMetrics().builds, 1);
+
+    // Append bulky toolResult with activeLeafId FIRST and read immediately so fast-path must reject it.
+    fs.appendFileSync(file, bulkyToolBranch('tb1', 'u1', 'tc1'));
+    const afterBulky = await OI.readSessionPageAsync(src, { limit: 20 });
+    assert.deepEqual(afterBulky.pageMessages.map(m => m.id), ['u1', 'a1'], 'bulky toolResult with activeLeafId must bypass fast path and preserve leaf');
+    assert.equal(OI.offsetIndexMetrics().builds, 1);
+
+    // Append sampling_change, recap/custom + side entries, then normal turn.
+    fs.appendFileSync(file, [
+      sampling('sc1', 'a1', 'tc1'),
+      jline({ type: 'recap', id: 'rc1', parentId: 'tc1' }),
+      sideUsage('mu2', 'a1', 'rc1', 'title'),
+      jline({ type: 'custom', id: 'cu1', parentId: 'rc1', customType: 'meta', data: {} }),
+      sideUsage('mu3', 'a1', 'cu1', 'task-label'),
+      sideUsage('mu4', 'rc1', 'cu1', 'auto-thinking'),
+      u('u2', 'cu1', 'turn 2'),
+      a('a2', 'u2', 'reply 2'),
+      sideUsage('mu5', 'u2', 'a2'),
+    ].join(''));
+    const page2 = await OI.readSessionPageAsync(src, { limit: 20 });
+    assert.deepEqual(page2.pageMessages.map(m => m.id), ['u1', 'a1', 'u2', 'a2']);
+    assert.equal(OI.offsetIndexMetrics().builds, 1, 'warm side entries + normal appends extend without rebuilding offset index');
+    await assertFullParity(src, [undefined, 'u2', 'tb1'], ['u1', 'a2', 'tb1']);
+
+    // Real move via activeLeafId to earlier node a1 -> switches branch without rebuilding offset index.
+    fs.appendFileSync(file, sideUsage('mu-move', 'a2', 'a1'));
+    const moved = await OI.readSessionPageAsync(src, { limit: 20 });
+    assert.deepEqual(moved.pageMessages.map(m => m.id), ['u1', 'a1']);
+    assert.equal(OI.offsetIndexMetrics().builds, 1, 'activeLeafId branch move recomputes active path without rebuild');
+    await assertFullParity(src, [undefined, 'a2'], ['u1', 'a1']);
+
+    // activeLeafId: null -> empty branch; then new root entry recovers.
+    fs.appendFileSync(file, sideUsage('mu-null', 'a1', null));
+    const empty = await OI.readSessionPageAsync(src, { limit: 20 });
+    assert.equal(empty.totalMessages, 0);
+    assert.deepEqual(empty.pageMessages, []);
+    await assertFullParity(src, [undefined, null, 'a1'], ['u1']);
+    fs.appendFileSync(file, u('u3', null, 'new root'));
+    assert.deepEqual((await OI.readSessionPageAsync(src, { limit: 20 })).pageMessages.map(m => m.id), ['u3']);
+
+    // Unknown activeLeafId falls back to lastOwnLeafId (u3), and a subsequent entry anchored at the missing id must not keep u3 on its chain; a real branch still branches.
+    fs.appendFileSync(file, sideUsage('mu-unknown', 'u3', 'no-such-id'));
+    assert.deepEqual((await OI.readSessionPageAsync(src, { limit: 20 })).pageMessages.map(m => m.id), ['u3']);
+    fs.appendFileSync(file, u('u4', 'no-such-id', 'orphan root'));
+    assert.deepEqual((await OI.readSessionPageAsync(src, { limit: 20 })).pageMessages.map(m => m.id), ['u4']);
+    await assertFullParity(src, [undefined], ['u3', 'u4']);
+    fs.appendFileSync(file, a('b-real', 'u1', 'real branch'));
+    assert.deepEqual((await OI.readSessionPageAsync(src, { limit: 20 })).pageMessages.map(m => m.id), ['u1', 'b-real']);
+    await assertFullParity(src, [undefined], ['u1', 'b-real']);
+
+    // Pi profile stays unchanged (ignores activeLeafId, last entry is leaf).
+    const piFile = path.join(tmpDir, 'pd-v5p6-oi-pi.jsonl');
+    const piSrc = makeSource(piFile, false);
+    fs.writeFileSync(piFile, [
+      jline({ type: 'session', version: 3, id: 'pd-v5p6-oi-pi', cwd: '/tmp' }),
+      u('u1', null, 'pi 1'),
+      a('a1', 'u1', 'pi 2'),
+      sideUsage('mu1', 'u1', 'a1'),
+    ].join(''));
+    const piPage = await OI.readSessionPageAsync(piSrc, { limit: 20 });
+    assert.deepEqual(piPage.pageMessages.map(m => m.id), ['u1']);
+    await assertFullParity(piSrc, [undefined], ['u1']);
+  } finally {
+    if (prevMin === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    else process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMin;
+  }
+
+  // 2. HTTP /messages cases on the real 16 MiB threshold: small (<16 MiB) and large (>16 MiB),
+  //    each across inactive, live with treeRead, and live without treeRead.
+  const prevMinHttp = process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+  const smallFile = path.join(tmpDir, 'pd-v5p6-http-small.jsonl');
+  const largeFile = path.join(tmpDir, 'pd-v5p6-http-large.jsonl');
+  try {
+    const tailRows = [
+      u('u-last', 'anchor', 'visible question'),
+      a('a-last', 'u-last', 'visible answer'),
+      jline({ type: 'title_change', id: 'tc-last', parentId: 'a-last' }),
+      sideUsage('mu-last', 'anchor', 'tc-last'),
+    ].join('');
+    fs.writeFileSync(smallFile, [
+      jline({ type: 'session', version: 3, id: 'http-small', cwd: '/tmp' }),
+      u('anchor', null, 'opening'),
+      tailRows,
+    ].join(''));
+    // Build an actual >16 MiB transcript so default isOffsetIndexCandidate() takes the offset-index path.
+    const padChunk = 'p'.repeat(16_800);
+    const fd = fs.openSync(largeFile, 'w');
+    try {
+      fs.writeSync(fd, jline({ type: 'session', version: 3, id: 'http-large', cwd: '/tmp' }));
+      let prev: string | null = null;
+      for (let i = 0; i < 1010; i++) {
+        const id = i === 1009 ? 'anchor' : `pad${i}`;
+        fs.writeSync(fd, jline({ type: 'message', id, parentId: prev, message: { role: 'toolResult', toolCallId: `tc${i}`, toolName: 'bash', content: [{ type: 'text', text: padChunk }] } }));
+        prev = id;
+      }
+      fs.writeSync(fd, tailRows);
+    } finally { fs.closeSync(fd); }
+
+    assert.equal(OI.isOffsetIndexCandidate(makeSource(smallFile, true)), false, 'small fixture uses sync session-files path');
+    assert.equal(OI.isOffsetIndexCandidate(makeSource(largeFile, true)), true, 'large fixture (>16 MiB) uses offset-index path');
+
+    for (const [label, filePath, expectedTotal] of [['small', smallFile, 3], ['large', largeFile, 1012]] as const) {
+      for (const mode of ['inactive', 'live-with-treeRead', 'live-without-treeRead'] as const) {
+        SF.resetCaches();
+        const fakeBridge = Object.create(BridgeSession.prototype) as Record<string, unknown>;
+        fakeBridge.capabilities = { treeRead: mode === 'live-with-treeRead' };
+        fakeBridge.readTreeLeaf = async () => ({ leafId: 'tc-last' });
+        const source = { file: filePath, profileId: 'omp-v1', profileVersion: 1, harnessId: 'omp', nativeSessionId: `omp-${label}`, routeId: `omp-${label}`, sessionKey: `omp-${label}`, parentSession: null };
+        const handlers = createSessionReadHandlers({
+          ownership: {
+            liveSessionHistoryPending: () => false,
+            getRegisteredSession: () => mode === 'inactive' ? undefined : { id: source.routeId, capabilities: { treeRead: mode === 'live-with-treeRead' } },
+            getRPCSession: () => undefined,
+            getLiveSession: async () => mode === 'inactive' ? null : fakeBridge,
+            describeRuntime: () => ({}),
+            liveSourceObservations: () => [],
+          } as never,
+          catalog: { parseSessionFile: () => ({ name: label, model: null, cwd: '/tmp' }) } as never,
+          findSessionSource: () => source as never,
+        });
+        let statusCode = 200, body: Record<string, unknown> = {};
+        const res = {
+          writableEnded: false, on() {}, off() {},
+          status(c: number) { statusCode = c; return res; },
+          json(b: Record<string, unknown>) { body = b; res.writableEnded = true; },
+        };
+        await handlers.messages({ params: { id: source.routeId }, query: { limit: '5', view: 'client' } } as never, res as never, (() => {}) as never);
+        assert.equal(statusCode, 200, `${label}/${mode} status: ${JSON.stringify(body)}`);
+        assert.equal(body.totalMessages, expectedTotal, `${label}/${mode} totalMessages must include messages after anchor`);
+        const tailIds = (body.messages as Array<{ id: string }>).slice(-3).map(m => m.id);
+        assert.deepEqual(tailIds, ['anchor', 'u-last', 'a-last'], `${label}/${mode} must not drop messages after side-entry anchor`);
+      }
+    }
+  } finally {
+    fs.rmSync(smallFile, { force: true });
+    fs.rmSync(largeFile, { force: true });
+    if (prevMinHttp === undefined) delete process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES;
+    else process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = prevMinHttp;
+    SF.resetCaches();
+  }
+});
+
 export {};

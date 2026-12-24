@@ -1,11 +1,11 @@
 ---
 id: pd-v5p6
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-24T15:53:15Z
 type: bug
-priority: 2
+priority: 1
 assignee: MrPink604
 tags: [perf, omp]
 ---
