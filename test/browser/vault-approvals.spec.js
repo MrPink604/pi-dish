@@ -214,31 +214,41 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
             return route.continue();
         });
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-        const headerBtn = page.locator('#btnSessionVault');
-        await (0, fixtures_js_1.expect)(headerBtn).toBeVisible();
-        await (0, fixtures_js_1.expect)(headerBtn).toHaveAttribute('aria-label', 'Attach vault credentials');
-        // Desktop button sits before .session-actions, never inside it.
+        // Header key button and mobile Vault chip are gone; composer key sits beside paperclip and mic.
+        await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault, #sessionVaultBadge, #sessionVaultChip')).toHaveCount(0);
+        const vaultBtn = page.locator('#btnComposerVault');
+        await (0, fixtures_js_1.expect)(vaultBtn).toBeVisible();
+        await (0, fixtures_js_1.expect)(vaultBtn).toHaveAttribute('aria-label', 'Attach vault credentials');
         const placement = await page.evaluate(() => {
-            const btn = document.getElementById('btnSessionVault');
-            const actions = document.querySelector('.session-actions');
-            return { inside: !!actions?.contains(btn), before: btn?.nextElementSibling === actions };
+            const btn = document.getElementById('btnComposerVault'), attach = document.getElementById('btnAttach'), mic = document.getElementById('btnMic');
+            const tools = document.querySelector('.composer-tools');
+            const bs = getComputedStyle(btn), as = getComputedStyle(attach);
+            const bSvg = btn.querySelector('svg'), aSvg = attach.querySelector('svg');
+            return {
+                inTools: tools.contains(btn), afterMic: mic.nextElementSibling === btn,
+                sameSize: Math.round(btn.getBoundingClientRect().width) === Math.round(attach.getBoundingClientRect().width)
+                    && Math.round(btn.getBoundingClientRect().height) === Math.round(attach.getBoundingClientRect().height),
+                sameSvg: Math.round(bSvg.getBoundingClientRect().width) === Math.round(aSvg.getBoundingClientRect().width)
+                    && bSvg.getAttribute('stroke-width') === aSvg.getAttribute('stroke-width') && bSvg.getAttribute('fill') === 'none',
+                sameChrome: bs.color === as.color && bs.backgroundColor === as.backgroundColor && bs.borderColor === as.borderColor,
+            };
         });
-        (0, fixtures_js_1.expect)(placement).toEqual({ inside: false, before: true });
-        await headerBtn.click();
+        (0, fixtures_js_1.expect)(placement).toEqual({ inTools: true, afterMic: true, sameSize: true, sameSvg: true, sameChrome: true });
+        await vaultBtn.click();
         const panel = page.locator('.vault-panel');
         await (0, fixtures_js_1.expect)(panel).toBeVisible();
-        // Desktop panel opened from the session key button sits below the header, right-aligned near the button, leaving the title uncovered.
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-head svg.vault-key-icon')).toHaveCount(1);
+        // Desktop panel opened from the composer key sits just above the composer, left-aligned with it, and never covers typing.
         const desktopPos = await page.evaluate(() => {
             const p = document.querySelector('.vault-panel');
             const pr = p.getBoundingClientRect();
-            const b = document.getElementById('btnSessionVault').getBoundingClientRect();
-            const t = document.getElementById('sessionName').getBoundingClientRect();
-            return { panelTop: pr.top, panelLeft: pr.left, panelRight: pr.right, btnRight: b.right, titleBottom: t.bottom, maxHeight: p.style.maxHeight };
+            const box = document.querySelector('.composer-box').getBoundingClientRect();
+            return { panelTop: pr.top, panelBottom: pr.bottom, panelLeft: pr.left, boxTop: box.top, boxLeft: box.left, bottom: p.style.bottom };
         });
-        (0, fixtures_js_1.expect)(desktopPos.panelTop).toBeGreaterThanOrEqual(desktopPos.titleBottom);
-        (0, fixtures_js_1.expect)(desktopPos.panelLeft).toBeGreaterThan(500);
-        (0, fixtures_js_1.expect)(Math.abs(desktopPos.panelRight - desktopPos.btnRight)).toBeLessThanOrEqual(2);
-        (0, fixtures_js_1.expect)(desktopPos.maxHeight).toMatch(/^calc\(100dvh - \d+px\)$/);
+        (0, fixtures_js_1.expect)(desktopPos.panelTop).toBeGreaterThanOrEqual(8);
+        (0, fixtures_js_1.expect)(desktopPos.panelBottom).toBeLessThanOrEqual(desktopPos.boxTop);
+        (0, fixtures_js_1.expect)(Math.abs(desktopPos.panelLeft - desktopPos.boxLeft)).toBeLessThanOrEqual(2);
+        (0, fixtures_js_1.expect)(desktopPos.bottom).toMatch(/^\d+px$/);
         await (0, fixtures_js_1.expect)(panel).toContainText('This session');
         await (0, fixtures_js_1.expect)(panel).toContainText('No items attached.');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-other summary')).toHaveText('Other sessions (1)');
@@ -282,7 +292,9 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         const xssRow = panel.locator('.vault-result[data-vault-item-id="bw-xss-1"]');
         await xssRow.locator('.vault-result-head').click();
         await xssRow.locator('.vault-pick-btn').click();
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('1');
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toHaveText('1');
+        await (0, fixtures_js_1.expect)(vaultBtn).toHaveAttribute('aria-label', 'Vault: 1 item attached');
+        await (0, fixtures_js_1.expect)(vaultBtn).toHaveClass(/\bactive\b/);
         (0, fixtures_js_1.expect)(await page.evaluate(() => document.querySelector('.vault-panel')?.contains(document.activeElement))).toBe(true);
         const sessionAtts = panel.locator('.vault-panel-live .vault-attachments');
         await (0, fixtures_js_1.expect)(sessionAtts).toContainText('<b>Evil</b><img src=x onerror=alert(1)>');
@@ -290,25 +302,28 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         // Also attach Container Registry; verify count updates to 2 and use-count / last-used renders after poll.
         await regRow.locator('.vault-result-head').click();
         await regRow.locator('.vault-pick-btn').click();
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('2');
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toHaveText('2');
+        await (0, fixtures_js_1.expect)(vaultBtn).toHaveAttribute('aria-label', 'Vault: 2 items attached');
         attachments[attachments.length - 1].uses = 3;
         attachments[attachments.length - 1].lastUsedAt = Date.now() - 120_000;
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         await (0, fixtures_js_1.expect)(sessionAtts).toContainText('used 3×, last');
-        // Escape closes panel on desktop and returns focus to the session key button.
+        // Escape closes panel on desktop and returns focus to the composer key button.
         await page.keyboard.press('Escape');
         await (0, fixtures_js_1.expect)(panel).toBeHidden();
-        (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.id)).toBe('btnSessionVault');
-        // Send prompt, steer, and follow-up: all carry `vault` hints, and optimistic + persisted chips escape HTML with ellipsis CSS.
+        (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.id)).toBe('btnComposerVault');
+        // Send prompt, steer, and follow-up: all carry `vault` hints, and optimistic + persisted chips use outline SVG (no emoji) and escape HTML with ellipsis CSS.
         await page.locator('#promptInput').fill('Check registry');
         await page.locator('#promptInput').press('Enter');
         await fixtures_js_1.expect.poll(() => sendRequests.length).toBe(1);
         (0, fixtures_js_1.expect)(sendRequests[0].path).toContain('/prompt');
         (0, fixtures_js_1.expect)(Array.isArray(sendRequests[0].body.vault)).toBe(true);
         (0, fixtures_js_1.expect)(sendRequests[0].body.vault.map(v => v.item)).toEqual(['bw-xss-1', 'bw-reg-1']);
-        await (0, fixtures_js_1.expect)(page.locator('.vault-msg-chip').first()).toContainText('🔑 <b>Evil</b><img src=x onerror=alert(1)>');
-        const chipStyle = await page.locator('.vault-msg-chip').first().evaluate(el => ({ display: getComputedStyle(el).display, textOverflow: getComputedStyle(el).textOverflow }));
-        (0, fixtures_js_1.expect)(chipStyle).toEqual({ display: 'block', textOverflow: 'ellipsis' });
+        await (0, fixtures_js_1.expect)(page.locator('.vault-msg-chip').first()).toContainText('<b>Evil</b><img src=x onerror=alert(1)>');
+        await (0, fixtures_js_1.expect)(page.locator('.vault-msg-chip').first()).not.toContainText('🔑');
+        await (0, fixtures_js_1.expect)(page.locator('.vault-msg-chip svg.vault-key-icon').first()).toHaveCount(1);
+        const chipStyle = await page.locator('.vault-msg-chip .vault-chip-label').first().evaluate(el => ({ overflow: getComputedStyle(el).overflow, textOverflow: getComputedStyle(el).textOverflow }));
+        (0, fixtures_js_1.expect)(chipStyle).toEqual({ overflow: 'hidden', textOverflow: 'ellipsis' });
         (0, fixtures_js_1.expect)(await page.locator('#messages img').count()).toBe(0);
         await page.evaluate(() => fixtureApp.features.sessionActivity.setTurn(true));
         await page.locator('#promptInput').fill('Steer with secret');
@@ -321,24 +336,27 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await fixtures_js_1.expect.poll(() => sendRequests.length).toBe(3);
         (0, fixtures_js_1.expect)(sendRequests[2].body.deliverAs).toBe('followUp');
         (0, fixtures_js_1.expect)(sendRequests[2].body.vault.length).toBe(2);
-        // Persisted <vault-attachments> block strips into chips cleanly.
+        // Persisted <vault-attachments> block strips into chips cleanly with outline key SVG and no emoji.
         const rendered = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
             role: 'user',
             content: 'Run deploy\n\n<vault-attachments>\npreamble\n- {"item":"bw-reg-1","name":"<b>Prod</b>","fields":["password"]}\n</vault-attachments>',
         }, '12:00', ''));
-        (0, fixtures_js_1.expect)(rendered).toContain('🔑 &lt;b&gt;Prod&lt;/b&gt;');
+        (0, fixtures_js_1.expect)(rendered).toContain('vault-key-icon');
+        (0, fixtures_js_1.expect)(rendered).toContain('&lt;b&gt;Prod&lt;/b&gt;');
+        (0, fixtures_js_1.expect)(rendered).not.toContain('🔑');
         (0, fixtures_js_1.expect)(rendered).not.toContain('<vault-attachments>');
         // Remove both attachments -> focus stays inside panel, count drops to 0, and next prompt omits `vault`.
-        await headerBtn.click();
+        await vaultBtn.click();
         await sessionAtts.locator('button[data-vault-remove]').first().click();
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('1');
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toHaveText('1');
         (0, fixtures_js_1.expect)(await page.evaluate(() => document.querySelector('.vault-panel')?.contains(document.activeElement))).toBe(true);
         await sessionAtts.locator('button[data-vault-remove]').first().click();
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toBeHidden();
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toBeHidden();
+        await (0, fixtures_js_1.expect)(vaultBtn).not.toHaveClass(/\bactive\b/);
         (0, fixtures_js_1.expect)(await page.evaluate(() => document.querySelector('.vault-panel')?.contains(document.activeElement))).toBe(true);
         (0, fixtures_js_1.expect)(removedIds).toHaveLength(2);
         await page.keyboard.press('Escape');
-        (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.id)).toBe('btnSessionVault');
+        (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.id)).toBe('btnComposerVault');
         await page.evaluate(() => fixtureApp.features.sessionActivity.setTurn(false));
         await page.locator('#promptInput').fill('No secrets now');
         await page.locator('#promptInput').press('Enter');
@@ -384,13 +402,13 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
             return route.fulfill({ status: 204, body: '' });
         });
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-        await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeVisible();
+        await (0, fixtures_js_1.expect)(page.locator('#btnComposerVault')).toBeVisible();
         // 1. sessionName with line breaks and >200 chars is sanitized before POST /api/vault/attachments.
         const dirtyName = `First line\nSecond line\t${'a'.repeat(230)}`;
         await page.evaluate(({ id, host, name }) => {
             window.fixtureSessionListPatch(id, { name }, host);
         }, { id: fixtures_js_1.ROOT, host: fleet.self.hostId, name: dirtyName });
-        await page.locator('#btnSessionVault').click();
+        await page.locator('#btnComposerVault').click();
         const panel = page.locator('.vault-panel');
         await panel.locator('.vault-find-btn').click();
         await panel.locator('.vault-result-head').first().click();
@@ -400,7 +418,7 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         const staleAttachPoll = await attachHold.received;
         await panel.locator('.vault-pick-btn').first().click();
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('1');
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toHaveText('1');
         const postedName = String(attachBodies[0].sessionName || '');
         (0, fixtures_js_1.expect)(postedName.length).toBe(200);
         (0, fixtures_js_1.expect)([...postedName].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)).toBe(false);
@@ -409,8 +427,8 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await page.waitForTimeout(150);
         // Assert immediately (no 5 s retry that could mask a wipe healed by the next 3 s poll).
         (0, fixtures_js_1.expect)(await page.evaluate(() => ({
-            badge: document.getElementById('sessionVaultBadge')?.textContent,
-            badgeHidden: document.getElementById('sessionVaultBadge')?.hidden,
+            badge: document.getElementById('composerVaultCount')?.textContent,
+            badgeHidden: document.getElementById('composerVaultCount')?.hidden,
             hints: fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length,
         }))).toEqual({ badge: '1', badgeHidden: false, hints: 1 });
         // 3. With panel STILL OPEN, switch session to self/CHILD, then switch host to peer/ROOT.
@@ -426,7 +444,7 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         // Same sessionId (ROOT) on another host (peer) must show NO attachment from self/ROOT.
         await fleet.select(fleet.peer, fixtures_js_1.ROOT);
         await (0, fixtures_js_1.expect)(panel).toBeVisible();
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toBeHidden();
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toBeHidden();
         await (0, fixtures_js_1.expect)(panel).toContainText('No items attached.');
         (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length)).toBe(0);
         await panel.locator('.vault-find-btn').click();
@@ -442,12 +460,12 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         const staleRemovePoll = await removeHold.received;
         await panel.locator('.vault-panel-live button[data-vault-remove]').first().click();
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toBeHidden();
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toBeHidden();
         await staleRemovePoll.fulfill({ json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments: snapshotWithPeerAtt } });
         await page.waitForTimeout(150);
         // Assert immediately so a 3 s follow-up poll cannot mask a stale resurrection.
         (0, fixtures_js_1.expect)(await page.evaluate(() => ({
-            badgeHidden: document.getElementById('sessionVaultBadge')?.hidden,
+            badgeHidden: document.getElementById('composerVaultCount')?.hidden,
             hints: fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length,
         }))).toEqual({ badgeHidden: true, hints: 0 });
     });
@@ -482,7 +500,7 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
             return route.fulfill({ status: 204, body: '' });
         });
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-        await page.locator('#btnSessionVault').click();
+        await page.locator('#btnComposerVault').click();
         const panel = page.locator('.vault-panel');
         await panel.locator('.vault-find-btn').click();
         await panel.locator('.vault-result-head').first().click();
@@ -501,7 +519,7 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         };
         attachments.push(created);
         await attachReq.fulfill({ status: 201, json: { attachment: created } });
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('1');
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toHaveText('1');
         await page.keyboard.type('world');
         (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.id)).toBe('promptInput');
         await (0, fixtures_js_1.expect)(composer).toHaveValue('hello world');
@@ -514,18 +532,18 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await page.keyboard.type(' keep');
         attachments.length = 0;
         await removeReq.fulfill({ status: 204, body: '' });
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toBeHidden();
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toBeHidden();
         await page.keyboard.type(' typing');
         (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.id)).toBe('promptInput');
         await (0, fixtures_js_1.expect)(composer).toHaveValue('hello world keep typing');
-        // 3. On close: Escape while typing in composer closes panel WITHOUT pulling focus away from composer.
+        // 3. On close: Escape while typing in composer closes panel WITHOUT pulling focus away from composer or losing text.
         await page.keyboard.press('Escape');
         await (0, fixtures_js_1.expect)(panel).toBeHidden();
         await page.keyboard.type(' done');
         (0, fixtures_js_1.expect)(await page.evaluate(() => document.activeElement?.id)).toBe('promptInput');
         await (0, fixtures_js_1.expect)(composer).toHaveValue('hello world keep typing done');
-        // 4. Opening New session while panel is open falls back to default top-left position (anchor width === 0).
-        await page.locator('#btnSessionVault').click();
+        // 4. Opening New session while panel is open falls back to default top-left position (anchor hidden).
+        await page.locator('#btnComposerVault').click();
         await (0, fixtures_js_1.expect)(panel).toBeVisible();
         await page.locator('[data-app-click="openNewSessionView"]').click();
         await page.evaluate(() => fixtureApp.features.vaultApprovals.render());
@@ -581,7 +599,7 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         });
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         // Unmatched host + multiple devices starts on "Choose device…" with Attach disabled until chosen.
-        await page.locator('#btnSessionVault').click();
+        await page.locator('#btnComposerVault').click();
         const panel = page.locator('.vault-panel');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-device-row')).toBeVisible();
         await (0, fixtures_js_1.expect)(panel.locator('.vault-device-select')).toHaveValue('');
@@ -623,24 +641,29 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         listenerState = { ...listenerState, state: 'ready', stale: false };
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         await page.keyboard.press('Escape');
-        // Hibernated, resumable, and non-resumable inactive sessions (using CHILD, which is genuinely inactive on the server).
+        // Hibernated session keeps composer so composer key is visible; closed resumable session has no composer,
+        // so sidebar lock button still opens "This session"; non-resumable hides it everywhere.
         const CHILD_ID = '2026-09-09T00-01-00-shared-child';
         await page.evaluate(({ id, host }) => {
             window.fixtureSessionListPatch(id, { isActive: false, hibernation: { hibernatedAt: Date.now() - 60_000, reason: 'memory pressure', freedBytes: 512 * 1024 * 1024, discarded: [] } }, host);
             return fixtureApp.features.sessionView.select(id, { host });
         }, { id: CHILD_ID, host: fleet.self.hostId });
         await (0, fixtures_js_1.expect)(page.locator('.session-actions')).toBeHidden();
-        await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeVisible();
+        await (0, fixtures_js_1.expect)(page.locator('#btnComposerVault')).toBeVisible();
         await page.evaluate(({ id, host }) => {
             window.fixtureSessionListPatch(id, { isActive: false, hibernation: undefined, capabilities: { resume: true } }, host);
             return fixtureApp.features.sessionView.select(id, { host });
         }, { id: CHILD_ID, host: fleet.self.hostId });
-        await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeVisible();
+        await (0, fixtures_js_1.expect)(page.locator('#btnComposerVault')).toBeHidden();
+        await page.locator('#btnVault').click();
+        await (0, fixtures_js_1.expect)(panel).toContainText('This session');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-picker')).toBeVisible();
+        await page.keyboard.press('Escape');
         await page.evaluate(({ id, host }) => {
             window.fixtureSessionListPatch(id, { isActive: false, hibernation: undefined, capabilities: { resume: false } }, host);
             return fixtureApp.features.sessionView.select(id, { host });
         }, { id: CHILD_ID, host: fleet.self.hostId });
-        await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeHidden();
+        await (0, fixtures_js_1.expect)(page.locator('#btnComposerVault')).toBeHidden();
         await page.locator('#btnVault').click();
         await (0, fixtures_js_1.expect)(panel).not.toContainText('This session');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-picker')).toHaveCount(0);
@@ -650,12 +673,13 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
             window.fixtureSessionListPatch(id, { isActive: true, private: true, capabilities: { resume: true } }, host);
             return fixtureApp.features.sessionView.select(id, { host });
         }, { id: fixtures_js_1.ROOT, host: fleet.self.hostId });
-        await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeHidden();
+        await (0, fixtures_js_1.expect)(page.locator('#btnComposerVault')).toBeHidden();
         (0, fixtures_js_1.expect)(await page.evaluate(() => fixtureApp.features.vaultApprovals.hintsFor(fixtureCurrentSession()).length)).toBe(0);
-        // Sidebar lock button opens panel top-left (today's position), NOT right-anchored.
+        // Sidebar lock button opens panel top-left (today's position), NOT above composer.
         await page.locator('#btnVault').click();
         await (0, fixtures_js_1.expect)(panel).toBeVisible();
         (0, fixtures_js_1.expect)((await panel.boundingBox()).x).toBeLessThanOrEqual(24);
+        (0, fixtures_js_1.expect)((await panel.boundingBox()).y).toBeLessThanOrEqual(64);
         await (0, fixtures_js_1.expect)(panel).not.toContainText('This session');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-picker')).toHaveCount(0);
         await page.keyboard.press('Escape');
@@ -665,7 +689,7 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
                 window.fixtureSessionListPatch(id, { isActive: true, private: false, harnessId }, host);
                 return fixtureApp.features.sessionView.select(id, { host });
             }, { id: fixtures_js_1.ROOT, host: fleet.self.hostId, harnessId });
-            await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeHidden();
+            await (0, fixtures_js_1.expect)(page.locator('#btnComposerVault')).toBeHidden();
             await page.locator('#btnVault').click();
             await (0, fixtures_js_1.expect)(panel).not.toContainText('This session');
             await (0, fixtures_js_1.expect)(panel.locator('.vault-picker')).toHaveCount(0);
@@ -674,8 +698,8 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         // Peer host routing: posts to front-door origin with peer hostId and auto-matches `peer` device.
         attachFail = false;
         await fleet.select(fleet.peer, fixtures_js_1.ROOT);
-        await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeVisible();
-        await page.locator('#btnSessionVault').click();
+        await (0, fixtures_js_1.expect)(page.locator('#btnComposerVault')).toBeVisible();
+        await page.locator('#btnComposerVault').click();
         await (0, fixtures_js_1.expect)(panel.locator('.vault-device-row')).toBeHidden();
         await panel.locator('.vault-find-btn').click();
         await panel.locator('.vault-result-head').first().click();
@@ -693,7 +717,7 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await page.locator('#tabAll').click();
         await fixtures_js_1.expect.poll(() => page.evaluate(id => fixtureApp.features.hostDirectory.resolveHost(id).base, fleet.peer.hostId)).toBe('/hosts/peer');
         await fleet.select(fleet.peer, fixtures_js_1.ROOT);
-        await page.locator('#btnSessionVault').click();
+        await page.locator('#btnComposerVault').click();
         await panel.locator('.vault-find-btn').click();
         await panel.locator('.vault-result-head').first().click();
         await panel.locator('.vault-pick-btn').first().click();
@@ -719,8 +743,8 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await page.locator('#tabAll').click();
         await (0, fixtures_js_1.expect)(fleet.row(fleet.peer)).toBeVisible();
         await fleet.select(fleet.peer, fixtures_js_1.ROOT);
-        await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeVisible();
-        await page.locator('#btnSessionVault').click();
+        await (0, fixtures_js_1.expect)(page.locator('#btnComposerVault')).toBeVisible();
+        await page.locator('#btnComposerVault').click();
         await (0, fixtures_js_1.expect)(panel).toContainText('Update pi-dish on old-peer to attach credentials');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-picker')).toHaveCount(0);
     });
@@ -781,6 +805,8 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         await addItem('bw-reg-1');
         await (0, fixtures_js_1.expect)(nsVault.locator('.ns-vault-chip')).toHaveCount(1);
         await (0, fixtures_js_1.expect)(nsVault.locator('.ns-vault-chip').first()).toContainText('24h');
+        await (0, fixtures_js_1.expect)(nsVault.locator('.ns-vault-chip').first()).not.toContainText('🔑');
+        await (0, fixtures_js_1.expect)(nsVault.locator('.ns-vault-chip svg.vault-key-icon')).toHaveCount(1);
         await nsVault.locator('.ns-vault-chip button').click();
         await (0, fixtures_js_1.expect)(nsVault.locator('.ns-vault-chip')).toHaveCount(0);
         // Host change clears picks.
@@ -867,85 +893,153 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         (0, fixtures_js_1.expect)(promptBodies[0].vault.map(v => v.item)).toEqual(['bw-reg-1']);
     });
 });
-(0, fixtures_js_1.test)('phone layout (390x844): chip, 44px tap targets, 16px inputs, zero sideways overflow, and version skew', async ({ page, fleet }) => {
-    await page.setViewportSize(PHONE_VIEWPORT);
-    // Version skew check 1: raw HTML has new controls hidden so cached old app.js never renders dead controls.
-    const rawHtml = await (await fetch(`${fleet.self.base}/`)).text();
-    for (const id of ['btnSessionVault', 'sessionVaultBadge', 'sessionVaultChip', 'nsVaultSection']) {
-        (0, fixtures_js_1.expect)(rawHtml).toMatch(new RegExp(`id="${id}"[^>]*\\bhidden\\b`));
-    }
-    // Version skew check 2: new app.js against old server (no attachments/devices in /api/vault, no vaultAttachmentsV1).
-    await fleet.select(fleet.self, fixtures_js_1.ROOT);
-    await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
-        json: { listener: { state: 'ready', account: 'op@example.com', stale: false }, pending: [], recent: [], grants: [] },
-    }));
-    const savedCaps = await page.evaluate(() => {
-        const s = fixtureApp.features.hostDirectory.self;
-        const prev = { ...(s.capabilities || {}) };
-        const stripped = { ...prev };
-        delete stripped.vaultAttachmentsV1;
-        fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId, label: s.label, version: s.version, capabilities: stripped });
-        window.dispatchEvent(new Event('focus'));
-        return prev;
+fixtures_js_1.test.describe('phone layout (390x844 & 320px)', () => {
+    fixtures_js_1.test.use({ liveSessions: true });
+    (0, fixtures_js_1.test)('phone (390x844 & 320px): composer key, panel above composer, keyboard-open height, composer states, and version skew both ways', async ({ page, fleet }) => {
+        await page.setViewportSize(PHONE_VIEWPORT);
+        // Version skew check 1: raw HTML hides new controls and omits removed header controls so cached old app.js never breaks or shows dead buttons.
+        const rawHtml = await (await fetch(`${fleet.self.base}/`)).text();
+        for (const id of ['btnComposerVault', 'composerVaultCount', 'nsVaultSection']) {
+            (0, fixtures_js_1.expect)(rawHtml).toMatch(new RegExp(`id="${id}"[^>]*\\bhidden\\b`));
+        }
+        (0, fixtures_js_1.expect)(rawHtml).not.toContain('btnSessionVault');
+        (0, fixtures_js_1.expect)(rawHtml).not.toContain('sessionVaultChip');
+        // Version skew check 2: new app.js against old server (no attachments/devices in /api/vault, no vaultAttachmentsV1).
+        await fleet.select(fleet.self, fixtures_js_1.ROOT);
+        await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+            json: { listener: { state: 'ready', account: 'op@example.com', stale: false }, pending: [], recent: [], grants: [] },
+        }));
+        const savedCaps = await page.evaluate(() => {
+            const s = fixtureApp.features.hostDirectory.self;
+            const prev = { ...(s.capabilities || {}) };
+            const stripped = { ...prev };
+            delete stripped.vaultAttachmentsV1;
+            fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId, label: s.label, version: s.version, capabilities: stripped });
+            window.dispatchEvent(new Event('focus'));
+            return prev;
+        });
+        const vaultBtn = page.locator('#btnComposerVault');
+        await (0, fixtures_js_1.expect)(vaultBtn).toBeVisible();
+        await (0, fixtures_js_1.expect)(vaultBtn).toHaveAttribute('aria-label', 'Attach vault credentials');
+        await vaultBtn.click();
+        await (0, fixtures_js_1.expect)(page.locator('.vault-panel')).toContainText('Update pi-dish on');
+        await page.locator('.vault-panel [data-vault-action="close"]').click();
+        // Restore capability + full phone attach layout checks.
+        const selfLabel = await page.evaluate(caps => {
+            const s = fixtureApp.features.hostDirectory.self;
+            fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId, label: s.label, version: s.version, capabilities: caps });
+            return s.label || 'self';
+        }, savedCaps);
+        const longItem = { id: 'bw-long-1', name: 'VeryLongProductionKubernetesClusterAdminCredentialWithoutSpaces', kind: 'login', uris: ['https://k8s.internal.example.com/auth'], fields: ['username', 'password', 'notes'] };
+        const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }];
+        const attachments = [];
+        await page.unroute(`${fleet.self.base}/api/vault`);
+        await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+            json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments },
+        }));
+        await page.route(`${fleet.self.base}/api/vault/items/search`, route => route.fulfill({ json: { results: [longItem], truncated: false } }));
+        await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
+            const body = JSON.parse(route.request().postData() || '{}');
+            const created = {
+                id: 'att-phone-1', hostId: String(body.hostId), sessionId: String(body.sessionId), nativeId: String(body.sessionId),
+                sessionName: null, device: devices[0], itemId: longItem.id, item: longItem.name, fields: body.fields,
+                createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
+            };
+            attachments.push(created);
+            return route.fulfill({ status: 201, json: { attachment: created } });
+        });
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        // Draft text stays intact across open/close; phone panel anchors above composer (closed & keyboard-open viewport).
+        await page.locator('#promptInput').fill('Draft text must survive panel open/close');
+        await vaultBtn.click();
+        const panel = page.locator('.vault-panel');
+        await (0, fixtures_js_1.expect)(panel).toBeVisible();
+        const phoneClosedPos = await page.evaluate(() => {
+            const p = document.querySelector('.vault-panel').getBoundingClientRect();
+            const box = document.querySelector('.composer-box').getBoundingClientRect();
+            return { top: p.top, bottom: p.bottom, boxTop: box.top };
+        });
+        (0, fixtures_js_1.expect)(phoneClosedPos.top).toBeGreaterThanOrEqual(8);
+        (0, fixtures_js_1.expect)(phoneClosedPos.bottom).toBeLessThanOrEqual(phoneClosedPos.boxTop);
+        // Keyboard-open viewport (390x440): panel shrinks cleanly above composer and stays completely on screen.
+        await page.setViewportSize({ width: 390, height: 440 });
+        await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+        const phoneKbPos = await page.evaluate(() => {
+            const p = document.querySelector('.vault-panel').getBoundingClientRect();
+            const box = document.querySelector('.composer-box').getBoundingClientRect();
+            return { top: p.top, bottom: p.bottom, boxTop: box.top, vh: window.innerHeight };
+        });
+        (0, fixtures_js_1.expect)(phoneKbPos.top).toBeGreaterThanOrEqual(6);
+        (0, fixtures_js_1.expect)(phoneKbPos.bottom).toBeLessThanOrEqual(phoneKbPos.boxTop);
+        await page.setViewportSize(PHONE_VIEWPORT);
+        await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+        await panel.locator('.vault-find-btn').click();
+        await panel.locator('.vault-result-head').click();
+        const metrics = await page.evaluate(() => {
+            const p = document.querySelector('.vault-panel');
+            const heights = ['.vault-search-input', '.vault-find-btn', '.vault-result-head', '.vault-field-opt', '.vault-ttl-select', '.vault-pick-btn', '.vault-head .btn-icon']
+                .map(sel => [sel, Math.round(p.querySelector(sel).getBoundingClientRect().height)]);
+            const fonts = ['.vault-search-input', '.vault-ttl-select']
+                .map(sel => [sel, parseFloat(getComputedStyle(p.querySelector(sel)).fontSize)]);
+            return {
+                docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                panelOverflow: p.scrollWidth - p.clientWidth,
+                heights, fonts,
+            };
+        });
+        (0, fixtures_js_1.expect)(metrics.docOverflow).toBeLessThanOrEqual(1);
+        (0, fixtures_js_1.expect)(metrics.panelOverflow).toBeLessThanOrEqual(1);
+        for (const [sel, h] of metrics.heights)
+            (0, fixtures_js_1.expect)(h, `${sel} height >= 44px`).toBeGreaterThanOrEqual(44);
+        for (const [sel, fs] of metrics.fonts)
+            (0, fixtures_js_1.expect)(fs, `${sel} font-size >= 16px`).toBeGreaterThanOrEqual(16);
+        await panel.locator('.vault-pick-btn').click();
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toHaveText('1');
+        await (0, fixtures_js_1.expect)(vaultBtn).toHaveAttribute('aria-label', 'Vault: 1 item attached');
+        (0, fixtures_js_1.expect)((await panel.locator('button[data-vault-remove="att-phone-1"]').boundingBox()).height).toBeGreaterThanOrEqual(44);
+        const afterOverflow = await panel.evaluate(el => el.scrollWidth - el.clientWidth);
+        (0, fixtures_js_1.expect)(afterOverflow).toBeLessThanOrEqual(1);
+        await panel.locator('[data-vault-action="close"]').click();
+        await (0, fixtures_js_1.expect)(page.locator('#promptInput')).toHaveValue('Draft text must survive panel open/close');
+        // Composer must never cramp or overflow at 390x844 or 320x568 across empty, long text, attachments, recording, and running turn.
+        for (const vp of [PHONE_VIEWPORT, { width: 320, height: 568 }]) {
+            await page.setViewportSize(vp);
+            await page.evaluate(() => {
+                fixtureApp.features.sessionActivity.setTurn(true);
+                const mic = document.getElementById('btnMic');
+                mic.style.display = '';
+                mic.classList.add('recording');
+                const strip = document.getElementById('attachmentStrip');
+                strip.style.display = '';
+                strip.innerHTML = '<div class="attachment-thumb"><span>file.txt</span></div>';
+            });
+            await page.locator('#promptInput').fill('Long text '.repeat(24));
+            const layout = await page.evaluate(() => {
+                const box = document.querySelector('.composer-box').getBoundingClientRect();
+                const tools = [...document.querySelectorAll('.composer-tools button')].filter(b => b.offsetParent !== null && getComputedStyle(b).visibility !== 'hidden');
+                const rects = tools.map(b => ({ id: b.id, r: b.getBoundingClientRect() }));
+                let overlaps = 0;
+                for (let i = 1; i < rects.length; i++)
+                    if (rects[i].r.left < rects[i - 1].r.right - 0.5)
+                        overlaps++;
+                const outOfBox = rects.filter(({ r }) => r.left < box.left - 1 || r.right > box.right + 1).map(x => x.id);
+                return {
+                    docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                    outOfBox, overlaps, count: rects.length,
+                };
+            });
+            (0, fixtures_js_1.expect)(layout.docOverflow, `no overflow at ${vp.width}px`).toBeLessThanOrEqual(1);
+            (0, fixtures_js_1.expect)(layout.outOfBox, `all tools inside box at ${vp.width}px`).toEqual([]);
+            (0, fixtures_js_1.expect)(layout.overlaps, `no overlapping buttons at ${vp.width}px`).toBe(0);
+            (0, fixtures_js_1.expect)(layout.count).toBeGreaterThanOrEqual(5);
+        }
+        // Version skew check 3: new app.js against cached old HTML (composer key absent) does not throw and panel still works.
+        await page.evaluate(() => {
+            document.getElementById('btnComposerVault')?.remove();
+            fixtureApp.features.vaultApprovals.render();
+            fixtureApp.features.vaultApprovals.togglePanel(document.getElementById('btnVault'));
+        });
+        await (0, fixtures_js_1.expect)(panel).toBeVisible();
+        await (0, fixtures_js_1.expect)(panel).toContainText('This session');
     });
-    const phoneChip = page.locator('#sessionVaultChip');
-    await (0, fixtures_js_1.expect)(phoneChip).toBeVisible();
-    await (0, fixtures_js_1.expect)(phoneChip).toHaveText('🔑 Vault');
-    await (0, fixtures_js_1.expect)(page.locator('#btnSessionVault')).toBeHidden();
-    await phoneChip.click();
-    await (0, fixtures_js_1.expect)(page.locator('.vault-panel')).toContainText('Update pi-dish on');
-    await page.locator('.vault-panel [data-vault-action="close"]').click();
-    // Restore capability + full phone attach layout checks.
-    const selfLabel = await page.evaluate(caps => {
-        const s = fixtureApp.features.hostDirectory.self;
-        fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId, label: s.label, version: s.version, capabilities: caps });
-        return s.label || 'self';
-    }, savedCaps);
-    const longItem = { id: 'bw-long-1', name: 'VeryLongProductionKubernetesClusterAdminCredentialWithoutSpaces', kind: 'login', uris: ['https://k8s.internal.example.com/auth'], fields: ['username', 'password', 'notes'] };
-    const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }];
-    const attachments = [];
-    await page.unroute(`${fleet.self.base}/api/vault`);
-    await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
-        json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments },
-    }));
-    await page.route(`${fleet.self.base}/api/vault/items/search`, route => route.fulfill({ json: { results: [longItem], truncated: false } }));
-    await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
-        const body = JSON.parse(route.request().postData() || '{}');
-        const created = {
-            id: 'att-phone-1', hostId: String(body.hostId), sessionId: String(body.sessionId), nativeId: String(body.sessionId),
-            sessionName: null, device: devices[0], itemId: longItem.id, item: longItem.name, fields: body.fields,
-            createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
-        };
-        attachments.push(created);
-        return route.fulfill({ status: 201, json: { attachment: created } });
-    });
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-    (0, fixtures_js_1.expect)((await phoneChip.boundingBox()).height).toBeGreaterThanOrEqual(44);
-    await phoneChip.click();
-    const panel = page.locator('.vault-panel');
-    await panel.locator('.vault-find-btn').click();
-    await panel.locator('.vault-result-head').click();
-    const metrics = await page.evaluate(() => {
-        const p = document.querySelector('.vault-panel');
-        const heights = ['.vault-search-input', '.vault-find-btn', '.vault-result-head', '.vault-field-opt', '.vault-ttl-select', '.vault-pick-btn', '.vault-head .btn-icon']
-            .map(sel => [sel, Math.round(p.querySelector(sel).getBoundingClientRect().height)]);
-        const fonts = ['.vault-search-input', '.vault-ttl-select']
-            .map(sel => [sel, parseFloat(getComputedStyle(p.querySelector(sel)).fontSize)]);
-        return {
-            docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-            panelOverflow: p.scrollWidth - p.clientWidth,
-            heights, fonts,
-        };
-    });
-    (0, fixtures_js_1.expect)(metrics.docOverflow).toBeLessThanOrEqual(1);
-    (0, fixtures_js_1.expect)(metrics.panelOverflow).toBeLessThanOrEqual(1);
-    for (const [sel, h] of metrics.heights)
-        (0, fixtures_js_1.expect)(h, `${sel} height >= 44px`).toBeGreaterThanOrEqual(44);
-    for (const [sel, fs] of metrics.fonts)
-        (0, fixtures_js_1.expect)(fs, `${sel} font-size >= 16px`).toBeGreaterThanOrEqual(16);
-    await panel.locator('.vault-pick-btn').click();
-    await (0, fixtures_js_1.expect)(phoneChip).toHaveText('🔑 1');
-    (0, fixtures_js_1.expect)((await panel.locator('button[data-vault-remove="att-phone-1"]').boundingBox()).height).toBeGreaterThanOrEqual(44);
-    const afterOverflow = await panel.evaluate(el => el.scrollWidth - el.clientWidth);
-    (0, fixtures_js_1.expect)(afterOverflow).toBeLessThanOrEqual(1);
 });

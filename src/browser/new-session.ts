@@ -11,7 +11,7 @@ import type { createModelCatalog, ModelPicker } from './model-catalog';
 import { createModelPicker, modelsCacheKey } from './model-catalog';
 import type { createSessionSpawns, SessionSpawnInput } from './session-spawns';
 import type { SessionState } from './session-state';
-import { isAttachableHarness, vaultListenerText, type VaultListenerView } from './vault-approvals-data';
+import { VAULT_KEY_ICON_HTML, isAttachableHarness, vaultListenerText, type VaultListenerView } from './vault-approvals-data';
 import { createVaultPicker, type VaultPickerController, type VaultPickerPick } from './vault-picker';
 import { escapeHtml } from '../core/helper-format';
 import { shortCwd } from './helper-format';
@@ -169,11 +169,13 @@ export function createNewSession(options: {
     if (!vaultChips) return;
     vaultChips.replaceChildren(...vaultPicks.map((pick, index) => {
       const chip = root.ownerDocument.createElement('span'), label = root.ownerDocument.createElement('span'), btn = root.ownerDocument.createElement('button');
+      const tpl = root.ownerDocument.createElement('template');
       const ttl = pick.ttlSec === 3600 ? '1h' : pick.ttlSec === 86400 ? '24h' : 'until removed';
-      chip.className = 'ns-vault-chip'; label.textContent = `🔑 ${pick.item} (${pick.fields.join(', ')} · ${ttl})`;
+      tpl.innerHTML = VAULT_KEY_ICON_HTML;
+      chip.className = 'ns-vault-chip'; label.textContent = `${pick.item} (${pick.fields.join(', ')} · ${ttl})`;
       btn.type = 'button'; btn.setAttribute('aria-label', `Remove ${pick.item}`); btn.textContent = '✕';
       btn.addEventListener('click', () => { vaultPicks.splice(index, 1); renderVaultChips(); }, { signal: lifetime.signal });
-      chip.append(label, btn); return chip;
+      chip.append(tpl.content, label, btn); return chip;
     }));
   }
   const clearVaultPicks = () => { vaultPicks = []; vaultPicker?.reset(); renderVaultChips(); };

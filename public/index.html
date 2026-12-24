@@ -26,14 +26,14 @@
   <meta name="pi-dish-asset-xterm-fit" content="vendor/xterm-addon-fit.js?v=ba3ea256ce0620a0">
   <!-- Apply device theme tokens synchronously before the stylesheet paints. -->
   <script src="theme-prepaint.js?v=2ab165081b67b57d"></script>
-  <link rel="stylesheet" href="style.css?v=0aa2d3d3abfa1219">
+  <link rel="stylesheet" href="style.css?v=6075b8877d89530f">
   <!-- Vendored (see scripts/build-vendor.js) — no CDN so the UI works on
        LAN-only clients and markdown rendering never silently degrades. -->
   <!-- The app bundles its local feature modules and helpers. Ordered deferred
        scripts load marked before the app. Math, syntax highlighting,
        diagrams, and terminal assets are loaded on first use. -->
   <script src="vendor/marked.min.js?v=15fabce5b65898b3" defer></script>
-  <script src="app.js?v=ccc20fe26dac9ba9" defer></script>
+  <script src="app.js?v=f48d3f53d3fef002" defer></script>
 </head>
 <body class="app-page">
   <div class="reachability" role="status">
@@ -225,7 +225,6 @@
               <span class="status" id="status"></span>
               <button class="badge mobile-only" id="sessionCwdChip" data-app-click="openStatsModal" title="Session stats" style="display:none"></button>
               <button class="badge cu-desktop-chip" id="sessionDesktopChip" type="button" style="display:none">Desktop</button>
-              <button class="badge mobile-only vault-session-chip" id="sessionVaultChip" type="button" hidden data-app-click="toggleVaultPanel" aria-label="Attach vault credentials" aria-expanded="false">🔑 Vault</button>
             </div>
             <div class="ext-ui-status-row collapsed" id="extUiStatuses" style="display:none">
               <div class="ext-ui-status-items" id="extUiStatusItems"></div>
@@ -249,13 +248,6 @@
               <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
             </svg>
             <span class="vault-badge"></span>
-          </button>
-          <button class="btn-icon vault-btn vault-session-btn" id="btnSessionVault" hidden data-app-click="toggleVaultPanel" title="Attach vault credentials" aria-label="Attach vault credentials" aria-expanded="false">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="7.5" cy="15.5" r="4.5"/>
-              <path d="M11 12l9-9M17 6l2 2M14.5 8.5l2 2"/>
-            </svg>
-            <span class="vault-badge" id="sessionVaultBadge" hidden></span>
           </button>
           <div class="session-actions">
             <button class="btn-icon" id="btnSearch" data-app-click="toggleSearchBar" title="Search in session (Ctrl+F)">
@@ -496,6 +488,10 @@
                      touch is hold-to-talk, so app.js binds the pointer handlers. -->
                 <button class="tool-btn" id="btnMic" style="display:none" title="Dictate (speech to text)" aria-label="Dictate">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0013 0M12 17.5V21"/><path class="mic-slash" d="M4 4l16 16"/></svg>
+                </button>
+                <button class="tool-btn tool-vault" id="btnComposerVault" type="button" hidden data-app-click="toggleVaultPanel" title="Attach vault credentials" aria-label="Attach vault credentials" aria-expanded="false">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="16" r="4.8"/><path d="M10.9 12.6 21 2.5M18 5.5l2.8 2.8M15 8.5l2.3 2.3"/></svg>
+                  <span class="tool-vault-count" id="composerVaultCount" hidden></span>
                 </button>
                 <span class="composer-gap"></span>
                 <button class="tool-btn tool-cache" id="sessionCache" data-app-click="openStatsModal" title="Session stats" style="display:none"></button>

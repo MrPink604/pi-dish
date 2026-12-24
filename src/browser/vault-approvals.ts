@@ -81,14 +81,24 @@ export function createVaultApprovals(options: {
 
   function positionPanel(): void {
     if (!panel) return;
-    const r = window.innerWidth > 768 && panelAnchor?.id === 'btnSessionVault' && panelAnchor.isConnected && !panelAnchor.hidden
-      ? panelAnchor.getBoundingClientRect() : null;
+    const r = panelAnchor?.id === 'btnComposerVault' && panelAnchor.isConnected && panelAnchor.offsetParent !== null
+      ? (panelAnchor.closest('.composer-box') ?? panelAnchor).getBoundingClientRect() : null;
+    const vv = window.visualViewport, vvTop = vv?.offsetTop ?? 0, vvHeight = vv?.height ?? window.innerHeight, vvBottom = vvTop + vvHeight;
     if (r && r.width > 0) {
-      panel.style.top = `${Math.round(r.bottom + 6)}px`;
-      panel.style.right = `${Math.min(Math.max(16, Math.round(window.innerWidth - r.right)), Math.max(16, window.innerWidth - 396))}px`;
-      panel.style.left = 'auto';
-      panel.style.maxHeight = `calc(100dvh - ${Math.round(r.bottom + 22)}px)`;
-    } else { panel.style.top = ''; panel.style.right = ''; panel.style.left = ''; panel.style.maxHeight = ''; }
+      const mobile = window.innerWidth <= 768, anchorTop = Math.min(r.top, vvBottom), above = Math.round(anchorTop - vvTop - 16);
+      if (mobile && above < 200) {
+        panel.style.top = `${Math.round(vvTop + 8)}px`; panel.style.bottom = 'auto'; panel.style.left = ''; panel.style.right = '';
+        panel.style.maxHeight = `${Math.max(140, Math.round(vvHeight - 16))}px`;
+      } else {
+        panel.style.top = 'auto'; panel.style.bottom = `${Math.max(8, Math.round(window.innerHeight - anchorTop + 8))}px`;
+        panel.style.left = mobile ? '' : `${Math.max(16, Math.min(Math.round(r.left), window.innerWidth - 396))}px`;
+        panel.style.right = mobile ? '' : 'auto';
+        panel.style.maxHeight = `${Math.max(160, Math.min(above, mobile ? 560 : 620))}px`;
+      }
+    } else {
+      panel.style.top = ''; panel.style.bottom = ''; panel.style.left = ''; panel.style.right = '';
+      panel.style.maxHeight = window.innerWidth <= 768 && vv ? `${Math.max(140, Math.round(vvHeight - 64))}px` : '';
+    }
   }
   function focusPanelFallback(): void {
     const active = document.activeElement;
@@ -105,8 +115,9 @@ export function createVaultApprovals(options: {
     if (!open) { dropPicker(); lastTopHtml = ''; lastBottomHtml = ''; panelAnchor = null; }
     render();
     if (!open && restoreFocus && free) {
-      const fallback = prevAnchor?.isConnected && !prevAnchor.hidden ? prevAnchor
-        : document.getElementById('btnSessionVault')?.hidden === false ? document.getElementById('btnSessionVault') : document.getElementById('btnVault');
+      const composerBtn = document.getElementById('btnComposerVault');
+      const fallback = prevAnchor?.isConnected && prevAnchor.offsetParent !== null ? prevAnchor
+        : composerBtn?.offsetParent !== null ? composerBtn : document.getElementById('btnVault');
       fallback?.focus();
     }
   }
@@ -162,11 +173,10 @@ export function createVaultApprovals(options: {
       if (count) count.textContent = pending ? String(pending) : '';
     }
     const current = options.current(), eligible = canAttach(current, view?.listener), mine = eligible ? forSession(current, now) : [];
-    const label = mine.length ? `Vault credentials (${mine.length} attached)` : 'Attach vault credentials', expanded = panelOpen ? 'true' : 'false';
-    const desktopBtn = document.getElementById('btnSessionVault'), desktopBadge = document.getElementById('sessionVaultBadge'), phoneChip = document.getElementById('sessionVaultChip');
-    if (desktopBtn) { desktopBtn.hidden = !eligible; desktopBtn.title = label; desktopBtn.setAttribute('aria-label', label); desktopBtn.setAttribute('aria-expanded', expanded); desktopBtn.classList.toggle('vault-has-items', mine.length > 0); }
-    if (desktopBadge) { desktopBadge.textContent = mine.length ? String(mine.length) : ''; desktopBadge.hidden = mine.length === 0; }
-    if (phoneChip) { phoneChip.hidden = !eligible; phoneChip.textContent = mine.length ? `🔑 ${mine.length}` : '🔑 Vault'; phoneChip.setAttribute('aria-label', label); phoneChip.setAttribute('aria-expanded', expanded); phoneChip.classList.toggle('vault-has-items', mine.length > 0); }
+    const label = mine.length ? `Vault: ${countLabel(mine.length, 'item')} attached` : 'Attach vault credentials', expanded = panelOpen ? 'true' : 'false';
+    const vaultBtn = document.getElementById('btnComposerVault'), vaultCount = document.getElementById('composerVaultCount');
+    if (vaultBtn) { vaultBtn.hidden = !eligible; vaultBtn.title = label; vaultBtn.setAttribute('aria-label', label); vaultBtn.setAttribute('aria-expanded', expanded); vaultBtn.classList.toggle('active', mine.length > 0); }
+    if (vaultCount) { vaultCount.textContent = mine.length ? String(mine.length) : ''; vaultCount.hidden = mine.length === 0; }
     renderDock();
     if (!panel || !liveTop || !pickerHost || !liveBottom) return;
     if (!panelOpen || !view) { panel.hidden = true; dropPicker(); return; }
@@ -312,7 +322,11 @@ export function createVaultApprovals(options: {
       document.body.appendChild(panel);
       document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void poll(); else clearTimeout(timer); });
       window.addEventListener('focus', () => { void poll(); });
-      window.addEventListener('resize', () => { if (panelOpen) positionPanel(); });
+      const reposition = () => { if (panelOpen) positionPanel(); };
+      window.addEventListener('resize', reposition);
+      window.visualViewport?.addEventListener('resize', reposition);
+      window.visualViewport?.addEventListener('scroll', reposition);
+      document.getElementById('promptInput')?.addEventListener('input', reposition);
       void poll();
     },
     render,
