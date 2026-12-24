@@ -7263,31 +7263,48 @@ test('blockers 1 & 2: privacy recheck after await (locked, made-private, deleted
   process.env.PI_DISH_OFFSET_INDEX_MIN_BYTES = '0';
   fs.writeFileSync(cardFile, '<!doctype html><p>card</p>');
   const origRead = fs.readSync;
-  const runMidBuild = async (targetFile: string, onChunk0: () => void, action: () => Promise<Response>) => {
+  const { performance: perfHooksPerf } = require('node:perf_hooks') as typeof import('node:perf_hooks');
+  const runMidBuild = async (targetFile: string, onChunk0: () => Promise<void> | void, action: () => Promise<Response>) => {
     SF.resetCaches();
     let fired = false;
-    let chunks = 0;
+    let holdNextImmediate = false;
+    let perfOffset = 0;
     const openFds = new Set<number>();
     const origOpen = fs.openSync, origClose = fs.closeSync;
+    const origNow = perfHooksPerf.now.bind(perfHooksPerf);
+    const origSetImmediate = global.setImmediate;
+    let hookError: unknown;
     fs.openSync = ((...args: unknown[]) => {
       const fd = Reflect.apply(origOpen, fs, args) as number;
       if (args[0] === targetFile) openFds.add(fd);
       return fd;
     }) as typeof fs.openSync;
     fs.closeSync = ((fd: number) => { openFds.delete(fd); return origClose(fd); }) as typeof fs.closeSync;
+    perfHooksPerf.now = () => origNow() + perfOffset;
     fs.readSync = ((...args: unknown[]) => {
-      if (openFds.has(args[0] as number) && typeof args[3] === 'number' && args[3] > 64 * 1024) {
-        chunks++;
-        const end = Date.now() + 8; while (Date.now() < end) {}
-        if (!fired && chunks === 1) { fired = true; onChunk0(); }
+      if (!fired && openFds.has(args[0] as number) && typeof args[3] === 'number' && args[3] > 64 * 1024) {
+        fired = true;
+        perfOffset += 10; // Force scanRange's YIELD_SLICE_MS check without busy-waiting.
+        holdNextImmediate = true;
       }
       return Reflect.apply(origRead, fs, args);
     }) as typeof fs.readSync;
+    global.setImmediate = (((cb: (...cbArgs: unknown[]) => void, ...cbArgs: unknown[]) => {
+      if (!holdNextImmediate) return origSetImmediate(cb, ...cbArgs);
+      holdNextImmediate = false;
+      global.setImmediate = origSetImmediate;
+      void Promise.resolve().then(() => onChunk0()).catch(err => { hookError = err; }).finally(() => { origSetImmediate(cb, ...cbArgs); });
+      return {} as NodeJS.Immediate;
+    }) as unknown as typeof global.setImmediate);
     try {
       const res = await action();
+      if (hookError) throw hookError;
       assert.equal(fired, true, 'mid-build hook must fire while async scan is active');
       return res;
-    } finally { fs.openSync = origOpen; fs.closeSync = origClose; fs.readSync = origRead; }
+    } finally {
+      fs.openSync = origOpen; fs.closeSync = origClose; fs.readSync = origRead;
+      perfHooksPerf.now = origNow; global.setImmediate = origSetImmediate;
+    }
   };
 
   try {
@@ -7304,11 +7321,12 @@ test('blockers 1 & 2: privacy recheck after await (locked, made-private, deleted
       ['review', (u: string) => fetch(`${base}/api/sessions/${privId}/reviews`, { method: 'POST', headers: { ...reviewHeaders, 'X-Pi-Dish-Private-Unlock': u }, body: JSON.stringify(reviewBody) })],
     ] as const) {
       const unlock = await getUnlock();
-      let lockPromise: Promise<Response> | undefined;
-      const res = await runMidBuild(privFile, () => {
-        lockPromise = fetch(`${base}/api/private-sessions/lock`, { method: 'POST', headers: { 'X-Pi-Dish-Private-Unlock': unlock } });
+      let lockStatus = 0;
+      const res = await runMidBuild(privFile, async () => {
+        const lockRes = await fetch(`${base}/api/private-sessions/lock`, { method: 'POST', headers: { 'X-Pi-Dish-Private-Unlock': unlock } });
+        lockStatus = lockRes.status;
       }, () => doReq(unlock));
-      assert.equal((await lockPromise!).status, 200, `${label}: lock acknowledged`);
+      assert.equal(lockStatus, 200, `${label}: lock acknowledged`);
       assert.equal(res.status, 404, `${label}: waiting request refused with 404 after lock`);
     }
 
@@ -7369,13 +7387,16 @@ test('blockers 1 & 2: privacy recheck after await (locked, made-private, deleted
     // Mid-build client disconnect aborts the waiter before the build completes without leaking inFlight.
     SF.resetCaches();
     let abortedWhileActive = false;
-    await runMidBuild(pubFile, () => { abortedWhileActive = OI.offsetIndexMetrics().inFlight > 0; }, () => new Promise<Response>(resolve => {
-      const req = http.get(`${base}/api/sessions/${pubId}/messages?limit=5&view=client`);
-      req.on('error', () => resolve(new Response(null, { status: 499 })));
-      req.on('close', () => resolve(new Response(null, { status: 499 })));
-      setTimeout(() => req.destroy(), 5);
+    let disconnectReq: http.ClientRequest | undefined;
+    await runMidBuild(pubFile, () => {
+      abortedWhileActive = OI.offsetIndexMetrics().inFlight > 0;
+      disconnectReq?.destroy();
+    }, () => new Promise<Response>(resolve => {
+      disconnectReq = http.get(`${base}/api/sessions/${pubId}/messages?limit=5&view=client`);
+      disconnectReq.on('error', () => resolve(new Response(null, { status: 499 })));
+      disconnectReq.on('close', () => resolve(new Response(null, { status: 499 })));
     }));
-    await new Promise(r => setTimeout(r, 40));
+    for (let i = 0; i < 100 && OI.offsetIndexMetrics().inFlight > 0; i++) await new Promise(r => setTimeout(r, 10));
     assert.equal(abortedWhileActive, true);
     assert.equal(OI.offsetIndexMetrics().inFlight, 0);
 

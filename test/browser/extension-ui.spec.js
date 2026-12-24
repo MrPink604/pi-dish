@@ -20,6 +20,9 @@ async function show(page, request, fleet) {
         return fixtureElement(fixtureApp.features.sessionState.captureSelection(), 'extension UI selection').host;
     });
     const fixtureHost = host === fleet.peer.hostId ? fleet.peer : fleet.self;
+    // Wait for the live SSE stream to finish connecting (using Node-side polling so
+    // page.clock.install() cannot freeze it) before emitting a non-buffered event.
+    await fixtures_js_1.expect.poll(() => page.evaluate(() => fixtureApp.features.messageStreamController.source?.readyState === 1)).toBe(true);
     const method = typeof request.method === 'string' ? request.method : '';
     if (['select', 'confirm', 'input', 'editor', 'ask'].includes(method))
         fixtureHost.emit('turn_start', {});
@@ -29,7 +32,6 @@ async function show(page, request, fleet) {
 const editor = { id: 'shared-dialog', method: 'editor', title: 'Edit answer', prefill: 'Initial answer' };
 (0, fixtures_js_1.test)('unsupported actions identify the method without exposing request contents', async ({ page, fleet }) => {
     await fleet.select(fleet.peer);
-    await page.waitForFunction(() => fixtureApp.features.messageStreamController.source?.readyState === 1);
     await show(page, { method: 'newDialog', id: 'private-id', text: 'private text', prefill: 'private draft' }, fleet);
     await (0, fixtures_js_1.expect)(page.locator('.ext-ui-toast-body')).toHaveText('Unsupported extension action: newDialog');
 });
