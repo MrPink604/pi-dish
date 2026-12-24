@@ -3,7 +3,11 @@ import { VAULT_CUSTOM_FIELD_RE, VAULT_FIELDS, VAULT_ITEM_ID_RE, type VaultField 
 import { record } from '../core/helper-values';
 import { matchPairedDevice, type VaultDeviceView, type VaultListenerView } from './vault-approvals-data';
 
-export interface VaultSearchItemView { readonly id: string; readonly name: string; readonly kind: string; readonly uris: readonly string[]; readonly fields: readonly VaultField[] }
+export interface VaultPreviewFieldView { readonly field: string; readonly kind: 'text' | 'boolean'; readonly value: string }
+export interface VaultSearchItemView {
+  readonly id: string; readonly name: string; readonly kind: string; readonly uris: readonly string[]; readonly fields: readonly VaultField[];
+  readonly username?: string; readonly folder?: string; readonly previewFields?: readonly VaultPreviewFieldView[];
+}
 export interface VaultPickerPick { readonly itemId: string; readonly item: string; readonly fields: readonly VaultField[]; readonly ttlSec: 3600 | 86400 | null; readonly device: VaultDeviceView }
 export interface VaultPickerState { readonly listener: VaultListenerView | null; readonly hostId: string | null; readonly hostName?: string | null; readonly hostLabel?: string | null }
 export interface VaultPickerController { sync(state: VaultPickerState): void; reset(): void; dispose(): void }
@@ -19,11 +23,24 @@ export function defaultCheckedVaultFields(fields: readonly VaultField[]): VaultF
 }
 function decodeSearchResults(data: unknown): { results: VaultSearchItemView[]; truncated: boolean } {
   if (!record(data) || !Array.isArray(data.results)) throw new Error('Invalid search response');
-  const results = data.results.flatMap((raw: unknown): VaultSearchItemView[] => !record(raw) || typeof raw.id !== 'string' || !VAULT_ITEM_ID_RE.test(raw.id) ? [] : [{
-    id: raw.id, name: typeof raw.name === 'string' ? raw.name : raw.id, kind: typeof raw.kind === 'string' ? raw.kind : '',
-    uris: Array.isArray(raw.uris) ? raw.uris.filter((u): u is string => typeof u === 'string' && !!u) : [],
-    fields: Array.isArray(raw.fields) ? raw.fields.filter(isVaultField) : [],
-  }]);
+  const results = data.results.flatMap((raw: unknown): VaultSearchItemView[] => {
+    if (!record(raw) || typeof raw.id !== 'string' || !VAULT_ITEM_ID_RE.test(raw.id)) return [];
+    const previewFields = Array.isArray(raw.previewFields) ? raw.previewFields.flatMap((pf: unknown): VaultPreviewFieldView[] => {
+      if (!record(pf) || typeof pf.field !== 'string' || !VAULT_CUSTOM_FIELD_RE.test(pf.field)) return [];
+      if ((pf.kind !== 'text' && pf.kind !== 'boolean') || typeof pf.value !== 'string' || !pf.value.trim()) return [];
+      return [{ field: pf.field, kind: pf.kind, value: pf.value.trim() }];
+    }) : [];
+    const username = typeof raw.username === 'string' && raw.username.trim() ? raw.username.trim() : undefined;
+    const folder = typeof raw.folder === 'string' && raw.folder.trim() ? raw.folder.trim() : undefined;
+    return [{
+      id: raw.id, name: typeof raw.name === 'string' ? raw.name : raw.id, kind: typeof raw.kind === 'string' ? raw.kind : '',
+      uris: Array.isArray(raw.uris) ? raw.uris.filter((u): u is string => typeof u === 'string' && !!u) : [],
+      fields: Array.isArray(raw.fields) ? raw.fields.filter(isVaultField) : [],
+      ...(username ? { username } : {}),
+      ...(folder ? { folder } : {}),
+      ...(previewFields.length ? { previewFields } : {}),
+    }];
+  });
   return { results, truncated: data.truncated === true };
 }
 
@@ -68,13 +85,20 @@ export function createVaultPicker(options: {
     };
     for (const item of items) {
       const row = mk('div', 'vault-result'), head = mk('button', 'vault-result-head'), caret = mk('span', 'vault-result-caret', '▸');
+      const label = mk('span', 'vault-result-label'), sub = item.username || (item.uris[0] ? shortUri(item.uris[0]) : '') || item.kind;
       row.dataset.vaultItemId = item.id; head.type = 'button'; head.setAttribute('aria-expanded', 'false');
-      head.append(caret, mk('strong', 'vault-result-name', item.name), mk('span', 'vault-result-sub', item.uris[0] ? shortUri(item.uris[0]) : item.kind));
+      label.append(mk('strong', 'vault-result-name', item.name));
+      if (sub) label.append(mk('span', 'vault-result-sub', sub));
+      head.append(caret, label);
       const body = mk('div', 'vault-result-body'), fieldsWrap = mk('div', 'vault-field-list'), checked = new Set(defaultCheckedVaultFields(item.fields));
+      const previewByField = new Map((item.previewFields ?? []).map(pf => [pf.field, pf] as const));
       body.hidden = true;
       const boxes = item.fields.map(field => {
         const opt = mk('label', 'vault-field-opt'), cb = mk('input'); cb.type = 'checkbox'; cb.value = field; cb.checked = checked.has(field);
-        opt.append(cb, mk('span', undefined, field)); fieldsWrap.append(opt); return cb;
+        opt.append(cb, mk('span', 'vault-field-name', field));
+        const preview = previewByField.get(field);
+        if (preview) { opt.classList.add('has-val'); opt.append(mk('span', 'vault-field-val', preview.value)); }
+        fieldsWrap.append(opt); return cb;
       });
       if (!boxes.length) fieldsWrap.append(mk('span', 'vault-empty', 'No attachable fields.'));
       const controls = mk('div', 'vault-result-controls'), ttlLabel = mk('label', 'vault-ttl-label'), ttlSelect = mk('select', 'vault-ttl-select');

@@ -67,14 +67,23 @@ pub struct NewRequest<'a> {
 
 pub struct Bridge {
     http: reqwest::Client,
+    poll_http: reqwest::Client,
     base: String,
     token_file: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NextSearch {
+    Job { id: String, text: String },
+    Empty,
+    Unsupported,
 }
 
 impl Bridge {
     pub fn new(base: String, token_file: PathBuf) -> Self {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default();
-        Self { http, base: base.trim_end_matches('/').to_string(), token_file }
+        let poll_http = reqwest::Client::builder().timeout(Duration::from_secs(35)).build().unwrap_or_default();
+        Self { http, poll_http, base: base.trim_end_matches('/').to_string(), token_file }
     }
 
     /// pi-dish creates the token on the first bridge request it sees, so a
@@ -83,11 +92,11 @@ impl Bridge {
         std::fs::read_to_string(&self.token_file).map(|text| text.trim().to_string()).unwrap_or_default()
     }
 
-    async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<(u16, Value), String> {
+    async fn send_with(&self, client: &reqwest::Client, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<(u16, Value), String> {
         let mut attempt = 0;
         loop {
             let token = self.token();
-            let mut request = self.http.request(method.clone(), format!("{}{path}", self.base)).header(HEADER, &token);
+            let mut request = client.request(method.clone(), format!("{}{path}", self.base)).header(HEADER, &token);
             if let Some(body) = &body {
                 request = request.json(body);
             }
@@ -102,6 +111,10 @@ impl Bridge {
         }
     }
 
+    async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<(u16, Value), String> {
+        self.send_with(&self.http, method, path, body).await
+    }
+
     fn expect(status: u16, value: &Value, ok: u16) -> Result<(), String> {
         if status == ok {
             return Ok(());
@@ -110,7 +123,30 @@ impl Bridge {
     }
 
     pub async fn report_status(&self, state: &str, account: Option<&str>, devices: &[Device]) -> Result<(), String> {
-        let (status, value) = self.send(reqwest::Method::POST, "/api/vault/bridge/status", Some(json!({ "state": state, "account": account, "devices": devices }))).await?;
+        let body = json!({ "state": state, "account": account, "devices": devices, "bridgeSearch": true });
+        let (status, value) = self.send(reqwest::Method::POST, "/api/vault/bridge/status", Some(body)).await?;
+        Self::expect(status, &value, 204)
+    }
+
+    pub async fn next_search(&self) -> Result<NextSearch, String> {
+        let (status, value) = self.send_with(&self.poll_http, reqwest::Method::GET, "/api/vault/bridge/search/next", None).await?;
+        match status {
+            204 => Ok(NextSearch::Empty),
+            404 => Ok(NextSearch::Unsupported),
+            200 => {
+                let id = value["id"].as_str().ok_or("missing search id")?.to_string();
+                let text = value["text"].as_str().ok_or("missing search text")?.to_string();
+                Ok(NextSearch::Job { id, text })
+            }
+            _ => Err(format!("pi-dish answered {status}")),
+        }
+    }
+
+    pub async fn reply_search(&self, id: &str, payload: &Value) -> Result<(), String> {
+        let (status, value) = self.send(reqwest::Method::POST, &format!("/api/vault/bridge/search/{id}"), Some(payload.clone())).await?;
+        if status == 404 {
+            return Ok(());
+        }
         Self::expect(status, &value, 204)
     }
 

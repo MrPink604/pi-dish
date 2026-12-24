@@ -1,10 +1,18 @@
 // Generated from src/core/vault-search.ts; edit that source and run npm run build:core.
+export interface VaultPreviewField {
+    readonly field: string;
+    readonly kind: 'text' | 'boolean';
+    readonly value: string;
+}
 export interface VaultSearchItem {
     readonly id: string;
     readonly name: string;
     readonly kind: string;
     readonly uris: readonly string[];
     readonly fields: readonly string[];
+    readonly username?: string;
+    readonly folder?: string;
+    readonly previewFields?: readonly VaultPreviewField[];
 }
 export interface VaultSearchReply {
     readonly results: readonly VaultSearchItem[];
@@ -24,5 +32,6 @@ export interface VaultSearchOptions {
     readonly maxBuffer?: number;
     readonly env?: () => NodeJS.ProcessEnv;
 }
+export declare function decodeVaultSearchPayload(parsed: unknown, allowRich?: boolean): VaultSearchReply | null;
 export declare function decodeVaultSearchReply(stdout: string): VaultSearchReply | null;
 export declare function createVaultSearch(rootDirectory: string, options?: VaultSearchOptions): (text: string) => Promise<VaultSearchResult>;

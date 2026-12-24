@@ -1,7 +1,7 @@
 // Generated from src/core/vault-approvals.ts; edit that source and run npm run build:core.
 import { VAULT_FIELDS, decodeVaultFields, type VaultField } from './helper-refs';
 import { VAULT_ATTACHMENTS_FILE, type VaultAttachment } from './vault-attachments';
-import type { VaultSearchReply, VaultSearchResult } from './vault-search';
+import { type VaultSearchReply, type VaultSearchResult } from './vault-search';
 import type { NextFunction, Request, Response } from 'express';
 import type { PushPayload } from './push-notifications';
 export { VAULT_FIELDS, VAULT_ATTACHMENTS_FILE, decodeVaultFields as decodeFields, type VaultField, type VaultAttachment };
@@ -9,6 +9,8 @@ export declare const BRIDGE_HEADER = "x-pi-dish-vault-bridge";
 export declare const GRANT_WINDOW_MS: number;
 export declare const SESSION_ATTACH_TTL_SEC = 86400;
 export declare const LISTENER_STALE_MS: number;
+export declare const BRIDGE_SEARCH_POLL_MS: number;
+export declare const BRIDGE_SEARCH_TIMEOUT_MS: number;
 export declare const MAX_REQUEST_LIFETIME_MS: number;
 export declare const RECENT_LIMIT = 20;
 export declare const VAULT_POLICY_FILE = "policies.json";
@@ -151,6 +153,12 @@ export interface VaultApprovalPorts {
     attachmentsFile?(): string;
     isPrivateSession?(sessionId: string): boolean;
     searchItems?(text: string): Promise<VaultSearchResult>;
+    bridgeSearchPollMs?: number;
+    bridgeSearchTimeoutMs?: number;
+}
+export interface VaultBridgeSearchJob {
+    readonly id: string;
+    readonly text: string;
 }
 export interface VaultApprovals {
     overview(): VaultOverview;
@@ -163,6 +171,8 @@ export interface VaultApprovals {
     attach(body: unknown): Result<VaultAttachment>;
     removeAttachment(id: string): Result<VaultAttachment>;
     searchItems(body: unknown): Promise<Result<VaultSearchReply>>;
+    pullBridgeSearch(onAbort?: (cancel: () => void) => void): Promise<VaultBridgeSearchJob | null>;
+    completeBridgeSearch(id: string, body: unknown): Result<void>;
     audit(query?: VaultAuditQuery): readonly VaultAuditEntry[];
 }
 /** Parses a bare `http(s)://host[:port]` origin (no path, query, hash, userinfo, or wildcard authority). */
@@ -236,6 +246,8 @@ export interface VaultHandlers {
     bridgeCreate: VaultHandler;
     bridgeGet: VaultHandler;
     bridgeAbandon: VaultHandler;
+    bridgeSearchNext: VaultHandler;
+    bridgeSearchReply: VaultHandler;
     overview: VaultHandler;
     audit: VaultHandler;
     searchItems: VaultHandler;

@@ -7,8 +7,12 @@ import { VAULT_CUSTOM_FIELD_RE, VAULT_FIELDS, VAULT_ITEM_ID_RE } from './helper-
 import { runtimeResourcePath } from './runtime-resources';
 import { asRecord } from './wire-protocol';
 
+export interface VaultPreviewField {
+  readonly field: string; readonly kind: 'text' | 'boolean'; readonly value: string;
+}
 export interface VaultSearchItem {
   readonly id: string; readonly name: string; readonly kind: string; readonly uris: readonly string[]; readonly fields: readonly string[];
+  readonly username?: string; readonly folder?: string; readonly previewFields?: readonly VaultPreviewField[];
 }
 export interface VaultSearchReply { readonly results: readonly VaultSearchItem[]; readonly truncated: boolean }
 export type VaultSearchResult = { readonly ok: true; readonly value: VaultSearchReply } | { readonly ok: false; readonly status: 429 | 502; readonly error: string };
@@ -17,25 +21,62 @@ export interface VaultSearchOptions {
 }
 
 const PASS_ENV = ['XDG_CONFIG_HOME', 'AAC_BIN', 'PI_DISH_VAULT_RELAY_URL'] as const;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const isVaultField = (value: unknown): value is string =>
   typeof value === 'string' && ((VAULT_FIELDS as readonly string[]).includes(value) || VAULT_CUSTOM_FIELD_RE.test(value));
+
+function cleanText(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string' || CONTROL_CHAR_RE.test(value)) return undefined;
+  const trimmed = value.trim();
+  return trimmed && trimmed.length <= max ? trimmed : undefined;
+}
+
+function decodePreviewFields(value: unknown): VaultPreviewField[] {
+  if (!Array.isArray(value)) return [];
+  const out: VaultPreviewField[] = [];
+  for (const raw of value) {
+    if (out.length >= 16) break;
+    const entry = asRecord(raw);
+    const field = typeof entry.field === 'string' && VAULT_CUSTOM_FIELD_RE.test(entry.field) ? entry.field : null;
+    const kind = entry.kind === 'text' || entry.kind === 'boolean' ? entry.kind : null;
+    const text = cleanText(entry.value, 120);
+    if (field && kind && text) out.push({ field, kind, value: text });
+  }
+  return out;
+}
+
+export function decodeVaultSearchPayload(parsed: unknown, allowRich = false): VaultSearchReply | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray((parsed as Record<string, unknown>).results)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const results: VaultSearchItem[] = [];
+  for (const raw of (obj.results as unknown[]).slice(0, 100)) {
+    const row = asRecord(raw);
+    if (typeof row.id !== 'string' || !VAULT_ITEM_ID_RE.test(row.id)) continue;
+    const item: {
+      id: string; name: string; kind: string; uris: string[]; fields: string[];
+      username?: string; folder?: string; previewFields?: VaultPreviewField[];
+    } = {
+      id: row.id, name: typeof row.name === 'string' ? row.name.slice(0, 256) : '', kind: typeof row.kind === 'string' ? row.kind.slice(0, 32) : '',
+      uris: Array.isArray(row.uris) ? row.uris.filter((u): u is string => typeof u === 'string').slice(0, 64) : [],
+      fields: Array.isArray(row.fields) ? row.fields.filter(isVaultField).slice(0, 64) : [],
+    };
+    if (allowRich) {
+      const username = cleanText(row.username, 200);
+      const folder = cleanText(row.folder, 256);
+      const previewFields = decodePreviewFields(row.previewFields);
+      if (username) item.username = username;
+      if (folder) item.folder = folder;
+      if (previewFields.length) item.previewFields = previewFields;
+    }
+    results.push(item);
+  }
+  return { results, truncated: obj.truncated === true };
+}
 
 export function decodeVaultSearchReply(stdout: string): VaultSearchReply | null {
   let parsed: unknown;
   try { parsed = JSON.parse(stdout); } catch { return null; }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray((parsed as Record<string, unknown>).results)) return null;
-  const obj = parsed as Record<string, unknown>;
-  const results: VaultSearchItem[] = [];
-  for (const raw of obj.results as unknown[]) {
-    const row = asRecord(raw);
-    if (typeof row.id !== 'string' || !VAULT_ITEM_ID_RE.test(row.id)) continue;
-    results.push({
-      id: row.id, name: typeof row.name === 'string' ? row.name : '', kind: typeof row.kind === 'string' ? row.kind : '',
-      uris: Array.isArray(row.uris) ? row.uris.filter((u): u is string => typeof u === 'string') : [],
-      fields: Array.isArray(row.fields) ? row.fields.filter(isVaultField) : [],
-    });
-  }
-  return { results, truncated: obj.truncated === true };
+  return decodeVaultSearchPayload(parsed, false);
 }
 
 export function createVaultSearch(rootDirectory: string, options: VaultSearchOptions = {}): (text: string) => Promise<VaultSearchResult> {

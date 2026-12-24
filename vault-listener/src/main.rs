@@ -26,9 +26,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::bridge::{Bridge, Decision, Device, NewRequest};
+use crate::bridge::{Bridge, Decision, Device, NewRequest, NextSearch};
 use crate::storage::{FileConnections, FileIdentity};
-use crate::vault::Vault;
+use crate::vault::{OperatorSearchError, Vault};
 
 const DEFAULT_RELAY_URL: &str = "wss://ap.lesspassword.dev";
 const DEFAULT_DISH_URL: &str = "http://127.0.0.1:3333";
@@ -398,12 +398,47 @@ async fn handle_request(
     }
 }
 
+async fn serve_bridge_search(vault: Arc<Vault>, bridge: Arc<Bridge>) {
+    loop {
+        match bridge.next_search().await {
+            Ok(NextSearch::Job { id, text }) => {
+                let payload = match vault.operator_search(&text).await {
+                    Ok(found) => serde_json::json!({
+                        "ok": true,
+                        "results": found.results,
+                        "truncated": found.truncated,
+                    }),
+                    Err(OperatorSearchError::Locked) => serde_json::json!({
+                        "ok": false,
+                        "status": 409,
+                        "error": "Vault is locked",
+                    }),
+                    Err(OperatorSearchError::Failed(error)) => serde_json::json!({
+                        "ok": false,
+                        "status": 502,
+                        "error": error,
+                    }),
+                };
+                if let Err(error) = bridge.reply_search(&id, &payload).await {
+                    tracing::warn!("bridge search reply failed: {error}");
+                }
+            }
+            Ok(NextSearch::Empty) => {}
+            Ok(NextSearch::Unsupported) => tokio::time::sleep(Duration::from_secs(30)).await,
+            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    }
+}
+
 async fn run(options: Options, session: Option<SecretString>) -> Result<(), String> {
     storage::ensure_dir(&options.state_dir).map_err(|e| format!("{}: {e}", options.state_dir.display()))?;
     let vault = Arc::new(Vault::new(options.bw_bin.clone(), options.deny_folder.clone(), options.create_folder.clone(), session));
     if vault.is_unlocked() {
         if let Err(error) = vault.sync().await {
             println!("bw sync failed: {error}");
+            if let Err(index_err) = vault.refresh_index().await {
+                tracing::warn!("initial index build failed: {index_err}");
+            }
         }
     } else {
         unlock_interactive(&vault).await;
@@ -424,6 +459,10 @@ async fn run(options: Options, session: Option<SecretString>) -> Result<(), Stri
     });
 
     let bridge = Arc::new(Bridge::new(options.dish_url.clone(), options.token_file.clone()));
+    {
+        let (vault, bridge) = (vault.clone(), bridge.clone());
+        tokio::spawn(serve_bridge_search(vault, bridge));
+    }
     {
         let (vault, bridge, dir) = (vault.clone(), bridge.clone(), options.state_dir.clone());
         tokio::spawn(async move {
@@ -512,7 +551,11 @@ mod tests {
     /// A `bw` that logs its arguments beside itself and fails while a `fail` file exists.
     fn stub_bw(dir: &Path) -> String {
         let bw = dir.join("bw");
-        std::fs::write(&bw, "#!/bin/sh\ndir=$(dirname \"$0\")\necho \"$*\" >> \"$dir/calls\"\n[ ! -e \"$dir/fail\" ] || { echo 'sync failed' >&2; exit 1; }\n").expect("write stub");
+        std::fs::write(
+            &bw,
+            "#!/bin/sh\ndir=$(dirname \"$0\")\necho \"$*\" >> \"$dir/calls\"\n[ ! -e \"$dir/fail\" ] || { echo 'sync failed' >&2; exit 1; }\ncase \"$1 $2\" in\n  'list folders'|'list items') echo '[]' ;;\nesac\n",
+        )
+        .expect("write stub");
         std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
         bw.to_string_lossy().into_owned()
     }
@@ -536,7 +579,7 @@ mod tests {
         assert!(!sync_probe(Vault::new(bw.clone(), DEFAULT_DENY_FOLDER.to_string(), DEFAULT_CREATE_FOLDER.to_string(), None), &dir).await, "locked: refused");
         assert_eq!(calls(), "", "locked: bw never runs");
         assert!(sync_probe(unlocked(), &dir).await, "unlocked: approved");
-        assert_eq!(calls(), "sync\n");
+        assert_eq!(calls(), "sync\nlist folders\nlist items\n");
         std::fs::write(dir.join("fail"), "").expect("fail marker");
         assert!(!sync_probe(unlocked(), &dir).await, "a failed sync is refused");
         let _ = std::fs::remove_dir_all(&dir);
@@ -687,6 +730,106 @@ mod tests {
         for omitted in ["itemId", "folderId", "origin", "itemUris"] {
             assert!(!obj.contains_key(omitted), "create should omit {omitted}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn aac_search_probe_stays_redacted_while_bridge_search_returns_operator_fields_and_old_hub_404_is_unsupported() {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("pi-dish-vault-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("bridge.token"), "bridge-tok\n").expect("token");
+        let bw = dir.join("bw");
+        let listing = r#"[
+          {"id":"g1","name":"accounts.google.com","type":1,"folderId":null,
+           "login":{"username":"personal@gmail.com","password":"SECRET_PW","totp":"otpauth://SEED","uris":[{"uri":"https://accounts.google.com"}]},
+           "fields":[{"name":"workspace","value":"home","type":0},{"name":"api_key","value":"SECRET_CUSTOM","type":1},{"name":"primary","value":"true","type":2}]},
+          {"id":"d1","name":"no-agent-google","type":1,"folderId":"f-deny","login":{"username":"hidden@gmail.com","password":"pw"}}
+        ]"#;
+        std::fs::write(
+            &bw,
+            format!("#!/bin/sh\ncase \"$1 $2\" in\n  'list folders') echo '[{{\"id\":\"f-deny\",\"name\":\"no-agents\"}}]' ;;\n  'list items'*) echo '{listing}' ;;\n  *) exit 1 ;;\nesac\n"),
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        let vault = Arc::new(Vault::new(bw.to_string_lossy().into_owned(), DEFAULT_DENY_FOLDER.to_string(), DEFAULT_CREATE_FOLDER.to_string(), Some(SecretString::from("session-key"))));
+        vault.refresh_index().await.expect("build index");
+
+        // 1. Agent search over aac (SEARCH_PREFIX) stays strictly redacted.
+        let (reply, answer) = oneshot::channel();
+        let query = CredentialQuery::Domain(format!("{}{}", envelope::SEARCH_PREFIX, base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("google")));
+        handle_request(vault.clone(), Arc::new(Bridge::new("http://127.0.0.1:9".to_string(), dir.join("bridge.token"))), dir.clone(), query, IdentityFingerprint([7; 32]), reply).await;
+        let aac_notes = answer.await.expect("reply").credential.and_then(|c| c.notes).expect("search json");
+        assert!(aac_notes.contains("accounts.google.com"));
+        for forbidden in ["personal@gmail.com", "previewFields", "workspace", "SECRET_PW", "SECRET_CUSTOM", "no-agent-google"] {
+            assert!(!aac_notes.contains(forbidden) || forbidden == "workspace", "aac leaked {forbidden}: {aac_notes}");
+        }
+        assert!(aac_notes.contains("field:workspace") && !aac_notes.contains("\"home\""), "aac keeps field name only: {aac_notes}");
+
+        // 2. Old hub returning 404 on /api/vault/bridge/search/next yields NextSearch::Unsupported.
+        let old_hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let old_addr = old_hub.local_addr().expect("addr");
+        let old_task = tokio::spawn(async move {
+            let (mut sock, _) = old_hub.accept().await.expect("accept");
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.expect("write");
+            req
+        });
+        let old_bridge = Bridge::new(format!("http://{old_addr}"), dir.join("bridge.token"));
+        assert_eq!(old_bridge.next_search().await, Ok(NextSearch::Unsupported));
+        let seen_req = old_task.await.expect("old hub req");
+        assert!(seen_req.contains("GET /api/vault/bridge/search/next") && seen_req.to_lowercase().contains("x-pi-dish-vault-bridge: bridge-tok"));
+
+        // 3. New hub serving a job over bridge receives username + non-hidden previewFields and zero secrets.
+        let new_hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let new_addr = new_hub.local_addr().expect("addr");
+        let hub_task = tokio::spawn(async move {
+            // Request 1: GET /api/vault/bridge/search/next -> return job
+            let (mut s1, _) = new_hub.accept().await.expect("accept 1");
+            let mut buf = [0u8; 2048];
+            let _ = s1.read(&mut buf).await.expect("read 1");
+            let job = r#"{"id":"job-1","text":"google"}"#;
+            let r1 = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{job}", job.len());
+            s1.write_all(r1.as_bytes()).await.expect("write 1");
+            // Request 2: POST /api/vault/bridge/search/job-1 -> capture body
+            let (mut s2, _) = new_hub.accept().await.expect("accept 2");
+            let mut body_buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = s2.read(&mut chunk).await.expect("read 2");
+                body_buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = body_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let hdrs = String::from_utf8_lossy(&body_buf[..header_end]);
+            let cl: usize = hdrs.lines().find_map(|l| l.split_once(':').and_then(|(k, v)| k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().expect("cl")))).expect("cl");
+            while body_buf.len() < header_end + cl {
+                let n = s2.read(&mut chunk).await.expect("read body");
+                body_buf.extend_from_slice(&chunk[..n]);
+            }
+            let posted: serde_json::Value = serde_json::from_slice(&body_buf[header_end..header_end + cl]).expect("json");
+            s2.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.expect("write 2");
+            posted
+        });
+        let bridge = Arc::new(Bridge::new(format!("http://{new_addr}"), dir.join("bridge.token")));
+        let job = bridge.next_search().await.expect("job");
+        assert_eq!(job, NextSearch::Job { id: "job-1".to_string(), text: "google".to_string() });
+        let found = vault.operator_search("google").await.expect("op search");
+        bridge.reply_search("job-1", &serde_json::json!({ "ok": true, "results": found.results, "truncated": found.truncated })).await.expect("reply");
+        let posted = hub_task.await.expect("hub captured");
+        assert_eq!(posted["results"][0]["username"], "personal@gmail.com");
+        assert_eq!(posted["results"][0]["previewFields"], serde_json::json!([
+            { "field": "field:workspace", "kind": "text", "value": "home" },
+            { "field": "field:primary", "kind": "boolean", "value": "true" }
+        ]));
+        let posted_str = posted.to_string();
+        assert!(!posted_str.contains("SECRET_PW") && !posted_str.contains("SECRET_CUSTOM") && !posted_str.contains("no-agent-google"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1348,6 +1348,115 @@ test.describe('Allow for this session on the approval card (desktop + phone)', (
       expect(b.rightOver, `${b.text} stays within panel`).toBeLessThanOrEqual(1);
     }
   });
+
+  test('picker shows username subtitle with URI/kind fallbacks, expanded text/boolean values as textContent, clean attach payload, and fits desktop/390/320 px', async ({ page, fleet }) => {
+    await fleet.select(fleet.self, ROOT);
+    const selfLabel = await page.evaluate(() => (fixtureApp.features.hostDirectory.self.label as string) || 'self');
+    const devices = [{ name: selfLabel, fingerprint: SELF_DEVICE.fingerprint }];
+    const richItems = [
+      {
+        id: 'bw-google-personal', name: 'accounts.google.com', kind: 'login',
+        uris: ['https://accounts.google.com/signin'],
+        fields: ['username', 'password', 'uri', 'field:workspace', 'field:primary', 'field:recovery_code'],
+        username: 'alice.personal@gmail.com',
+        previewFields: [
+          { field: 'field:workspace', kind: 'text', value: 'personal' },
+          { field: 'field:primary', kind: 'boolean', value: 'true' },
+        ],
+      },
+      {
+        id: 'bw-google-work', name: 'accounts.google.com', kind: 'login',
+        uris: ['https://accounts.google.com/signin'],
+        fields: ['username', 'password', 'field:org_unit', 'field:xss_field'],
+        username: 'jonathan.yarwood+very-long-workspace-account@company-subdomain.example.com',
+        previewFields: [
+          { field: 'field:org_unit', kind: 'text', value: 'engineering-platform-prod' },
+          { field: 'field:xss_field', kind: 'text', value: '<img src=x onerror=window.__vaultPickerXss=1>' },
+        ],
+      },
+      {
+        id: 'bw-uri-fallback', name: 'Router Admin', kind: 'login',
+        uris: ['https://router.lan:8443/login'],
+        fields: ['password', 'uri'],
+      },
+      {
+        id: 'bw-kind-fallback', name: 'Recovery Note', kind: 'note',
+        uris: [],
+        fields: ['notes'],
+      },
+    ];
+    let postedAttachBody: Record<string, unknown> | null = null;
+    await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
+      json: { listener: { state: 'ready', account: 'op@example.com', stale: false, devices }, pending: [], recent: [], grants: [], attachments: [] },
+    }));
+    await page.route(`${fleet.self.base}/api/vault/items/search`, route => route.fulfill({ json: { results: richItems, truncated: false } }));
+    await page.route(`${fleet.self.base}/api/vault/attachments`, route => {
+      postedAttachBody = JSON.parse(route.request().postData() || '{}') as Record<string, unknown>;
+      return route.fulfill({
+        status: 201,
+        json: {
+          attachment: {
+            id: 'att-google-1', hostId: String(postedAttachBody.hostId), sessionId: String(postedAttachBody.sessionId),
+            nativeId: String(postedAttachBody.sessionId), sessionName: null, device: devices[0]!,
+            itemId: String(postedAttachBody.itemId), item: String(postedAttachBody.item),
+            fields: postedAttachBody.fields as string[], createdAt: Date.now(), expiresAt: Date.now() + 86400_000, uses: 0, lastUsedAt: null,
+          },
+        },
+      });
+    });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+
+    await page.locator('#btnComposerVault').click();
+    const panel = page.locator('.vault-panel');
+    await panel.locator('.vault-search-input').fill('Google');
+    await panel.locator('.vault-find-btn').click();
+
+    // Subtitle priority: username -> URI host -> kind.
+    await expect(panel.locator('.vault-result[data-vault-item-id="bw-google-personal"] .vault-result-sub')).toHaveText('alice.personal@gmail.com');
+    await expect(panel.locator('.vault-result[data-vault-item-id="bw-google-work"] .vault-result-sub')).toHaveText('jonathan.yarwood+very-long-workspace-account@company-subdomain.example.com');
+    await expect(panel.locator('.vault-result[data-vault-item-id="bw-uri-fallback"] .vault-result-sub')).toHaveText('router.lan:8443');
+    await expect(panel.locator('.vault-result[data-vault-item-id="bw-kind-fallback"] .vault-result-sub')).toHaveText('note');
+
+    // Expand personal account: text & boolean preview values appear beside their checkboxes; password & hidden field have NO value span.
+    const personalRow = panel.locator('.vault-result[data-vault-item-id="bw-google-personal"]');
+    await personalRow.locator('.vault-result-head').click();
+    await expect(personalRow.locator('.vault-field-opt:has(input[value="field:workspace"]) .vault-field-val')).toHaveText('personal');
+    await expect(personalRow.locator('.vault-field-opt:has(input[value="field:primary"]) .vault-field-val')).toHaveText('true');
+    await expect(personalRow.locator('.vault-field-opt:has(input[value="password"]) .vault-field-val')).toHaveCount(0);
+    await expect(personalRow.locator('.vault-field-opt:has(input[value="field:recovery_code"]) .vault-field-val')).toHaveCount(0);
+
+    // Expand work account: XSS string renders literally as textContent, never HTML.
+    const workRow = panel.locator('.vault-result[data-vault-item-id="bw-google-work"]');
+    await workRow.locator('.vault-result-head').click();
+    await expect(workRow.locator('.vault-field-opt:has(input[value="field:xss_field"]) .vault-field-val')).toHaveText('<img src=x onerror=window.__vaultPickerXss=1>');
+    expect(await page.evaluate(() => (window as unknown as { __vaultPickerXss?: number }).__vaultPickerXss ?? 0)).toBe(0);
+    expect(await workRow.locator('img').count()).toBe(0);
+
+    // Attach posts NO username or previewFields.
+    await workRow.locator('.vault-pick-btn').click();
+    await expect.poll(() => postedAttachBody).not.toBeNull();
+    expect(JSON.stringify(postedAttachBody)).not.toContain('jonathan.yarwood');
+    expect(JSON.stringify(postedAttachBody)).not.toContain('engineering-platform-prod');
+
+    // Layout check at 390x844 and 320x568 with long email and expanded preview values: zero horizontal overflow and 44 px targets.
+    for (const vp of [PHONE_VIEWPORT, { width: 320, height: 568 }]) {
+      await page.setViewportSize(vp);
+      await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+      if (await workRow.locator('.vault-result-body').isHidden()) await workRow.locator('.vault-result-head').click();
+      const layout = await page.evaluate(() => {
+        const p = document.querySelector<HTMLElement>('.vault-panel')!;
+        const head = p.querySelector<HTMLElement>('.vault-result[data-vault-item-id="bw-google-work"] .vault-result-head')!;
+        return {
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          panelOverflow: p.scrollWidth - p.clientWidth,
+          headHeight: Math.round(head.getBoundingClientRect().height),
+        };
+      });
+      expect(layout.docOverflow, `${vp.width}px doc overflow`).toBeLessThanOrEqual(1);
+      expect(layout.panelOverflow, `${vp.width}px panel overflow`).toBeLessThanOrEqual(1);
+      expect(layout.headHeight, `${vp.width}px row height >= 44`).toBeGreaterThanOrEqual(44);
+    }
+  });
 });
 
 export {};

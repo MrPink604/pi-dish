@@ -4,8 +4,10 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ap_client::CredentialData;
 use secrecy::{ExposeSecret, SecretString};
@@ -104,11 +106,23 @@ pub struct Vault {
     session: RwLock<Option<SecretString>>,
     /// Account email from the last successful `bw status`.
     account: RwLock<Option<String>>,
+    /// Non-secret metadata index built on unlock/sync/create, wiped on lock.
+    index: RwLock<Option<Vec<IndexEntry>>>,
+    /// Bumped on lock/unlock so an in-flight index build can never survive a lock.
+    generation: AtomicU64,
 }
 
 impl Vault {
     pub fn new(bw: String, deny_folder: String, create_folder: String, session: Option<SecretString>) -> Self {
-        Self { bw, deny_folder, create_folder, session: RwLock::new(session), account: RwLock::new(None) }
+        Self {
+            bw,
+            deny_folder,
+            create_folder,
+            session: RwLock::new(session),
+            account: RwLock::new(None),
+            index: RwLock::new(None),
+            generation: AtomicU64::new(0),
+        }
     }
 
     /// The account the last successful `status` reported; runs nothing.
@@ -128,10 +142,18 @@ impl Vault {
         self.session().is_some()
     }
 
+    pub fn clear_index(&self) {
+        if let Ok(mut guard) = self.index.write() {
+            *guard = None;
+        }
+    }
+
     pub fn lock(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.session.write() {
             *guard = None;
         }
+        self.clear_index();
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -203,14 +225,56 @@ impl Vault {
         if key.is_empty() {
             return Err("bw unlock returned no session key".to_string());
         }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.clear_index();
         if let Ok(mut guard) = self.session.write() {
             *guard = Some(SecretString::from(key.as_str()));
+        }
+        if let Err(error) = self.refresh_index().await {
+            tracing::warn!("index build after unlock failed: {error}");
         }
         Ok(())
     }
 
     pub async fn sync(&self) -> Result<(), String> {
-        self.run(&["sync"]).await.map(|_| ())
+        self.run(&["sync"]).await?;
+        if let Err(error) = self.refresh_index().await {
+            tracing::warn!("index build after sync failed: {error}");
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the in-memory non-secret metadata index from `bw list folders`
+    /// and `bw list items`. Fails closed on any error (clearing any prior index
+    /// so no stale data survives) and discards results if `lock()` ran mid-build.
+    pub async fn refresh_index(&self) -> Result<(), String> {
+        if !self.is_unlocked() {
+            self.clear_index();
+            return Err("the vault is locked".to_string());
+        }
+        let epoch = self.generation.load(Ordering::SeqCst);
+        let built = async {
+            let folders = self.folders().await?;
+            let listing = Zeroizing::new(self.run(&["list", "items"]).await?);
+            build_index(&listing, &folders, &self.deny_folder)
+        }
+        .await;
+        match built {
+            Ok(entries) if self.generation.load(Ordering::SeqCst) == epoch && self.is_unlocked() => {
+                if let Ok(mut guard) = self.index.write() {
+                    *guard = Some(entries);
+                }
+                Ok(())
+            }
+            Ok(_) => {
+                self.clear_index();
+                Err("the vault is locked".to_string())
+            }
+            Err(error) => {
+                self.clear_index();
+                Err(error)
+            }
+        }
     }
 
     async fn folders(&self) -> Result<Vec<BwFolder>, String> {
@@ -254,13 +318,24 @@ impl Vault {
         let document = Zeroizing::new(new_login(request, &folder, &password).to_string());
         let body = Zeroizing::new(STANDARD.encode(document.as_bytes()));
         let created: BwSummary = serde_json::from_slice(&Zeroizing::new(self.run_with_input(&["create", "item"], body.as_bytes()).await?)).map_err(|e| format!("unexpected bw output: {e}"))?;
-        created.id.ok_or_else(|| "bw created an item without an id".to_string())
+        let id = created.id.ok_or_else(|| "bw created an item without an id".to_string())?;
+        if let Err(error) = self.refresh_index().await {
+            tracing::warn!("index build after create failed: {error}");
+        }
+        Ok(id)
     }
 
-    /// Names, ids and URIs (never values) of items matching `query`, outside the deny folder.
+    /// Names, ids and URIs (never values or usernames) of items matching `query`,
+    /// outside the deny folder. Uses the in-memory index when built, falling back
+    /// to live `bw` if no index is present.
     pub async fn search(&self, query: &str) -> Result<SearchResults, String> {
         if !self.is_unlocked() {
             return Err("the vault is locked".to_string());
+        }
+        if let Ok(guard) = self.index.read()
+            && let Some(entries) = guard.as_ref()
+        {
+            return Ok(search_index_agent(entries, query, SEARCH_LIMIT));
         }
         let denied = self.denied_folder().await?;
         let mut args = vec!["list", "items"];
@@ -269,6 +344,33 @@ impl Vault {
         }
         let listing = Zeroizing::new(self.run(&args).await?);
         search_results(&listing, denied.as_deref(), SEARCH_LIMIT)
+    }
+
+    /// Operator-only search over the local bridge: includes `username` and
+    /// non-hidden custom field values (type 0 text and type 2 boolean only).
+    /// Uses the in-memory index, lazily building it once if missing.
+    pub async fn operator_search(&self, query: &str) -> Result<OperatorSearchResults, OperatorSearchError> {
+        if !self.is_unlocked() {
+            return Err(OperatorSearchError::Locked);
+        }
+        if let Ok(guard) = self.index.read()
+            && let Some(entries) = guard.as_ref()
+        {
+            return Ok(search_index_operator(entries, query, SEARCH_LIMIT));
+        }
+        self.refresh_index().await.map_err(|error| {
+            if !self.is_unlocked() {
+                OperatorSearchError::Locked
+            } else {
+                OperatorSearchError::Failed(error)
+            }
+        })?;
+        if !self.is_unlocked() {
+            return Err(OperatorSearchError::Locked);
+        }
+        let guard = self.index.read().map_err(|_| OperatorSearchError::Failed("index unavailable".to_string()))?;
+        let entries = guard.as_ref().ok_or_else(|| OperatorSearchError::Failed("vault index unavailable".to_string()))?;
+        Ok(search_index_operator(entries, query, SEARCH_LIMIT))
     }
 
     /// Looks an item up before asking the operator: its display name, folder,
@@ -364,6 +466,10 @@ const MAX_ITEM_ID_UTF16: usize = 128;
 const MAX_FOLDER_ID_UTF16: usize = 128;
 const MAX_FOLDER_NAME_UTF16: usize = 256;
 const MAX_URI_CHARS: usize = 2048;
+const MAX_USERNAME_CHARS: usize = 200;
+const MAX_PREVIEW_FIELDS: usize = 16;
+const MAX_PREVIEW_VALUE_CHARS: usize = 120;
+const MAX_CUSTOM_NAME_CHARS: usize = 128;
 
 pub struct Prepared {
     /// Bitwarden item id from `bw get item` when bridge-acceptable; `None` if
@@ -536,6 +642,251 @@ pub fn search_results(json: &[u8], denied_folder: Option<&str>, limit: usize) ->
     let truncated = results.len() > limit;
     results.truncate(limit);
     Ok(SearchResults { results, truncated })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OperatorSearchError {
+    Locked,
+    Failed(String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BwIndexItem {
+    id: Option<String>,
+    name: Option<String>,
+    folder_id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<u8>,
+    // Never retain notes, passwords, or TOTP seeds in memory.
+    notes: Option<IgnoredAny>,
+    login: Option<BwIndexLogin>,
+    fields: Option<Vec<BwIndexField>>,
+}
+
+#[derive(Deserialize)]
+struct BwIndexLogin {
+    username: Option<Zeroizing<String>>,
+    password: Option<IgnoredAny>,
+    totp: Option<IgnoredAny>,
+    uris: Option<Vec<BwUri>>,
+}
+
+#[derive(Deserialize)]
+struct BwIndexField {
+    name: Option<String>,
+    /// Zeroized on drop; retained ONLY when `kind` is 0 (text) or 2 (boolean).
+    value: Option<Zeroizing<String>>,
+    /// 0 text, 1 hidden, 2 boolean, 3 linked. Any other value counts as hidden.
+    #[serde(rename = "type")]
+    kind: Option<u8>,
+}
+
+struct IndexPreviewField {
+    field: String,
+    kind: &'static str,
+    value: Zeroizing<String>,
+}
+
+struct IndexEntry {
+    id: String,
+    name: String,
+    kind: &'static str,
+    folder: Option<String>,
+    uris: Vec<String>,
+    fields: Vec<String>,
+    username: Option<Zeroizing<String>>,
+    preview_fields: Vec<IndexPreviewField>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct PreviewField {
+    pub field: String,
+    pub kind: &'static str,
+    pub value: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorSearchEntry {
+    pub id: String,
+    pub name: String,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    pub uris: Vec<String>,
+    pub fields: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preview_fields: Vec<PreviewField>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OperatorSearchResults {
+    pub results: Vec<OperatorSearchEntry>,
+    pub truncated: bool,
+}
+
+fn clean_preview_text(raw: &str, max_chars: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || is_js_trim_char(ch) {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= max_chars {
+        Some(trimmed.to_string())
+    } else {
+        let mut capped: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        capped.push('…');
+        Some(capped)
+    }
+}
+
+fn index_preview_fields(raw_fields: Option<&[BwIndexField]>) -> Vec<IndexPreviewField> {
+    let Some(raw_fields) = raw_fields else { return Vec::new() };
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut hidden: HashSet<&str> = HashSet::new();
+    for field in raw_fields.iter().filter(|f| f.kind != Some(3)) {
+        if let Some(name) = field.name.as_deref() {
+            *counts.entry(name).or_insert(0) += 1;
+            if !matches!(field.kind, Some(0 | 2)) {
+                hidden.insert(name);
+            }
+        }
+    }
+    raw_fields
+        .iter()
+        .filter_map(|field| {
+            let kind = match field.kind { Some(0) => "text", Some(2) => "boolean", _ => return None };
+            let name = field.name.as_deref()?;
+            if name.is_empty() || name.chars().count() > MAX_CUSTOM_NAME_CHARS || name.chars().any(char::is_control) {
+                return None;
+            }
+            // Skip duplicate names or any name shared with a hidden/unknown field.
+            if hidden.contains(name) || counts.get(name).copied().unwrap_or(0) != 1 {
+                return None;
+            }
+            let value = clean_preview_text(field.value.as_deref()?, MAX_PREVIEW_VALUE_CHARS)?;
+            Some(IndexPreviewField { field: format!("field:{name}"), kind, value: Zeroizing::new(value) })
+        })
+        .take(MAX_PREVIEW_FIELDS)
+        .collect()
+}
+
+/// Builds the non-secret metadata index from `bw list items` + `bw list folders`,
+/// omitting every item in `deny_folder` and never retaining passwords, TOTP seeds,
+/// notes, or hidden/unknown custom field values.
+fn build_index(json: &[u8], folders: &[BwFolder], deny_folder: &str) -> Result<Vec<IndexEntry>, String> {
+    let denied_id = folders.iter().find(|f| f.name.as_deref() == Some(deny_folder)).and_then(|f| f.id.as_deref());
+    let folder_names: HashMap<&str, String> = folders
+        .iter()
+        .filter_map(|f| Some((f.id.as_deref().filter(|id| !id.is_empty())?, bridge_text(f.name.as_deref()?, MAX_FOLDER_NAME_UTF16)?)))
+        .collect();
+    let items: Vec<BwIndexItem> = serde_json::from_slice(json).map_err(|e| format!("unexpected bw output: {e}"))?;
+    Ok(items
+        .into_iter()
+        .filter(|item| denied_id.is_none() || item.folder_id.as_deref() != denied_id)
+        .filter_map(|item| {
+            let id = item.id?;
+            let login = item.login.as_ref();
+            let builtin = [
+                ("username", login.is_some_and(|l| l.username.is_some())),
+                ("password", login.is_some_and(|l| l.password.is_some())),
+                ("totp", login.is_some_and(|l| l.totp.is_some())),
+                ("uri", login.and_then(|l| l.uris.as_ref()).is_some_and(|u| u.iter().any(|e| e.uri.is_some()))),
+                ("notes", item.notes.is_some()),
+            ];
+            let custom = item.fields.iter().flatten().filter(|f| f.kind != Some(3)).filter_map(|f| f.name.as_deref()).map(|n| format!("field:{n}"));
+            let fields = builtin.into_iter().filter(|(_, ok)| *ok).map(|(n, _)| n.to_string()).chain(custom).collect();
+            let preview_fields = index_preview_fields(item.fields.as_deref());
+            let folder = item.folder_id.as_deref().and_then(|fid| folder_names.get(fid)).cloned();
+            let kind = match item.kind { Some(1) => "login", Some(2) => "note", Some(3) => "card", Some(4) => "identity", _ => "other" };
+            let username = login.and_then(|l| l.username.as_deref()).and_then(|u| clean_preview_text(u, MAX_USERNAME_CHARS)).map(Zeroizing::new);
+            let uris = item
+                .login
+                .and_then(|l| l.uris)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|u| u.uri)
+                .filter(|u| !u.chars().any(char::is_control))
+                .map(|u| u.trim_matches(is_js_trim_char).to_string())
+                .filter(|u| !u.is_empty() && u.encode_utf16().count() <= MAX_URI_CHARS)
+                .take(MAX_ITEM_URIS)
+                .collect();
+            Some(IndexEntry { id, name: item.name.unwrap_or_default(), kind, folder, uris, fields, username, preview_fields })
+        })
+        .collect())
+}
+
+fn entry_matches(entry: &IndexEntry, terms: &[String], operator: bool) -> bool {
+    terms.iter().all(|term| {
+        entry.name.to_lowercase().contains(term)
+            || (term.len() >= 8 && entry.id.to_lowercase().starts_with(term))
+            || entry.uris.iter().any(|u| u.to_lowercase().contains(term))
+            || entry.fields.iter().any(|f| f.starts_with("field:") && f.to_lowercase().contains(term))
+            || (operator
+                && (entry.username.as_deref().is_some_and(|u| u.to_lowercase().contains(term))
+                    || entry.folder.as_deref().is_some_and(|f| f.to_lowercase().contains(term))
+                    || entry.preview_fields.iter().any(|pf| pf.value.to_lowercase().contains(term))))
+    })
+}
+
+fn search_index<'a>(entries: &'a [IndexEntry], query: &str, limit: usize, operator: bool) -> (Vec<&'a IndexEntry>, bool) {
+    let full = query.trim().to_lowercase();
+    let terms: Vec<String> = full.split_whitespace().map(str::to_string).collect();
+    let rank = |e: &IndexEntry| -> u8 {
+        if full.is_empty() { return 4; }
+        let name = e.name.to_lowercase();
+        if name == full { 0 } else if name.starts_with(&full) { 1 } else if name.contains(&full) { 2 } else if operator && e.username.as_deref().is_some_and(|u| u.to_lowercase().contains(&full)) { 3 } else { 4 }
+    };
+    let mut matched: Vec<&IndexEntry> = entries.iter().filter(|e| terms.is_empty() || entry_matches(e, &terms, operator)).collect();
+    matched.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| if operator { a.username.as_deref().map(|s| s.to_lowercase()).cmp(&b.username.as_deref().map(|s| s.to_lowercase())) } else { std::cmp::Ordering::Equal })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let truncated = matched.len() > limit;
+    matched.truncate(limit);
+    (matched, truncated)
+}
+
+fn search_index_agent(entries: &[IndexEntry], query: &str, limit: usize) -> SearchResults {
+    let (matched, truncated) = search_index(entries, query, limit, false);
+    let results = matched.into_iter().map(|e| SearchEntry { id: e.id.clone(), name: e.name.clone(), kind: e.kind, uris: e.uris.clone(), fields: e.fields.clone() }).collect();
+    SearchResults { results, truncated }
+}
+
+fn search_index_operator(entries: &[IndexEntry], query: &str, limit: usize) -> OperatorSearchResults {
+    let (matched, truncated) = search_index(entries, query, limit, true);
+    let results = matched
+        .into_iter()
+        .map(|e| OperatorSearchEntry {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            kind: e.kind,
+            folder: e.folder.clone(),
+            uris: e.uris.clone(),
+            fields: e.fields.clone(),
+            username: e.username.as_deref().cloned(),
+            preview_fields: e.preview_fields.iter().map(|pf| PreviewField { field: pf.field.clone(), kind: pf.kind, value: (*pf.value).clone() }).collect(),
+        })
+        .collect();
+    OperatorSearchResults { results, truncated }
 }
 
 #[cfg(test)]
@@ -863,6 +1214,187 @@ esac
 
         let argv = std::fs::read_to_string(dir.join("argv")).expect("argv log");
         assert_eq!(argv.matches("list folders").count(), 1, "{argv}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn metadata_index_keeps_non_hidden_fields_only_and_excludes_deny_folder_and_secrets() {
+        let long_user = format!("{}@example.com", "a".repeat(220));
+        let long_val = "v".repeat(150);
+        let folders: Vec<BwFolder> = serde_json::from_str(r#"[{"id":"f-deny","name":"no-agents"},{"id":"f-work","name":"Work"}]"#).expect("folders");
+        let listing = serde_json::json!([
+            {
+                "id": "g-personal", "name": "accounts.google.com", "type": 1, "folderId": null,
+                "notes": "SUPER_SECRET_NOTE",
+                "login": { "username": "alice.personal@gmail.com", "password": "PW_PERSONAL", "totp": "otpauth://SEED1", "uris": [{ "uri": "https://accounts.google.com" }] },
+                "fields": [
+                    { "name": "env", "value": "personal\nline2", "type": 0 },
+                    { "name": "api_secret", "value": "HIDDEN_VAL_1", "type": 1 },
+                    { "name": "mfa_enabled", "value": "true", "type": 2 },
+                    { "name": "linked_field", "value": "LINKED_VAL", "type": 3 },
+                    { "name": "future_secret", "value": "UNKNOWN_TYPE_VAL", "type": 9 },
+                    { "name": "untyped_secret", "value": "UNTYPED_VAL" },
+                    { "name": "ambig", "value": "text-side", "type": 0 },
+                    { "name": "ambig", "value": "HIDDEN_SIDE", "type": 1 },
+                    { "name": "capped", "value": long_val, "type": 0 }
+                ]
+            },
+            {
+                "id": "g-work", "name": "accounts.google.com", "type": 1, "folderId": "f-work",
+                "login": { "username": long_user, "password": "PW_WORK", "uris": [{ "uri": "https://accounts.google.com" }] }
+            },
+            {
+                "id": "bank-1", "name": "Bank Login", "type": 1, "folderId": "f-deny",
+                "login": { "username": "denied@bank.example", "password": "PIN" }
+            }
+        ]);
+        let entries = build_index(&serde_json::to_vec(&listing).expect("json"), &folders, "no-agents").expect("index");
+        assert_eq!(entries.len(), 2, "no-agents folder excluded");
+
+        // Operator search sees username, folder, and type 0/2 preview fields (length-capped) — never secrets.
+        let op = search_index_operator(&entries, "google", 10);
+        assert_eq!(op.results.len(), 2);
+        let op_json = serde_json::to_string(&op).expect("json");
+        for forbidden in ["PW_PERSONAL", "PW_WORK", "SEED1", "SUPER_SECRET_NOTE", "HIDDEN_VAL_1", "LINKED_VAL", "UNKNOWN_TYPE_VAL", "UNTYPED_VAL", "HIDDEN_SIDE", "denied@bank.example", "Bank Login"] {
+            assert!(!op_json.contains(forbidden), "operator search must not leak {forbidden}");
+        }
+        let work = op.results.iter().find(|r| r.id == "g-work").expect("work");
+        assert_eq!(work.folder.as_deref(), Some("Work"));
+        assert_eq!(work.username.as_deref().map(|u| u.chars().count()), Some(MAX_USERNAME_CHARS));
+        let personal = op.results.iter().find(|r| r.id == "g-personal").expect("personal");
+        assert_eq!(personal.username.as_deref(), Some("alice.personal@gmail.com"));
+        assert!(personal.fields.contains(&"field:api_secret".to_string()), "hidden field name kept in requestable fields");
+        assert!(personal.fields.contains(&"field:future_secret".to_string()), "unknown field name kept in requestable fields");
+        assert_eq!(
+            personal.preview_fields,
+            vec![
+                PreviewField { field: "field:env".to_string(), kind: "text", value: "personal line2".to_string() },
+                PreviewField { field: "field:mfa_enabled".to_string(), kind: "boolean", value: "true".to_string() },
+                PreviewField { field: "field:capped".to_string(), kind: "text", value: format!("{}…", "v".repeat(MAX_PREVIEW_VALUE_CHARS - 1)) },
+            ]
+        );
+
+        // Multi-term operator search matches across name + username + preview value.
+        assert_eq!(search_index_operator(&entries, "google alice.personal", 10).results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["g-personal"]);
+        assert_eq!(search_index_operator(&entries, "google work", 10).results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["g-work"]);
+
+        // Agent search from the same index is strictly redacted and never matches on username or custom field values.
+        let agent = search_index_agent(&entries, "google", 10);
+        let agent_json = serde_json::to_string(&agent).expect("json");
+        assert_eq!(agent.results.len(), 2);
+        for redacted in ["alice.personal@gmail.com", "previewFields", "personal line2", "Work", "PW_PERSONAL"] {
+            assert!(!agent_json.contains(redacted), "agent search must not expose {redacted}");
+        }
+        assert!(search_index_agent(&entries, "alice.personal", 10).results.is_empty(), "agent search must not oracle-match username");
+        assert!(search_index_agent(&entries, "line2", 10).results.is_empty(), "agent search must not oracle-match custom field values");
+    }
+
+    #[tokio::test]
+    async fn index_builds_on_unlock_sync_create_wipes_on_lock_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pi-dish-vault-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bw = dir.join("bw");
+        let items_file = dir.join("items.json");
+        std::fs::write(
+            &items_file,
+            r#"[{"id":"g1","name":"accounts.google.com","type":1,"folderId":null,"login":{"username":"one@gmail.com","password":"pw1"}},
+                {"id":"d1","name":"secret-bank","type":1,"folderId":"f-deny","login":{"username":"no@bank","password":"pw2"}}]"#,
+        )
+        .expect("write items");
+        std::fs::write(
+            &bw,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/calls"
+case "$1 $2" in
+  "unlock --passwordenv") echo "session-token-1" ;;
+  "sync ") exit 0 ;;
+  "list folders") [ ! -e "$dir/fail_folders" ] || { echo "folder boom" >&2; exit 1; }; echo '[{"id":"f-deny","name":"no-agents"},{"id":"f-ac","name":"agent-created"}]' ;;
+  "list items") [ ! -e "$dir/fail_items" ] || { echo "items boom" >&2; exit 1; }; cat "$dir/items.json" ;;
+  "generate -ulns") echo "Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!" ;;
+  "create item")
+    cat <<'JSON' > "$dir/items.json"
+[{"id":"g1","name":"accounts.google.com","type":1,"folderId":null,"login":{"username":"one@gmail.com","password":"pw1"}},
+ {"id":"c1","name":"created-app","type":1,"folderId":"f-ac","login":{"username":"bot@app","password":"pw3"}}]
+JSON
+    echo '{"id":"c1","name":"created-app"}'
+    ;;
+  "get item") echo '{"id":"g1","name":"accounts.google.com","type":1,"folderId":"f-ac","login":{"password":"pw1"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        let vault = Vault::new(bw.to_string_lossy().into_owned(), "no-agents".to_string(), "agent-created".to_string(), None);
+        let calls = || std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+
+        // Locked: operator search returns Locked without running bw.
+        assert_eq!(vault.operator_search("google").await.err(), Some(OperatorSearchError::Locked));
+        assert_eq!(calls(), "");
+
+        // Unlock builds the index; subsequent searches invoke bw ZERO additional times.
+        vault.unlock(SecretString::from("master-pw")).await.expect("unlock");
+        let after_unlock = calls();
+        assert!(after_unlock.contains("list folders\nlist items\n"), "{after_unlock}");
+        let op = vault.operator_search("google").await.expect("cached operator search");
+        assert_eq!(op.results.len(), 1);
+        assert_eq!(op.results[0].username.as_deref(), Some("one@gmail.com"));
+        let agent = vault.search("google").await.expect("cached agent search");
+        assert_eq!(agent.results.len(), 1);
+        assert_eq!(calls(), after_unlock, "searches after unlock run no bw commands");
+
+        // Create rebuilds the index with the new item.
+        let req = CreateEnvelope { name: "created-app".to_string(), username: Some("bot@app".to_string()), uri: None, length: 32, reason: None, session: None, timeout_sec: 60 };
+        assert_eq!(vault.create(&req).await.as_deref(), Ok("c1"));
+        let created_hit = vault.operator_search("created-app").await.expect("indexed create");
+        assert_eq!(created_hit.results.len(), 1);
+        assert_eq!(created_hit.results[0].username.as_deref(), Some("bot@app"));
+
+        // Prepare still performs a fresh `get item` + `list folders` (never uses the search index).
+        let before_prepare = calls().lines().count();
+        let _ = vault.prepare("g1", &fields(&["password"])).await.expect("prepare");
+        let prepare_calls: Vec<String> = calls().lines().skip(before_prepare).map(str::to_string).collect();
+        assert_eq!(prepare_calls, vec!["get item g1", "list folders"]);
+
+        // Failed folder lookup on sync clears the stale index and fails closed.
+        std::fs::write(dir.join("fail_folders"), "").expect("fail marker");
+        vault.sync().await.expect("bw sync succeeds; refresh fails and clears index");
+        assert!(matches!(vault.operator_search("google").await, Err(OperatorSearchError::Failed(_))), "fails closed with no stale index");
+        assert!(vault.search("google").await.is_err(), "agent fallback also fails closed when folders fail");
+        std::fs::remove_file(dir.join("fail_folders")).ok();
+
+        // Sync recovers and rebuilds index; lock immediately wipes it.
+        vault.sync().await.expect("sync recovers");
+        assert_eq!(vault.operator_search("google").await.expect("recovered").results.len(), 1);
+        vault.lock();
+        assert_eq!(vault.operator_search("google").await.err(), Some(OperatorSearchError::Locked));
+        assert!(vault.search("google").await.is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn lock_during_in_flight_refresh_discards_late_index() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pi-dish-vault-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bw = dir.join("bw");
+        std::fs::write(
+            &bw,
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'list folders') echo '[]' ;;\n  'list items') sleep 0.15; echo '[{\"id\":\"g1\",\"name\":\"google\",\"type\":1,\"login\":{\"username\":\"a@b\"}}]' ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        let vault = std::sync::Arc::new(Vault::new(bw.to_string_lossy().into_owned(), "no-agents".to_string(), "agent-created".to_string(), Some(SecretString::from("k"))));
+        let v2 = vault.clone();
+        let refresh = tokio::spawn(async move { v2.refresh_index().await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        vault.lock();
+        assert!(refresh.await.expect("join").is_err(), "in-flight refresh aborted on lock");
+        assert_eq!(vault.operator_search("google").await.err(), Some(OperatorSearchError::Locked));
+        assert!(vault.index.read().expect("lock").is_none(), "late build must never populate index after lock");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

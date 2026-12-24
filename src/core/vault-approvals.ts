@@ -16,7 +16,7 @@ import {
   VAULT_CUSTOM_FIELD_RE, VAULT_FIELDS, decodeVaultFieldList, decodeVaultFields, shortSessionRef, type VaultField,
 } from './helper-refs';
 import { MAX_VAULT_ATTACHMENTS, VAULT_ATTACHMENTS_FILE, createVaultAttachments, decodeAttachRequest, type DecodedAttachRequest, type VaultAttachment } from './vault-attachments';
-import type { VaultSearchReply, VaultSearchResult } from './vault-search';
+import { decodeVaultSearchPayload, type VaultSearchReply, type VaultSearchResult } from './vault-search';
 import { asRecord } from './wire-protocol';
 import type { NextFunction, Request, Response } from 'express';
 import type { PushPayload } from './push-notifications';
@@ -28,6 +28,8 @@ export const BRIDGE_HEADER = 'x-pi-dish-vault-bridge';
 export const GRANT_WINDOW_MS = 15 * 60 * 1000;
 export const SESSION_ATTACH_TTL_SEC = 86400;
 export const LISTENER_STALE_MS = 45 * 1000;
+export const BRIDGE_SEARCH_POLL_MS = 25 * 1000;
+export const BRIDGE_SEARCH_TIMEOUT_MS = 15 * 1000;
 export const MAX_REQUEST_LIFETIME_MS = 10 * 60 * 1000;
 export const RECENT_LIMIT = 20;
 export const VAULT_POLICY_FILE = 'policies.json';
@@ -177,7 +179,11 @@ export interface VaultApprovalPorts {
   attachmentsFile?(): string;
   isPrivateSession?(sessionId: string): boolean;
   searchItems?(text: string): Promise<VaultSearchResult>;
+  bridgeSearchPollMs?: number;
+  bridgeSearchTimeoutMs?: number;
 }
+
+export interface VaultBridgeSearchJob { readonly id: string; readonly text: string }
 
 export interface VaultApprovals {
   overview(): VaultOverview;
@@ -190,6 +196,8 @@ export interface VaultApprovals {
   attach(body: unknown): Result<VaultAttachment>;
   removeAttachment(id: string): Result<VaultAttachment>;
   searchItems(body: unknown): Promise<Result<VaultSearchReply>>;
+  pullBridgeSearch(onAbort?: (cancel: () => void) => void): Promise<VaultBridgeSearchJob | null>;
+  completeBridgeSearch(id: string, body: unknown): Result<void>;
   audit(query?: VaultAuditQuery): readonly VaultAuditEntry[];
 }
 
@@ -871,7 +879,33 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
   const requests = new Map<string, VaultRequest>();
   const requestMeta = new Map<string, PolicyEvaluationInput>();
   const grants = new Map<string, VaultGrant>();
+  const bridgeSearchPollMs = ports.bridgeSearchPollMs ?? BRIDGE_SEARCH_POLL_MS;
+  const bridgeSearchTimeoutMs = ports.bridgeSearchTimeoutMs ?? BRIDGE_SEARCH_TIMEOUT_MS;
   let listener: VaultListenerStatus | null = null;
+  let listenerBridgeSearch = false;
+  let bridgeSearchSeenAt = 0;
+  let pendingSearch: {
+    readonly id: string; readonly text: string; pickedUp: boolean;
+    readonly resolve: (result: Result<VaultSearchReply>) => void; readonly timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+  let searchWaiter: {
+    readonly deliver: (job: VaultBridgeSearchJob | null) => void; readonly timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+
+  function settlePendingSearch(result: Result<VaultSearchReply>): void {
+    if (!pendingSearch) return;
+    const current = pendingSearch;
+    pendingSearch = null;
+    clearTimeout(current.timer);
+    current.resolve(result);
+  }
+  function clearSearchWaiter(job: VaultBridgeSearchJob | null): void {
+    if (!searchWaiter) return;
+    const current = searchWaiter;
+    searchWaiter = null;
+    clearTimeout(current.timer);
+    current.deliver(job);
+  }
 
   // Prime enrolled.json on startup if a valid policies.json already exists.
   loadVaultPolicies(policyFile(), enrolledFile());
@@ -974,6 +1008,8 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
       const devices = rawDevices.map(decodeDevice);
       if (devices.some(device => !device)) return fail(400, 'each device needs a name and a hex fingerprint');
       listener = { state, account, devices: devices as VaultDevice[], updatedAt: now() };
+      listenerBridgeSearch = status.bridgeSearch === true;
+      if (state === 'locked') settlePendingSearch(fail(409, 'Vault is locked'));
       return { ok: true, value: listener };
     },
 
@@ -1302,8 +1338,65 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
       }
       if (!listener || now() - listener.updatedAt > LISTENER_STALE_MS) return fail(503, 'Vault listener is offline');
       if (listener.state === 'locked') return fail(409, 'Vault is locked');
+      const useBridge = searchWaiter !== null
+        || (listenerBridgeSearch && (bridgeSearchSeenAt === 0 || now() - bridgeSearchSeenAt <= LISTENER_STALE_MS));
+      if (useBridge) {
+        if (pendingSearch) return fail(429, 'A vault search is already running');
+        const id = crypto.randomUUID(), text = input.text;
+        return new Promise<Result<VaultSearchReply>>(resolve => {
+          const timer = setTimeout(() => {
+            if (pendingSearch?.id === id) {
+              console.error('[vault] bridge search timed out');
+              settlePendingSearch(fail(502, 'search timed out'));
+            }
+          }, bridgeSearchTimeoutMs);
+          timer.unref?.();
+          pendingSearch = { id, text, pickedUp: false, resolve, timer };
+          if (searchWaiter) {
+            pendingSearch.pickedUp = true;
+            clearSearchWaiter({ id, text });
+          }
+        });
+      }
       if (!ports.searchItems) return fail(503, 'Vault search is unavailable');
       return ports.searchItems(input.text);
+    },
+
+    pullBridgeSearch(onAbort) {
+      bridgeSearchSeenAt = now();
+      if (pendingSearch && !pendingSearch.pickedUp) {
+        pendingSearch.pickedUp = true;
+        return Promise.resolve({ id: pendingSearch.id, text: pendingSearch.text });
+      }
+      if (searchWaiter) clearSearchWaiter(null);
+      return new Promise<VaultBridgeSearchJob | null>(resolve => {
+        const waiter = {
+          deliver: resolve,
+          timer: setTimeout(() => { if (searchWaiter === waiter) clearSearchWaiter(null); }, bridgeSearchPollMs),
+        };
+        waiter.timer.unref?.();
+        searchWaiter = waiter;
+        onAbort?.(() => { if (searchWaiter === waiter) clearSearchWaiter(null); });
+      });
+    },
+
+    completeBridgeSearch(id, body) {
+      if (!pendingSearch || pendingSearch.id !== id) return fail(404, 'Unknown vault search');
+      const input = asRecord(body);
+      if (input.ok === false) {
+        const status = input.status === 409 ? 409 : 502;
+        const error = cleanString(input.error, 300) || (status === 409 ? 'Vault is locked' : 'Vault search failed');
+        settlePendingSearch(fail(status, error));
+        return { ok: true, value: undefined };
+      }
+      const decoded = decodeVaultSearchPayload(input, true);
+      if (!decoded) {
+        console.error('[vault] bridge search returned invalid payload');
+        settlePendingSearch(fail(502, 'Vault search returned invalid JSON'));
+        return fail(400, 'Invalid vault search payload');
+      }
+      settlePendingSearch({ ok: true, value: decoded });
+      return { ok: true, value: undefined };
     },
 
     audit(query) {
@@ -1335,6 +1428,8 @@ export interface VaultHandlers {
   bridgeCreate: VaultHandler;
   bridgeGet: VaultHandler;
   bridgeAbandon: VaultHandler;
+  bridgeSearchNext: VaultHandler;
+  bridgeSearchReply: VaultHandler;
   overview: VaultHandler;
   audit: VaultHandler;
   searchItems: VaultHandler;
@@ -1371,6 +1466,14 @@ export function createVaultHandlers(vault: VaultApprovals, token: () => string =
     bridgeCreate: (req, res) => reply(res, vault.createRequest(req.body), request => res.status(201).json({ status: request.status })),
     bridgeGet: (req, res) => reply(res, vault.requestStatus(req.params.id), request => res.json({ status: request.status })),
     bridgeAbandon: (req, res) => reply(res, vault.abandon(req.params.id), () => res.status(204).end()),
+    bridgeSearchNext(_req, res) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      void vault.pullBridgeSearch(cancel => { res.on('close', () => { if (!res.writableEnded) cancel(); }); }).then(job => {
+        if (res.writableEnded) return;
+        if (job) res.json(job); else res.status(204).end();
+      });
+    },
+    bridgeSearchReply: (req, res) => reply(res, vault.completeBridgeSearch(req.params.id, req.body), () => res.status(204).end()),
     overview: (_req, res) => { res.json(vault.overview()); },
     audit(req, res) {
       res.setHeader('Cache-Control', 'private, no-store');

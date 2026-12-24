@@ -45,6 +45,8 @@ function vault(options: {
   stateDir?: string;
   isPrivateSession?: (sessionId: string) => boolean;
   searchItems?: (text: string) => Promise<VaultSearchResult>;
+  bridgeSearchPollMs?: number;
+  bridgeSearchTimeoutMs?: number;
 } = {}) {
   const clock = { now: T0 };
   const notified: VaultRequest[] = [];
@@ -69,6 +71,8 @@ function vault(options: {
     auditMaxBytes: options.auditMaxBytes,
     isPrivateSession: options.isPrivateSession,
     searchItems: options.searchItems,
+    bridgeSearchPollMs: options.bridgeSearchPollMs,
+    bridgeSearchTimeoutMs: options.bridgeSearchTimeoutMs,
   });
   return { instance, clock, notified, stateDir, policyPath, enrolledPath, attachmentsPath, auditPath, writePolicy };
 }
@@ -1837,6 +1841,157 @@ process.exit(child.status ?? 1);
       console.error = origErr;
       if (prevAac === undefined) delete process.env.AAC_BIN;
       else process.env.AAC_BIN = prevAac;
+    }
+  });
+
+  test('vault bridge search carries rich operator metadata locally, strips secrets, enforces auth/concurrency/timeout/lock, and falls back for old listeners', async () => {
+    const legacyCalls: string[] = [];
+    const ctx = vault({
+      bridgeSearchPollMs: 80,
+      bridgeSearchTimeoutMs: 120,
+      searchItems: async text => {
+        legacyCalls.push(text);
+        return { ok: true, value: { results: [{ id: 'legacy-1', name: 'Old CLI Hit', kind: 'login', uris: ['https://old.example'], fields: ['username', 'password'] }], truncated: false } };
+      },
+    });
+
+    // Skew: new hub + OLD listener (no bridgeSearch flag, no poll) falls back to legacy CLI path immediately.
+    ctx.instance.reportStatus({ state: 'ready', account: 'op@example.com', devices: [device] });
+    const oldRes = await ctx.instance.searchItems({ text: 'google' });
+    assert.equal(oldRes.ok, true);
+    if (oldRes.ok) assert.equal(oldRes.value.results[0]?.id, 'legacy-1');
+    assert.deepEqual(legacyCalls, ['google']);
+
+    // New listener advertises bridgeSearch: true and long-polls pullBridgeSearch().
+    ctx.instance.reportStatus({ state: 'ready', account: 'op@example.com', devices: [device], bridgeSearch: true });
+    const waitJob = ctx.instance.pullBridgeSearch();
+    const searchP = ctx.instance.searchItems({ text: 'Google' });
+    const job = await waitJob;
+    assert.ok(job && job.text === 'Google');
+
+    // Busy (429) while bridge search is already in flight.
+    const busy = await ctx.instance.searchItems({ text: 'second' });
+    assert.equal(busy.ok, false);
+    if (!busy.ok) assert.equal(busy.status, 429);
+
+    // Bridge replies with rich metadata plus sneaky forbidden fields; only allowlisted fields survive.
+    const done = ctx.instance.completeBridgeSearch(job.id, {
+      ok: true,
+      results: [{
+        id: 'g-1', name: 'accounts.google.com', kind: 'login', folder: 'Personal',
+        uris: ['https://accounts.google.com'], fields: ['username', 'password', 'field:env', 'field:secret', 'field:mfa'],
+        username: 'alice.personal@gmail.com',
+        password: 'MUST_DROP_PASSWORD',
+        notes: 'MUST_DROP_NOTES',
+        previewFields: [
+          { field: 'field:env', kind: 'text', value: 'personal' },
+          { field: 'field:mfa', kind: 'boolean', value: 'true' },
+          { field: 'password', kind: 'text', value: 'MUST_DROP_NON_CUSTOM' },
+          { field: 'field:secret', kind: 'hidden', value: 'MUST_DROP_HIDDEN_KIND' },
+        ],
+      }],
+      truncated: false,
+    });
+    assert.equal(done.ok, true);
+    const rich = await searchP;
+    assert.equal(rich.ok, true);
+    if (rich.ok) {
+      assert.deepEqual(rich.value, {
+        results: [{
+          id: 'g-1', name: 'accounts.google.com', kind: 'login', folder: 'Personal',
+          uris: ['https://accounts.google.com'], fields: ['username', 'password', 'field:env', 'field:secret', 'field:mfa'],
+          username: 'alice.personal@gmail.com',
+          previewFields: [
+            { field: 'field:env', kind: 'text', value: 'personal' },
+            { field: 'field:mfa', kind: 'boolean', value: 'true' },
+          ],
+        }],
+        truncated: false,
+      });
+      const serialized = JSON.stringify(rich.value);
+      assert.equal(serialized.includes('MUST_DROP'), false);
+    }
+    assert.deepEqual(legacyCalls, ['google'], 'bridge search did not spawn legacy CLI');
+
+    // Unknown job id returns 404.
+    const unknown = ctx.instance.completeBridgeSearch('does-not-exist', { ok: true, results: [], truncated: false });
+    assert.equal(unknown.ok, false);
+    if (!unknown.ok) assert.equal(unknown.status, 404);
+
+    // Locking mid-search immediately settles the pending search with 409.
+    const waitLock = ctx.instance.pullBridgeSearch();
+    const lockSearch = ctx.instance.searchItems({ text: 'after-lock' });
+    await waitLock;
+    ctx.instance.reportStatus({ state: 'locked', devices: [device], bridgeSearch: true });
+    const lockedRes = await lockSearch;
+    assert.equal(lockedRes.ok, false);
+    if (!lockedRes.ok) assert.equal(lockedRes.status, 409);
+
+    // Timeout returns 502 without logging the search query.
+    ctx.instance.reportStatus({ state: 'ready', account: 'op@example.com', devices: [device], bridgeSearch: true });
+    const logs: string[] = [];
+    const origErr = console.error;
+    console.error = (...args: unknown[]) => { logs.push(args.map(String).join(' ')); };
+    try {
+      const secretQuery = 'PRIVATE_BRIDGE_QUERY_99';
+      const timedOut = await ctx.instance.searchItems({ text: secretQuery });
+      assert.equal(timedOut.ok, false);
+      if (!timedOut.ok) assert.equal(timedOut.status, 502);
+      assert.equal(logs.join('\n').includes(secretQuery), false, 'bridge timeout must not log search text');
+    } finally {
+      console.error = origErr;
+    }
+
+    // Idle long-poll resolves to null on poll expiry.
+    assert.equal(await ctx.instance.pullBridgeSearch(), null);
+  });
+
+  test('server bridge search routes require bridge token, block fleet proxy, and serve /api/vault/items/search end-to-end', async () => {
+    // Bridge search routes require X-Pi-Dish-Vault-Bridge and are blocked on the fleet proxy.
+    assert.equal((await call('GET', '/api/vault/bridge/search/next')).status, 403);
+    assert.equal((await call('POST', '/api/vault/bridge/search/job-1', { ok: true, results: [], truncated: false })).status, 403);
+    for (const proxiedPath of ['/hosts/peer/api/vault/bridge/search/next', '/hosts/peer/api/vault/bridge/search/job-1']) {
+      assert.equal((await call('GET', proxiedPath, undefined, token)).status, 404, proxiedPath);
+    }
+
+    // Advertise bridgeSearch: true and round-trip a rich operator search over the loopback bridge.
+    assert.equal((await call('POST', '/api/vault/bridge/status', { state: 'ready', account: 'op@example.com', devices: [device], bridgeSearch: true }, token)).status, 204);
+    const nextP = call('GET', '/api/vault/bridge/search/next', undefined, token);
+    const searchP = call('POST', '/api/vault/items/search', { text: 'google' });
+    const nextRes = await nextP;
+    assert.equal(nextRes.status, 200);
+    const job = record(nextRes.body);
+    assert.equal(job.text, 'google');
+    assert.equal(typeof job.id, 'string');
+
+    const replyRes = await call('POST', `/api/vault/bridge/search/${job.id}`, {
+      ok: true,
+      results: [{
+        id: 'bw-g-1', name: 'accounts.google.com', kind: 'login', uris: ['https://accounts.google.com'],
+        fields: ['username', 'password', 'field:workspace'],
+        username: 'alice.personal@gmail.com',
+        previewFields: [{ field: 'field:workspace', kind: 'text', value: 'personal' }],
+        password: 'LEAK_CHECK_PW',
+      }],
+      truncated: false,
+    }, token);
+    assert.equal(replyRes.status, 204);
+
+    const searchRes = await searchP;
+    assert.equal(searchRes.status, 200);
+    assert.equal(searchRes.headers.get('cache-control'), 'private, no-store');
+    const items = records(record(searchRes.body).results);
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.username, 'alice.personal@gmail.com');
+    assert.deepEqual(items[0]?.previewFields, [{ field: 'field:workspace', kind: 'text', value: 'personal' }]);
+    assert.equal(JSON.stringify(searchRes.body).includes('LEAK_CHECK_PW'), false);
+
+    // Rich search metadata never leaks into overview, attachments, or audit files.
+    const overviewBody = JSON.stringify((await call('GET', '/api/vault')).body);
+    assert.equal(overviewBody.includes('alice.personal@gmail.com'), false);
+    const auditFile = path.join(tmpHome, '.pi', 'dish', VAULT_AUDIT_FILE);
+    if (fs.existsSync(auditFile)) {
+      assert.equal(fs.readFileSync(auditFile, 'utf8').includes('alice.personal@gmail.com'), false);
     }
   });
 });
