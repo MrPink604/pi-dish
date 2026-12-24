@@ -2380,21 +2380,25 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           return refusal(`The send to ${ref} was cut off by a restart and its outcome is unknown, so it was not sent again. Read the session before sending it again.`);
         }
         await api.memo('sending', true, callContext);
-        const shown = (await sessions(['send', ref, need(args.message, 'message'), '--json'], signal)).trim();
+        const shown = (await sessions(['send', ref, '--json', '--', need(args.message, 'message')], signal)).trim();
         return both(shown || '(no output)', { action: 'send', ref, response: JSON.parse(shown || 'null') as JsonValue });
       }
       const action = args.action;
       const readRef = action === 'read' && args.ref
         ? ownWorker(await api.snapshot(MemoryDoc, api.conversationId, callContext), args.ref)?.[1].ref ?? args.ref
         : args.ref;
-      const [textArgv, jsonArgv] = action === 'list' ? [['list', '--active', ...host, ...limit], ['list', '--active', ...host, ...(limit.length ? limit : ['--full'])]]
-        : action === 'read' ? [['read', need(readRef, 'ref'), ...limit], ['show', need(readRef, 'ref'), ...(limit.length ? limit : ['--limit', '30']), '--max-chars', '0']]
-          : action === 'search' ? [['search', need(args.query, 'query'), ...(args.host ? host : ['--all-hosts']), ...limit], null]
-            : [[action, ...(action === 'load' ? host : [])], null];
+      const [textArgv, jsonArgv] = action === 'list' ? [['list', '--active', ...host, ...limit], ['list', '--active', ...host, ...(limit.length ? limit : ['--full']), '--json']]
+        : action === 'read' ? [['read', need(readRef, 'ref'), ...limit], ['show', need(readRef, 'ref'), ...(limit.length ? limit : ['--limit', '30']), '--max-chars', '0', '--json']]
+          : action === 'search' ? (() => {
+              const query = need(args.query, 'query');
+              const flags = [...(args.host ? host : ['--all-hosts']), ...limit];
+              return [['search', ...flags, '--', query], ['search', ...flags, '--json', '--', query]];
+            })()
+            : [[action, ...(action === 'load' ? host : [])], [action, ...(action === 'load' ? host : []), '--json']];
       // The model's text is the CLI's, as before; a script's value comes from the same command's JSON.
       const [shown, data] = await Promise.all([
         fromScript(api) ? null : sessions(textArgv, signal),
-        sessions([...(jsonArgv ?? textArgv), '--json'], signal),
+        sessions(jsonArgv, signal),
       ]);
       const value = sessionsValue(action, JSON.parse(data), { ...args, ...(readRef ? { ref: readRef } : {}) });
       return both(shown === null ? JSON.stringify(value) : shown.trim() || '(no output)', value);

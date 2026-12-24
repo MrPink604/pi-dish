@@ -8,7 +8,8 @@ import nodeModule = require('node:module');
 import path = require('node:path');
 import url = require('node:url');
 import esbuild = require('esbuild');
-import { execFileSync } from 'node:child_process';
+import http = require('node:http');
+import { execFile, execFileSync } from 'node:child_process';
 import { prepareSessionWorktree } from '../lib/session-worktree';
 import { readBotNotebook } from '../lib/bot-notebook-store';
 import type { BotRegistry, BotRow } from '../lib/bot-registry';
@@ -876,8 +877,8 @@ test('sessions send canonicalizes direct owned worker refs and passes non-owned 
 
   const sends = calls.filter(args => args[0] === 'send');
   assert.deepEqual(sends, [
-    ['send', 'desktop/01a1fc02-1', 'For non-owned C', '--json'],
-    ['send', `desktop/${idA}`, 'For owned A', '--json'],
+    ['send', 'desktop/01a1fc02-1', '--json', '--', 'For non-owned C'],
+    ['send', `desktop/${idA}`, '--json', '--', 'For owned A'],
   ]);
 });
 
@@ -937,9 +938,9 @@ test('sessions send skips closed owned workers while read still resolves them', 
 
   const sends = calls.filter(args => args[0] === 'send');
   assert.deepEqual(sends, [
-    ['send', `desktop/${idB}`, 'For open B', '--json'],
-    ['send', 'desktop/01a1fc02-2', 'Raw closed prefix', '--json'],
-    ['send', 'desktop/01a1fc02', 'For non-owned live session', '--json'],
+    ['send', `desktop/${idB}`, '--json', '--', 'For open B'],
+    ['send', 'desktop/01a1fc02-2', '--json', '--', 'Raw closed prefix'],
+    ['send', 'desktop/01a1fc02', '--json', '--', 'For non-owned live session'],
   ]);
   const reads = calls.filter(args => args[0] === 'read');
   assert.deepEqual(reads, [['read', `desktop/${idA}`]]);
@@ -5077,4 +5078,88 @@ test('review-gate quiet note during a busy bot turn starts no extra turn, and ha
   assert.equal(handoff.includes('reported-auth: a1b (pi, started , review gate pending)'), false, 'pending note only while reports === 0');
   assert.match(handoff, /done-auth: a2 \(.*, reviewer: r2\)/);
   assert.match(handoff, /rev: r2 \(.*, reviewing a2 \(feat\/x@deadbeef1234\)\)/);
+});
+
+test('sessions send and search pass -- before dash-prefixed free text through the real CLI (pd-ivdx)', async t => {
+  const cli = path.resolve(__dirname, '..', 'skills/pi-dish-sessions/scripts/pi-dish-sessions.js');
+  const sentMessages: string[] = [];
+  const searchQueries: string[] = [];
+  const argvs: string[][] = [];
+  const server = http.createServer((req, res) => {
+    const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+    const reply = (body: unknown) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (parsed.pathname === '/api/hosts') {
+      return reply({ hosts: [{ self: true, label: 'self', reachable: true, capabilities: { resolve: true, search: true } }] });
+    }
+    if (parsed.pathname === '/api/host') {
+      return reply({ hostId: 'self-host', label: 'self', capabilities: { resolve: true, search: true } });
+    }
+    if (parsed.pathname === '/api/sessions/resolve') {
+      return reply({ session: { id: 'target-1', name: 'Target', harnessId: 'pi', isActive: true } });
+    }
+    if (parsed.pathname === '/api/search') {
+      searchQueries.push(parsed.searchParams.get('q') || '');
+      return reply({ results: [], total: 0 });
+    }
+    if (parsed.pathname === '/api/sessions/target-1/prompt' && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { message?: string };
+        sentMessages.push(String(body.message ?? ''));
+        reply({ ok: true, message: body.message });
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const cliPort: SessionsPort = (args, signal) => new Promise((resolve, reject) => {
+    argvs.push([...args]);
+    execFile(process.execPath, [cli, '--url', baseUrl, ...args], {
+      signal, env: { ...process.env, PI_DISH_URL: baseUrl },
+    }, (error, stdout, stderr) => {
+      if (error) reject(new Error(String(stderr).trim() || error.message));
+      else resolve(String(stdout));
+    });
+  });
+
+  const bot = await openTestBot(t, cliPort);
+  bot.respond(
+    bot.faux.fauxAssistantMessage([
+      bot.faux.fauxToolCall('sessions', { action: 'send', ref: 'target-1', message: '- item one\n- item two' }),
+      bot.faux.fauxToolCall('sessions', { action: 'send', ref: 'target-1', message: '--json' }),
+      bot.faux.fauxToolCall('sessions', { action: 'search', query: '-unknown-flag' }),
+      bot.faux.fauxToolCall('sessions', { action: 'search', query: '--json' }),
+    ], { stopReason: 'toolUse' }),
+    bot.faux.fauxAssistantMessage('Done.'),
+  );
+  await bot.runtime.prompt('Send bullet lists and search dash terms', 'followUp');
+  await until(() => said(bot, 'Done.'), 'send and search complete');
+
+  const results = toolResults(bot);
+  assert.equal(results.length, 4);
+  for (const result of results) assert.equal(result.isError, false, `unexpected tool error: ${textOf(result)}`);
+  assert.deepEqual([...sentMessages].sort(), ['- item one\n- item two', '--json'].sort());
+  assert.deepEqual([...searchQueries].sort(), ['-unknown-flag', '-unknown-flag', '--json', '--json'].sort());
+  const byKey = (a: string[], b: string[]) => a.join('\0').localeCompare(b.join('\0'));
+  assert.deepEqual(argvs.filter(a => a[0] === 'send').sort(byKey), [
+    ['send', 'target-1', '--json', '--', '- item one\n- item two'],
+    ['send', 'target-1', '--json', '--', '--json'],
+  ].sort(byKey));
+  assert.deepEqual(argvs.filter(a => a[0] === 'search').sort(byKey), [
+    ['search', '--all-hosts', '--', '-unknown-flag'],
+    ['search', '--all-hosts', '--json', '--', '-unknown-flag'],
+    ['search', '--all-hosts', '--', '--json'],
+    ['search', '--all-hosts', '--json', '--', '--json'],
+  ].sort(byKey));
 });
