@@ -66,7 +66,7 @@ function scanContext(): ScanContext {
 }
 interface MetaEntry extends CacheStamp {
   info: IndexedSessionInfo; profileId: string; profileVersion: number; pricingRevision: string; cacheRetentionRevision: string;
-  ctimeMs?: number; dev?: number; ino?: number; persistedSize?: number;
+  ctimeMs?: number; dev?: number; ino?: number; persistedSize?: number; lastAttemptSize?: number;
 }
 interface TextEntry extends CacheStamp { text: string | TextRange; endsNl: boolean; tree: boolean; leafId: string | null }
 interface SkillsEntry extends CacheStamp { records: SkillActivation[]; state: SkillState | null }
@@ -245,7 +245,9 @@ class NdjsonLog {
 
   discardBuffer(failed = false): void {
     if (failed) {
-      for (const { entry } of this.buffer) if (entry && 'info' in entry) entry.persistedSize = 0;
+      for (const { entry, size } of this.buffer) {
+        if (entry && 'info' in entry) { entry.persistedSize = 0; entry.lastAttemptSize = size; }
+      }
     }
     this.buffer = [];
     this.bufferedBytes = 0;
@@ -255,6 +257,7 @@ class NdjsonLog {
     if (!this.buffer.length) return true;
     const chunk = this.buffer.length === 1 ? this.buffer[0]!.line + '\n' : this.buffer.map(p => p.line).join('\n') + '\n';
     let fd;
+    let ok = false;
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       fd = fs.openSync(this.filePath, 'a');
@@ -267,18 +270,18 @@ class NdjsonLog {
       for (const { entry, bytes, size } of this.buffer) {
         // An in-memory extension can outrun the delayed write of its base.
         if (entry && 'text' in entry && entry.size === size) entry.text = new TextRange(log, offset, bytes);
-        if (entry && 'info' in entry && size !== undefined) entry.persistedSize = size;
+        if (entry && 'info' in entry && size !== undefined) { entry.persistedSize = size; entry.lastAttemptSize = undefined; }
         offset += bytes + 1;
       }
+      ok = true;
       return true;
     } catch (e) {
       this.unterminated = true;
-      for (const { entry } of this.buffer) if (entry && 'info' in entry) entry.persistedSize = 0;
       console.error(`session-index: append to ${this.filePath} failed:`, errorMessage(e));
       return false;
     } finally {
       if (fd !== undefined) fs.closeSync(fd);
-      this.discardBuffer();
+      this.discardBuffer(!ok);
     }
   }
 
@@ -519,7 +522,7 @@ function isEntryFresh(st: IndexState, file: string, candidate: SessionSource, st
 /**
  * O(delta) refresh for a file that only grew along a plain chain from the
  * indexed leaf; anything else returns null so the caller re-indexes fully.
- * Extensions are not logged: hot files churn too fast to persist per delta.
+ * Persists once unsaved growth passes `PI_DISH_INDEX_PERSIST_BYTES` (8 MiB).
  */
 function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs.Stats,
   ctx: ScanContext): IndexedSessionInfo | null {
@@ -547,7 +550,7 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
     extension = extendSearchIndexFromEntries(entries, text.tree, text.leafId);
     if (!extension) return null;
     checkSearchLeaf(extension);
-    // An extension is not persisted, so retain its base even for a text-free delta.
+    // An extension stays in memory until threshold, so retain its base even for a text-free delta.
     if (typeof text.text !== 'string') text.text = hotText.get(text.text) ?? text.text.read(file, text);
   } catch { return null; }
   try {
@@ -587,7 +590,8 @@ function tryExtendIndexEntry(st: IndexState, candidate: SessionSource, stats: fs
     entry.size = stats.size;
   }
   const threshold = extendPersistBytes();
-  if (threshold > 0 && stats.size - (meta.persistedSize ?? 0) >= threshold) {
+  const baseSize = Math.max(meta.persistedSize ?? 0, meta.lastAttemptSize ?? 0);
+  if (threshold > 0 && stats.size - baseSize >= threshold) {
     persistEntries(st, file, meta, text, skills, true);
   }
   return meta.info;
@@ -617,9 +621,19 @@ function flushLogs(st: IndexState): boolean {
       if (meta.size === meta.persistedSize) continue;
       const text = st.text.get(file), skills = st.skills.get(file);
       if (!text || !skills) continue;
-      setEntry(st.text, st.textLog, file, text, encodeText);
-      setEntry(st.skills, st.skillsLog, file, skills, encodeSkills);
-      setEntry(st.meta, st.metaLog, file, meta, encodeMeta);
+      let textRow: unknown, skillsRow: unknown, metaRow: unknown;
+      try {
+        textRow = encodeText(file, text); skillsRow = encodeSkills(file, skills); metaRow = encodeMeta(file, meta);
+      } catch {
+        for (const [m, l] of [[st.text, st.textLog], [st.skills, st.skillsLog], [st.meta, st.metaLog]] as const) {
+          const prev = m.get(file);
+          if (prev) { m.delete(file); l.markDead(prev._bytes || 0); }
+        }
+        continue;
+      }
+      setEntry(st.text, st.textLog, file, text, () => textRow);
+      setEntry(st.skills, st.skillsLog, file, skills, () => skillsRow);
+      setEntry(st.meta, st.metaLog, file, meta, () => metaRow);
       staged = true;
     }
     if (staged && !flushOrder(st)) return false;
