@@ -1129,6 +1129,9 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
                 h.hold(route);
                 return;
             }
+            if (nextDecisionStatus === 400) {
+                return route.fulfill({ status: 400, json: { error: 'At most 100 vault attachments are allowed' } });
+            }
             if (nextDecisionStatus === 409) {
                 pending = pending.filter(r => r.id !== id);
                 return route.fulfill({ status: 409, json: { error: 'This request is already approved' } });
@@ -1149,7 +1152,7 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
         const dockedCard = page.locator('#vaultSessionDock .vault-card[data-vault-request="req-allow-sess-1"]');
         await (0, fixtures_js_1.expect)(dockedCard).toBeVisible();
         await (0, fixtures_js_1.expect)(dockedCard.locator('[data-vault-decision="approve-session"]')).toHaveText('Allow for this session (24 h)');
-        await page.locator('#btnSessionVault').click();
+        await page.locator('#btnComposerVault').click();
         const panel = page.locator('.vault-panel');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]')).toBeVisible();
         for (const hiddenId of ['req-short-1', 'req-noitem-1', 'req-nowin-1', 'req-mis-1']) {
@@ -1177,6 +1180,12 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
             fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId, label: s.label, version: s.version, capabilities: caps });
             fixtureApp.features.vaultApprovals.render();
         }, savedCaps);
+        // 100-attachment limit (400): shows the real limit message (not the 409 message) and keeps the card usable.
+        nextDecisionStatus = 400;
+        await panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]').click();
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-notice')).toContainText('At most 100 vault attachments are allowed');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-notice')).not.toContainText('already decided or expired');
+        await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]')).toBeEnabled();
         // Save failure (500): shows notice, re-enables buttons, keeps request pending.
         nextDecisionStatus = 500;
         await panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]').click();
@@ -1209,7 +1218,7 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
         });
         await inflight.fulfill({ json: { request: { id: 'req-allow-sess-1', status: 'approved' } } });
         await (0, fixtures_js_1.expect)(dockedCard).toHaveCount(0);
-        await (0, fixtures_js_1.expect)(page.locator('#sessionVaultBadge')).toHaveText('1');
+        await (0, fixtures_js_1.expect)(page.locator('#composerVaultCount')).toHaveText('1');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-attachments')).toContainText('Container Registry');
         // Two-browser / expired 409 race shows clean notice and removes card after refresh.
         pending = [{ ...reqEligible, id: 'req-race-409' }];
@@ -1254,7 +1263,7 @@ fixtures_js_1.test.describe('Allow for this session on the approval card (deskto
             (0, fixtures_js_1.expect)(b.rightOver, `${b.text} stays within card`).toBeLessThanOrEqual(1);
         }
         // Panel at 390x844: all 4 buttons >= 44px tall, zero overflow.
-        await page.locator('#sessionVaultChip').click();
+        await page.locator('#btnComposerVault').click();
         const panel = page.locator('.vault-panel');
         await (0, fixtures_js_1.expect)(panel.locator('.vault-card[data-vault-request="req-phone-4btn"]')).toBeVisible();
         const panelMetrics = await page.evaluate(() => {

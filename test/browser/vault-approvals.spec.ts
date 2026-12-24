@@ -1184,6 +1184,9 @@ test.describe('Allow for this session on the approval card (desktop + phone)', (
       const body = JSON.parse(route.request().postData() || '{}') as Record<string, unknown>;
       decisionPosts.push({ id, body });
       if (heldDecision) { const h = heldDecision; heldDecision = null; h.hold(route); return; }
+      if (nextDecisionStatus === 400) {
+        return route.fulfill({ status: 400, json: { error: 'At most 100 vault attachments are allowed' } });
+      }
       if (nextDecisionStatus === 409) {
         pending = pending.filter(r => r.id !== id);
         return route.fulfill({ status: 409, json: { error: 'This request is already approved' } });
@@ -1206,7 +1209,7 @@ test.describe('Allow for this session on the approval card (desktop + phone)', (
     await expect(dockedCard).toBeVisible();
     await expect(dockedCard.locator('[data-vault-decision="approve-session"]')).toHaveText('Allow for this session (24 h)');
 
-    await page.locator('#btnSessionVault').click();
+    await page.locator('#btnComposerVault').click();
     const panel = page.locator('.vault-panel');
     await expect(panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]')).toBeVisible();
     for (const hiddenId of ['req-short-1', 'req-noitem-1', 'req-nowin-1', 'req-mis-1']) {
@@ -1234,6 +1237,13 @@ test.describe('Allow for this session on the approval card (desktop + phone)', (
       fixtureApp.features.hostDirectory.setSelf({ hostId: s.hostId!, label: s.label as string, version: s.version as string, capabilities: caps });
       fixtureApp.features.vaultApprovals.render();
     }, savedCaps);
+
+    // 100-attachment limit (400): shows the real limit message (not the 409 message) and keeps the card usable.
+    nextDecisionStatus = 400;
+    await panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]').click();
+    await expect(panel.locator('.vault-notice')).toContainText('At most 100 vault attachments are allowed');
+    await expect(panel.locator('.vault-notice')).not.toContainText('already decided or expired');
+    await expect(panel.locator('.vault-card[data-vault-request="req-allow-sess-1"] [data-vault-decision="approve-session"]')).toBeEnabled();
 
     // Save failure (500): shows notice, re-enables buttons, keeps request pending.
     nextDecisionStatus = 500;
@@ -1269,7 +1279,7 @@ test.describe('Allow for this session on the approval card (desktop + phone)', (
     });
     await inflight.fulfill({ json: { request: { id: 'req-allow-sess-1', status: 'approved' } } });
     await expect(dockedCard).toHaveCount(0);
-    await expect(page.locator('#sessionVaultBadge')).toHaveText('1');
+    await expect(page.locator('#composerVaultCount')).toHaveText('1');
     await expect(panel.locator('.vault-attachments')).toContainText('Container Registry');
 
     // Two-browser / expired 409 race shows clean notice and removes card after refresh.
@@ -1318,7 +1328,7 @@ test.describe('Allow for this session on the approval card (desktop + phone)', (
     }
 
     // Panel at 390x844: all 4 buttons >= 44px tall, zero overflow.
-    await page.locator('#sessionVaultChip').click();
+    await page.locator('#btnComposerVault').click();
     const panel = page.locator('.vault-panel');
     await expect(panel.locator('.vault-card[data-vault-request="req-phone-4btn"]')).toBeVisible();
     const panelMetrics = await page.evaluate(() => {

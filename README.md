@@ -1779,7 +1779,10 @@ The approval card docks above the requesting session's composer, like an ask
 dialog; while you view another session, a toast says that session is waiting
 for vault approval and opens it. The card shows the item, fields, requesting
 host (verified by pairing) and the reason the agent reports. **Allow for 15 min**
-also approves the same host, item, fields and session until the window ends.
+also approves the same host, item, fields and session until the window ends, and
+**Allow for this session (24 h)** approves and attaches those exact fields for 24 h
+(merging into an existing attachment when present) when the request matches an
+eligible session by full id.
 The lock button in the sidebar header (shown once the host's listener reports;
 on a phone the top bar also shows it while a request waits)
 opens the vault panel: listener status, every pending request with a link to
@@ -1805,7 +1808,7 @@ with `run`, approved separately. A name that a visible item already has is
 refused before reaching pi-dish.
 
 You can also pre-approve (attach) Bitwarden items for one session from the
-session header's key button (or the phone header's `🔑 Vault` chip), the
+composer's key button (beside attach and mic), the
 vault panel's **This session** section, or the **Vault credentials** section
 of **+ New session** (design in
 [docs/design/vault-session-secrets.md](docs/design/vault-session-secrets.md)).
@@ -1814,7 +1817,7 @@ Attachments persist only metadata on the hub (`~/.pi/dish/vault/attachments.json
 process-ancestry session id (`pi`, `omp`, or `agy`, never private) + item id +
 subset of chosen fields, with per-device policy and strict audit still enforced
 before release. While items are attached, messages carry a `vault` hint rendered
-as a `🔑 <item>` chip and appended as `<vault-attachments>` for the agent.
+as a key chip and appended as `<vault-attachments>` for the agent.
 
 Setup, on the host whose pi-dish your phone uses:
 
