@@ -980,3 +980,43 @@ for (const change of ['query', 'host', 'selection', 'endpoint', 'token']) {
         (0, node_fs_1.rmSync)(privateFile, { force: true });
     }
 });
+fixtures_js_1.test.describe('live empty-branch clear on arrival', () => {
+    fixtures_js_1.test.use({ liveSessions: true });
+    (0, fixtures_js_1.test)('arriving live user, streaming, assistant, and custom messages remove the empty-branch note (pd-qdou)', async ({ page, fleet }) => {
+        const NOTE = 'This session’s current branch is empty. Its earlier messages are still saved.';
+        const emptyReply = {
+            messages: [], totalMessages: 0, firstIndex: null, lastIndex: null, hasMore: false,
+            emptyBranch: true, session: { isActive: true },
+        };
+        await page.route(`${fleet.self.base}/api/sessions/${fixtures_js_1.ROOT}/messages?*`, route => route.fulfill({ json: emptyReply }));
+        const streamReady = page.waitForResponse(r => r.url().includes(`/api/sessions/${fixtures_js_1.ROOT}/stream`));
+        await fleet.select(fleet.self);
+        await streamReady;
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-branch-state')).toHaveText(NOTE);
+        // 1. Live user message_end (e.g. TUI/steer prompt) clears the empty-branch note.
+        fleet.self.emit('message_end', { message: { role: 'user', timestamp: 1001, content: [{ type: 'text', text: 'from tui' }] } });
+        await (0, fixtures_js_1.expect)(page.locator('#messages .message.user')).toContainText('from tui');
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-state')).toHaveCount(0);
+        // 2. Streaming assistant message_update clears the empty-branch note.
+        await page.evaluate(() => fixtureApp.features.transcriptController.render([], true));
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-branch-state')).toHaveText(NOTE);
+        fleet.self.emit('message_update', { message: { role: 'assistant', timestamp: 1002, content: [{ type: 'text', text: 'streaming chunk' }] } });
+        await (0, fixtures_js_1.expect)(page.locator('#messages [data-streaming="true"]')).toContainText('streaming chunk');
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-state')).toHaveCount(0);
+        // 3. Direct assistant message_end without a prior streaming bubble clears the empty-branch note.
+        await page.evaluate(() => {
+            fixtureApp.features.streamingRenderer.cancel();
+            fixtureApp.features.transcriptController.render([], true);
+        });
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-branch-state')).toHaveText(NOTE);
+        fleet.self.emit('message_end', { message: { role: 'assistant', timestamp: 1003, content: [{ type: 'text', text: 'direct reply' }] } });
+        await (0, fixtures_js_1.expect)(page.locator('#messages .message.assistant')).toContainText('direct reply');
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-state')).toHaveCount(0);
+        // 4. Live custom message_end clears the empty-branch note.
+        await page.evaluate(() => fixtureApp.features.transcriptController.render([], true));
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-branch-state')).toHaveText(NOTE);
+        fleet.self.emit('message_end', { message: { role: 'custom', customType: 'notice', timestamp: 1004, content: 'live custom notice' } });
+        await (0, fixtures_js_1.expect)(page.locator('#messages .custom-message')).toContainText('live custom notice');
+        await (0, fixtures_js_1.expect)(page.locator('#messages .empty-state')).toHaveCount(0);
+    });
+});

@@ -1801,8 +1801,8 @@ async function main() {
     }
 
     if (spec.name === 'send' || spec.name === 'steer' || spec.name === 'follow-up') {
-      const message = args.positional.join(' ').trim();
-      if (!message) throw new Error(`${args.command} needs message text`);
+      const message = args.positional.join(' ');
+      if (!message.trim()) throw new Error(`${args.command} needs message text`);
       const route = spec.name === 'send' ? 'prompt' : spec.name;
       const body: Record<string, unknown> = { message };
       if (spec.name !== 'steer') {

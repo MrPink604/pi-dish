@@ -63,6 +63,7 @@ export function createStreamingRenderer(options: {
 function ensureStreamingElement(container: HTMLElement, message: RenderMessage) {
   let el = container.querySelector<HTMLElement>('.message.assistant[data-streaming="true"]');
   if (el) return el;
+  container.querySelector('.empty-state')?.remove();
   const ts = Date.now();
   const gemini = isGeminiAssistant(message, sessionState.currentSession);
   container.insertAdjacentHTML('beforeend',

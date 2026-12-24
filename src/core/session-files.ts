@@ -940,7 +940,7 @@ export function readSessionMessages(filePath: string | SessionFileSource): reado
 // decides the branch. Shares the single per-file cache entry so advancing
 // leaves extend in place instead of pinning one full parse per leaf.
 export function readSessionMessagesAtLeaf(filePath: string | SessionFileSource, leafId: unknown): readonly SessionMessage[] {
-  return messageData(filePath, leafId).messages;
+  return readSessionBranch(filePath, leafId).messages;
 }
 
 export function readSessionBranch(filePath: string | SessionFileSource, leafId?: unknown): {

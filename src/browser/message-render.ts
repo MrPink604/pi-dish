@@ -656,6 +656,7 @@ function upsertLiveCustomMessage(message: RenderMessage, { streaming = false } =
   tmp.innerHTML = renderCustomMessage(message, formatTime(message.timestamp || Date.now()), attrs);
   const el = tmp.content.firstElementChild;
   if (!el) return;
+  container.querySelector('.empty-state')?.remove();
   if (existing) existing.replaceWith(el);
   else container.appendChild(el);
   options.hydrateRefs?.(el);

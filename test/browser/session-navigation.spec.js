@@ -253,6 +253,55 @@ fixtures_js_1.test.describe('live family chip', () => {
             await heldWakePeek?.abort().catch(() => { });
         }
     });
+    (0, fixtures_js_1.test)('subagent peek shows empty-branch note only when emptyBranch is true and removes it when the first message arrives (pd-qdou)', async ({ page, fleet }) => {
+        const NOTE = 'This session’s current branch is empty. Its earlier messages are still saved.';
+        const emptyChild = '2026-12-24T02-00-00-peek-empty';
+        const freshChild = '2026-12-24T02-01-00-peek-fresh';
+        const errChild = '2026-12-24T02-02-00-peek-err';
+        let arrived = false;
+        await page.route('**/api/sessions/*/lineage', route => route.fulfill({
+            json: {
+                session: { id: fixtures_js_1.ROOT, name: 'Current', isActive: true },
+                tree: lineageNode(fixtures_js_1.ROOT, 'Root', [
+                    lineageNode(freshChild, 'Fresh Worker', [], true),
+                    lineageNode(errChild, 'Error Worker', [], true),
+                    lineageNode(emptyChild, 'Empty Branch Worker', [], true),
+                ], true),
+                members: 4,
+            },
+        }));
+        await page.route(`**/api/sessions/${freshChild}/messages?*`, route => route.fulfill({
+            json: { messages: [], totalMessages: 0, firstIndex: null, lastIndex: null, hasMore: false },
+        }));
+        await page.route(`**/api/sessions/${errChild}/messages?*`, route => route.fulfill({
+            status: 500, json: { error: 'peek read failed' },
+        }));
+        await page.route(`**/api/sessions/${emptyChild}/messages?*`, route => route.fulfill({
+            json: arrived
+                ? { messages: [{ role: 'assistant', index: 0, content: 'first subagent reply' }], firstIndex: 0, lastIndex: 0, totalMessages: 1, hasMore: false }
+                : { messages: [], totalMessages: 0, firstIndex: null, lastIndex: null, hasMore: false, emptyBranch: true },
+        }));
+        await fleet.select(fleet.self);
+        await (0, fixtures_js_1.expect)(page.locator('#sessionRelations .session-relation-chip')).toContainText('Subagents · 3');
+        await page.locator('#sessionRelations .session-relation-chip').click();
+        await (0, fixtures_js_1.expect)(page.locator('.main')).toHaveClass(/\bsubagents-open\b/);
+        // Fresh child without emptyBranch: shows "No messages yet.", never the empty-branch note.
+        await page.locator(`.lineage-row[data-session-id="${freshChild}"]`).click();
+        await (0, fixtures_js_1.expect)(page.locator('#subagentsTrace .subagents-state')).toHaveText('No messages yet.');
+        // Failed peek read: shows error state, never the empty-branch note.
+        await page.locator(`.lineage-row[data-session-id="${errChild}"]`).click();
+        await (0, fixtures_js_1.expect)(page.locator('#subagentsTrace .subagents-state')).toContainText('Trace unavailable: peek read failed');
+        await (0, fixtures_js_1.expect)(page.locator('#subagentsTrace')).not.toContainText(NOTE);
+        // Empty-branch child: shows plain note, then removes it once the first message arrives.
+        await page.locator(`.lineage-row[data-session-id="${emptyChild}"]`).click();
+        await (0, fixtures_js_1.expect)(page.locator('#subagentsTrace .subagents-state')).toHaveText(NOTE);
+        arrived = true;
+        await page.evaluate(() => {
+            document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await (0, fixtures_js_1.expect)(page.locator('#subagentsTrace')).toContainText('first subagent reply');
+        await (0, fixtures_js_1.expect)(page.locator('#subagentsTrace .subagents-state')).toHaveCount(0);
+    });
 });
 for (const close of [false, true])
     (0, fixtures_js_1.test)(`a late same-session search cannot overwrite ${close ? 'a closed bar' : 'a newer query'}`, async ({ page, fleet }) => {

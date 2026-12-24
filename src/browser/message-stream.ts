@@ -349,6 +349,7 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
           tmp.innerHTML = renderer.user(message, formatTime(message.timestamp || Date.now()));
           const el = tmp.content.firstElementChild;
           if (!el) return;
+          container.querySelector('.empty-state')?.remove();
           if (streaming) streaming.before(el);
           else container.appendChild(el);
           if (wasPinned || options.follow()) options.scroll(container); else options.jump(container);
@@ -374,6 +375,7 @@ function open(url: string, owner: SelectionOwner, target: Readonly<HostEndpoint>
         tmp.innerHTML = renderer.assistant(message, formatTime(message.timestamp || Date.now()));
         const finalEl = tmp.content.firstElementChild;
         if (!finalEl) return;
+        container.querySelector('.empty-state')?.remove();
         if (streaming.length) streaming[streaming.length - 1].before(finalEl);
         else container.appendChild(finalEl);
         streaming.forEach(el => el.remove());

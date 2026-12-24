@@ -1869,7 +1869,10 @@ export function createSubagentsView(options: {
         const template = document.createElement('template');
         template.innerHTML = html.trim();
         const el = template.content.firstElementChild;
-        if (el) trace.appendChild(el);
+        if (el) {
+          trace.querySelectorAll('.subagents-state').forEach(node => node.remove());
+          trace.appendChild(el);
+        }
       }
       if (messages.length && (reset || stickToTail)) trace.scrollTop = trace.scrollHeight;
       if (typeof payload.lastIndex === 'number') peekLastIndex = payload.lastIndex;

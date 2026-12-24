@@ -4506,3 +4506,31 @@ test('sessions send and search pass -- before dash-prefixed free text through th
         ['search', '--all-hosts', '--json', '--', '--json'],
     ].sort(byKey));
 });
+test('sessions read passes --json to show and search passes --host before --', async (t) => {
+    const argvs = [];
+    const port = async (args) => {
+        argvs.push([...args]);
+        if (args[0] === 'read')
+            return '# transcript';
+        if (args[0] === 'show')
+            return JSON.stringify({ totalMessages: 1, messages: [{ role: 'assistant', content: 'ok' }] });
+        if (args[0] === 'search')
+            return args.includes('--json') ? JSON.stringify({ results: [], total: 0 }) : 'No matches.';
+        throw new Error(`unexpected ${args.join(' ')}`);
+    };
+    const bot = await openTestBot(t, port);
+    bot.respond(bot.faux.fauxAssistantMessage([
+        bot.faux.fauxToolCall('sessions', { action: 'read', ref: 'target-1' }),
+        bot.faux.fauxToolCall('sessions', { action: 'search', query: '-host-flag', host: 'tycho', limit: 5 }),
+    ], { stopReason: 'toolUse' }), bot.faux.fauxAssistantMessage('Done.'));
+    await bot.runtime.prompt('Read one session and search on tycho', 'followUp');
+    await until(() => said(bot, 'Done.'), 'read and host-scoped search finish');
+    assert.deepEqual(argvs.filter(a => a[0] === 'read' || a[0] === 'show'), [
+        ['read', 'target-1'],
+        ['show', 'target-1', '--limit', '30', '--max-chars', '0', '--json'],
+    ]);
+    assert.deepEqual(argvs.filter(a => a[0] === 'search'), [
+        ['search', '--host', 'tycho', '--limit', '5', '--', '-host-flag'],
+        ['search', '--host', 'tycho', '--limit', '5', '--json', '--', '-host-flag'],
+    ]);
+});
