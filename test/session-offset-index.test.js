@@ -16,10 +16,13 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-oi-'));
 test.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 process.env.HOME = tmpDir;
 fs.mkdirSync(path.join(tmpDir, '.pi', 'dish', 'pricing'), { recursive: true });
-fs.writeFileSync(path.join(tmpDir, '.pi', 'dish', 'pricing', 'pi.json'), JSON.stringify({
-    updatedAt: Date.now(),
-    models: [{ provider: 'anthropic', id: 'claude-tiered', cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } }],
-}) + '\n');
+// Seed both pi and omp snapshots so fire-and-forget refreshHarnessPricing() in handler tests never races later assertions.
+for (const harness of ['pi', 'omp']) {
+    fs.writeFileSync(path.join(tmpDir, '.pi', 'dish', 'pricing', `${harness}.json`), JSON.stringify({
+        updatedAt: Date.now(),
+        models: [{ provider: 'anthropic', id: 'claude-tiered', cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } }],
+    }) + '\n');
+}
 const SF = require('../lib/session-files.js');
 const OI = require('../lib/session-offset-index.js');
 function mulberry32(seed) {
