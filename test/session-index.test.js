@@ -1507,3 +1507,111 @@ test('dropEntry schedules a flush for tombstones within 500ms', t => {
     assert.ok(fs.statSync(metaPath).size > sizeBeforeDrop, 'dropEntry scheduled flush persisted tombstone');
     t.mock.timers.reset();
 });
+test('pd-uxb2: failed compaction backs off, removes leftover .tmp, and recovers once writable', t => {
+    index.resetForTests();
+    const big = writeSession(Array.from({ length: 12 }, () => userMsg('r'.repeat(95_000))));
+    const live = writeSession([userMsg('unsaved peer ' + 'u'.repeat(20_000))]);
+    const other = writeSession([userMsg('save trigger')]);
+    const srcBig = sourceForFile(big), srcLive = sourceForFile(live), srcOther = sourceForFile(other);
+    index.scanSessions([srcBig, srcLive, srcOther]);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([srcBig, srcLive, srcOther])).indexing, false);
+    const textPath = path.join(indexDir, 'text.ndjson');
+    const tmpPath = textPath + '.tmp';
+    // Fail compaction at renameSync so a real .tmp file is created first and must be cleaned up.
+    const origRename = fs.renameSync;
+    const failRename = t.mock.method(fs, 'renameSync', (...args) => {
+        if (args[0] === tmpPath)
+            throw new Error('ENOSPC-compact');
+        return origRename(...args);
+    });
+    // Trigger compaction (big shrinks -> deadBytes > 1 MiB and > liveBytes); compaction fails and sets backoff.
+    fs.writeFileSync(big, JSON.stringify(userMsg('big shrunk for uxb2')) + '\n');
+    index.scanSessions([srcBig]);
+    assert.equal(fs.existsSync(tmpPath), false, 'failed compaction cleaned up leftover .tmp');
+    const textSizeAfterFail = fs.statSync(textPath).size;
+    const renameCallsAfterFail = failRename.mock.calls.length;
+    // Give `live` small unsaved growth, then trigger 40 saves on `other`: without compaction backoff,
+    // every save would re-enter compaction staging and re-write `live` to text.ndjson on every step.
+    withPersistBytes(10, () => {
+        fs.appendFileSync(live, JSON.stringify(userMsg('small unsaved')) + '\n');
+        index.scanSessions([srcLive]);
+        for (let i = 0; i < 40; i++) {
+            fs.appendFileSync(other, JSON.stringify(userMsg(`other step ${i}`)) + '\n');
+            index.scanSessions([srcOther]);
+        }
+    });
+    assert.equal(failRename.mock.calls.length, renameCallsAfterFail, 'needsCompaction backed off instead of retrying every save');
+    const growthDuringBackoff = fs.statSync(textPath).size - textSizeAfterFail;
+    assert.ok(growthDuringBackoff < 50_000, `text.ndjson did not re-flush unsaved live session 40 times (grew ${growthDuringBackoff} B)`);
+    failRename.mock.restore();
+    // Recovery: once deadBytes passes 2x the failed mark and writes work, compaction succeeds and clears backoff.
+    const big2 = writeSession(Array.from({ length: 28 }, () => userMsg('k'.repeat(95_000))));
+    const srcBig2 = sourceForFile(big2);
+    index.scanSessions([srcBig2]);
+    fs.writeFileSync(big2, JSON.stringify(userMsg('big2 shrunk recovery')) + '\n');
+    index.scanSessions([srcBig2]);
+    assert.ok(fs.statSync(textPath).size < 200_000, 'compaction recovered and shrank text.ndjson once deadBytes passed backoff');
+    // Second compaction after recovery also works (backoff cleared on success).
+    const big3 = writeSession(Array.from({ length: 14 }, () => userMsg('j'.repeat(95_000))));
+    const srcBig3 = sourceForFile(big3);
+    index.scanSessions([srcBig3]);
+    fs.writeFileSync(big3, JSON.stringify(userMsg('big3 shrunk')) + '\n');
+    index.scanSessions([srcBig3]);
+    assert.ok(fs.statSync(textPath).size < 200_000, 'backoff cleared after successful compaction');
+    for (const f of [big, big2, big3, live, other])
+        fs.rmSync(f, { force: true });
+    index.scanSessions([]);
+    index.resetForTests();
+});
+test('pd-uxb2 guard tests: successful meta flush preserves persistedSize and text failure marks meta failed', t => {
+    // Guard 1: a successful meta save must keep persistedSize = size (not treat ok=true as a failure),
+    // so a later compaction of an unrelated file does not re-append an already-persisted session.
+    index.resetForTests();
+    const big = writeSession(Array.from({ length: 12 }, () => userMsg('g'.repeat(95_000))));
+    const saved = writeSession([userMsg('already saved session')]);
+    const srcBig = sourceForFile(big), srcSaved = sourceForFile(saved);
+    index.scanSessions([srcBig, srcSaved]);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([srcBig, srcSaved])).indexing, false);
+    withPersistBytes(10, () => {
+        fs.appendFileSync(saved, JSON.stringify(userMsg('persisted ok')) + '\n');
+        index.scanSessions([srcSaved]);
+    });
+    const metaPath = path.join(indexDir, 'meta.ndjson');
+    const countMetaRows = () => fs.readFileSync(metaPath, 'utf8').split('\n').filter(Boolean).map(line => (0, test_types_js_1.record)(JSON.parse(line))).filter(row => row.f === saved).length;
+    const savedRowsBefore = countMetaRows();
+    // Trigger compaction via `big`; `saved` must NOT be re-staged into meta.ndjson before compaction.
+    fs.writeFileSync(big, JSON.stringify(userMsg('big shrunk guard1')) + '\n');
+    index.scanSessions([srcBig]);
+    const savedRowsAfter = countMetaRows();
+    assert.equal(savedRowsAfter, savedRowsBefore, 'successful save kept persistedSize so compaction did not re-append meta');
+    // Guard 2: after textLog.flush() fails, metaLog.discardBuffer(true) resets persistedSize = 0
+    // so a subsequent compaction commits the entry once disk recovers.
+    index.resetForTests();
+    const big2 = writeSession(Array.from({ length: 12 }, () => userMsg('h'.repeat(95_000))));
+    const victim = writeSession([userMsg('failed on textLog')]);
+    const srcBig2 = sourceForFile(big2), srcVictim = sourceForFile(victim);
+    index.scanSessions([srcBig2]);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([srcBig2])).indexing, false);
+    const origOpen = fs.openSync;
+    const failText = t.mock.method(fs, 'openSync', (...args) => {
+        if (args[1] === 'a' && args[0] === path.join(indexDir, 'text.ndjson'))
+            throw new Error('ENOSPC-text');
+        return origOpen(...args);
+    });
+    index.scanSessions([srcVictim]);
+    index.flushIndex();
+    failText.mock.restore();
+    fs.writeFileSync(big2, JSON.stringify(userMsg('big2 shrunk guard2')) + '\n');
+    index.scanSessions([srcBig2]);
+    index.resetForTests();
+    const reloaded = withBudget(0, () => index.scanSessions([srcVictim]));
+    assert.equal(reloaded.indexing, false, 'victim committed before compaction because text failure marked meta unsaved');
+    assert.equal((0, test_types_js_1.present)(reloaded.infos.get(victim)).name, 'failed on textLog');
+    for (const f of [big, big2, saved, victim])
+        fs.rmSync(f, { force: true });
+    index.scanSessions([]);
+    index.resetForTests();
+});

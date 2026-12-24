@@ -185,6 +185,7 @@ class NdjsonLog {
   bufferedBytes = 0;
   liveBytes = 0;
   deadBytes = 0;
+  private compactRetryAt = 0;
   private unterminated = false;
   constructor(readonly filePath: string) {}
 
@@ -325,7 +326,10 @@ class NdjsonLog {
       this.unterminated = false;
       this.liveBytes = bytes;
       this.deadBytes = 0;
+      this.compactRetryAt = 0;
     } catch (e) {
+      this.compactRetryAt = Math.max(this.deadBytes * 2, COMPACT_MIN_DEAD_BYTES * 2);
+      try { fs.rmSync(tmp, { force: true }); } catch {}
       console.error(`session-index: compact of ${this.filePath} failed:`, errorMessage(e));
     }
   }
@@ -336,7 +340,8 @@ class NdjsonLog {
   }
 
   needsCompaction() {
-    return this.deadBytes > COMPACT_MIN_DEAD_BYTES && this.deadBytes > this.liveBytes;
+    return this.deadBytes > COMPACT_MIN_DEAD_BYTES && this.deadBytes > this.liveBytes &&
+      this.deadBytes >= this.compactRetryAt;
   }
 }
 
