@@ -871,3 +871,429 @@ test('existing agy sessions cached under legacy native pricingRevision backfill 
     assert.equal(backfilled.usage.total.costUnavailable.total, 0);
     assert.equal(backfilled.usage.models['google-antigravity/gemini-4-neon']?.costs?.total, 10.8);
 });
+function withPersistBytes(n, fn) {
+    process.env.PI_DISH_INDEX_PERSIST_BYTES = String(n);
+    try {
+        return fn();
+    }
+    finally {
+        delete process.env.PI_DISH_INDEX_PERSIST_BYTES;
+    }
+}
+test('extensions persist once unsaved growth crosses threshold in text -> skills -> meta order', t => {
+    index.resetForTests();
+    const SKILL = path.join(tmpHome, '.pi', 'agent', 'skills', 'persist-wal', 'SKILL.md');
+    index.setSkillRoots([SKILL]);
+    const file = writeSession([
+        { type: 'session', id: 'wal-persist', cwd: '/home/u/proj', timestamp: '2026-07-20T10:00:00.000Z' },
+        userMsg('initial base prompt'),
+    ]);
+    const source = sourceForFile(file);
+    index.scanSessions([source]);
+    index.resetForTests(); // flush base at s1 and reload from disk
+    assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+    const metaPath = path.join(indexDir, 'meta.ndjson');
+    const baseMetaBytes = fs.statSync(metaPath).size;
+    // Below threshold: extended in memory, nothing written to meta.ndjson yet.
+    withPersistBytes(2000, () => {
+        fs.appendFileSync(file, JSON.stringify(userMsg('small delta ' + 'a'.repeat(300))) + '\n');
+        assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+        assert.equal(fs.statSync(metaPath).size, baseMetaBytes, 'below-threshold growth stays unpersisted');
+        // Cross threshold: all three logs flush immediately in text -> skills -> meta order.
+        const appendOrder = [];
+        const origOpen = fs.openSync;
+        const openMock = t.mock.method(fs, 'openSync', (...args) => {
+            if (args[1] === 'a' && typeof args[0] === 'string' && args[0].startsWith(indexDir)) {
+                appendOrder.push(path.basename(args[0]));
+            }
+            return origOpen(...args);
+        });
+        fs.appendFileSync(file, [
+            userMsg('crossing threshold ' + 'b'.repeat(2100)),
+            { type: 'message', id: 'sk1', timestamp: '2026-07-20T10:01:00.000Z', message: { role: 'assistant', content: [
+                        { type: 'toolCall', id: 'tc-wal', name: 'read', arguments: { path: SKILL, offset: 1, limit: 10 } },
+                    ] } },
+        ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+        assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+        assert.deepEqual(appendOrder, ['text.ndjson', 'skills.ndjson', 'meta.ndjson'], 'WAL flushes text -> skills -> meta');
+        // Another small delta below threshold must not re-persist immediately.
+        appendOrder.length = 0;
+        fs.appendFileSync(file, JSON.stringify(userMsg('post-persist small')) + '\n');
+        assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+        assert.deepEqual(appendOrder, [], 'persistedSize advanced so small follow-ups do not thrash disk');
+        openMock.mock.restore();
+    });
+    // Persist the final small delta, reload, and prove zero JSONL reads on warm restart.
+    withPersistBytes(2000, () => {
+        fs.appendFileSync(file, JSON.stringify(userMsg('second persist ' + 'c'.repeat(2100))) + '\n');
+        assert.equal(withBudget(0, () => index.scanSessions([source])).indexing, false);
+    });
+    index.resetForTests();
+    const opens = t.mock.method(fs, 'openSync');
+    const warm = withBudget(0, () => index.scanSessions([source]));
+    assert.equal(warm.indexing, false);
+    assert.equal((0, test_types_js_1.present)(warm.infos.get(file)).messageCount, 5);
+    assert.equal(opens.mock.calls.filter(call => call.arguments[0] === file).length, 0, 'persisted extension reloads with zero JSONL opens');
+    assert.ok(index.getSearchText(source).includes('second persist'));
+    assert.equal(index.getSkillActivations({ skill: SKILL }).length, 1);
+    // Downgrade compatibility: persisted records keep the exact existing schema versions and field set.
+    const metaRow = lastLiveRecord(readRecords(metaPath), file);
+    const textRow = lastLiveRecord(readRecords(path.join(indexDir, 'text.ndjson')), file);
+    const skillsRow = lastLiveRecord(readRecords(path.join(indexDir, 'skills.ndjson')), file);
+    assert.equal(metaRow.ver, 18);
+    assert.equal(textRow.ver, 3);
+    assert.equal(skillsRow.ver, 1);
+    assert.deepEqual(Object.keys(metaRow).sort(), ['c', 'cr', 'd', 'f', 'i', 'm', 'p', 'pr', 'pv', 's', 'v', 'ver']);
+});
+test('WAL crash recovery: crash after each log, torn last line in each log, and peer isolation', t => {
+    index.resetForTests();
+    const SKILL = path.join(tmpHome, '.pi', 'agent', 'skills', 'wal-crash', 'SKILL.md');
+    index.setSkillRoots([SKILL]);
+    const sessA = writeSession([
+        { type: 'session', id: 'wal-a', cwd: '/home/u/proj', timestamp: '2026-07-20T10:00:00.000Z' },
+        userMsg('session A v1 ' + 'x'.repeat(2000)),
+    ]);
+    const sessB = writeSession([
+        { type: 'session', id: 'wal-b', cwd: '/home/u/proj', timestamp: '2026-07-20T10:00:00.000Z' },
+        userMsg('session B steady needle'),
+    ]);
+    const srcA = sourceForFile(sessA);
+    const srcB = sourceForFile(sessB);
+    index.scanSessions([srcA, srcB]);
+    index.resetForTests();
+    const metaLog = path.join(indexDir, 'meta.ndjson');
+    const textLog = path.join(indexDir, 'text.ndjson');
+    const skillsLog = path.join(indexDir, 'skills.ndjson');
+    const snapV1 = {
+        meta: fs.readFileSync(metaLog, 'utf8'),
+        text: fs.readFileSync(textLog, 'utf8'),
+        skills: fs.readFileSync(skillsLog, 'utf8'),
+    };
+    const v1SizeA = fs.statSync(sessA).size;
+    // Advance sessA to v2 and persist to capture authentic v2 log lines.
+    const v2Append = [
+        userMsg('session A v2 delta'),
+        { type: 'message', id: 'sk-v2', timestamp: '2026-07-20T10:02:00.000Z', message: { role: 'assistant', content: [
+                    { type: 'toolCall', id: 'tc-v2', name: 'read', arguments: { path: SKILL, offset: 1, limit: 5 } },
+                ] } },
+    ].map(entry => JSON.stringify(entry)).join('\n') + '\n';
+    fs.appendFileSync(sessA, v2Append);
+    withPersistBytes(10, () => { index.scanSessions([srcA, srcB]); });
+    index.resetForTests();
+    const v2MetaLine = fs.readFileSync(metaLog, 'utf8').slice(snapV1.meta.length);
+    const v2TextLine = fs.readFileSync(textLog, 'utf8').slice(snapV1.text.length);
+    const v2SkillsLine = fs.readFileSync(skillsLog, 'utf8').slice(snapV1.skills.length);
+    assert.ok(v2MetaLine.trim() && v2TextLine.trim() && v2SkillsLine.trim(), 'captured v2 WAL lines');
+    const cases = [
+        { name: 'crash after log 1 (text only)', meta: snapV1.meta, text: snapV1.text + v2TextLine, skills: snapV1.skills, expectV2OnLoad: false },
+        { name: 'crash after log 2 (text + skills)', meta: snapV1.meta, text: snapV1.text + v2TextLine, skills: snapV1.skills + v2SkillsLine, expectV2OnLoad: false },
+        { name: 'crash after log 3 (all committed)', meta: snapV1.meta + v2MetaLine, text: snapV1.text + v2TextLine, skills: snapV1.skills + v2SkillsLine, expectV2OnLoad: true },
+        { name: 'torn last line in text.ndjson', meta: snapV1.meta, text: snapV1.text + v2TextLine.slice(0, 24), skills: snapV1.skills, expectV2OnLoad: false },
+        { name: 'torn last line in skills.ndjson', meta: snapV1.meta, text: snapV1.text + v2TextLine, skills: snapV1.skills + v2SkillsLine.slice(0, 24), expectV2OnLoad: false },
+        { name: 'torn last line in meta.ndjson', meta: snapV1.meta + v2MetaLine.slice(0, 24), text: snapV1.text + v2TextLine, skills: snapV1.skills + v2SkillsLine, expectV2OnLoad: false },
+    ];
+    for (const c of cases) {
+        index.resetForTests();
+        fs.writeFileSync(metaLog, c.meta);
+        fs.writeFileSync(textLog, c.text);
+        fs.writeFileSync(skillsLog, c.skills);
+        // Before scanning sessA, v2 skills must NOT leak when meta is still at v1.
+        const preSkills = index.getSkillActivations({ skill: SKILL });
+        assert.equal(preSkills.length, c.expectV2OnLoad ? 1 : 0, `${c.name}: skills match committed meta`);
+        // Measure bytes read from sessA and opens of sessB during zero-budget recovery.
+        let bytesReadA = 0, opensB = 0;
+        const origOpen = fs.openSync;
+        const origRead = fs.readSync;
+        const origClose = fs.closeSync;
+        const fdsA = new Set();
+        const openSpy = t.mock.method(fs, 'openSync', (...args) => {
+            const fd = origOpen(...args);
+            if (args[0] === sessA)
+                fdsA.add(fd);
+            if (args[0] === sessB)
+                opensB++;
+            return fd;
+        });
+        const readSpy = t.mock.method(fs, 'readSync', (fd, ...rest) => {
+            const n = Reflect.apply(origRead, fs, [fd, ...rest]);
+            if (fdsA.has(fd))
+                bytesReadA += n;
+            return n;
+        });
+        const closeSpy = t.mock.method(fs, 'closeSync', (fd) => {
+            fdsA.delete(fd);
+            return origClose(fd);
+        });
+        const res = withBudget(0, () => index.scanSessions([srcA, srcB]));
+        openSpy.mock.restore();
+        readSpy.mock.restore();
+        closeSpy.mock.restore();
+        assert.equal(res.indexing, false, `${c.name}: recovered without full re-index backlog`);
+        assert.equal(opensB, 0, `${c.name}: sibling session B unaffected`);
+        assert.equal((0, test_types_js_1.present)(res.infos.get(sessB)).name, 'session B steady needle');
+        assert.equal((0, test_types_js_1.present)(res.infos.get(sessA)).messageCount, 2);
+        assert.ok(index.getSearchText(srcA).includes('session a v2 delta'));
+        assert.equal(index.getSkillActivations({ skill: SKILL }).length, 1);
+        if (c.expectV2OnLoad) {
+            assert.equal(bytesReadA, 0, `${c.name}: zero JSONL bytes read when already committed`);
+        }
+        else {
+            assert.ok(bytesReadA > 0 && bytesReadA <= Buffer.byteLength(v2Append), `${c.name}: read only delta (${bytesReadA} <= ${Buffer.byteLength(v2Append)} < full ${v1SizeA + Buffer.byteLength(v2Append)})`);
+        }
+        // Subsequent writes after a torn tail stay valid across another restart.
+        const sessAfter = writeSession([userMsg('after recovery ' + c.name)]);
+        const srcAfter = sourceForFile(sessAfter);
+        index.scanSessions([srcAfter]);
+        index.resetForTests();
+        assert.equal(withBudget(0, () => index.scanSessions([srcAfter])).indexing, false, `${c.name}: subsequent appends survive reload after torn tail`);
+        assert.ok(index.getSearchText(srcAfter).includes('after recovery'));
+        fs.rmSync(sessAfter);
+    }
+    // Restore clean committed logs for downstream tests sharing `indexDir`.
+    index.resetForTests();
+    fs.writeFileSync(metaLog, snapV1.meta);
+    fs.writeFileSync(textLog, snapV1.text);
+    fs.writeFileSync(skillsLog, snapV1.skills);
+});
+test('never pairs mismatched text/skills version with meta when no matching base exists', () => {
+    index.resetForTests();
+    const file = writeSession([userMsg('mismatch base')]);
+    const source = sourceForFile(file);
+    index.scanSessions([source]);
+    index.resetForTests();
+    // Corrupt text.ndjson to contain ONLY a different (m, s) than meta.ndjson (no v1 row).
+    const textLog = path.join(indexDir, 'text.ndjson');
+    const rows = readRecords(textLog).map(row => row.f === file ? { ...row, s: Number(row.s) + 999, t: 'wrong version text' } : row);
+    fs.writeFileSync(textLog, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    const scan = withBudget(0, () => index.scanSessions([source]));
+    assert.equal(scan.infos.has(file), false, 'mismatched text row is rejected instead of paired with meta');
+    assert.equal(scan.indexing, true, 'queues clean rebuild');
+    // Orphan skills row with no meta entry (crash after skills flush on a brand-new session) must not surface.
+    index.resetForTests();
+    const orphanSkill = path.join(tmpHome, '.pi', 'agent', 'skills', 'orphan-only', 'SKILL.md');
+    fs.appendFileSync(path.join(indexDir, 'skills.ndjson'), JSON.stringify({
+        f: path.join(sessionsDir, 'never-committed.jsonl'), m: 1, s: 10, ver: 1,
+        st: { cwd: '/p', provider: null, model: 'unknown' },
+        r: [{ skill: orphanSkill, file: 'SKILL.md', kind: 'explicit', ranges: 'all', ts: 1, sessionId: 'orphan', entryId: null, cwd: '/p', model: 'unknown' }],
+    }) + '\n');
+    assert.equal(index.getSkillActivations({ skill: orphanSkill }).length, 0, 'orphan skills row without committed meta is ignored');
+    index.resetForTests();
+});
+test('compaction crash safety: leftover .tmp and unpersisted extensions committed before compacting', () => {
+    index.resetForTests();
+    const big = writeSession(Array.from({ length: 12 }, () => userMsg('z'.repeat(95_000))));
+    const live = writeSession([userMsg('live base prompt')]);
+    const srcBig = sourceForFile(big);
+    const srcLive = sourceForFile(live);
+    index.scanSessions([srcBig, srcLive]);
+    index.resetForTests();
+    // Crash before renameSync leaves .tmp files behind: original logs stay coherent.
+    for (const name of ['meta.ndjson.tmp', 'text.ndjson.tmp', 'skills.ndjson.tmp']) {
+        fs.writeFileSync(path.join(indexDir, name), '{"f":"partial-tmp');
+    }
+    const afterTmp = withBudget(0, () => index.scanSessions([srcBig, srcLive]));
+    assert.equal(afterTmp.indexing, false, 'leftover .tmp files do not break restart');
+    assert.equal((0, test_types_js_1.present)(afterTmp.infos.get(live)).messageCount, 1);
+    // Give `live` an unpersisted in-memory extension, then force text compaction via `big`.
+    fs.appendFileSync(live, JSON.stringify(userMsg('live unpersisted extension')) + '\n');
+    assert.equal(withBudget(0, () => index.scanSessions([srcLive])).indexing, false);
+    fs.writeFileSync(big, JSON.stringify(userMsg('big shrunk')) + '\n');
+    index.scanSessions([srcBig]);
+    // Simulate crash right after compaction (before resetForTests flushes anything else):
+    // live's committed meta, text, and skills on disk must agree at the extended size.
+    const metaRow = lastLiveRecord(readRecords(path.join(indexDir, 'meta.ndjson')), live);
+    const textRow = lastLiveRecord(readRecords(path.join(indexDir, 'text.ndjson')), live);
+    const skillsRow = lastLiveRecord(readRecords(path.join(indexDir, 'skills.ndjson')), live);
+    assert.equal(metaRow.s, fs.statSync(live).size, 'unpersisted extension committed to meta before compaction');
+    assert.equal(textRow.s, metaRow.s, 'text and meta share the exact same committed size after compaction');
+    assert.equal(skillsRow.s, metaRow.s, 'skills and meta share the exact same committed size after compaction');
+    index.resetForTests();
+    const reloaded = withBudget(0, () => index.scanSessions([srcBig, srcLive]));
+    assert.equal(reloaded.indexing, false, 'reloads cleanly with zero full re-index');
+    assert.equal((0, test_types_js_1.present)(reloaded.infos.get(live)).messageCount, 2);
+    assert.ok(index.getSearchText(srcLive).includes('live unpersisted extension'));
+    fs.rmSync(big, { force: true });
+    index.scanSessions([srcLive]);
+    index.resetForTests();
+});
+test('rollback handles committed deletes, uncommitted delete crashes, and recreate at same stamp', t => {
+    index.resetForTests();
+    const keep = writeSession([userMsg('keep alive')]);
+    const gone = writeSession([userMsg('will be deleted')]);
+    const srcKeep = sourceForFile(keep);
+    const srcGone = sourceForFile(gone);
+    index.scanSessions([srcKeep, srcGone]);
+    index.resetForTests();
+    // Uncommitted tombstone crash: text.ndjson got del:1 for `keep` before meta.ndjson did.
+    const textLog = path.join(indexDir, 'text.ndjson');
+    fs.appendFileSync(textLog, JSON.stringify({ f: keep, del: 1 }) + '\n');
+    const opens = t.mock.method(fs, 'openSync');
+    const recovered = withBudget(0, () => index.scanSessions([srcKeep, srcGone]));
+    assert.equal(recovered.indexing, false, 'uncommitted del rolled back cleanly');
+    assert.equal(opens.mock.calls.filter(call => call.arguments[0] === keep).length, 0);
+    assert.equal(index.getSearchText(srcKeep), 'keep alive');
+    opens.mock.restore();
+    // Committed delete drops from all tables across reload without disturbing `keep`.
+    fs.rmSync(gone);
+    index.scanSessions([srcKeep]);
+    index.resetForTests();
+    const afterDel = withBudget(0, () => index.scanSessions([srcKeep]));
+    assert.equal(afterDel.indexing, false);
+    assert.equal(afterDel.infos.has(gone), false);
+    assert.equal(index.getSearchText(srcGone), '');
+    assert.equal(index.getSearchText(srcKeep), 'keep alive');
+    // Recreate at the same path and stamp with new content -> new content wins on reload.
+    const stamp = new Date('2026-06-01T00:00:00Z');
+    fs.writeFileSync(gone, JSON.stringify(userMsg('reborn content!')) + '\n');
+    fs.utimesSync(gone, stamp, stamp);
+    index.scanSessions([srcKeep, srcGone]);
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([srcKeep, srcGone])).indexing, false);
+    assert.equal(index.getSearchText(srcGone), 'reborn content!');
+});
+test('unified flush timer keeps 500ms latency, flushIndex saves on shutdown, and text flush error aborts meta commit', t => {
+    index.resetForTests();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const file = writeSession([userMsg('timer test')]);
+    const source = sourceForFile(file);
+    const metaPath = path.join(indexDir, 'meta.ndjson');
+    const beforeSize = fs.existsSync(metaPath) ? fs.statSync(metaPath).size : 0;
+    index.scanSessions([source]);
+    assert.equal(fs.existsSync(metaPath) ? fs.statSync(metaPath).size : 0, beforeSize, 'small write buffered');
+    t.mock.timers.tick(500);
+    assert.ok(fs.statSync(metaPath).size > beforeSize, 'unified timer flushes within 500ms');
+    // flushIndex flushes immediately before timer fires (normal shutdown path).
+    const file2 = writeSession([userMsg('shutdown flush')]);
+    const src2 = sourceForFile(file2);
+    const sizeBefore2 = fs.statSync(metaPath).size;
+    index.scanSessions([src2]);
+    assert.equal(fs.statSync(metaPath).size, sizeBefore2);
+    index.flushIndex();
+    assert.ok(fs.statSync(metaPath).size > sizeBefore2, 'flushIndex persists buffered changes immediately');
+    t.mock.timers.reset();
+    // If textLog.flush fails, metaLog must NOT commit ahead of textLog.
+    const file3 = writeSession([userMsg('fail flush base')]);
+    const src3 = sourceForFile(file3);
+    index.scanSessions([src3]);
+    index.flushIndex();
+    const metaSizeBeforeFail = fs.statSync(metaPath).size;
+    const origOpen = fs.openSync;
+    const failMock = t.mock.method(fs, 'openSync', (...args) => {
+        if (args[1] === 'a' && args[0] === path.join(indexDir, 'text.ndjson'))
+            throw new Error('ENOSPC');
+        return origOpen(...args);
+    });
+    withPersistBytes(10, () => {
+        fs.appendFileSync(file3, JSON.stringify(userMsg('unflushed due to ENOSPC')) + '\n');
+        index.scanSessions([src3]);
+    });
+    failMock.mock.restore();
+    assert.equal(fs.statSync(metaPath).size, metaSizeBeforeFail, 'meta.ndjson did not commit when text.ndjson write failed');
+    // Once disk recovers, next extend retries and commits cleanly.
+    withPersistBytes(10, () => {
+        fs.appendFileSync(file3, JSON.stringify(userMsg('recovered after ENOSPC')) + '\n');
+        index.scanSessions([src3]);
+    });
+    assert.ok(fs.statSync(metaPath).size > metaSizeBeforeFail, 'retry persisted once textLog recovered');
+    index.resetForTests();
+    assert.equal(withBudget(0, () => index.scanSessions([src3])).indexing, false);
+    assert.equal((0, test_types_js_1.present)(withBudget(0, () => index.scanSessions([src3])).infos.get(file3)).messageCount, 3);
+});
+test('normal process exit flushes buffered small index entries without waiting for the 500ms timer', () => {
+    const { execFileSync } = require('node:child_process');
+    const childHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-exit-'));
+    try {
+        const dir = path.join(childHome, '.pi', 'agent', 'sessions', '--p--');
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, 'exit-sess.jsonl');
+        fs.writeFileSync(file, JSON.stringify(userMsg('saved on normal exit')) + '\n');
+        const modIndex = path.resolve(__dirname, '../lib/session-index.js');
+        const modSrc = path.resolve(__dirname, '../lib/session-source.js');
+        execFileSync(process.execPath, ['-e', `
+      const idx = require(${JSON.stringify(modIndex)});
+      const { sourceForIdentity } = require(${JSON.stringify(modSrc)});
+      idx.scanSessions([sourceForIdentity('pi', 'exit-sess', ${JSON.stringify(file)})]);
+      // Exit immediately before the 500ms flush timer fires.
+      process.exit(0);
+    `], { env: { ...process.env, HOME: childHome } });
+        const metaFile = path.join(childHome, '.pi', 'dish', 'session-index', 'meta.ndjson');
+        assert.ok(fs.existsSync(metaFile), 'process exit flushed meta.ndjson');
+        assert.ok(fs.readFileSync(metaFile, 'utf8').includes('saved on normal exit'));
+    }
+    finally {
+        fs.rmSync(childHome, { recursive: true, force: true });
+    }
+});
+test('upgrade from origin/main index files and downgrade back to last-line-wins reader both work without re-index', t => {
+    index.resetForTests();
+    const file = writeSession([
+        { type: 'session', id: 'compat-sess', cwd: '/proj', timestamp: '2026-07-20T10:00:00.000Z' },
+        userMsg('legacy index needle'),
+    ]);
+    const stats = fs.statSync(file);
+    const source = sourceForFile(file);
+    // Write exact origin/main-format index records directly to disk (no new fields).
+    const legacyInfo = {
+        model: 'unknown', name: 'legacy index needle', messageCount: 1, contextTokens: 0,
+        lastActivity: stats.mtime.toISOString(), cwd: '/proj', sessionId: 'compat-sess',
+        parentSession: null, cacheExpiry: null,
+        sessionKey: source.sessionKey, harnessId: 'pi', nativeSessionId: source.nativeSessionId,
+        profileId: source.profileId, profileVersion: source.profileVersion,
+        usage: {
+            total: { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+                costs: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                costUnavailable: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                calls: 0, measured: 0, durationMs: 0, slowestMs: 0 },
+            days: {}, models: {}, cwd: '/proj', state: { provider: null, model: 'unknown' },
+        },
+    };
+    const { pricingRevision } = require('../lib/harness-pricing.js');
+    const { loadCacheRetentionConfig } = require('../lib/cache-retention.js');
+    fs.appendFileSync(path.join(indexDir, 'meta.ndjson'), JSON.stringify({
+        f: file, m: stats.mtimeMs, s: stats.size, c: stats.ctimeMs, d: stats.dev, i: stats.ino,
+        ver: 18, p: source.profileId, pv: source.profileVersion, pr: pricingRevision('pi'),
+        cr: loadCacheRetentionConfig().revision, v: legacyInfo,
+    }) + '\n');
+    fs.appendFileSync(path.join(indexDir, 'text.ndjson'), JSON.stringify({
+        f: file, m: stats.mtimeMs, s: stats.size, ver: 3, nl: 1, tr: 0, t: 'legacy index needle',
+    }) + '\n');
+    fs.appendFileSync(path.join(indexDir, 'skills.ndjson'), JSON.stringify({
+        f: file, m: stats.mtimeMs, s: stats.size, ver: 1, st: { cwd: '/proj', provider: null, model: 'unknown' }, r: [],
+    }) + '\n');
+    // Upgrade: 2a loads origin/main logs with zero JSONL reads.
+    const opens = t.mock.method(fs, 'openSync');
+    const loaded = withBudget(0, () => index.scanSessions([source]));
+    assert.equal(loaded.indexing, false);
+    assert.equal(opens.mock.calls.filter(call => call.arguments[0] === file).length, 0);
+    assert.equal(index.getSearchText(source), 'legacy index needle');
+    opens.mock.restore();
+    // Downgrade: after 2a persists an extension, a plain last-line-wins reader (origin/main)
+    // sees matching (m, s) and valid schema across all three logs.
+    withPersistBytes(10, () => {
+        fs.appendFileSync(file, JSON.stringify(userMsg('extended by 2a')) + '\n');
+        index.scanSessions([source]);
+    });
+    const latestByPlainReader = (logName) => {
+        const map = new Map();
+        for (const line of fs.readFileSync(path.join(indexDir, logName), 'utf8').split('\n')) {
+            if (!line)
+                continue;
+            const row = (0, test_types_js_1.record)(JSON.parse(line));
+            if (row.del)
+                map.delete(String(row.f));
+            else
+                map.set(String(row.f), row);
+        }
+        return (0, test_types_js_1.present)(map.get(file));
+    };
+    const mRow = latestByPlainReader('meta.ndjson');
+    const tRow = latestByPlainReader('text.ndjson');
+    const sRow = latestByPlainReader('skills.ndjson');
+    const finalSize = fs.statSync(file).size;
+    assert.equal(mRow.s, finalSize);
+    assert.equal(tRow.s, finalSize);
+    assert.equal(sRow.s, finalSize);
+    assert.equal(mRow.m, tRow.m);
+    assert.equal(mRow.m, sRow.m);
+    assert.ok(String(tRow.t).includes('extended by 2a'));
+});
