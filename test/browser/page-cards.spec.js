@@ -35,6 +35,13 @@ function parts(page, token) {
     const card = page.locator(`.page-card[data-token="${token}"]`);
     return { card, frame: card.frameLocator('iframe'), value: card.locator('.page-card-value pre'), send: card.getByRole('button', { name: 'Send to agent' }), note: card.locator('.page-card-note') };
 }
+/** Waits for the card's initial resize and a stable frame before clicking inside it. */
+async function clickInCard(card, target) {
+    const iframe = card.locator('iframe');
+    await (0, fixtures_js_1.expect)(iframe).toHaveAttribute('style', /height:\s*\d+px/);
+    await iframe.click({ trial: true });
+    await target.click();
+}
 /** Local TCP and UDP listeners; `left` names what a page managed to send them. */
 async function listeners() {
     const left = [];
@@ -263,11 +270,8 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     await (0, fixtures_js_1.expect)(value).toHaveText('"on load"');
     await (0, fixtures_js_1.expect)(card.getByLabel('Send without asking')).toBeChecked();
     (0, fixtures_js_1.expect)(prompts(self)).toEqual([]);
-    // A real click, for the touch it counts as; one aimed while the bar moves the frame gets lost.
-    const use = async () => {
-        await card.locator('iframe').click({ trial: true });
-        await frame.getByRole('button', { name: 'Use these settings' }).click();
-    };
+    // A real click, for the touch it counts as; one aimed while the frame resizes or moves gets lost.
+    const use = () => clickInCard(card, frame.getByRole('button', { name: 'Use these settings' }));
     await use();
     await (0, fixtures_js_1.expect)(note).toContainText('Sent');
     (0, fixtures_js_1.expect)(prompts(self)).toHaveLength(1);
@@ -382,7 +386,7 @@ for (const [name, viewport] of Object.entries({ phone: { width: 390, height: 844
     const { token, file } = await publish(peer, TUNER, 'Peer tuner');
     await fleet.row(peer).click();
     const { card, frame, send, note } = parts(page, token);
-    await frame.getByRole('button', { name: 'Use these settings' }).click();
+    await clickInCard(card, frame.getByRole('button', { name: 'Use these settings' }));
     await send.click();
     await (0, fixtures_js_1.expect)(note).toContainText('Sent');
     (0, fixtures_js_1.expect)(prompts(peer)).toHaveLength(1);
