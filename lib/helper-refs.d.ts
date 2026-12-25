@@ -104,6 +104,8 @@ export declare const VAULT_ATTACHMENTS_BLOCK_RE: RegExp;
 export declare const VAULT_ATTACHMENTS_PREAMBLE: string;
 /** Appends a `<vault-attachments>` block when valid hints are present; invalid rows are dropped. */
 export declare function appendVaultAttachmentsContext(text: unknown, entries?: unknown): string;
+/** Strips a trailing `<vault-attachments>` block without altering `<session-refs>` or user text. */
+export declare function stripVaultAttachmentsContext(text: string): string;
 /** Inverse of appendSessionRefContext and appendVaultAttachmentsContext. */
 export declare function splitSessionRefContext(text: unknown): {
     text: string;

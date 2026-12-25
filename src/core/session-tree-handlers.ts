@@ -4,6 +4,7 @@ import { BridgeSession } from './bridge-session';
 import { PrimeDaemonSession } from './prime-daemon';
 import * as piSDK from './pi-sdk';
 import { liveSessionSupports, routeIdentity } from './session-ownership';
+import { splitSessionRefContext } from './helper-refs';
 import { record as isRecord } from './helper-values';
 import tmux = require('./tmux');
 import type { BranchSessionOptions } from './pi-sdk';
@@ -31,6 +32,9 @@ function tmuxKeyForChord(chord: unknown): string | null {
     .join('');
   return `${prefix}${base.toUpperCase()}`;
 }
+
+const cleanEditorText = (value: unknown): string | undefined => (typeof value === 'string'
+  ? (splitSessionRefContext(value).text || undefined) : undefined);
 
 export function createSessionTreeHandler({ ownership, findSessionSource }: SessionTreePorts) {
   // Bridge navigate_tree needs a stashed pi command context. RPC-backed
@@ -130,7 +134,7 @@ export function createSessionTreeHandler({ ownership, findSessionSource }: Sessi
           if (isRecord(data) && data.cancelled === true) {
             return res.status(409).json({ error: 'Prime Agent cancelled the tree navigation; the leaf was not moved.' });
           }
-          return res.json({ success: true, editorText: isRecord(data) ? data.editorText : undefined });
+          return res.json({ success: true, editorText: isRecord(data) ? cleanEditorText(data.editorText) : undefined });
         }
         if (!(sess instanceof BridgeSession)) {
           return res.status(409).json({ error: 'This live session has no bridge connection — install the pi-dish-bridge extension to navigate its tree.' });
@@ -139,7 +143,7 @@ export function createSessionTreeHandler({ ownership, findSessionSource }: Sessi
           const data = identity.harnessId === 'omp'
             ? await navigateLiveOmpTree(req.params.id, sess, entryId, opts)
             : await navigateLiveTree(req.params.id, sess, entryId, opts);
-          return res.json({ success: true, editorText: isRecord(data) ? data.editorText : undefined });
+          return res.json({ success: true, editorText: isRecord(data) ? cleanEditorText(data.editorText) : undefined });
         } catch (error) {
           const message = errorMessage(error);
           if (/unknown command/i.test(message)) {

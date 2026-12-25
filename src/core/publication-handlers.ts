@@ -14,7 +14,7 @@ import { asRecord } from './wire-protocol';
 import { readFileForViewer } from './file-mention';
 import type * as FilePage from './file-page';
 import { sendRangedFile } from './range-response';
-import { readOmpExportData } from './omp-export';
+import { readOmpExportData, stripVaultAttachmentsFromOmpHtml } from './omp-export';
 import { isolateArtifact } from './artifact-isolation';
 import type { SessionSource } from './session-source';
 import type { SessionOwnership } from './session-ownership';
@@ -192,7 +192,7 @@ export function createPublicationHandlers(ports: PublicationPorts): PublicationH
       return res.status(400).json({ error: 'Expected a standalone OMP HTML export' });
     }
     try {
-      const token = shares.createHtmlShare(req.body);
+      const token = shares.createHtmlShare(stripVaultAttachmentsFromOmpHtml(req.body));
       return res.json(sharePayload(token));
     } catch (e) {
       return res.status(500).json({ error: errorMessage(e) });

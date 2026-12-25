@@ -13,7 +13,8 @@ import { applyLearnedCacheExpiry } from './cache-lifetime.js';
 import type { CacheExpiry, SessionEntries, SessionInfo } from './session-metadata.js';
 import { COST_KEYS, TOKEN_KEYS } from './session-index-data.js';
 import type { IndexedUsage, UsageBucket, UsageCosts, UsageTokens } from './session-index-data.js';
-import { extractTextContent } from './helper-content.js';
+import { extractTextBlocks, extractTextContent } from './helper-content.js';
+import { stripVaultAttachmentsContext } from './helper-refs.js';
 import { createUsageCostEstimator, isPlanProvider, pricingRevision } from './harness-pricing.js';
 import type { UsageCostEstimator } from './harness-pricing.js';
 import { TURN_ERROR_ENTRY_TYPE, turnErrorData } from './turn-error-entry.js';
@@ -534,11 +535,15 @@ function messageFromEntry(entry: Record<string, unknown>, candidate: SessionFile
   return null;
 }
 
+const searchMessageText = (role: unknown, content: unknown): string => (
+  role === 'user' ? stripVaultAttachmentsContext(extractTextBlocks(content)) : extractTextContent(content)
+);
+
 export function messageSearchSlice(raw: unknown): { role: unknown; text: string } | null {
   const e = fields(raw);
   if (e.type === 'message' && e.message) {
     const m = fields(e.message);
-    return m.role === 'custom' && m.display === false ? null : { role: m.role, text: extractTextContent(m.content || []).toLowerCase() };
+    return m.role === 'custom' && m.display === false ? null : { role: m.role, text: searchMessageText(m.role, m.content || []).toLowerCase() };
   }
   if (e.type === 'custom_message') {
     if (e.customType === 'session-message') return { role: 'user', text: extractTextContent([{ type: 'text', text: e.content }]).toLowerCase() };
@@ -965,7 +970,7 @@ export function readSessionSearchText(filePath: string | SessionFileSource): {
   const candidate = source(filePath);
   const data = messageData(candidate);
   if (!data.searchText) {
-    data.searchText = data.messages.map(message => extractTextContent(message.content).toLowerCase());
+    data.searchText = data.messages.map(message => searchMessageText(message.role, message.content).toLowerCase());
     const cached = messagesCache.get(candidate.file);
     if (cached?.value === data) {
       cached.approxBytes = approxMessageBytes(cached.stats.size, true);
@@ -1016,7 +1021,7 @@ function searchTextPartsForEntry(raw: unknown): string[] {
         !(message.role === 'custom' && message.display === false)) {
       const m = message;
       const cap = m.role === 'toolResult' ? SEARCH_TEXT_TOOL_RESULT_CAP : SEARCH_TEXT_PROSE_CAP;
-      const text = extractTextContent(m.content);
+      const text = searchMessageText(m.role, m.content);
       if (text) out.push(unpinSlice(text, cap));
       // Tool calls hold the best recall keys (paths, commands), which never
       // reach a text block.

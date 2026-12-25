@@ -5779,10 +5779,7 @@ body:has(.main.usage-open) .ext-ui-toasts {
 .tool-vault-count { font-size: 11px; line-height: 1; }
 .vault-key-icon { width: 13px; height: 13px; flex-shrink: 0; color: var(--text-muted); }
 .vault-head .vault-key-icon { width: 15px; height: 15px; color: var(--accent); }
-.vault-msg-chip, .ns-vault-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-card); font-size: 12px; }
-.vault-msg-chip { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; line-height: 18px; }
-.vault-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ns-vault-chip { overflow-wrap: anywhere; }
+.ns-vault-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-card); font-size: 12px; overflow-wrap: anywhere; }
 .ns-vault-chip button { background: none; border: 0; color: var(--text-muted); cursor: pointer; padding: 0 4px; font: inherit; }
 .vault-panel .btn-small, .vault-picker .btn-small { border-radius: 6px; font-weight: 500; }
 .vault-attachments { list-style: none; margin: 0; padding: 0; }

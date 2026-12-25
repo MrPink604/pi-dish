@@ -12,8 +12,9 @@ import { primeLiveSession } from './live-sessions';
 import type { CatalogRuntime } from './session-catalog-runtime';
 import { errorMessage } from './http-boundary';
 import {
-  extractImageBlocks, extractTextContent, extractVideoBlocks, getToolSummary, parseIpythonResult, parseJsonToolOutput,
+  extractImageBlocks, extractTextBlocks, extractTextContent, extractVideoBlocks, getToolSummary, parseIpythonResult, parseJsonToolOutput,
 } from './helper-content.js';
+import { splitSessionRefContext } from './helper-refs';
 import { isVideoMimeType } from './helper-media';
 import { sendRangedBuffer } from './range-response';
 import { collectActivePath, walkBranchTree } from './helper-tree';
@@ -366,7 +367,8 @@ function primeSessionTree(value: unknown): piSDK.SessionTree {
     if (entry.type === 'message') {
       const message = asRecord(entry.message);
       result.role = typeof message.role === 'string' ? message.role : undefined;
-      if (message.role === 'user' || message.role === 'assistant') result.text = preview(message.content);
+      if (message.role === 'user') result.text = preview(splitSessionRefContext(extractTextBlocks(message.content)).text);
+      else if (message.role === 'assistant') result.text = preview(message.content);
       if (message.role === 'assistant') {
         result.model = typeof message.model === 'string' ? message.model : undefined;
         result.stopReason = typeof message.stopReason === 'string' ? message.stopReason : undefined;

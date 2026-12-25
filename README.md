@@ -1816,8 +1816,8 @@ Attachments persist only metadata on the hub (`~/.pi/dish/vault/attachments.json
 0600, never secrets) and match only verified device fingerprint + full
 process-ancestry session id (`pi`, `omp`, or `agy`, never private) + item id +
 subset of chosen fields, with per-device policy and strict audit still enforced
-before release. While items are attached, messages carry a `vault` hint rendered
-as a key chip and appended as `<vault-attachments>` for the agent.
+before release. While items are attached, messages carry a `vault` hint appended
+as `<vault-attachments>` for the agent and silently stripped from display.
 
 Setup, on the host whose pi-dish your phone uses:
 

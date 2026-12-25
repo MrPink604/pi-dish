@@ -393,18 +393,18 @@ test.describe('session vault attachments UI (desktop 1280x800)', () => {
     await expect(panel).toBeHidden();
     expect(await page.evaluate(() => document.activeElement?.id)).toBe('btnComposerVault');
 
-    // Send prompt, steer, and follow-up: all carry `vault` hints, and optimistic + persisted chips use outline SVG (no emoji) and escape HTML with ellipsis CSS.
+    // Send prompt, steer, and follow-up: all still carry `vault` hints for the agent, while message bubbles show no vault chips or empty chip rows.
     await page.locator('#promptInput').fill('Check registry');
     await page.locator('#promptInput').press('Enter');
     await expect.poll(() => sendRequests.length).toBe(1);
     expect(sendRequests[0]!.path).toContain('/prompt');
     expect(Array.isArray(sendRequests[0]!.body.vault)).toBe(true);
     expect((sendRequests[0]!.body.vault as Array<{ item: string }>).map(v => v.item)).toEqual(['bw-xss-1', 'bw-reg-1']);
-    await expect(page.locator('.vault-msg-chip').first()).toContainText('<b>Evil</b><img src=x onerror=alert(1)>');
-    await expect(page.locator('.vault-msg-chip').first()).not.toContainText('🔑');
-    await expect(page.locator('.vault-msg-chip svg.vault-key-icon').first()).toHaveCount(1);
-    const chipStyle = await page.locator('.vault-msg-chip .vault-chip-label').first().evaluate(el => ({ overflow: getComputedStyle(el).overflow, textOverflow: getComputedStyle(el).textOverflow }));
-    expect(chipStyle).toEqual({ overflow: 'hidden', textOverflow: 'ellipsis' });
+    const optimisticBubble = page.locator('#messages .message.user').last();
+    await expect(optimisticBubble.locator('.user-content')).toHaveText('Check registry');
+    await expect(optimisticBubble.locator('.vault-msg-chip')).toHaveCount(0);
+    await expect(optimisticBubble.locator('.session-ref-chips')).toHaveCount(0);
+    await expect(optimisticBubble.locator('svg.vault-key-icon')).toHaveCount(0);
     expect(await page.locator('#messages img').count()).toBe(0);
 
     await page.evaluate(() => fixtureApp.features.sessionActivity.setTurn(true));
@@ -420,15 +420,50 @@ test.describe('session vault attachments UI (desktop 1280x800)', () => {
     expect(sendRequests[2]!.body.deliverAs).toBe('followUp');
     expect((sendRequests[2]!.body.vault as Array<{ item: string }>).length).toBe(2);
 
-    // Persisted <vault-attachments> block strips into chips cleanly with outline key SVG and no emoji.
+    // Persisted <vault-attachments> block strips silently: only the user's text renders, with no chip, gap or empty row.
     const rendered = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
       role: 'user',
       content: 'Run deploy\n\n<vault-attachments>\npreamble\n- {"item":"bw-reg-1","name":"<b>Prod</b>","fields":["password"]}\n</vault-attachments>',
     }, '12:00', ''));
-    expect(rendered).toContain('vault-key-icon');
-    expect(rendered).toContain('&lt;b&gt;Prod&lt;/b&gt;');
-    expect(rendered).not.toContain('🔑');
+    expect(rendered).toContain('Run deploy');
+    expect(rendered).not.toContain('Prod');
+    expect(rendered).not.toContain('vault-msg-chip');
+    expect(rendered).not.toContain('vault-key-icon');
+    expect(rendered).not.toContain('session-ref-chips');
     expect(rendered).not.toContain('<vault-attachments>');
+
+    // Combined <session-refs> + <vault-attachments> renders only the #ref chip and no vault chip.
+    const withRefAndVault = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
+      role: 'user',
+      content: 'Check #aaaa1111\n\n<session-refs>\npreamble\n- ref=aaaa1111 | name=Other work\n</session-refs>\n\n<vault-attachments>\npreamble\n- {"item":"bw-reg-1","name":"Prod","fields":["password"]}\n</vault-attachments>',
+    }, '12:01', ''));
+    expect(withRefAndVault).toContain('Check #aaaa1111');
+    expect(withRefAndVault).toContain('session-ref-chip');
+    expect(withRefAndVault).toContain('Other work');
+    expect(withRefAndVault).not.toContain('vault-msg-chip');
+    expect(withRefAndVault).not.toContain('Prod');
+    expect(withRefAndVault).not.toContain('<vault-attachments>');
+
+    // Image-only message with <vault-attachments> renders only the image, with no empty markdown or chip row.
+    const imageOnly = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
+      role: 'user',
+      content: [
+        { type: 'text', text: '<vault-attachments>\npreamble\n- {"item":"bw-reg-1","name":"Prod","fields":["password"]}\n</vault-attachments>' },
+        { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+      ],
+    }, '12:02', ''));
+    expect(imageOnly).toContain('msg-images');
+    expect(imageOnly).not.toContain('markdown-body');
+    expect(imageOnly).not.toContain('session-ref-chips');
+    expect(imageOnly).not.toContain('<vault-attachments>');
+
+    // User-typed unclosed <vault-attachments> prose is never lost.
+    const userUnclosed = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
+      role: 'user',
+      content: 'Explain <vault-attachments>\nwhy this tag is unclosed here',
+    }, '12:03', ''));
+    expect(userUnclosed).toContain('Explain');
+    expect(userUnclosed).toContain('why this tag is unclosed here');
 
     // Remove both attachments -> focus stays inside panel, count drops to 0, and next prompt omits `vault`.
     await vaultBtn.click();

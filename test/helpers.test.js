@@ -1723,7 +1723,8 @@ test('vault attachments block round-trips with and without refs, handles image-o
         { item: 'bw-7', name: 'ok', fields: ['password'], until: 'tomorrow' },
         null,
     ];
-    const withRefs = appendVaultAttachmentsContext(H.appendSessionRefContext('deploy #8f3ab2c1', [{ ref: '8f3ab2c1', name: 'prev', isActive: true }]), hints);
+    const baseWithRefs = H.appendSessionRefContext('deploy #8f3ab2c1', [{ ref: '8f3ab2c1', name: 'prev', isActive: true }]);
+    const withRefs = appendVaultAttachmentsContext(baseWithRefs, hints);
     assert.equal((0, test_types_js_1.present)(withRefs.match(/<vault-attachments>/g)).length, 1);
     assert.equal((0, test_types_js_1.present)(withRefs.match(/<\/vault-attachments>/g)).length, 1);
     assert.equal(withRefs.includes('<system>'), false, 'angle brackets in JSON rows are unicode-escaped');
@@ -1754,6 +1755,13 @@ test('vault attachments block round-trips with and without refs, handles image-o
     // Cap at 20 valid rows.
     const many = Array.from({ length: 25 }, (_, i) => ({ item: `id_${i}`, name: `item ${i}`, fields: ['password'] }));
     assert.equal(H.splitSessionRefContext(appendVaultAttachmentsContext('hi', many)).vault?.length, 20);
+    // stripVaultAttachmentsContext strips only the trailing vault block, leaving <session-refs> and user text intact.
+    const { stripVaultAttachmentsContext } = require('../lib/helper-refs.js');
+    assert.equal(stripVaultAttachmentsContext(onlyVault), 'hello');
+    assert.equal(stripVaultAttachmentsContext(imageOnly), '');
+    assert.equal(stripVaultAttachmentsContext(withTrailingBlock), userWithUnclosed);
+    assert.equal(stripVaultAttachmentsContext(userWithUnclosed), userWithUnclosed);
+    assert.equal(stripVaultAttachmentsContext(withRefs), baseWithRefs);
     // Session naming ignores the <vault-attachments> block (and stays null on image-only).
     const named = sessionInfoFromEntries([
         { type: 'session', id: 's1', cwd: '/w' },
@@ -1762,7 +1770,7 @@ test('vault attachments block round-trips with and without refs, handles image-o
     assert.equal(named.name, 'hello');
     const unnamed = sessionInfoFromEntries([
         { type: 'session', id: 's2', cwd: '/w' },
-        { type: 'message', message: { role: 'user', content: [{ type: 'text', text: imageOnly }] } },
+        { type: 'message', message: { role: 'user', content: [{ type: 'text', text: imageOnly }, { type: 'image', data: 'AAAA', mimeType: 'image/png' }] } },
     ]);
     assert.equal(unnamed.name, null);
 });

@@ -1,6 +1,5 @@
 import { record, finite } from '../core/helper-values';
 import type { RefContextEntry, Timestamp } from '../core/helper-types';
-import type { VaultAttachmentHint } from '../core/helper-refs';
 import type { CacheExpiryProjection } from '../core/session-api';
 import { decodeToolDetails, decodeTaskSubagents, type TaskSubagent, type ToolDetails } from './tool-format';
 export interface MessageBlock { readonly type: string; readonly text?: string; readonly thinking?: string; readonly name?: string; readonly id?: string; readonly arguments?: Readonly<Record<string, unknown>>; readonly taskSubagents?: readonly TaskSubagent[]; readonly url?: string; readonly data?: string; readonly path?: string; readonly mimeType?: string }
@@ -23,7 +22,7 @@ export interface RenderMessage {
   readonly role: string; readonly id?: string; readonly index?: number; readonly timestamp?: Timestamp; readonly content?: string | readonly (MessageBlock | string)[];
   readonly model?: string; readonly responseModel?: string; readonly provider?: string; readonly stopReason?: string; readonly errorMessage?: string;
   readonly toolName?: string; readonly toolCallId?: string; readonly isError?: boolean; readonly customType?: string; readonly display?: boolean;
-  readonly usage?: MessageUsage; readonly cacheExpiry?: CacheExpiryProjection; readonly durationMs?: number; readonly outputTokens?: number; readonly ttftMs?: number; readonly streamMs?: number; readonly sessionRefs?: readonly RefContextEntry[]; readonly vaultAttachments?: readonly VaultAttachmentHint[]; readonly details?: MessageDetails;
+  readonly usage?: MessageUsage; readonly cacheExpiry?: CacheExpiryProjection; readonly durationMs?: number; readonly outputTokens?: number; readonly ttftMs?: number; readonly streamMs?: number; readonly sessionRefs?: readonly RefContextEntry[]; readonly details?: MessageDetails;
   /** Formatted tool-result details (OMP bash timing, wait job rows). */
   readonly toolDetails?: ToolDetails;
   /** A `/messages?outputCap=1` toolResult whose content is the preview prefix; counts describe the full text. */

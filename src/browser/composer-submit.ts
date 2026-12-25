@@ -290,7 +290,6 @@ async function sendPrompt() {
     const template = document.createElement('template');
     template.innerHTML = options.renderUser({
       role: 'user', content: optimisticContent, timestamp: Date.now(), sessionRefs: refs,
-      ...(vault.length ? { vaultAttachments: vault } : {}),
     }, formatTime(Date.now()), ` data-client-prompt-id="${clientPromptId}"`);
     optimisticElement = template.content.firstElementChild;
     if (optimisticElement) container.appendChild(optimisticElement);

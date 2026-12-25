@@ -15,10 +15,9 @@ import {
   parseSpawnWorkerResult, renderAgentRefCard, renderAgentRefChip, type AgentRefSession,
 } from './agent-ref';
 import { parseReviewResponseMessage } from './review-deck-data';
-import { extractImageBlocks, extractVideoBlocks, extractTextContent, messageHasVisibleText, getToolSummary, parseIpythonResult } from '../core/helper-content';
+import { extractImageBlocks, extractVideoBlocks, extractTextBlocks, extractTextContent, messageHasVisibleText, getToolSummary, parseIpythonResult } from '../core/helper-content';
 import { mediaFileName } from '../core/helper-media';
-import { splitSessionRefContext, type VaultAttachmentHint } from '../core/helper-refs';
-import { VAULT_KEY_ICON_HTML } from './vault-approvals-data';
+import { splitSessionRefContext } from '../core/helper-refs';
 import type { RenderVideoPreview } from './video-player';
 export function createMessageRenderer(options: {
   document: Document; sessionState: SessionState; details: ReturnType<typeof createResponseDetails>;
@@ -117,9 +116,9 @@ function messageActionsHtml(msg: RenderMessage, role: 'user' | 'assistant' | nul
   return branch + link + '<button type="button" class="msg-more-btn" title="Message actions" aria-label="Message actions">⋯</button>';
 }
 
-// The <session-refs> and <vault-attachments> blocks are model context: show chips instead.
-// Optimistic bubbles carry the entries on `msg.sessionRefs` / `msg.vaultAttachments`.
-function sessionRefChipsHtml(refs?: readonly RefContextEntry[], vault?: readonly VaultAttachmentHint[]) {
+// <session-refs> renders as chips; <vault-attachments> is silently stripped.
+// Optimistic bubbles carry the entries on `msg.sessionRefs`.
+function sessionRefChipsHtml(refs?: readonly RefContextEntry[]) {
   const contextHost = renderHost() ?? null;
   const refHtml = (refs || []).map((entry) => {
     const session = options.matchRef(entry.ref);
@@ -134,10 +133,7 @@ function sessionRefChipsHtml(refs?: readonly RefContextEntry[], vault?: readonly
       hostLabel: entry.host || undefined,
     });
   }).join('');
-  const vaultHtml = (vault || []).map(entry =>
-    `<span class="vault-msg-chip" title="${escapeHtml(entry.fields.join(', '))}">${VAULT_KEY_ICON_HTML}<span class="vault-chip-label">${escapeHtml(entry.name)}</span></span>`).join('');
-  const inner = refHtml + vaultHtml;
-  return inner ? `<div class="session-ref-chips">${inner}</div>` : '';
+  return refHtml ? `<div class="session-ref-chips">${refHtml}</div>` : '';
 }
 
 // Peer messages arrive as an `irc:incoming` custom message or an interrupted-wait
@@ -250,7 +246,7 @@ function linkifySwarmBoard(html: string) {
 }
 
 function renderUserMessage(msg: RenderMessage, time: string, attrs = '') {
-  const rawText = extractTextContent(msg.content);
+  const rawText = extractTextBlocks(msg.content);
   const irc = parseIrcInterrupt(rawText);
   if (irc) return renderIrcMessage(msg, time, attrs, msg.timestamp || Date.now(), irc);
   const botNotice = parseInjectedBotMessage(undefined, rawText);
@@ -281,10 +277,10 @@ function renderUserMessage(msg: RenderMessage, time: string, attrs = '') {
       </details>
     </div>`;
   }
-  const { text, refs, vault } = splitSessionRefContext(rawText);
+  const { text, refs } = splitSessionRefContext(rawText);
   const imagesHtml = imageBlocksHtml(msg.content, 'attached image');
   const videosHtml = videoBlocksHtml(msg.content);
-  const chipsHtml = sessionRefChipsHtml(msg.sessionRefs || refs, msg.vaultAttachments || vault);
+  const chipsHtml = sessionRefChipsHtml(msg.sessionRefs || refs);
   const sourceEntries = parseUserSourceEntries(text);
   const bodyHtml = sourceEntries
     ? sourceEntries.map(entry =>

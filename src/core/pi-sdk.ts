@@ -7,9 +7,10 @@ import { execFile } from 'node:child_process';
 import type * as PiSDK from '@earendil-works/pi-coding-agent' with { 'resolution-mode': 'import' };
 import type * as PiHtmlExport from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/export-html/index.js' with { 'resolution-mode': 'import' };
 import { AGY_BRAIN_PROFILE_ID, parseAgyBrainEntries } from './agy-brain';
-import { extractTextContent, getToolSummary } from './helper-content';
+import { extractTextBlocks, extractTextContent, getToolSummary } from './helper-content';
+import { splitSessionRefContext } from './helper-refs';
 import { collectActivePath, walkBranchTree } from './helper-tree';
-import { exportOmpSessionHtml } from './omp-export';
+import { exportOmpSessionHtml, stripVaultAttachmentsFromJsonl } from './omp-export';
 import { getPiLaunchSpec } from './harness-launch-spec';
 import { errorMessage } from './http-boundary';
 
@@ -343,7 +344,7 @@ export async function getSessionTree(sessionPath: string): Promise<SessionTree> 
       const msg = entry.message;
       result.role = msg.role;
       if (msg.role === 'user') {
-        result.text = extractText(msg.content, 120);
+        result.text = extractText(splitSessionRefContext(extractTextBlocks(msg.content)).text, 120);
       } else if (msg.role === 'assistant') {
         result.text = extractText(msg.content, 120);
         result.model = msg.model;
@@ -396,15 +397,21 @@ export async function exportSessionHtml(sessionPath: string, outputPath: string,
     pathToFileURL(path.join(PKG_ROOT, 'dist', 'core', 'export-html', 'index.js')).href
   ) as typeof PiHtmlExport;
   if (profileId !== AGY_BRAIN_PROFILE_ID && content === undefined) {
-    return mod.exportSessionToHtml(sdk.SessionManager.open(sessionPath), undefined, { outputPath });
+    const disk = fs.readFileSync(sessionPath, 'utf8');
+    if (!disk.includes('<vault-attachments>')) {
+      return mod.exportSessionToHtml(sdk.SessionManager.open(sessionPath), undefined, { outputPath });
+    }
+    content = disk;
   }
   // Antigravity subagent/worker logs are brain step JSONL, not Pi-v3 JSONL on
   // disk; project them to a temporary Pi-v3 file so Pi's exporter can render them.
   // Supplied content is exported from a private copy of exactly those bytes.
   const raw = content ?? fs.readFileSync(sessionPath, 'utf8');
-  const projected = profileId === AGY_BRAIN_PROFILE_ID
-    ? parseAgyBrainEntries(raw, sessionPath).map(entry => JSON.stringify(entry)).join('\n') + '\n'
-    : raw;
+  const projected = stripVaultAttachmentsFromJsonl(
+    profileId === AGY_BRAIN_PROFILE_ID
+      ? parseAgyBrainEntries(raw, sessionPath).map(entry => JSON.stringify(entry)).join('\n') + '\n'
+      : raw,
+  );
   const tempPath = path.join(os.tmpdir(), `pi-dish-export-${crypto.randomUUID()}.jsonl`);
   fs.writeFileSync(tempPath, projected, { mode: 0o600 });
   try {
@@ -451,7 +458,7 @@ export async function branchSession(sessionPath: string, entryId: string, option
     editorText = extractTextContent(target.content) || undefined;
   } else if (target.type === 'message' && target.message?.role === 'user') {
     newLeafId = target.parentId ?? null;
-    editorText = extractTextContent(target.message.content) || undefined;
+    editorText = splitSessionRefContext(extractTextBlocks(target.message.content)).text || undefined;
   }
 
   let summaryText: string | undefined;

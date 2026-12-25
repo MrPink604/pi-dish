@@ -293,6 +293,13 @@ export function appendVaultAttachmentsContext(text: unknown, entries?: unknown):
   return body ? `${body}\n\n${block}` : block;
 }
 
+/** Strips a trailing `<vault-attachments>` block without altering `<session-refs>` or user text. */
+export function stripVaultAttachmentsContext(text: string): string {
+  if (!text.includes('<vault-attachments>')) return text;
+  const match = text.match(VAULT_ATTACHMENTS_BLOCK_RE);
+  return match ? text.slice(0, match.index).replace(/\s+$/, '') : text;
+}
+
 /** Inverse of appendSessionRefContext and appendVaultAttachmentsContext. */
 export function splitSessionRefContext(text: unknown): {
   text: string; refs: { ref: string; name: string; host: string; cwd: string; isActive: boolean }[]; vault?: VaultAttachmentHint[];

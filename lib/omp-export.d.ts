@@ -20,4 +20,8 @@ export interface OmpExportOptions {
 /** Imports retain Buffer's permissive base64 decoding; exports enforce the alphabet. */
 export declare function readOmpExportData(html: string, policy?: 'export' | 'import'): OmpExportData;
 export declare function injectOmpExportSnapshot(html: string, snapshot: unknown): string;
+/** Strips trailing `<vault-attachments>` blocks from user messages in exported JSONL copies. */
+export declare function stripVaultAttachmentsFromJsonl(raw: string): string;
+/** Strips trailing `<vault-attachments>` blocks from user messages in imported OMP HTML shares. */
+export declare function stripVaultAttachmentsFromOmpHtml(html: string): string;
 export declare function exportOmpSessionHtml(sessionPath: string, outputPath: string, { snapshot, content }?: OmpExportOptions): Promise<string>;

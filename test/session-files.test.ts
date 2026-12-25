@@ -1656,4 +1656,35 @@ test('pd-v5p6: OMP activeLeafId side entries preserve active messages, increment
   }
 });
 
+test('search indexing and in-session search strip trailing <vault-attachments> from user messages without losing user prose', () => {
+  const { appendVaultAttachmentsContext }: typeof import('../lib/helper-refs.js') = require('../lib/helper-refs.js');
+  const attached = appendVaultAttachmentsContext('can i start playing while u set it up?', [
+    { item: 'bw-secret-1', name: 'fleet-sudo-desktop', fields: ['password'] },
+  ]);
+  const unclosed = 'Explain <vault-attachments>\nwhy unclosed prose stays searchable';
+  const assistantMention = 'The <vault-attachments>\nblock is documented here\n</vault-attachments>';
+  const entries = [
+    { type: 'session', version: 3, id: 'vault-search-test', cwd: '/tmp' },
+    { type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: attached }] } },
+    { type: 'message', id: 'u2', parentId: 'u1', message: { role: 'user', content: [{ type: 'text', text: unclosed }] } },
+    { type: 'message', id: 'a1', parentId: 'u2', message: { role: 'assistant', content: [{ type: 'text', text: assistantMention }] } },
+  ];
+  const file = writeSession(entries.slice(1));
+  const { texts } = SF.readSessionSearchText(file);
+  assert.equal(texts[0], 'can i start playing while u set it up?');
+  assert.ok(!texts[0]!.includes('fleet-sudo-desktop'));
+  assert.ok(!texts[0]!.includes('vault-attachments'));
+  assert.equal(texts[1], unclosed.toLowerCase());
+  assert.equal(texts[2], assistantMention.toLowerCase());
+
+  const slice = SF.messageSearchSlice(entries[1]);
+  assert.equal(slice?.text, 'can i start playing while u set it up?');
+
+  const fullText = SF.buildSearchTextFromContent(entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+  assert.ok(fullText.includes('can i start playing while u set it up?'));
+  assert.ok(!fullText.includes('fleet-sudo-desktop'));
+  assert.ok(!fullText.includes('pre-approved'));
+  assert.ok(fullText.includes('why unclosed prose stays searchable'));
+});
+
 export {};

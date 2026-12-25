@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import { execFile } from 'node:child_process';
 import { getHarness, resolveLaunchSpec } from './harnesses';
 import { record as isRecord } from './helper-values';
+import { stripVaultAttachmentsContext } from './helper-refs';
 import { errorMessage } from './http-boundary';
 
 export interface OmpShareTool {
@@ -84,8 +85,60 @@ export function injectOmpExportSnapshot(html: string, snapshot: unknown): string
     + html.slice(match.index + match[0].length);
 }
 
+function stripVaultAttachmentsFromContent(content: unknown): unknown {
+  if (typeof content === 'string') return stripVaultAttachmentsContext(content);
+  if (!Array.isArray(content)) return content;
+  for (let i = content.length - 1; i >= 0; i--) {
+    const block = content[i];
+    if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string' || !block.text) continue;
+    const stripped = stripVaultAttachmentsContext(block.text);
+    if (stripped === block.text) return content;
+    const next = content.slice();
+    next[i] = { ...block, text: stripped };
+    return next;
+  }
+  return content;
+}
+
+/** Strips trailing `<vault-attachments>` blocks from user messages in exported JSONL copies. */
+export function stripVaultAttachmentsFromJsonl(raw: string): string {
+  if (!raw.includes('<vault-attachments>')) return raw;
+  let changed = false;
+  const lines = raw.split('\n').map((line) => {
+    if (!line.includes('<vault-attachments>')) return line;
+    try {
+      const entry: unknown = JSON.parse(line);
+      if (!isRecord(entry) || entry.type !== 'message' || !isRecord(entry.message) || entry.message.role !== 'user') return line;
+      const content = stripVaultAttachmentsFromContent(entry.message.content);
+      if (content === entry.message.content) return line;
+      changed = true;
+      return JSON.stringify({ ...entry, message: { ...entry.message, content } });
+    } catch { return line; }
+  });
+  return changed ? lines.join('\n') : raw;
+}
+
+/** Strips trailing `<vault-attachments>` blocks from user messages in imported OMP HTML shares. */
+export function stripVaultAttachmentsFromOmpHtml(html: string): string {
+  const { match, data } = sessionDataMatch(html, 'import');
+  let changed = false;
+  const entries = data.entries.map((entry) => {
+    if (!isRecord(entry) || entry.type !== 'message' || !isRecord(entry.message) || entry.message.role !== 'user') return entry;
+    const content = stripVaultAttachmentsFromContent(entry.message.content);
+    if (content === entry.message.content) return entry;
+    changed = true;
+    return { ...entry, message: { ...entry.message, content } };
+  });
+  if (!changed) return html;
+  const encoded = Buffer.from(JSON.stringify({ ...data, entries }), 'utf8').toString('base64');
+  return html.slice(0, match.index) + match[1] + encoded + match[3]
+    + html.slice(match.index + match[0].length);
+}
+
 function headerFirstSession(sessionPath: string, content?: string): { sessionPath: string; tempDir: string | null } {
-  const lines = (content ?? fs.readFileSync(sessionPath, 'utf8')).split('\n');
+  const raw = content ?? fs.readFileSync(sessionPath, 'utf8');
+  const cleaned = stripVaultAttachmentsFromJsonl(raw);
+  const lines = cleaned.split('\n');
   const headerIndex = lines.findIndex((line) => {
     try {
       const entry: unknown = JSON.parse(line);
@@ -93,7 +146,7 @@ function headerFirstSession(sessionPath: string, content?: string): { sessionPat
     } catch { return false; }
   });
   if (headerIndex < 0) throw new Error('OMP session has no session header');
-  if (headerIndex === 0 && content === undefined) return { sessionPath, tempDir: null };
+  if (headerIndex === 0 && content === undefined && cleaned === raw) return { sessionPath, tempDir: null };
 
   // OMP's offline exporter requires the header first. Move (never drop) the
   // title/init preamble in a temporary view, leaving the original bytes intact.

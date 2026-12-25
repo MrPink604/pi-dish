@@ -5,6 +5,7 @@ import type { TranscriptTree, TranscriptTreeBranch, TranscriptTreeFilter, Transc
 import { TRANSCRIPT_TREE_FILTERS, decodeTranscriptTree, nodePreview, projectTranscriptTree, transcriptTreeDescend, transcriptTreePath, transcriptTreeVisibleAnchor } from './transcript-tree-data';
 import { countLabel, formatRelativeTime } from './helper-format';
 import { escapeHtml } from '../core/helper-format';
+import { splitSessionRefContext } from '../core/helper-refs';
 import { record } from '../core/helper-values';
 import { createAnchoredMenu } from './anchored-menu';
 
@@ -261,7 +262,10 @@ function renderTreeNodeContent(node: TranscriptTreeNode) {
       const data = await sendJson(options.request, host, '/api/sessions/' + encodeURIComponent(owner.id) + '/branch', { entryId, summarize, customInstructions });
       // The completed operation may return an origin draft after navigation.
       // Dismissal still permits a same-selection reload; reopening retires it.
-      if (!disposed && record(data) && typeof data.editorText === 'string' && data.editorText) options.saveEditorDraft(owner, data.editorText);
+      if (!disposed && record(data) && typeof data.editorText === 'string') {
+        const draft = splitSessionRefContext(data.editorText).text;
+        if (draft) options.saveEditorDraft(owner, draft);
+      }
       if (operation !== operationGeneration || !ownsSelection(owner, host)) return 'stale';
       closeTreeModal(); setStatus('Branched — reloading');
       await options.selectSession(owner.id, { host: owner.host, forceTranscriptReload: true });

@@ -1,6 +1,6 @@
 import { configuredCacheRetention, loadCacheRetentionConfig } from './cache-retention';
 import type { CacheRetentionConfig } from './cache-retention';
-import { extractTextContent } from './helper-content';
+import { extractTextBlocks } from './helper-content';
 import { truncate } from './helper-format';
 import { splitSessionRefContext } from './helper-refs';
 import { record as isRecord } from './helper-values';
@@ -284,8 +284,8 @@ function accumulateSessionInfo(info: SessionInfo, entries: SessionEntries, candi
     if (entry.type === 'message' && message?.role === 'user') {
       info.messageCount++;
       if (info.name === null) {
-        // The <session-refs> block is appended context and must never become the name.
-        const { text } = splitSessionRefContext(extractTextContent(message.content));
+        // The <session-refs> and <vault-attachments> blocks are appended context and must never become the name.
+        const { text } = splitSessionRefContext(extractTextBlocks(message.content));
         if (text) info.name = shortName(text);
       }
     }

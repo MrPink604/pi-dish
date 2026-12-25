@@ -129,7 +129,7 @@ skill: run --item <item> --env VAR=<field> -- <command>. It runs without an appr
 - It holds ids, names, field names and expiry only. `until` is omitted when there is none.
 - Each row is JSON with `<` and `>` written as `\u003c` and `\u003e`, so a name cannot close the block.
 - The block is matched with leading `\n*`, as `SESSION_REF_BLOCK_RE` is, so an image-only message strips back to an empty string.
-- The UI replaces the block with a `🔑 github token` chip. The optimistic bubble gets the same hints, so the chip shows at once.
+- The UI silently strips the block and renders nothing in its place (no chip, gap or empty row); the composer key count and Vault panel show what is attached.
 - The hint grants nothing. A forged hint only produces text; the hub decides at `run`.
 
 **Why every message.** It costs about 120 tokens plus 40 per item. In return it needs no state and survives compaction, resume, restart
@@ -333,7 +333,7 @@ Also update `SKILL.md`, the README vault section, `TASKS/vault-approvals.md` and
 
 1. **Landing 1, server and CLI:** store, routes, search, matching, notice text and CLI identity. Nothing new is visible, but 15-minute approvals
    get the identity fixes at once. Agent hosts can be updated before the UI exists. Testable through the API.
-2. **Landing 2, browser:** the panel, header button, phone chip, message chip and new-session picker. This is when the user gets the feature.
+2. **Landing 2, browser:** the panel, composer key button, silent block stripping and new-session picker. This is when the user gets the feature.
 
 ### Optional item: "Allow for this session" on the approval card
 
