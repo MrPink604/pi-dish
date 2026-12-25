@@ -4,7 +4,7 @@ import { BridgeSession } from './bridge-session';
 import { PrimeDaemonSession } from './prime-daemon';
 import * as piSDK from './pi-sdk';
 import { liveSessionSupports, routeIdentity } from './session-ownership';
-import { splitSessionRefContext } from './helper-refs';
+import { stripVaultAttachmentsContext } from './helper-refs';
 import { record as isRecord } from './helper-values';
 import tmux = require('./tmux');
 import type { BranchSessionOptions } from './pi-sdk';
@@ -34,7 +34,7 @@ function tmuxKeyForChord(chord: unknown): string | null {
 }
 
 const cleanEditorText = (value: unknown): string | undefined => (typeof value === 'string'
-  ? (splitSessionRefContext(value).text || undefined) : undefined);
+  ? (stripVaultAttachmentsContext(value) || undefined) : undefined);
 
 export function createSessionTreeHandler({ ownership, findSessionSource }: SessionTreePorts) {
   // Bridge navigate_tree needs a stashed pi command context. RPC-backed

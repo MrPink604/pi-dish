@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createBridge, type BridgeDescriptor } from '../../extensions/pi-dish-bridge/core.js';
 import { isHostMethod, isObject, type HostObject as HostRecord } from '../../extensions/pi-dish-bridge/host.js';
+import { appendVaultAttachmentsContext } from '../../lib/helper-refs.js';
 
 const mode = process.env.FAKE_OMP_TREE_MODE || 'normal';
 const sessionId = 'fake-omp-tree';
@@ -30,9 +31,9 @@ interface ShortcutRegistration extends HostRecord {
 }
 
 const entries: TreeEntry[] = [
-  { type: 'message', id: 'u1', parentId: null, timestamp: '2026-08-13T10:00:00.000Z', message: { role: 'user', content: [{ type: 'text', text: 'first prompt' }] } },
+  { type: 'message', id: 'u1', parentId: null, timestamp: '2026-08-13T10:00:00.000Z', message: { role: 'user', content: [{ type: 'text', text: appendVaultAttachmentsContext('first prompt', [{ item: 'bw-1', name: 'fleet-sudo-desktop', fields: ['password'] }]) }] } },
   { type: 'message', id: 'a1', parentId: 'u1', timestamp: '2026-08-13T10:00:01.000Z', message: { role: 'assistant', model: 'glm-4.7-flash', content: [{ type: 'text', text: 'first answer' }] } },
-  { type: 'message', id: 'u2', parentId: 'a1', timestamp: '2026-08-13T10:00:02.000Z', message: { role: 'user', content: [{ type: 'text', text: 'second prompt' }] } },
+  { type: 'message', id: 'u2', parentId: 'a1', timestamp: '2026-08-13T10:00:02.000Z', message: { role: 'user', content: [{ type: 'text', text: 'second prompt\n<vault-attachments>\nuser example\n</vault-attachments>' }] } },
 ];
 if (mode === 'parent-cycle') entries[0]!.parentId = 'u2';
 if (mode === 'projection') {

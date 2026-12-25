@@ -24,6 +24,7 @@ const zlib = require("node:zlib");
 const express = require("express");
 const static_assets_js_1 = require("../lib/static-assets.js");
 const tool_event_stream_js_1 = require("../lib/tool-event-stream.js");
+const helper_refs_js_1 = require("../lib/helper-refs.js");
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-test-'));
 process.env.HOME = tmpHome;
 process.env.PORT = '0'; // random free port
@@ -1104,8 +1105,17 @@ test('live prime subagents surface under their live parent via the display entry
     // Prime 0.10+ roots register with the resident daemon, never the bridge
     // registry; a live parent exists only while the roster lists it.
     const socket = path.join(tmpHome, 'prime-live-subagents.sock');
+    const primeUserWithVault = (0, helper_refs_js_1.appendVaultAttachmentsContext)('prime user prompt', [{ item: 'bw-prime', name: 'prime-secret', fields: ['password'] }]);
+    const primeEditWithVault = (0, helper_refs_js_1.appendVaultAttachmentsContext)('prime edit prompt', [{ item: 'bw-prime', name: 'prime-secret', fields: ['password'] }]);
     const fakePrime = await startFakePrimeDaemon(socket, {
         rows: [primeRow({ activeSessionId: 'prime-live-root-agent', sessionId: rootNative, sessionFile: rootFile, cwd: ompCwd, sessionName: rootNative })],
+        sessionTree: {
+            leafId: 'entry-1',
+            flatNodes: [{
+                    entry: { id: 'entry-1', parentId: null, type: 'message', timestamp: '2026-12-25T00:00:00.000Z', message: { role: 'user', content: [{ type: 'text', text: primeUserWithVault }] } },
+                }],
+        },
+        respond: command => (command.type === 'navigate_tree' ? { data: { cancelled: false, editorText: primeEditWithVault } } : undefined),
     });
     const previousSocket = process.env.PRIME_AGENT_DAEMON_SOCKET;
     process.env.PRIME_AGENT_DAEMON_SOCKET = socket;
@@ -1140,9 +1150,10 @@ test('live prime subagents surface under their live parent via the display entry
         assert.ok(fakePrime.commands.some((command) => command.type === 'compact'));
         const tree = await get(`/api/sessions/${encodeURIComponent(parentRoute)}/tree`);
         assert.equal(tree.status, 200, JSON.stringify(tree.body));
-        assert.deepEqual(tree.body.nodes, []);
+        assert.equal((0, test_types_js_1.records)(tree.body.nodes)[0]?.text, 'prime user prompt', 'Prime tree strips <vault-attachments>');
         const branch = await post(`/api/sessions/${encodeURIComponent(parentRoute)}/branch`, { entryId: 'entry-1' });
         assert.equal(branch.status, 200, JSON.stringify(branch.body));
+        assert.equal(branch.body.editorText, 'prime edit prompt', 'Prime branch strips <vault-attachments>');
         assert.ok(fakePrime.commands.some((command) => command.type === 'navigate_tree' && command.targetId === 'entry-1'));
         const related = await get(`/api/sessions/${encodeURIComponent(parentRoute)}/related`);
         const runningRelation = (0, test_types_js_1.present)((0, test_types_js_1.records)(related.body.relations).find((relation) => (0, test_types_js_1.record)(relation.session).id === runningRoute));
@@ -4401,7 +4412,10 @@ test('POST /branch on a live bridge session forwards navigate_tree', async () =>
     const socketPath = path.join(tmpHome, 'dish-tree-test.sock');
     // Fake bridge that answers navigate_tree; records what it was asked.
     const received = [];
-    let reply = { success: true, data: { editorText: 'from bridge' } };
+    let reply = {
+        success: true,
+        data: { editorText: (0, helper_refs_js_1.appendVaultAttachmentsContext)('from bridge', [{ item: 'bw-bridge', name: 'bridge-secret', fields: ['password'] }]) },
+    };
     const socks = [];
     const bridge = net.createServer((sock) => {
         socks.push(sock);
@@ -4434,6 +4448,12 @@ test('POST /branch on a live bridge session forwards navigate_tree', async () =>
         assert.equal(nav.targetId, 'e2');
         assert.equal(nav.summarize, true);
         assert.equal(nav.customInstructions, 'focus on files');
+        // User-typed trailing <session-refs> and <vault-attachments> without real preamble survive live branch cleanup.
+        const typedDraft = 'check\n<session-refs>\nuser typed\n</session-refs>\n<vault-attachments>\nuser typed\n</vault-attachments>';
+        reply = { success: true, data: { editorText: typedDraft } };
+        const keptTyped = await post(`/api/sessions/${BRIDGE_ID}/branch`, { entryId: 'e2' });
+        assert.equal(keptTyped.status, 200);
+        assert.equal(keptTyped.body.editorText, typedDraft);
         // A bridge without a stashed command context (and no RPC backing to
         // prime it with) is a user-actionable condition, not a plain 500.
         reply = { success: false, error: 'no command context' };
@@ -4631,6 +4651,24 @@ test('OMP custom /share imports and serves its exact native live HTML', async ()
     const shared = await fetch(`${base}${result.path}`);
     assert.equal(shared.status, 200);
     assert.equal(await shared.text(), html, 'the live export is not reconstructed or altered');
+    // An imported OMP share strips real <vault-attachments> from user messages only, leaving assistant quotes intact.
+    const withVaultData = {
+        header: { type: 'session', id: 'live-omp-share-vault' },
+        entries: [
+            { type: 'message', id: 'u1', message: { role: 'user', content: [{ type: 'text', text: (0, helper_refs_js_1.appendVaultAttachmentsContext)('shared user prompt', [{ item: 'bw-u1', name: 'user-secret', fields: ['password'] }]) }] } },
+            { type: 'message', id: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: (0, helper_refs_js_1.appendVaultAttachmentsContext)('assistant quote', [{ item: 'bw-a1', name: 'assistant-secret', fields: ['password'] }]) }] } },
+        ],
+    };
+    const vaultHtml = `<!doctype html><html><body><script id="session-data">${Buffer.from(JSON.stringify(withVaultData)).toString('base64')}</script></body></html>`;
+    const vaultImported = await fetch(`${base}/api/shares/import`, {
+        method: 'POST', headers: { 'Content-Type': 'text/html; charset=utf-8' }, body: vaultHtml,
+    });
+    const vaultResult = (0, test_types_js_1.record)(await vaultImported.json());
+    assert.equal(vaultImported.status, 200, JSON.stringify(vaultResult));
+    const vaultServed = await sharePayloadText(await fetch(`${base}${vaultResult.path}`));
+    assert.ok(vaultServed.includes('shared user prompt'));
+    assert.ok(!vaultServed.includes('user-secret'), 'imported share strips user <vault-attachments>');
+    assert.ok(vaultServed.includes('assistant-secret'), 'imported share keeps assistant message text intact');
     const invalid = await fetch(`${base}/api/shares/import`, {
         method: 'POST',
         headers: { 'Content-Type': 'text/html' },

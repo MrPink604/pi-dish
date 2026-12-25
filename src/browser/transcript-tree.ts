@@ -5,7 +5,7 @@ import type { TranscriptTree, TranscriptTreeBranch, TranscriptTreeFilter, Transc
 import { TRANSCRIPT_TREE_FILTERS, decodeTranscriptTree, nodePreview, projectTranscriptTree, transcriptTreeDescend, transcriptTreePath, transcriptTreeVisibleAnchor } from './transcript-tree-data';
 import { countLabel, formatRelativeTime } from './helper-format';
 import { escapeHtml } from '../core/helper-format';
-import { splitSessionRefContext } from '../core/helper-refs';
+import { stripVaultAttachmentsContext } from '../core/helper-refs';
 import { record } from '../core/helper-values';
 import { createAnchoredMenu } from './anchored-menu';
 
@@ -263,7 +263,7 @@ function renderTreeNodeContent(node: TranscriptTreeNode) {
       // The completed operation may return an origin draft after navigation.
       // Dismissal still permits a same-selection reload; reopening retires it.
       if (!disposed && record(data) && typeof data.editorText === 'string') {
-        const draft = splitSessionRefContext(data.editorText).text;
+        const draft = stripVaultAttachmentsContext(data.editorText);
         if (draft) options.saveEditorDraft(owner, draft);
       }
       if (operation !== operationGeneration || !ownsSelection(owner, host)) return 'stale';

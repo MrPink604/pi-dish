@@ -119,11 +119,20 @@ for (const success of [true, false])
         fixtureElement(document.getElementById('messages'), 'messages').prepend(host);
     });
     let payload;
-    await page.route(fleet.peer.base + `/api/sessions/${fixtures_js_1.ROOT}/branch`, route => { payload = route.request().postDataJSON(); return route.fulfill({ json: {} }); });
+    const realHead = 'The operator pre-approved these Bitwarden items for this session.';
+    await page.route(fleet.peer.base + `/api/sessions/${fixtures_js_1.ROOT}/branch`, route => {
+        payload = route.request().postDataJSON();
+        return route.fulfill({
+            json: {
+                editorText: `edit prompt\n\n<vault-attachments>\n${realHead}\n- {"item":"bw-1","name":"fleet-sudo","fields":["password"]}\n</vault-attachments>`,
+            },
+        });
+    });
     await page.locator('#chatBranchFixture .message').hover();
     await page.locator('#chatBranchFixture .msg-branch-btn').click();
     await (0, fixtures_js_1.expect)(page.locator('#messageActionMenu .message-branch-title')).toHaveText('Continue from here');
     await page.locator('#messageActionMenu [data-branch-go]').click();
     await fixtures_js_1.expect.poll(() => (0, helper_values_js_1.record)(payload) ? payload.entryId : null).toBe('chat-entry');
     await (0, fixtures_js_1.expect)(page.locator('#messageActionMenu')).toBeHidden();
+    await fixtures_js_1.expect.poll(() => page.evaluate(() => localStorage.getItem(fixtureApp.features.composerDrafts.draftKey(sessionRefKey(fixtureApp.features.sessionState.captureSelection()))))).toBe('edit prompt');
 });

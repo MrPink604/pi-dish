@@ -382,10 +382,11 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         (0, fixtures_js_1.expect)(sendRequests[2].body.deliverAs).toBe('followUp');
         (0, fixtures_js_1.expect)(sendRequests[2].body.vault.length).toBe(2);
         // Persisted <vault-attachments> block strips silently: only the user's text renders, with no chip, gap or empty row.
-        const rendered = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
+        const realHead = 'The operator pre-approved these Bitwarden items for this session.';
+        const rendered = await page.evaluate((head) => fixtureApp.features.messageRenderer.user({
             role: 'user',
-            content: 'Run deploy\n\n<vault-attachments>\npreamble\n- {"item":"bw-reg-1","name":"<b>Prod</b>","fields":["password"]}\n</vault-attachments>',
-        }, '12:00', ''));
+            content: `Run deploy\n\n<vault-attachments>\n${head}\n- {"item":"bw-reg-1","name":"<b>Prod</b>","fields":["password"]}\n</vault-attachments>`,
+        }, '12:00', ''), realHead);
         (0, fixtures_js_1.expect)(rendered).toContain('Run deploy');
         (0, fixtures_js_1.expect)(rendered).not.toContain('Prod');
         (0, fixtures_js_1.expect)(rendered).not.toContain('vault-msg-chip');
@@ -393,10 +394,10 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         (0, fixtures_js_1.expect)(rendered).not.toContain('session-ref-chips');
         (0, fixtures_js_1.expect)(rendered).not.toContain('<vault-attachments>');
         // Combined <session-refs> + <vault-attachments> renders only the #ref chip and no vault chip.
-        const withRefAndVault = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
+        const withRefAndVault = await page.evaluate((head) => fixtureApp.features.messageRenderer.user({
             role: 'user',
-            content: 'Check #aaaa1111\n\n<session-refs>\npreamble\n- ref=aaaa1111 | name=Other work\n</session-refs>\n\n<vault-attachments>\npreamble\n- {"item":"bw-reg-1","name":"Prod","fields":["password"]}\n</vault-attachments>',
-        }, '12:01', ''));
+            content: `Check #aaaa1111\n\n<session-refs>\npreamble\n- ref=aaaa1111 | name=Other work\n</session-refs>\n\n<vault-attachments>\n${head}\n- {"item":"bw-reg-1","name":"Prod","fields":["password"]}\n</vault-attachments>`,
+        }, '12:01', ''), realHead);
         (0, fixtures_js_1.expect)(withRefAndVault).toContain('Check #aaaa1111');
         (0, fixtures_js_1.expect)(withRefAndVault).toContain('session-ref-chip');
         (0, fixtures_js_1.expect)(withRefAndVault).toContain('Other work');
@@ -404,24 +405,30 @@ fixtures_js_1.test.describe('session vault attachments UI (desktop 1280x800)', (
         (0, fixtures_js_1.expect)(withRefAndVault).not.toContain('Prod');
         (0, fixtures_js_1.expect)(withRefAndVault).not.toContain('<vault-attachments>');
         // Image-only message with <vault-attachments> renders only the image, with no empty markdown or chip row.
-        const imageOnly = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
+        const imageOnly = await page.evaluate((head) => fixtureApp.features.messageRenderer.user({
             role: 'user',
             content: [
-                { type: 'text', text: '<vault-attachments>\npreamble\n- {"item":"bw-reg-1","name":"Prod","fields":["password"]}\n</vault-attachments>' },
+                { type: 'text', text: `<vault-attachments>\n${head}\n- {"item":"bw-reg-1","name":"Prod","fields":["password"]}\n</vault-attachments>` },
                 { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
             ],
-        }, '12:02', ''));
+        }, '12:02', ''), realHead);
         (0, fixtures_js_1.expect)(imageOnly).toContain('msg-images');
         (0, fixtures_js_1.expect)(imageOnly).not.toContain('markdown-body');
         (0, fixtures_js_1.expect)(imageOnly).not.toContain('session-ref-chips');
         (0, fixtures_js_1.expect)(imageOnly).not.toContain('<vault-attachments>');
-        // User-typed unclosed <vault-attachments> prose is never lost.
+        // User-typed unclosed or complete <vault-attachments> prose without the real preamble is never lost.
         const userUnclosed = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
             role: 'user',
             content: 'Explain <vault-attachments>\nwhy this tag is unclosed here',
         }, '12:03', ''));
         (0, fixtures_js_1.expect)(userUnclosed).toContain('Explain');
         (0, fixtures_js_1.expect)(userUnclosed).toContain('why this tag is unclosed here');
+        const userComplete = await page.evaluate(() => fixtureApp.features.messageRenderer.user({
+            role: 'user',
+            content: 'Example block:\n<vault-attachments>\nnot a real header\n</vault-attachments>',
+        }, '12:04', ''));
+        (0, fixtures_js_1.expect)(userComplete).toContain('Example block:');
+        (0, fixtures_js_1.expect)(userComplete).toContain('not a real header');
         // Remove both attachments -> focus stays inside panel, count drops to 0, and next prompt omits `vault`.
         await vaultBtn.click();
         await sessionAtts.locator('button[data-vault-remove]').first().click();

@@ -149,6 +149,7 @@ test('OMP bridge serializes tree reads and runs navigate/branch only in command 
             ['u1', 0, false], ['a1', 0, false], ['u2', 0, true],
         ]);
         assert.equal((0, test_types_js_1.record)((0, test_types_js_1.present)(nodes[0])).text, 'first prompt');
+        assert.ok(String((0, test_types_js_1.record)((0, test_types_js_1.present)(nodes[2])).text).includes('<vault-attachments>'), 'user-typed block survives preview');
         const navigating = host.session.treeNavigate('a1', { summarize: true });
         await host.serviceTree();
         const navigated = (0, test_types_js_1.record)(await navigating);
@@ -157,6 +158,7 @@ test('OMP bridge serializes tree reads and runs navigate/branch only in command 
         await host.serviceTree();
         const branched = (0, test_types_js_1.record)(await branching);
         assert.equal(branched.leafId, 'u1');
+        assert.equal(branched.editorText, 'first prompt', 'bridge strips real <vault-attachments> from editorText');
         assert.deepEqual(readOperations(host), [
             { operation: 'navigate', targetId: 'a1', summarize: true, insideCommand: true, trigger: 'shortcut' },
             { operation: 'branch', entryId: 'u1', insideCommand: true, trigger: 'shortcut' },

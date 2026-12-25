@@ -1,5 +1,4 @@
 import { record, finite, text } from '../core/helper-values';
-import { splitSessionRefContext } from '../core/helper-refs';
 export interface TranscriptTreeTool { readonly id: string; readonly name: string; readonly args: string }
 export interface TranscriptTreeNode {
   readonly id: string; readonly parentId: string | null; readonly type: string; readonly role: string; readonly isLeaf: boolean; readonly time: number;
@@ -18,9 +17,8 @@ export function decodeTranscriptTree(value: unknown): TranscriptTree {
     activePathIds: Array.isArray(value.activePathIds) ? value.activePathIds.filter((id): id is string => typeof id === 'string') : [],
     nodes: value.nodes.flatMap((node: unknown) => {
       if (!record(node) || typeof node.id !== 'string' || !node.id) return [];
-      const role = text(node.role), nodeText = text(node.text);
-      return [{ id: node.id, parentId: typeof node.parentId === 'string' ? node.parentId : null, type: text(node.type), role, isLeaf: node.isLeaf === true, time: millis(node.timestamp),
-        text: role === 'user' ? splitSessionRefContext(nodeText).text : nodeText, label: text(node.label), toolName: text(node.toolName), toolCallId: text(node.toolCallId), modelId: text(node.modelId), summary: text(node.summary),
+      return [{ id: node.id, parentId: typeof node.parentId === 'string' ? node.parentId : null, type: text(node.type), role: text(node.role), isLeaf: node.isLeaf === true, time: millis(node.timestamp),
+        text: text(node.text), label: text(node.label), toolName: text(node.toolName), toolCallId: text(node.toolCallId), modelId: text(node.modelId), summary: text(node.summary),
         stopReason: text(node.stopReason), errorMessage: text(node.errorMessage), isError: node.isError === true, tokensBefore: count(node.tokensBefore),
         toolCalls: Array.isArray(node.toolCalls) ? node.toolCalls.flatMap((tool: unknown) => record(tool) && typeof tool.id === 'string'
           ? [{ id: tool.id, name: text(tool.name), args: text(tool.args) }] : []) : [] }];

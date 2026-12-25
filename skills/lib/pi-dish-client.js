@@ -164,6 +164,13 @@ var SESSION_REF_PREAMBLE = [
   "transcript (`read <ref>`) or to message it (`send` / `steer` / `follow-up`",
   "<ref>). Never guess what a referenced session holds \u2014 read it."
 ].join("\n");
+var VAULT_ATTACHMENTS_PREAMBLE_HEAD = "The operator pre-approved these Bitwarden items for this session.";
+var VAULT_ATTACHMENTS_PREAMBLE = `${VAULT_ATTACHMENTS_PREAMBLE_HEAD} When a command needs one, use the pi-dish-vault
+skill: run --item <item> --env VAR=<field> -- <command>. It runs without an approval card. Never print or store a value.`;
+var VAULT_ATTACHMENTS_HEAD_RE = VAULT_ATTACHMENTS_PREAMBLE_HEAD.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+var VAULT_ATTACHMENTS_BLOCK_RE = new RegExp(
+  `\\n*<vault-attachments>\\n(${VAULT_ATTACHMENTS_HEAD_RE}(?:(?!<\\/?vault-attachments>)[\\s\\S])*)\\n<\\/vault-attachments>[ \\t]*$`
+);
 
 // src/core/helper-bash-call.ts
 function quotedCallClose(code, start, quote) {

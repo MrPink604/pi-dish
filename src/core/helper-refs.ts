@@ -272,10 +272,15 @@ function decodeVaultHint(raw: unknown): VaultAttachmentHint | null {
   return { item: row.item, name, fields, until: row.until };
 }
 
-export const VAULT_ATTACHMENTS_BLOCK_RE = /\n*<vault-attachments>\n((?:(?!<\/?vault-attachments>)[\s\S])*)\n<\/vault-attachments>[ \t]*$/;
+export const VAULT_ATTACHMENTS_PREAMBLE_HEAD =
+  'The operator pre-approved these Bitwarden items for this session.';
 export const VAULT_ATTACHMENTS_PREAMBLE =
-  'The operator pre-approved these Bitwarden items for this session. When a command needs one, use the pi-dish-vault\n'
+  `${VAULT_ATTACHMENTS_PREAMBLE_HEAD} When a command needs one, use the pi-dish-vault\n`
   + 'skill: run --item <item> --env VAR=<field> -- <command>. It runs without an approval card. Never print or store a value.';
+const VAULT_ATTACHMENTS_HEAD_RE = VAULT_ATTACHMENTS_PREAMBLE_HEAD.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const VAULT_ATTACHMENTS_BLOCK_RE = new RegExp(
+  `\\n*<vault-attachments>\\n(${VAULT_ATTACHMENTS_HEAD_RE}(?:(?!<\\/?vault-attachments>)[\\s\\S])*)\\n<\\/vault-attachments>[ \\t]*$`,
+);
 
 /** Appends a `<vault-attachments>` block when valid hints are present; invalid rows are dropped. */
 export function appendVaultAttachmentsContext(text: unknown, entries?: unknown): string {
@@ -306,7 +311,7 @@ export function splitSessionRefContext(text: unknown): {
 } {
   let body = String(text == null ? '' : text);
   let vault: VaultAttachmentHint[] | undefined;
-  const vaultMatch = body.match(VAULT_ATTACHMENTS_BLOCK_RE);
+  const vaultMatch = body.includes('<vault-attachments>') ? body.match(VAULT_ATTACHMENTS_BLOCK_RE) : null;
   if (vaultMatch) {
     const parsed: VaultAttachmentHint[] = [];
     for (const line of vaultMatch[1].split('\n')) {
@@ -316,7 +321,7 @@ export function splitSessionRefContext(text: unknown): {
     body = body.slice(0, vaultMatch.index).replace(/\s+$/, '');
     if (parsed.length) vault = parsed;
   }
-  const match = body.match(SESSION_REF_BLOCK_RE);
+  const match = body.includes('<session-refs>') ? body.match(SESSION_REF_BLOCK_RE) : null;
   if (!match) return vault ? { text: body, refs: [], vault } : { text: body, refs: [] };
   const refs = [];
   for (const line of match[1].split('\n')) {

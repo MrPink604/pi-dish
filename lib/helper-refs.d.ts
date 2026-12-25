@@ -100,8 +100,9 @@ export interface VaultAttachmentHint {
 }
 export declare function decodeVaultFieldList(value: readonly unknown[]): VaultField[] | null;
 export declare function decodeVaultFields(value: unknown): VaultField[] | null;
-export declare const VAULT_ATTACHMENTS_BLOCK_RE: RegExp;
+export declare const VAULT_ATTACHMENTS_PREAMBLE_HEAD = "The operator pre-approved these Bitwarden items for this session.";
 export declare const VAULT_ATTACHMENTS_PREAMBLE: string;
+export declare const VAULT_ATTACHMENTS_BLOCK_RE: RegExp;
 /** Appends a `<vault-attachments>` block when valid hints are present; invalid rows are dropped. */
 export declare function appendVaultAttachmentsContext(text: unknown, entries?: unknown): string;
 /** Strips a trailing `<vault-attachments>` block without altering `<session-refs>` or user text. */

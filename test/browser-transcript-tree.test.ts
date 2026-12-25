@@ -47,15 +47,4 @@ test('descending a branch follows the active path to the leaf, else the newest a
   assert.equal(transcriptTreeDescend(projectTranscriptTree(offPath, 'conversation'), offPath, 'a1'), 'leaf');
 });
 
-test('tree decoding strips trailing <vault-attachments> from user nodes while preserving user prose and assistant text', () => {
-  const tree = decodeTranscriptTree({ nodes: [
-    { id: 'u1', type: 'message', role: 'user', text: 'Check logs\n\n<vault-attachments>\npreamble\n- {"item":"bw-1","name":"fleet-sudo","fields":["password"]}\n</vault-attachments>' },
-    { id: 'u2', type: 'message', role: 'user', text: 'Explain <vault-attachments>\nwhy unclosed' },
-    { id: 'a1', type: 'message', role: 'assistant', text: 'Mention <vault-attachments>\nfoo\n</vault-attachments>' },
-  ], activePathIds: ['a1', 'u2', 'u1'], leafId: 'a1' });
-  assert.equal(tree.nodes[0].text, 'Check logs');
-  assert.equal(tree.nodes[1].text, 'Explain <vault-attachments>\nwhy unclosed');
-  assert.equal(tree.nodes[2].text, 'Mention <vault-attachments>\nfoo\n</vault-attachments>');
-});
-
 export {};

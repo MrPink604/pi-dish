@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { createSessionObserver } from "../../lib/session-recovery.js";
 import { EMULATED_COMMAND_METADATA, PI_EMULATED_THINKING_LEVELS } from "../../lib/helper-command-metadata.js";
 import { collectActivePath, walkBranchTree } from "../../lib/helper-tree.js";
-import { splitSessionRefContext } from "../../lib/helper-refs.js";
+import { stripVaultAttachmentsContext } from "../../lib/helper-refs.js";
 import { createToolEventStream } from "../../lib/tool-event-stream.js";
 import { TURN_ERROR_ENTRY_TYPE, turnErrorData, type TurnErrorEntryData } from "../../lib/turn-error-entry.js";
 
@@ -589,7 +589,7 @@ function serializeSessionTree(sessionManager: unknown) {
       const message = isObject(entry.message) ? entry.message : {};
       result.role = message.role;
       if (message.role === "user") {
-        result.text = treeEntryPreview(splitSessionRefContext(treeEntryText(message.content)).text, 120);
+        result.text = treeEntryPreview(stripVaultAttachmentsContext(treeEntryText(message.content)), 120);
       } else if (message.role === "assistant") {
         result.text = treeEntryPreview(message.content, 120);
         result.model = message.model;
@@ -2743,7 +2743,7 @@ export function createBridge(descriptor: BridgeDescriptor) {
           if (!isObject(target)) return respond(false, undefined, `entry not found: ${targetId}`);
           let editorText: string | undefined;
           if (target.type === "message" && field(target.message, "role") === "user") {
-            editorText = splitSessionRefContext(treeEntryText(field(target.message, "content"))).text || undefined;
+            editorText = stripVaultAttachmentsContext(treeEntryText(field(target.message, "content"))) || undefined;
           } else if (target.type === "custom_message") {
             editorText = treeEntryText(target.content) || undefined;
           }
