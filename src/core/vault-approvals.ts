@@ -35,6 +35,7 @@ export const RECENT_LIMIT = 20;
 export const VAULT_POLICY_FILE = 'policies.json';
 export const VAULT_ENROLLED_FILE = 'enrolled.json';
 export const VAULT_AUDIT_FILE = 'vault-audit.ndjson';
+export const VAULT_SEARCH_AUDIT_FILE = 'vault-search-audit.ndjson';
 export const VAULT_AUDIT_MAX_BYTES = 1024 * 1024;
 export const VAULT_AUDIT_READ_MAX_BYTES = 2 * 1024 * 1024;
 const AUDIT_READ_CHUNK_BYTES = 64 * 1024;
@@ -178,6 +179,7 @@ export interface VaultApprovalPorts {
   policyFile?(): string;
   enrolledFile?(): string;
   auditFile?(): string;
+  searchAuditFile?(): string;
   auditMaxBytes?: number;
   attachmentsFile?(): string;
   isPrivateSession?(sessionId: string): boolean;
@@ -880,6 +882,7 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
   const policyFile = ports.policyFile || defaultPolicyFile;
   const enrolledFile = ports.enrolledFile || (() => defaultEnrolledFile(policyFile()));
   const auditFile = ports.auditFile || defaultAuditFile;
+  const searchAuditFile = ports.searchAuditFile || (() => path.join(path.dirname(auditFile()), VAULT_SEARCH_AUDIT_FILE));
   const auditMaxBytes = ports.auditMaxBytes ?? VAULT_AUDIT_MAX_BYTES;
   const attachments = createVaultAttachments({
     file: ports.attachmentsFile || (() => path.join(path.dirname(policyFile()), VAULT_ATTACHMENTS_FILE)),
@@ -1343,14 +1346,19 @@ export function createVaultApprovals(ports: VaultApprovalPorts): VaultApprovals 
     async searchItems(body) {
       const searchId = crypto.randomUUID();
       const finish = (searchPath: VaultSearchPath, result: Result<VaultSearchReply>): Result<VaultSearchReply> => {
-        recordAuditBestEffort({
-          event: 'search', requestId: searchId, action: 'search',
-          deviceFingerprint: '', deviceName: '', itemId: null, itemName: '', fields: [],
-          folderId: null, folder: null, origin: null, originMatch: 'no-origin',
-          decision: result.ok ? 'ok' : `error:${result.status}`, by: 'operator',
-          policyResult: 'search', policyName: null,
-          resultCount: result.ok ? result.value.results.length : 0, searchPath,
-        }, now());
+        if (!result.ok && (result.status === 400 || result.status === 429)) return result;
+        try {
+          appendVaultAudit(searchAuditFile(), {
+            ts: new Date(now()).toISOString(), event: 'search', requestId: searchId, action: 'search',
+            deviceFingerprint: '', deviceName: '', itemId: null, itemName: '', fields: [],
+            folderId: null, folder: null, origin: null, originMatch: 'no-origin',
+            decision: result.ok ? 'ok' : `error:${result.status}`, by: 'operator',
+            policyResult: 'search', policyName: null,
+            resultCount: result.ok ? result.value.results.length : 0, searchPath,
+          }, auditMaxBytes);
+        } catch (error) {
+          console.error(`[vault] search audit write failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
         return result;
       };
       const input = asRecord(body);

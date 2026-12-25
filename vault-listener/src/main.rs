@@ -677,6 +677,7 @@ mod tests {
         let posted = server.await.expect("captured heartbeat");
         assert_eq!(posted["state"], "ready");
         assert_eq!(posted["account"], "op@example.com");
+        assert_eq!(posted["bridgeSearch"], true);
         assert_eq!(std::fs::read_to_string(dir.join("calls")).expect("calls"), "status\n", "the heartbeat itself runs no bw");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -779,9 +780,9 @@ mod tests {
         let old_hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let old_addr = old_hub.local_addr().expect("addr");
         let old_task = tokio::spawn(async move {
-            let (mut sock, _) = old_hub.accept().await.expect("accept");
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), old_hub.accept()).await.expect("accept old").expect("accept");
             let mut buf = [0u8; 2048];
-            let n = sock.read(&mut buf).await.expect("read");
+            let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf)).await.expect("read old").expect("read");
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             sock.write_all(resp.as_bytes()).await.expect("write");
@@ -797,18 +798,18 @@ mod tests {
         let new_addr = new_hub.local_addr().expect("addr");
         let hub_task = tokio::spawn(async move {
             // Request 1: GET /api/vault/bridge/search/next -> return job
-            let (mut s1, _) = new_hub.accept().await.expect("accept 1");
+            let (mut s1, _) = tokio::time::timeout(Duration::from_secs(5), new_hub.accept()).await.expect("accept 1").expect("accept 1");
             let mut buf = [0u8; 2048];
-            let _ = s1.read(&mut buf).await.expect("read 1");
+            let _ = tokio::time::timeout(Duration::from_secs(5), s1.read(&mut buf)).await.expect("read 1").expect("read 1");
             let job = r#"{"id":"job-1","text":"google"}"#;
             let r1 = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{job}", job.len());
             s1.write_all(r1.as_bytes()).await.expect("write 1");
             // Request 2: POST /api/vault/bridge/search/job-1 -> capture body
-            let (mut s2, _) = new_hub.accept().await.expect("accept 2");
+            let (mut s2, _) = tokio::time::timeout(Duration::from_secs(5), new_hub.accept()).await.expect("accept 2").expect("accept 2");
             let mut body_buf = Vec::new();
             let mut chunk = [0u8; 4096];
             let header_end = loop {
-                let n = s2.read(&mut chunk).await.expect("read 2");
+                let n = tokio::time::timeout(Duration::from_secs(5), s2.read(&mut chunk)).await.expect("read 2").expect("read 2");
                 body_buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = body_buf.windows(4).position(|w| w == b"\r\n\r\n") {
                     break pos + 4;
@@ -817,7 +818,7 @@ mod tests {
             let hdrs = String::from_utf8_lossy(&body_buf[..header_end]);
             let cl: usize = hdrs.lines().find_map(|l| l.split_once(':').and_then(|(k, v)| k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().expect("cl")))).expect("cl");
             while body_buf.len() < header_end + cl {
-                let n = s2.read(&mut chunk).await.expect("read body");
+                let n = tokio::time::timeout(Duration::from_secs(5), s2.read(&mut chunk)).await.expect("read body").expect("read body");
                 body_buf.extend_from_slice(&chunk[..n]);
             }
             let posted: serde_json::Value = serde_json::from_slice(&body_buf[header_end..header_end + cl]).expect("json");
@@ -853,6 +854,7 @@ mod tests {
             &bw,
             r#"#!/bin/sh
 dir=$(dirname "$0")
+echo "$*" >> "$dir/calls"
 case "$1 $2" in
   "list folders") echo '[{"id":"f-ac","name":"agent-created"},{"id":"f-deny","name":"no-agents"}]' ;;
   "list items")
@@ -874,7 +876,7 @@ esac
         let vault = Arc::new(Vault::new(bw.to_string_lossy().into_owned(), DEFAULT_DENY_FOLDER.to_string(), DEFAULT_CREATE_FOLDER.to_string(), Some(SecretString::from("session-key"))));
         vault.refresh_index().await.expect("initial index");
 
-        // Mutation check 5: run the REAL `serve_bridge_search` loop against a local fake hub.
+        // Mutation checks: run the REAL `serve_bridge_search` loop against a local fake hub (unlocked AND locked!).
         let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = hub.local_addr().expect("addr");
         let bridge = Arc::new(Bridge::new(format!("http://{addr}"), dir.join("bridge.token")));
@@ -884,7 +886,7 @@ esac
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             let header_end = loop {
-                let n = sock.read(&mut chunk).await.expect("read");
+                let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut chunk)).await.expect("read timeout").expect("read");
                 assert!(n > 0, "unexpected EOF");
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; }
@@ -892,21 +894,21 @@ esac
             let hdrs = String::from_utf8_lossy(&buf[..header_end]).into_owned();
             let cl: usize = hdrs.lines().find_map(|l| l.split_once(':').and_then(|(k, v)| k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten())).unwrap_or(0);
             while buf.len() < header_end + cl {
-                let n = sock.read(&mut chunk).await.expect("read body");
+                let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut chunk)).await.expect("read body timeout").expect("read body");
                 assert!(n > 0, "unexpected EOF body");
                 buf.extend_from_slice(&chunk[..n]);
             }
             (hdrs, String::from_utf8_lossy(&buf[header_end..header_end + cl]).into_owned())
         }
 
-        // Poll 1: deliver job -> real loop executes operator_search and POSTs rich results.
-        let (mut s1, _) = tokio::time::timeout(Duration::from_secs(3), hub.accept()).await.expect("accept 1").expect("s1");
+        // Poll 1 (unlocked): deliver job -> real loop executes operator_search and POSTs rich results.
+        let (mut s1, _) = tokio::time::timeout(Duration::from_secs(5), hub.accept()).await.expect("accept 1").expect("s1");
         let (h1, _) = read_http(&mut s1).await;
         assert!(h1.starts_with("GET /api/vault/bridge/search/next "));
         let job1 = r#"{"id":"real-loop-1","text":"google"}"#;
         s1.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{job1}", job1.len()).as_bytes()).await.expect("w1");
 
-        let (mut s2, _) = tokio::time::timeout(Duration::from_secs(3), hub.accept()).await.expect("accept 2").expect("s2");
+        let (mut s2, _) = tokio::time::timeout(Duration::from_secs(5), hub.accept()).await.expect("accept 2").expect("s2");
         let (h2, b2) = read_http(&mut s2).await;
         assert!(h2.starts_with("POST /api/vault/bridge/search/real-loop-1 "));
         let reply1: serde_json::Value = serde_json::from_str(&b2).expect("reply1 json");
@@ -914,14 +916,33 @@ esac
         assert_eq!(reply1["results"][0]["username"], "p@gmail.com");
         assert!(!b2.contains("\"PW\""));
         s2.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.expect("w2");
+
+        // Poll 2 (locked): real loop MUST reply ok: false, status: 409 (catches mutant answering ok: true when locked).
+        vault.lock();
+        let (mut s3, _) = tokio::time::timeout(Duration::from_secs(5), hub.accept()).await.expect("accept 3").expect("s3");
+        let (h3, _) = read_http(&mut s3).await;
+        assert!(h3.starts_with("GET /api/vault/bridge/search/next "));
+        let job2 = r#"{"id":"real-loop-2","text":"google"}"#;
+        s3.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{job2}", job2.len()).as_bytes()).await.expect("w3");
+
+        let (mut s4, _) = tokio::time::timeout(Duration::from_secs(5), hub.accept()).await.expect("accept 4").expect("s4");
+        let (h4, b4) = read_http(&mut s4).await;
+        assert!(h4.starts_with("POST /api/vault/bridge/search/real-loop-2 "));
+        let reply2: serde_json::Value = serde_json::from_str(&b4).expect("reply2 json");
+        assert_eq!(reply2["ok"], false);
+        assert_eq!(reply2["status"], 409);
+        s4.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.expect("w4");
         loop_task.abort();
 
-        // F10: handle_create replies BEFORE the 250ms background index refresh completes, then background refresh populates the new item.
+        // F10: handle_create replies BEFORE the 250ms background index refresh completes, AND the background refresh itself populates the index before any search runs.
+        let vault2 = Arc::new(Vault::new(bw.to_string_lossy().into_owned(), DEFAULT_DENY_FOLDER.to_string(), DEFAULT_CREATE_FOLDER.to_string(), Some(SecretString::from("session-key"))));
+        vault2.refresh_index().await.expect("index2");
         std::fs::write(dir.join("slow_list"), "").expect("slow marker");
+        std::fs::write(dir.join("calls"), "").expect("reset calls");
         let create_hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind create hub");
         let create_addr = create_hub.local_addr().expect("create addr");
         let approve_task = tokio::spawn(async move {
-            let (mut s, _) = create_hub.accept().await.expect("accept create");
+            let (mut s, _) = tokio::time::timeout(Duration::from_secs(5), create_hub.accept()).await.expect("accept create").expect("accept create");
             let _ = read_http(&mut s).await;
             let body = r#"{"status":"approved"}"#;
             s.write_all(format!("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.expect("approve");
@@ -930,17 +951,24 @@ esac
         let req = envelope::CreateEnvelope { name: "bg-created".to_string(), username: Some("bot@bg".to_string()), uri: None, length: 32, reason: None, session: None, timeout_sec: 60 };
         let (reply_tx, reply_rx) = oneshot::channel();
         let t0 = Instant::now();
-        handle_create(&vault, &create_bridge, Device { name: "desktop".to_string(), fingerprint: "aa".repeat(32) }, Ok(req), reply_tx).await;
+        handle_create(&vault2, &create_bridge, Device { name: "desktop".to_string(), fingerprint: "aa".repeat(32) }, Ok(req), reply_tx).await;
         let ans = reply_rx.await.expect("create answer");
         let reply_elapsed = t0.elapsed();
         approve_task.await.expect("approve task");
         assert!(ans.approved && created_marker.exists());
         assert!(reply_elapsed < Duration::from_millis(200), "create replied after slow refresh: {reply_elapsed:?}");
-        // Wait for background refresh to finish and confirm the newly created item is indexed.
-        tokio::time::sleep(Duration::from_millis(320)).await;
-        let found = vault.operator_search("bg-created").await.expect("bg indexed");
+        // Wait for the background refresh to complete WITHOUT calling operator_search first (catches mutant removing background refresh).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !std::fs::read_to_string(dir.join("calls")).unwrap_or_default().lines().any(|l| l == "list items") {
+            assert!(Instant::now() < deadline, "background refresh after create never ran");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        let calls_before_search = std::fs::read_to_string(dir.join("calls")).expect("calls");
+        let found = vault2.operator_search("bg-created").await.expect("bg indexed");
         assert_eq!(found.results.len(), 1);
         assert_eq!(found.results[0].username.as_deref(), Some("bot@bg"));
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).expect("calls"), calls_before_search, "operator_search hit the background-built index without running bw");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use ap_client::CredentialData;
 use secrecy::{ExposeSecret, SecretString};
@@ -23,6 +24,35 @@ use crate::envelope::{CreateEnvelope, custom_field};
 fn safe_json_err(e: &serde_json::Error) -> String {
     format!("unexpected bw JSON ({:?} at line {} column {})", e.classify(), e.line(), e.column())
 }
+
+const DEFAULT_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REFRESH_ATTEMPTS: usize = 3;
+
+#[cfg(test)]
+async fn exec_output(mut cmd: Command) -> std::io::Result<std::process::Output> {
+    for _ in 0..20 {
+        match cmd.output().await {
+            Err(e) if e.raw_os_error() == Some(26) => tokio::time::sleep(Duration::from_millis(5)).await,
+            other => return other,
+        }
+    }
+    cmd.output().await
+}
+#[cfg(not(test))]
+async fn exec_output(mut cmd: Command) -> std::io::Result<std::process::Output> { cmd.output().await }
+
+#[cfg(test)]
+async fn exec_spawn(mut cmd: Command) -> std::io::Result<tokio::process::Child> {
+    for _ in 0..20 {
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(26) => tokio::time::sleep(Duration::from_millis(5)).await,
+            other => return other,
+        }
+    }
+    cmd.spawn()
+}
+#[cfg(not(test))]
+async fn exec_spawn(mut cmd: Command) -> std::io::Result<tokio::process::Child> { cmd.spawn() }
 
 #[derive(Deserialize)]
 struct BwUri {
@@ -115,7 +145,9 @@ pub struct Vault {
     index: RwLock<Option<Vec<IndexEntry>>>,
     /// Serializes index rebuilds without ever blocking `lock()`.
     refresh_lock: tokio::sync::Mutex<()>,
-    /// Bumped under `index` write lock on lock/unlock so an in-flight refresh can never survive a lock.
+    /// Per-`bw` timeout applied only to index refresh calls (never prepare/release/totp).
+    refresh_timeout: Duration,
+    /// Bumped under `index` write lock on lock/unlock/create so stale refreshes never overwrite.
     generation: AtomicU64,
 }
 
@@ -129,8 +161,15 @@ impl Vault {
             account: RwLock::new(None),
             index: RwLock::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_timeout: DEFAULT_REFRESH_TIMEOUT,
             generation: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_refresh_timeout(mut self, timeout: Duration) -> Self {
+        self.refresh_timeout = timeout;
+        self
     }
 
     /// The account the last successful `status` reported; runs nothing.
@@ -156,6 +195,16 @@ impl Vault {
         }
     }
 
+    /// Clears the index and bumps generation under the index write lock so an
+    /// in-flight refresh started before this invalidation cannot restore old data.
+    fn invalidate_index(&self) {
+        let mut guard = self.index.write().ok();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(slot) = guard.as_deref_mut() {
+            *slot = None;
+        }
+    }
+
     pub fn lock(&self) {
         // Hold `index` write lock across generation bump and wipe (same lock order as refresh_index).
         let mut index_guard = self.index.write().ok();
@@ -178,7 +227,7 @@ impl Vault {
     }
 
     async fn run(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        let output = self.command(args).output().await.map_err(|e| format!("could not run {}: {e}", self.bw))?;
+        let output = exec_output(self.command(args)).await.map_err(|e| format!("could not run {}: {e}", self.bw))?;
         if output.status.success() {
             return Ok(output.stdout);
         }
@@ -186,15 +235,17 @@ impl Vault {
         Err(if stderr.is_empty() { format!("bw {} failed", args.first().unwrap_or(&"")) } else { stderr })
     }
 
+    async fn run_refresh_bw(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        tokio::time::timeout(self.refresh_timeout, self.run(args))
+            .await
+            .map_err(|_| format!("bw {} timed out", args.first().unwrap_or(&"")))?
+    }
+
     /// `bw <args>` with `input` on stdin, so secrets never appear in argv.
     async fn run_with_input(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
-        let mut child = self
-            .command(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("could not run {}: {e}", self.bw))?;
+        let mut cmd = self.command(args);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = exec_spawn(cmd).await.map_err(|e| format!("could not run {}: {e}", self.bw))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(input).await.map_err(|e| format!("could not write to bw: {e}"))?;
         }
@@ -220,14 +271,12 @@ impl Vault {
     }
 
     pub async fn unlock(&self, password: SecretString) -> Result<(), String> {
-        let output = Command::new(&self.bw)
-            .args(["unlock", "--passwordenv", "BW_MASTER_PASSWORD", "--raw"])
+        let mut cmd = Command::new(&self.bw);
+        cmd.args(["unlock", "--passwordenv", "BW_MASTER_PASSWORD", "--raw"])
             .env_remove("BW_SESSION")
             .env("BW_MASTER_PASSWORD", password.expose_secret())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| format!("could not run {}: {e}", self.bw))?;
+            .kill_on_drop(true);
+        let output = exec_output(cmd).await.map_err(|e| format!("could not run {}: {e}", self.bw))?;
         drop(password);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -266,35 +315,47 @@ impl Vault {
     /// newer one; `lock()` never blocks on `refresh_lock` and takes `index` write
     /// lock around the generation bump so a locked vault can never keep an index.
     pub async fn refresh_index(&self) -> Result<(), String> {
-        let _serial = self.refresh_lock.lock().await;
-        if !self.is_unlocked() {
-            self.clear_index();
-            return Err("the vault is locked".to_string());
-        }
-        let epoch = self.generation.load(Ordering::SeqCst);
-        let built = async {
-            let folders = self.folders().await?;
-            let listing = Zeroizing::new(self.run(&["list", "items"]).await?);
-            build_index(&listing, &folders, &self.deny_folder)
-        }
-        .await;
-        let Ok(mut guard) = self.index.write() else {
-            return Err("index unavailable".to_string());
-        };
-        match built {
-            Ok(entries) if self.generation.load(Ordering::SeqCst) == epoch && self.is_unlocked() => {
-                *guard = Some(entries);
-                Ok(())
+        let serial = self.refresh_lock.lock().await;
+        self.refresh_index_locked(&serial).await
+    }
+
+    async fn refresh_index_locked(&self, _serial: &tokio::sync::MutexGuard<'_, ()>) -> Result<(), String> {
+        for _ in 0..MAX_REFRESH_ATTEMPTS {
+            if !self.is_unlocked() {
+                self.clear_index();
+                return Err("the vault is locked".to_string());
             }
-            Ok(_) => {
-                *guard = None;
-                Err("the vault is locked".to_string())
+            let epoch = self.generation.load(Ordering::SeqCst);
+            let built = async {
+                let folders: Vec<BwFolder> = serde_json::from_slice(&self.run_refresh_bw(&["list", "folders"]).await?).map_err(|e| safe_json_err(&e))?;
+                let listing = Zeroizing::new(self.run_refresh_bw(&["list", "items"]).await?);
+                build_index(&listing, &folders, &self.deny_folder)
             }
-            Err(error) => {
-                *guard = None;
-                Err(error)
+            .await;
+            let Ok(mut guard) = self.index.write() else {
+                return Err("index unavailable".to_string());
+            };
+            match built {
+                Ok(entries) if self.generation.load(Ordering::SeqCst) == epoch && self.is_unlocked() => {
+                    *guard = Some(entries);
+                    return Ok(());
+                }
+                Ok(_) if self.is_unlocked() => {
+                    // Superseded while unlocked (e.g. create or re-unlock): drop stale build and retry.
+                    *guard = None;
+                }
+                Ok(_) => {
+                    *guard = None;
+                    return Err("the vault is locked".to_string());
+                }
+                Err(error) => {
+                    *guard = None;
+                    return Err(error);
+                }
             }
         }
+        self.clear_index();
+        Err("vault index refresh superseded".to_string())
     }
 
     async fn folders(&self) -> Result<Vec<BwFolder>, String> {
@@ -335,11 +396,11 @@ impl Vault {
         let body = Zeroizing::new(STANDARD.encode(document.as_bytes()));
         let created: BwSummary = serde_json::from_slice(&Zeroizing::new(self.run_with_input(&["create", "item"], body.as_bytes()).await?)).map_err(|e| safe_json_err(&e))?;
         let id = created.id.ok_or_else(|| "bw created an item without an id".to_string())?;
-        self.clear_index();
+        self.invalidate_index();
         Ok(id)
     }
 
-    /// Runs `query_fn` against the in-memory index, building it on demand if absent.
+    /// Runs `query_fn` against the in-memory index, coalescing concurrent on-demand builds.
     async fn with_index<T>(&self, query_fn: impl Fn(&[IndexEntry]) -> T) -> Result<T, OperatorSearchError> {
         if !self.is_unlocked() {
             return Err(OperatorSearchError::Locked);
@@ -349,7 +410,16 @@ impl Vault {
         {
             return Ok(query_fn(entries));
         }
-        self.refresh_index().await.map_err(|error| {
+        let serial = self.refresh_lock.lock().await;
+        if !self.is_unlocked() {
+            return Err(OperatorSearchError::Locked);
+        }
+        if let Ok(guard) = self.index.read()
+            && let Some(entries) = guard.as_ref()
+        {
+            return Ok(query_fn(entries));
+        }
+        self.refresh_index_locked(&serial).await.map_err(|error| {
             if !self.is_unlocked() { OperatorSearchError::Locked } else { OperatorSearchError::Failed(error) }
         })?;
         let guard = self.index.read().map_err(|_| OperatorSearchError::Failed("index unavailable".to_string()))?;
@@ -735,12 +805,30 @@ struct BwIndexLogin {
     uris: LenientSeq<BwIndexUri>,
 }
 
+/// Three-state `folderId`: absent/null (`None`), a string id (`Valid`), or wrong JSON type (`Invalid` -> fail closed).
+#[derive(Default)]
+enum FolderIdField { #[default] None, Valid(String), Invalid }
+impl<'de> Deserialize<'de> for FolderIdField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FolderIdField;
+            ignore_non_matching_json!(FolderIdField::Invalid, bool, i64, u64, f64, seq, map);
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(FolderIdField::None) }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(FolderIdField::None) }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> { Ok(if v.is_empty() { FolderIdField::None } else { FolderIdField::Valid(v.to_owned()) }) }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> { Ok(if v.is_empty() { FolderIdField::None } else { FolderIdField::Valid(v) }) }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct BwIndexItem {
     id: OptString,
     name: OptString,
-    folder_id: OptString,
+    folder_id: FolderIdField,
     #[serde(rename = "type")]
     kind: OptU8,
     notes: Option<IgnoredAny>,
@@ -817,7 +905,11 @@ fn build_index(json: &[u8], folders: &[BwFolder], deny_folder: &str) -> Result<V
     Ok(raw_items
         .into_iter()
         .filter_map(|Lenient(item)| item)
-        .filter(|item| item.folder_id.0.as_deref().filter(|id| !id.is_empty()).is_none_or(|fid| known_ids.contains(fid) && !denied_ids.contains(fid)))
+        .filter(|item| match &item.folder_id {
+            FolderIdField::None => true,
+            FolderIdField::Valid(fid) => known_ids.contains(fid.as_str()) && !denied_ids.contains(fid.as_str()),
+            FolderIdField::Invalid => false,
+        })
         .filter_map(|item| {
             let id = item.id.0.filter(|id| !id.is_empty())?;
             let login = item.login.0.as_ref();
@@ -831,7 +923,7 @@ fn build_index(json: &[u8], folders: &[BwFolder], deny_folder: &str) -> Result<V
             let custom = item.fields.0.iter().filter(|f| f.kind.0 != Some(3)).filter_map(|f| f.name.0.as_deref()).map(|n| format!("field:{n}"));
             let fields = builtin.into_iter().filter(|(_, ok)| *ok).map(|(n, _)| n.to_string()).chain(custom).collect();
             let preview_fields = index_preview_fields(&item.fields.0);
-            let folder = item.folder_id.0.as_deref().and_then(|fid| folder_names.get(fid)).cloned();
+            let folder = match &item.folder_id { FolderIdField::Valid(fid) => folder_names.get(fid.as_str()).cloned(), _ => None };
             let kind = match item.kind.0 { Some(1) => "login", Some(2) => "note", Some(3) => "card", Some(4) => "identity", _ => "other" };
             let username = login.and_then(|l| l.username.0.as_deref()).and_then(|u| clean_preview_text(u, MAX_USERNAME_CHARS)).map(Zeroizing::new);
             let uris = item.login.0.map(|l| l.uris.0).unwrap_or_default().into_iter().filter_map(|u| u.uri.0)
@@ -1397,14 +1489,18 @@ esac
         let bw = dir.join("bw");
         std::fs::write(
             &bw,
-            "#!/bin/sh\ncase \"$1 $2\" in\n  'list folders') echo '[]' ;;\n  'list items') sleep 0.15; echo '[{\"id\":\"g1\",\"name\":\"google\",\"type\":1,\"login\":{\"username\":\"a@b\"}}]' ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ndir=$(dirname \"$0\")\ncase \"$1 $2\" in\n  'list folders') echo '[]' ;;\n  'list items') touch \"$dir/started\"; sleep 0.15; echo '[{\"id\":\"g1\",\"name\":\"google\",\"type\":1,\"login\":{\"username\":\"a@b\"}}]' ;;\n  *) exit 1 ;;\nesac\n",
         )
         .expect("write stub");
         std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
         let vault = std::sync::Arc::new(Vault::new(bw.to_string_lossy().into_owned(), "no-agents".to_string(), "agent-created".to_string(), Some(SecretString::from("k"))));
         let v2 = vault.clone();
         let refresh = tokio::spawn(async move { v2.refresh_index().await });
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let dl = std::time::Instant::now() + Duration::from_secs(3);
+        while !dir.join("started").exists() {
+            assert!(std::time::Instant::now() < dl, "timed out waiting for bw list items");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         vault.lock();
         assert!(refresh.await.expect("join").is_err(), "in-flight refresh aborted on lock");
         assert_eq!(vault.operator_search("google").await.err(), Some(OperatorSearchError::Locked));
@@ -1418,19 +1514,24 @@ esac
             r#"[{"id":"f-deny-1","name":"no-agents"},{"id":"f-deny-2","name":"no-agents"},{"id":"f-ok","name":"Work"}]"#,
         )
         .expect("folders");
-        // Hidden field with numeric value 88776655, malformed fields/items, duplicate deny folders, unknown folderId.
+        // Hidden field with numeric value 88776655, malformed fields/items, duplicate deny folders, unknown and malformed folderIds.
         let listing = r#"[
           123, null, {"id": 999, "name": "bad-id-type"},
           {"id":"ok-1","name":"good-item","type":1,"folderId":"f-ok",
            "login":{"username":"u@ex.com","password":"pw","uris":[{"uri":"https://ok.example"}, 42]},
            "fields":[{"name":"pin","value":88776655,"type":1},{"name":"env","value":"prod","type":0},"bad-field",{"name":"badtype","value":"x","type":"nope"}]},
           {"id":"ok-nofolder","name":"root-item","type":2,"folderId":null,"notes":"secret-note"},
+          {"id":"ok-omitted","name":"omitted-folder","type":2,"notes":"ok"},
           {"id":"deny-2","name":"in-second-deny","type":1,"folderId":"f-deny-2","login":{"username":"d2@ex.com"}},
-          {"id":"orphan-1","name":"unknown-folder-item","type":1,"folderId":"f-missing","login":{"username":"o@ex.com"}}
+          {"id":"orphan-1","name":"unknown-folder-item","type":1,"folderId":"f-missing","login":{"username":"o@ex.com"}},
+          {"id":"bad-fid-num","name":"num-folder","type":1,"folderId":7,"login":{"username":"b1@ex.com"}},
+          {"id":"bad-fid-bool","name":"bool-folder","type":1,"folderId":true,"login":{"username":"b2@ex.com"}},
+          {"id":"bad-fid-arr","name":"arr-folder","type":1,"folderId":["f-deny-1"],"login":{"username":"b3@ex.com"}},
+          {"id":"bad-fid-obj","name":"obj-folder","type":1,"folderId":{"id":"f-deny-1"},"login":{"username":"b4@ex.com"}}
         ]"#;
         let entries = build_index(listing.as_bytes(), &folders, "no-agents").expect("skips malformed fields/items");
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["ok-1", "ok-nofolder"]);
+        assert_eq!(ids, vec!["ok-1", "ok-nofolder", "ok-omitted"]);
         let op = search_index_operator(&entries, "", 10);
         let ok1 = op.results.iter().find(|r| r.id == "ok-1").expect("ok-1");
         assert!(ok1.fields.contains(&"field:pin".to_string()), "hidden numeric field keeps its name");
@@ -1460,6 +1561,7 @@ case "$1 $2" in
   "list folders") echo '[{"id":"f-deny","name":"no-agents"},{"id":"f-ok","name":"Work"}]' ;;
   "list items")
     if [ "$p" = "slow-v1" ]; then
+      touch "$dir/slow_started"
       sleep 0.18
       echo '[{"id":"a1","name":"moved-item","type":1,"folderId":"f-ok","login":{"username":"old@ex.com"}}]'
     elif [ "$p" = "v2-denied" ]; then
@@ -1490,29 +1592,41 @@ esac
         *vault.session.write().expect("w") = Some(SecretString::from("k2"));
         assert!(vault.index.read().expect("r").is_none(), "no stale index left after lock");
 
-        // Mutation check 2: generation check rejects a stale in-flight refresh EVEN AFTER re-unlock (is_unlocked() == true)!
+        // Mutation check 2: generation check discards stale in-flight refresh EVEN AFTER re-unlock (is_unlocked() == true) and retries under new generation!
+        let _ = std::fs::remove_file(dir.join("slow_started"));
         std::fs::write(&phase, "slow-v1").expect("slow-v1");
         let v_stale = vault.clone();
         let stale_refresh = tokio::spawn(async move { v_stale.refresh_index().await });
-        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+        let dl = std::time::Instant::now() + Duration::from_secs(3);
+        while !dir.join("slow_started").exists() {
+            assert!(std::time::Instant::now() < dl, "timed out waiting for slow-v1");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         // lock() must NOT block behind the 180ms bw call.
         let t_lock = std::time::Instant::now();
         vault.lock();
         assert!(t_lock.elapsed() < std::time::Duration::from_millis(80), "lock waited on slow bw: {:?}", t_lock.elapsed());
-        // Immediately re-unlock (without refreshing yet) so is_unlocked() is TRUE when stale_refresh finishes.
+        // Switch phase to v2-denied and immediately re-unlock so is_unlocked() is TRUE when attempt 1 finishes.
+        std::fs::write(&phase, "v2-denied").expect("v2-denied");
         {
             let _idx = vault.index.write().expect("w");
             vault.generation.fetch_add(1, Ordering::SeqCst);
             *vault.session.write().expect("w") = Some(SecretString::from("k3"));
         }
-        assert!(stale_refresh.await.expect("join").is_err(), "generation mismatch must reject stale refresh even when unlocked");
-        assert!(vault.index.read().expect("r").is_none(), "stale refresh must not populate index");
+        stale_refresh.await.expect("join").expect("superseded unlocked refresh retries and succeeds");
+        let retried = vault.operator_search("").await.expect("retried index");
+        assert_eq!(retried.results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["b2"], "stale attempt 1 (a1) must be discarded by generation check");
 
         // F5: concurrent refreshes serialize so a newer refresh after moving an item to no-agents wins.
+        let _ = std::fs::remove_file(dir.join("slow_started"));
         std::fs::write(&phase, "slow-v1").expect("slow-v1");
         let v1 = vault.clone();
         let r1 = tokio::spawn(async move { v1.refresh_index().await });
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let dl2 = std::time::Instant::now() + Duration::from_secs(3);
+        while !dir.join("slow_started").exists() {
+            assert!(std::time::Instant::now() < dl2, "timed out waiting for r1 slow-v1");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         std::fs::write(&phase, "v2-denied").expect("v2-denied");
         let v2 = vault.clone();
         let r2 = tokio::spawn(async move { v2.refresh_index().await });
@@ -1520,6 +1634,85 @@ esac
         r2.await.expect("j2").expect("r2 ok");
         let after = vault.operator_search("").await.expect("after serialized refreshes");
         assert_eq!(after.results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["b2"], "moved no-agents item must not reappear");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn concurrent_searches_coalesce_one_build_hung_refresh_times_out_and_create_invalidates_in_flight_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pi-dish-vault-n34-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bw = dir.join("bw");
+        let mode = dir.join("mode");
+        std::fs::write(&mode, "slow-initial").expect("mode");
+        std::fs::write(
+            &bw,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/calls"
+m=$(cat "$dir/mode")
+case "$1 $2" in
+  "unlock --passwordenv") echo "fresh-session-key" ;;
+  "list folders") echo '[{"id":"f-ac","name":"agent-created"}]' ;;
+  "list items")
+    if [ "$m" = "hang" ]; then touch "$dir/hanging"; sleep 5; echo '[]'
+    elif [ "$m" = "slow-initial" ]; then touch "$dir/slow_init"; sleep 0.12; echo '[{"id":"i1","name":"first","type":1,"folderId":null,"login":{"username":"a@b"}}]'
+    elif [ "$m" = "post-create" ]; then echo '[{"id":"i1","name":"first","type":1,"folderId":null,"login":{"username":"a@b"}},{"id":"i2","name":"created-mid","type":1,"folderId":"f-ac","login":{"username":"c@d"}}]'
+    else echo '[{"id":"i1","name":"first","type":1,"folderId":null,"login":{"username":"a@b"}}]'
+    fi
+    ;;
+  "generate -ulns") echo "Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!" ;;
+  "create item") echo "post-create" > "$dir/mode"; echo '{"id":"i2","name":"created-mid"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        let vault = std::sync::Arc::new(
+            Vault::new(bw.to_string_lossy().into_owned(), "no-agents".to_string(), "agent-created".to_string(), Some(SecretString::from("k1")))
+                .with_refresh_timeout(Duration::from_millis(180)),
+        );
+
+        // N3a: two concurrent searches on an empty index coalesce into ONE `bw list items` build.
+        let (s1, s2) = tokio::join!(vault.operator_search("first"), vault.operator_search("first"));
+        assert_eq!(s1.expect("s1").results.len(), 1);
+        assert_eq!(s2.expect("s2").results.len(), 1);
+        let list_count = std::fs::read_to_string(dir.join("calls")).expect("calls").lines().filter(|l| *l == "list items").count();
+        assert_eq!(list_count, 1, "concurrent searches must share one index build");
+
+        // N4: create() mid-refresh bumps generation so the in-flight refresh discards old data and retries cleanly while unlocked.
+        let _ = std::fs::remove_file(dir.join("slow_init"));
+        std::fs::write(&mode, "slow-initial").expect("slow-initial");
+        let v_ref = vault.clone();
+        let ref_task = tokio::spawn(async move { v_ref.refresh_index().await });
+        let dl1 = std::time::Instant::now() + Duration::from_secs(3);
+        while !dir.join("slow_init").exists() {
+            assert!(std::time::Instant::now() < dl1, "timed out waiting for slow_init");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let create_req = CreateEnvelope { name: "created-mid".to_string(), username: Some("c@d".to_string()), uri: None, length: 32, reason: None, session: None, timeout_sec: 60 };
+        assert_eq!(vault.create(&create_req).await.as_deref(), Ok("i2"));
+        ref_task.await.expect("join").expect("create-superseded refresh retries while unlocked");
+        let post = vault.operator_search("created-mid").await.expect("post create");
+        assert_eq!(post.results.len(), 1);
+
+        // N3b: a hung bw during refresh times out, kills the child, releases refresh_lock, and does not block unlock().
+        let _ = std::fs::remove_file(dir.join("hanging"));
+        std::fs::write(&mode, "hang").expect("hang");
+        let v_hang = vault.clone();
+        let hang_task = tokio::spawn(async move { v_hang.refresh_index().await });
+        let dl2 = std::time::Instant::now() + Duration::from_secs(3);
+        while !dir.join("hanging").exists() {
+            assert!(std::time::Instant::now() < dl2, "timed out waiting for hanging bw");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::write(&mode, "fast").expect("fast");
+        let unlock_res = tokio::time::timeout(Duration::from_secs(3), vault.unlock(SecretString::from("pw"))).await.expect("unlock must not hang");
+        assert!(unlock_res.is_ok());
+        let hang_err = hang_task.await.expect("join").expect_err("hung refresh timed out");
+        assert!(hang_err.contains("timed out"), "{hang_err}");
 
         std::fs::remove_dir_all(&dir).ok();
     }

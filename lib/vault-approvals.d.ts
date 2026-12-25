@@ -16,6 +16,7 @@ export declare const RECENT_LIMIT = 20;
 export declare const VAULT_POLICY_FILE = "policies.json";
 export declare const VAULT_ENROLLED_FILE = "enrolled.json";
 export declare const VAULT_AUDIT_FILE = "vault-audit.ndjson";
+export declare const VAULT_SEARCH_AUDIT_FILE = "vault-search-audit.ndjson";
 export declare const VAULT_AUDIT_MAX_BYTES: number;
 export declare const VAULT_AUDIT_READ_MAX_BYTES: number;
 export interface VaultDevice {
@@ -152,6 +153,7 @@ export interface VaultApprovalPorts {
     policyFile?(): string;
     enrolledFile?(): string;
     auditFile?(): string;
+    searchAuditFile?(): string;
     auditMaxBytes?: number;
     attachmentsFile?(): string;
     isPrivateSession?(sessionId: string): boolean;

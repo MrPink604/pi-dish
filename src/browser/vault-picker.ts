@@ -75,7 +75,7 @@ export function createVaultPicker(options: {
     autoDevice ?? (state.listener?.devices ?? []).find(d => d.fingerprint === deviceSelect.value) ?? null;
   const clearResults = () => { resultsEl.replaceChildren(); syncPickButtons.length = 0; };
   function updateControls(): void {
-    const ready = isReady(); searchInput.disabled = !ready; findBtn.disabled = !ready; findBtn.textContent = searching ? 'Finding…' : 'Find';
+    const ready = isReady(); searchInput.disabled = !ready; findBtn.disabled = !ready || searching; findBtn.textContent = searching ? 'Finding…' : 'Find';
     for (const fn of syncPickButtons) fn();
   }
   function renderResults(items: readonly VaultSearchItemView[]): void {
@@ -135,7 +135,7 @@ export function createVaultPicker(options: {
     }
   }
   form.addEventListener('submit', event => {
-    event.preventDefault(); if (disposed || !isReady()) return;
+    event.preventDefault(); if (disposed || searching || !isReady()) return;
     const seq = ++searchSeq; searching = true; clearResults(); setStatus(''); updateControls();
     void sendJson(options.request, null, '/api/vault/items/search', { text: searchInput.value.trim() }, 'POST', { timeoutMs: 45_000 }).then(data => {
       if (disposed || seq !== searchSeq) return;

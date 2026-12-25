@@ -1401,15 +1401,17 @@ test.describe('Allow for this session on the approval card (desktop + phone)', (
     let listenerState: { state: 'ready' | 'locked'; account: string; stale: boolean; devices: typeof devices } = { state: 'ready', account: 'op@example.com', stale: false, devices };
     let searchBehavior: 'rich' | 'fail' | 'hold-then-new' = 'rich';
     const heldFirst = heldRoute();
-    let holdCall = 0;
+    let holdCall = 0, heldActive = false, searchPosts = 0;
     await page.route(`${fleet.self.base}/api/vault`, route => route.fulfill({
       json: { listener: listenerState, pending: [], recent: [], grants: [], attachments: [] },
     }));
     await page.route(`${fleet.self.base}/api/vault/items/search`, route => {
+      searchPosts += 1;
       if (searchBehavior === 'fail') return route.fulfill({ status: 502, json: { error: 'bridge down' } });
       if (searchBehavior === 'hold-then-new') {
+        if (heldActive) return route.fulfill({ status: 429, json: { error: 'A vault search is already running' } });
         holdCall += 1;
-        if (holdCall === 1) return heldFirst.hold(route);
+        if (holdCall === 1) { heldActive = true; return heldFirst.hold(route); }
         return route.fulfill({ json: { results: [{ id: 'bw-newer', name: 'Newer Result', kind: 'login', uris: ['https://new.example'], fields: ['password'], username: 'new@example.com' }], truncated: false } });
       }
       return route.fulfill({ json: { results: richItems, truncated: false } });
@@ -1498,11 +1500,29 @@ test.describe('Allow for this session on the approval card (desktop + phone)', (
     await expect(panel.locator('.vault-picker-status')).toContainText('bridge down');
     await expect(panel.locator('.vault-result')).toHaveCount(0);
 
-    // F9: late reply to an older search never replaces newer results.
+    // N1 + F9: Find and Enter are blocked while a search is in flight (no 429 clash); lock mid-search clears & re-enables Find after unlock; late reply to older search is dropped.
     searchBehavior = 'hold-then-new';
+    const postsBefore = searchPosts;
     await panel.locator('.vault-search-input').fill('older');
     await panel.locator('.vault-find-btn').click();
     const firstRoute = await heldFirst.received;
+    await expect(panel.locator('.vault-find-btn')).toBeDisabled();
+    await expect(panel.locator('.vault-find-btn')).toHaveText('Finding…');
+    await panel.locator('.vault-search-input').press('Enter');
+    await page.waitForTimeout(50);
+    expect(searchPosts).toBe(postsBefore + 1);
+
+    // Lock mid-search clears state and drops the in-flight search; unlocking restores Find cleanly.
+    listenerState = { ...listenerState, state: 'locked' };
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(panel.locator('.vault-result')).toHaveCount(0);
+    listenerState = { ...listenerState, state: 'ready' };
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(panel.locator('.vault-find-btn')).toBeEnabled();
+    await expect(panel.locator('.vault-find-btn')).toHaveText('Find');
+
+    // Run a newer search while the pre-lock route is still unfulfilled (hub finished slot); late reply from pre-lock search is dropped.
+    heldActive = false;
     await panel.locator('.vault-search-input').fill('newer');
     await panel.locator('.vault-find-btn').click();
     await expect(panel.locator('.vault-result[data-vault-item-id="bw-newer"]')).toBeVisible();
@@ -1511,7 +1531,26 @@ test.describe('Allow for this session on the approval card (desktop + phone)', (
     await expect(panel.locator('.vault-result[data-vault-item-id="bw-newer"]')).toBeVisible();
     await expect(panel.locator('.vault-result[data-vault-item-id="bw-stale-old"]')).toHaveCount(0);
 
+    // Reset mid-search (closing & reopening panel) also re-enables Find cleanly.
+    holdCall = 0;
+    const heldReset = heldRoute();
+    await page.unroute(`${fleet.self.base}/api/vault/items/search`);
+    await page.route(`${fleet.self.base}/api/vault/items/search`, route => heldReset.hold(route));
+    await panel.locator('.vault-find-btn').click();
+    const resetRoute = await heldReset.received;
+    await expect(panel.locator('.vault-find-btn')).toBeDisabled();
+    await panel.locator('[data-vault-action="close"]').click();
+    await page.locator('#btnComposerVault').click();
+    await expect(panel.locator('.vault-find-btn')).toBeEnabled();
+    await resetRoute.fulfill({ json: { results: [{ id: 'bw-after-reset', name: 'Stale Reset', kind: 'login', uris: [], fields: ['password'] }], truncated: false } });
+    await page.waitForTimeout(60);
+    await expect(panel.locator('.vault-result')).toHaveCount(0);
+
     // F9: locking clears usernames and preview values from screen immediately.
+    await page.unroute(`${fleet.self.base}/api/vault/items/search`);
+    await page.route(`${fleet.self.base}/api/vault/items/search`, route => route.fulfill({ json: { results: richItems, truncated: false } }));
+    await panel.locator('.vault-find-btn').click();
+    await expect(panel.locator('.vault-result')).toHaveCount(richItems.length);
     listenerState = { ...listenerState, state: 'locked' };
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await expect(panel.locator('.vault-result')).toHaveCount(0);

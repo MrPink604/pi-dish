@@ -1829,16 +1829,33 @@ process.exit(child.status ?? 1);
             assert.equal(serialized.includes('MUST_DROP'), false);
         }
         assert.deepEqual(legacyCalls, ['google'], 'bridge search did not spawn legacy CLI');
-        // F1: search audit records time, outcome, resultCount, and searchPath without leaking query, usernames, values, or item names.
-        const searchAudit = (0, vault_approvals_1.readVaultAudit)(ctx.auditPath, { limit: 20 }).filter(e => e.event === 'search');
-        assert.deepEqual(searchAudit.map(e => [e.decision, e.resultCount, e.searchPath]), [['ok', 1, 'bridge'], ['error:429', 0, 'bridge'], ['ok', 1, 'cli']]);
-        const rawAudit = fs.readFileSync(ctx.auditPath, 'utf8');
+        // N5 + F1: search audit goes to its own 0600 file (vault-search-audit.ndjson), skips 400 and 429, never touches vault-audit.ndjson, and never leaks query/usernames/values/names.
+        const bad400 = await ctx.instance.searchItems({ text: 'bad\nquery' });
+        assert.equal(bad400.ok, false);
+        if (!bad400.ok)
+            assert.equal(bad400.status, 400);
+        const searchAuditPath = path.join(ctx.stateDir, vault_approvals_1.VAULT_SEARCH_AUDIT_FILE);
+        assert.equal(fs.statSync(searchAuditPath).mode & 0o777, 0o600);
+        assert.equal(fs.existsSync(ctx.auditPath), false, 'approval audit file must stay untouched by searches');
+        const searchAudit = (0, vault_approvals_1.readVaultAudit)(searchAuditPath, { limit: 20 });
+        assert.deepEqual(searchAudit.map(e => [e.event, e.decision, e.resultCount, e.searchPath]), [['search', 'ok', 1, 'bridge'], ['search', 'ok', 1, 'cli']], '400 and 429 must not be written to search audit');
+        const rawAudit = fs.readFileSync(searchAuditPath, 'utf8');
         for (const secret of ['Google', 'google', 'alice.personal@gmail.com', 'personal', 'accounts.google.com', 'Old CLI Hit']) {
             assert.equal(rawAudit.includes(secret), false, `search audit must not contain ${secret}`);
         }
-        // F1: failed audit write must not break search.
+        // N5: search audit rotates at auditMaxBytes (0600) and a failed search audit write must not break search.
+        const rotCtx = vault({
+            auditMaxBytes: 360,
+            searchItems: async () => ({ ok: true, value: { results: [], truncated: false } }),
+        });
+        rotCtx.instance.reportStatus({ state: 'ready', account: 'op@example.com', devices: [device] });
+        assert.equal((await rotCtx.instance.searchItems({ text: 'a' })).ok, true);
+        assert.equal((await rotCtx.instance.searchItems({ text: 'b' })).ok, true);
+        const rotFile = path.join(rotCtx.stateDir, vault_approvals_1.VAULT_SEARCH_AUDIT_FILE);
+        assert.equal(fs.existsSync(`${rotFile}.1`), true, 'search audit rotates at cap');
+        assert.equal(fs.statSync(`${rotFile}.1`).mode & 0o777, 0o600);
         const failAuditDir = fs.mkdtempSync(path.join(tmpHome, 'search-audit-fail-'));
-        fs.mkdirSync(path.join(failAuditDir, vault_approvals_1.VAULT_AUDIT_FILE));
+        fs.mkdirSync(path.join(failAuditDir, vault_approvals_1.VAULT_SEARCH_AUDIT_FILE));
         const faCtx = vault({
             stateDir: failAuditDir,
             searchItems: async () => ({ ok: true, value: { results: [{ id: 'fa-1', name: 'x', kind: 'login', uris: [], fields: [] }], truncated: false } }),
