@@ -1,5 +1,5 @@
 import { errorMessage, errorStatus, requestBody, type RouteHandler } from './http-boundary';
-import { BridgeSession } from './bridge-session';
+import { BridgeSession, invalidateRegistryCache } from './bridge-session';
 import { PrimeDaemonSession } from './prime-daemon';
 import { removeExtensionUIDialog } from './extension-ui-state';
 import { ALL_THINKING_LEVEL_NAMES, parseModelId, thinkingLevelNamesFor } from './helper-models.js';
@@ -46,7 +46,10 @@ export function createSessionMutationHandlers({ ownership, findSessionSource }: 
       if (!levels.includes(level)) {
         return res.status(400).json({ error: `level must be one of: ${levels.join(', ')}` });
       }
-      res.json(thinkingResult(await sess.setThinkingLevel(level), level));
+      const result = await sess.setThinkingLevel(level);
+      // The client re-reads at once; scans are synchronous, so none in flight can restore the old claim.
+      invalidateRegistryCache();
+      res.json(thinkingResult(result, level));
     } catch (error) {
       res.status(500).json({ error: errorMessage(error) });
     }
@@ -209,6 +212,7 @@ export function createSessionMutationHandlers({ ownership, findSessionSource }: 
           return res.status(409).json({ error: 'This session does not support changing models.' });
         }
         await sess.setModel(provider, id);
+        invalidateRegistryCache();
         return res.json({ success: true });
       }
       const session = findSessionSource(req.params.id);

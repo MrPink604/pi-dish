@@ -264,6 +264,16 @@ test('agy session: relay in a tmux pane, new, streamed turn, mirror read, close,
     assert.equal(switched.status, 200, JSON.stringify(switched.body));
     assert.equal(readClaim(sessionId).model, 'google-antigravity/gemini-4-argon');
     assert.equal(readClaim(sessionId).thinkingLevel, 'high');
+    // Reads straight after a switch must not come from a registry scan made just before it.
+    const shown = async () => {
+        const live = (0, test_types_js_1.record)((0, test_types_js_1.records)((await get('/api/sessions?active=1')).body.active).find(candidate => (0, test_types_js_1.record)(candidate).id === sessionId));
+        return [live.model, live.thinkingLevel, (0, test_types_js_1.record)((await get(sessionPath(sessionId, '/messages'))).body.session).model];
+    };
+    await shown();
+    await post(sessionPath(sessionId, '/model'), { modelId: 'google-antigravity/gemini-3.8-flash' });
+    assert.deepEqual(await shown(), ['google-antigravity/gemini-3.8-flash', 'high', 'gemini-3.8-flash']);
+    await post(sessionPath(sessionId, '/thinking'), { level: 'low' });
+    assert.deepEqual(await shown(), ['google-antigravity/gemini-3.8-flash', 'low', 'gemini-3.8-flash']);
     // xhigh is part of agy's vocabulary, but ACP only offers it on Hydrogen.
     const carbonXhigh = await post(sessionPath(sessionId, '/thinking'), { level: 'xhigh' });
     assert.equal(carbonXhigh.status, 500, JSON.stringify(carbonXhigh.body));
