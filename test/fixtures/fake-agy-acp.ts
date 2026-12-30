@@ -26,8 +26,10 @@
  *               stderr and its `--log-file` carry recognisable events next to
  *               STDERR_CANARY / GLOG_CANARY secrets that must never be copied
  *   stuck-model - set_config_option answers normally but never changes the model
+ *   config-silent, config-empty - set_config_option is never answered, or answers {}; nothing changes
+ *   thinking-resets-model - setting the thinking level puts the default model back
  * FAKE_AGY_VERSION overrides agentInfo.version for any script.
- * FAKE_AGY_RETIRED_MODEL is no longer offered.
+ * FAKE_AGY_RETIRED_MODEL is no longer offered; FAKE_AGY_DEFAULT_MODEL is what every process starts on.
  */
 import { StringDecoder } from 'node:string_decoder';
 import crypto = require('node:crypto');
@@ -123,7 +125,8 @@ function notify(method: string, params: Frame): void {
 }
 
 let cwd = process.cwd();
-let model = 'gemini-4-carbon';
+const DEFAULT_MODEL = process.env.FAKE_AGY_DEFAULT_MODEL || 'gemini-4-carbon';
+let model = DEFAULT_MODEL;
 let thinking = 'medium';
 let mode = 'default';
 let resumed = false;
@@ -922,6 +925,8 @@ function handleRequest(id: unknown, method: string, params: Frame): void {
       const targetSid = typeof params.sessionId === 'string' ? params.sessionId : sessionId;
       const configId = String(params.configId ?? '');
       const value = String(params.value ?? '');
+      if (SCRIPT === 'config-silent') return;
+      if (SCRIPT === 'config-empty') { respond(id, {}); return; }
       if (!sideSessions.has(targetSid)) {
         if (configId === 'model') model = SCRIPT === 'stuck-model' ? model : value;
         else if (configId === 'thought_level') {
@@ -933,6 +938,7 @@ function handleRequest(id: unknown, method: string, params: Frame): void {
             return;
           }
           thinking = value;
+          if (SCRIPT === 'thinking-resets-model') model = DEFAULT_MODEL;
         }
         else if (configId === 'mode') mode = value;
       }

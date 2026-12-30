@@ -871,7 +871,7 @@ test('a resume that falls back warns with both models and keeps the choice for t
   const fallen = await reopen(first, {}, { FAKE_AGY_RETIRED_MODEL: 'gemini-4-argon' });
   assert.deepEqual(selection(fallen), ['gemini-4-carbon', 'high']);
   const [warning] = modelWarnings(first.sessionFile);
-  assert.match(warning, /should run on google-antigravity\/gemini-4-argon,.* is running google-antigravity\/gemini-4-carbon \(Antigravity does not offer it\)/);
+  assert.match(warning, /should run on google-antigravity\/gemini-4-argon,.* last reported google-antigravity\/gemini-4-carbon \(Antigravity does not offer it\)/);
   assert.equal(thinkingStatus(fallen), warning);
 
   const stuck = await reopen(fallen, {}, { FAKE_AGY_SCRIPT: 'stuck-model' });
@@ -886,8 +886,10 @@ test('a resume that falls back warns with both models and keeps the choice for t
 test('a session with no recorded choice resumes on the agent default, or on what a restart observed', async (t) => {
   const first = await launch('default');
   cleanup(t);
-  const resumed = await reopen(first);
-  assert.deepEqual(selection(resumed), ['gemini-4-carbon', 'medium']);
+  // agy's default has moved on since the launch recorded the old one.
+  const moved = { FAKE_AGY_DEFAULT_MODEL: 'gemini-3.8-flash' };
+  const resumed = await reopen(first, {}, moved);
+  assert.deepEqual(selection(resumed), ['gemini-3.8-flash', 'medium']);
   await resumed.prompt('hello');
   assert.deepEqual(sentSinceResume(resumed), ['session/prompt'], 'the reported launch default is not a choice');
   // Older mirrors may hold no model entries at all.
@@ -900,6 +902,41 @@ test('a session with no recorded choice resumes on the agent default, or on what
   assert.deepEqual(selection(restarted), ['gemini-4-argon', 'medium']);
   assert.deepEqual(selection(await reopen(restarted)), ['gemini-4-carbon', 'medium'], 'an observed model is never recorded');
   assert.equal(fs.readFileSync(first.sessionFile, 'utf8'), `${header}\n`);
+});
+
+test('an agent that never answers config requests still resumes, inside one shared limit, with a warning', { timeout: 8000 }, async (t) => {
+  const first = await launch('default', { model: 'gemini-4-argon', thinking: 'high' });
+  cleanup(t);
+  withEnv(t, { PI_DISH_SPAWN_TIMEOUT_MS: '3000' });
+  const startedAt = Date.now();
+  const silent = await reopen(first, {}, { FAKE_AGY_SCRIPT: 'config-silent' });
+  assert.ok(Date.now() - startedAt < 2500, 'the resume finished before pi-dish would give up on it');
+  assert.deepEqual(sentSinceResume(silent), ['model=gemini-4-argon'], 'nothing is sent after the limit');
+  assert.deepEqual(selection(silent), ['gemini-4-carbon', 'medium']);
+  assert.match(modelWarnings(first.sessionFile)[0], /gemini-4-argon,.* last reported google-antigravity\/gemini-4-carbon .*should be high, but Antigravity last reported medium/);
+  // An explicit request is held as the choice, too.
+  const asked = await reopen(silent, { model: 'gemini-4-hydrogen' }, { FAKE_AGY_SCRIPT: 'config-silent' });
+  assert.deepEqual(selection(asked), ['gemini-4-carbon', 'medium']);
+  assert.deepEqual(selection(await reopen(asked)), ['gemini-4-hydrogen', 'high']);
+});
+
+test('an empty success leaves the live model on agy\'s last report and keeps the request as the choice', async (t) => {
+  const first = await launch('default', { model: 'gemini-4-argon', thinking: 'high' });
+  cleanup(t);
+  const empty = await reopen(first, {}, { FAKE_AGY_SCRIPT: 'config-empty' });
+  assert.deepEqual(selection(empty), ['gemini-4-carbon', 'medium']);
+  assert.match(modelWarnings(first.sessionFile)[0], /gemini-4-argon,.* last reported google-antigravity\/gemini-4-carbon/);
+  await empty.setModel('google-antigravity', 'gemini-4-hydrogen');
+  assert.deepEqual(selection(empty), ['gemini-4-carbon', 'medium']);
+  assert.deepEqual(selection(await reopen(empty)), ['gemini-4-hydrogen', 'high']);
+});
+
+test('a model that thinking puts back is caught by the check after all settings', async (t) => {
+  const first = await launch('default', { model: 'gemini-4-argon', thinking: 'high' });
+  cleanup(t);
+  const reset = await reopen(first, {}, { FAKE_AGY_SCRIPT: 'thinking-resets-model' });
+  assert.deepEqual(selection(reset), ['gemini-4-carbon', 'high']);
+  assert.match(modelWarnings(first.sessionFile)[0], /gemini-4-argon,.* last reported google-antigravity\/gemini-4-carbon \(the model changed again/);
 });
 
 test('surfaces prompt RPC errors and refusals even when no chunks streamed', async (t) => {

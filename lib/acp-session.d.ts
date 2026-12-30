@@ -229,14 +229,19 @@ export declare class AcpSession extends TransportSession {
      * agy resumes a conversation on its own default model, so put back what was
      * last chosen; the relay takes no prompt until this returns. An explicit
      * request wins and, as at launch, fails the start when agy refuses it. A
-     * restore never does: the session comes up on what agy reports, the transcript
-     * says so, and the recorded choice stays for the next resume.
+     * restore, or an agy that stays silent past the shared limit, never does: the
+     * session comes up on what agy reports, the transcript says so, and the
+     * recorded choice stays for the next resume.
      */
     private _applyResumeSelection;
     /** A turn completed normally after `end_turn`: this agent version speaks the protocol pi-dish expects. */
     private _recordVersionWorked;
     _initialize(): Promise<void>;
-    /** Resolves to whether agy itself reports the new value. */
+    /**
+     * Resolves to whether agy itself reports the new value; the live state only
+     * ever shows what agy reported. Once `expired` fires nothing more is sent and
+     * a pending request counts as unconfirmed, though a late answer still applies.
+     */
     private _setConfigOption;
     /** New session: spawn → initialize → `session/new` → mirror header → initial options. */
     _start(opts: AcpLaunchOptions): Promise<void>;
@@ -285,8 +290,8 @@ export declare class AcpSession extends TransportSession {
     }>;
     abort(): Promise<unknown>;
     /** Resolves to whether agy reports the model in use. */
-    setModel(provider: string, modelId: string): Promise<boolean>;
-    setThinkingLevel(level: string): Promise<unknown>;
+    setModel(provider: string, modelId: string, expired?: AbortSignal): Promise<boolean>;
+    setThinkingLevel(level: string, expired?: AbortSignal): Promise<unknown>;
     setMode(modeId: string): Promise<unknown>;
     /** agy has no rename ACP method; the title is read-only from `session_info_update`. */
     setName(_name: string): Promise<never>;

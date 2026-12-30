@@ -567,6 +567,9 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
     const info: Record<string, unknown> = { ...catalog.parseSessionFile(source) };
     const label = subsessionLabel(source);
     if (label) info.name = label;
+    // Restoring an agy session's model writes no transcript entry, so a live relay's own report wins over the last one.
+    const liveModel = source.harnessId === 'agy' ? getRegisteredSession(sessionId)?.model : null;
+    if (typeof liveModel === 'string' && liveModel) info.model = liveModel.slice(liveModel.indexOf('/') + 1);
     const liveUsage = asRecord(getLiveContextUsage(sessionId));
     if (liveUsage.tokens != null) info.contextTokens = liveUsage.tokens;
     if (liveUsage.percent != null) info.contextPercent = Math.round(Number(liveUsage.percent) * 10) / 10;

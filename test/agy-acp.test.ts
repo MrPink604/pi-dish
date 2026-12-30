@@ -547,6 +547,7 @@ test('agy new-session applies a catalog model and thinking level to the relay', 
     assert.equal(restarted.status, 200, JSON.stringify(restarted.body));
     assert.equal(readClaim(sessionId).model, 'google-antigravity/gemini-4-hydrogen');
     assert.equal(readClaim(sessionId).thinkingLevel, 'high');
+    assert.equal(record((await get(sessionPath(sessionId, '/messages'))).body.session).model, 'gemini-4-hydrogen', 'no stale fallback');
   } finally {
     process.env.PI_DISH_AGY_COMMAND = agyBinary;
     await post(sessionPath(sessionId, '/close'), {});

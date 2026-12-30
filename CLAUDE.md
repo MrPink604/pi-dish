@@ -967,7 +967,9 @@ The design and real frames are in `TASKS/antigravity-acp.md` and
   (`readAcpMirrorChoice`) before the relay binds its socket. Values agy only
   reported (launch defaults, imports) are written `chosen: false` and never
   restored; `/restart` passes the running model as `--observed-model`, used only
-  without a recorded choice. A model that is refused or unconfirmed leaves a
+  without a recorded choice. All settings share one limit inside the 30 s
+  registration timeout, live state shows only what agy reported, and the final
+  report is compared once everything is sent: a refused or unconfirmed model leaves a
   visible `model-warning` transcript note naming the wanted and actual models,
   and the recorded choice stands. `/api/usage-limits` runs
   `agy -p /usage --output-format json` (zero-turn CLI builtin) and pairs its
