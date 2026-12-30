@@ -43,6 +43,7 @@ import {
   permissionDialog,
   permissionResult,
   planWidgetRequest,
+  readAcpMirrorChoice,
   readAcpMirrorHeader,
   readAcpMirrorLastTimestamp,
   restoreAcpMirror,
@@ -93,6 +94,10 @@ export function nearestThinkingLevel(requested: string, offered: readonly string
   if (target < 0 || !ladder.length) return null;
   return ladder.filter(level => rank(level) < target).pop() ?? ladder[0];
 }
+
+/** `customType` of the transcript note for a resume that is not on the wanted model or level. */
+export const AGY_MODEL_WARNING_TYPE = 'model-warning';
+const UNCONFIRMED = 'Antigravity did not confirm the change';
 
 /** Quiet period that ends a turn agy started on its own (no prompt response will). */
 const AUTONOMOUS_IDLE_DEFAULT_MS = 15000;
@@ -242,6 +247,8 @@ export interface AcpLaunchOptions {
   model?: string | null;
   /** A `thought_level` value from the session's config options. */
   thinking?: string | null;
+  /** Resume only: what the replaced relay was running, for a session whose mirror records no choice. */
+  observedModel?: string | null;
   command?: string;
   args?: string[];
   env?: NodeJS.ProcessEnv;
@@ -361,7 +368,7 @@ export class AcpSession extends TransportSession {
   declare agentVersion: string | null;
   /** The unverified-version notice is on screen; a normal turn clears it. */
   declare private versionNoticeShown: boolean;
-  /** A launch thinking level was remapped or dropped; an explicit level or model change clears it. */
+  /** A launch level was remapped or dropped, or a resume missed its model; an explicit level or model change clears it. */
   declare private thinkingNoticeShown: boolean;
   /** This session already recorded its agent version as working. */
   declare private versionRecorded: boolean;
@@ -1437,9 +1444,12 @@ export class AcpSession extends TransportSession {
     else {
       // The model's own default stays in use; record it as an unrequested launch does.
       const current = this._configValue('thought_level');
-      if (current) this.transcript?.appendThinkingLevel(current);
+      if (current) this.transcript?.appendThinkingLevel(current, false);
     }
-    if (level === requested) return;
+    if (level !== requested) this._noticeThinkingLevel(requested, level, offered);
+  }
+
+  private _noticeThinkingLevel(requested: string, level: string | null, offered: readonly string[]): void {
     const model = this._currentModelId();
     const label = (model && this._modelName(model)) || model || 'This model';
     const notice = level ? `Thinking level ${requested} is not offered by ${label}; using ${level}.`
@@ -1447,6 +1457,58 @@ export class AcpSession extends TransportSession {
         : `${label} has no configurable thinking level; ignoring ${requested}.`;
     console.error(`[agy] ${notice}`);
     this._thinkingStatus(notice);
+  }
+
+  /** Set one option without recording it as a choice; returns why agy is not known to use it, or ''. */
+  private async _restoreOption(configId: 'model' | 'thought_level', value: string): Promise<string> {
+    if (this._configValue(configId) === value) return '';
+    const offered = this._configValues(configId);
+    if (offered.length && !offered.includes(value)) return 'Antigravity does not offer it';
+    try { return await this._setConfigOption(configId, value) ? '' : UNCONFIRMED; }
+    catch (error) { return errorMessage(error); }
+  }
+
+  /**
+   * agy resumes a conversation on its own default model, so put back what was
+   * last chosen; the relay takes no prompt until this returns. An explicit
+   * request wins and, as at launch, fails the start when agy refuses it. A
+   * restore never does: the session comes up on what agy reports, the transcript
+   * says so, and the recorded choice stays for the next resume.
+   */
+  private async _applyResumeSelection(opts: Partial<AcpLaunchOptions>, sessionFile: string): Promise<void> {
+    const recorded = readAcpMirrorChoice(sessionFile);
+    const warnings: string[] = [];
+    const requested = opts.model || recorded.model || opts.observedModel;
+    if (requested) {
+      const wanted = this._bareModelId(requested);
+      const reported = this._currentModelId();
+      const problem = !opts.model ? await this._restoreOption('model', wanted)
+        : await this.setModel(AGY_PROVIDER, wanted) ? '' : UNCONFIRMED;
+      if (problem) {
+        // Without a report the option already shows the wanted model; name the last one agy did report.
+        const current = this._currentModelId();
+        const actual = current === wanted ? reported : current;
+        // Transcript readers take the session's model from its last model entry.
+        if (actual) this.transcript?.appendModelChange(actual, false);
+        warnings.push(`This session should run on ${AGY_PROVIDER}/${wanted}, but after resuming Antigravity `
+          + `${problem === UNCONFIRMED ? 'last reported' : 'is running'} ${actual ? `${AGY_PROVIDER}/${actual}` : 'an unknown model'} (${problem}). `
+          + 'Set the model again before relying on its answers.');
+      }
+    }
+    if (opts.thinking) await this._applyLaunchThinking(opts.thinking);
+    else if (recorded.thinking) {
+      const offered = this._configValues('thought_level');
+      const level = nearestThinkingLevel(recorded.thinking, offered);
+      const problem = level ? await this._restoreOption('thought_level', level) : '';
+      if (problem) warnings.push(`Thinking level ${level} could not be restored (${problem}).`);
+      // A model without levels ran without one before the resume too.
+      else if (level !== recorded.thinking && offered.length) this._noticeThinkingLevel(recorded.thinking, level, offered);
+    }
+    if (!warnings.length) return;
+    const warning = warnings.join(' ');
+    console.error(`[agy] ${warning}`);
+    this.transcript?.appendNotice(AGY_MODEL_WARNING_TYPE, warning);
+    this._thinkingStatus(warning);
   }
 
   /** A turn completed normally after `end_turn`: this agent version speaks the protocol pi-dish expects. */
@@ -1496,17 +1558,20 @@ export class AcpSession extends TransportSession {
     this._warnUnverifiedVersion();
   }
 
-  private async _setConfigOption(configId: string, value: string): Promise<unknown> {
+  /** Resolves to whether agy itself reports the new value. */
+  private async _setConfigOption(configId: string, value: string): Promise<boolean> {
     const result = await this._request('session/set_config_option',
       { sessionId: this.nativeSessionId, configId, value }, { timeout: 15000 });
     // agy 1.5.10 returns the refreshed options (e.g. Hydrogen's xhigh ladder) in the
     // result rather than as a config_option_update notification.
     const options = asRecord(result).configOptions;
     if (Array.isArray(options)) this._applyConfigUpdate({ configOptions: options });
+    const confirmed = this._configValue(configId) === value;
     const option = this._configOption(configId);
-    if (option) option.currentValue = value;
+    // Without a report the request is assumed to have worked; a report always stands.
+    if (option && !Array.isArray(options)) option.currentValue = value;
     this._refreshStateFromConfig();
-    return result;
+    return confirmed;
   }
 
   /** New session: spawn → initialize → `session/new` → mirror header → initial options. */
@@ -1522,11 +1587,11 @@ export class AcpSession extends TransportSession {
     // The mirror's first model/thinking entries make the transcript self-describing.
     if (!opts.model) {
       const model = this._currentModelId();
-      if (model) this.transcript?.appendModelChange(model);
+      if (model) this.transcript?.appendModelChange(model, false);
     }
     if (!opts.thinking) {
       const level = this._configValue('thought_level');
-      if (level) this.transcript?.appendThinkingLevel(level);
+      if (level) this.transcript?.appendThinkingLevel(level, false);
     }
   }
 
@@ -1622,6 +1687,7 @@ export class AcpSession extends TransportSession {
     cwd: string,
     options: { register: boolean; title?: string | null; allowedCwd?: string | null },
   ): Promise<{ result: ProtocolRecord; backup: AcpMirrorBackup }> {
+    const chosen = readAcpMirrorChoice(sessionFile);
     const backup = backupAcpMirror(sessionFile);
     try {
       const transcript = new AcpTranscript({
@@ -1650,9 +1716,12 @@ export class AcpSession extends TransportSession {
       if (!text(result.title) && options.title) result.title = options.title;
       this._adoptSession(result, sessionId, sessionFile, { transcript, register: options.register });
       const model = this._currentModelId();
-      if (model) transcript.appendModelChange(model);
+      if (model) transcript.appendModelChange(model, false);
       const level = this._configValue('thought_level');
-      if (level) transcript.appendThinkingLevel(level);
+      if (level) transcript.appendThinkingLevel(level, false);
+      // The rebuilt mirror replaces the one that recorded the choice.
+      if (chosen.model) transcript.appendModelChange(chosen.model);
+      if (chosen.thinking) transcript.appendThinkingLevel(chosen.thinking);
       const title = text(result.title) || options.title;
       if (title) transcript.appendSessionInfo(title);
       return { result, backup };
@@ -1689,8 +1758,7 @@ export class AcpSession extends TransportSession {
     if (stale) {
       try {
         await this._replayInto(sessionId, sessionFile, this.cwd, { register: true, allowedCwd: this.cwd });
-        if (opts.model) await this.setModel(AGY_PROVIDER, opts.model);
-        await this._applyLaunchThinking(opts.thinking);
+        await this._applyResumeSelection(opts, sessionFile);
         return;
       } catch (error) {
         console.error(`[agy] re-import failed; keeping the existing mirror: ${errorMessage(error)}`);
@@ -1701,8 +1769,7 @@ export class AcpSession extends TransportSession {
     const returned = text(result.sessionId);
     if (returned && returned !== sessionId) throw new Error(`Antigravity resumed a different session: ${returned}`);
     this._adoptSession(result, sessionId, sessionFile);
-    if (opts.model) await this.setModel(AGY_PROVIDER, opts.model);
-    await this._applyLaunchThinking(opts.thinking);
+    await this._applyResumeSelection(opts, sessionFile);
   }
 
   /** Every conversation agy knows about, across workspaces (`session/list`). */
@@ -1816,7 +1883,8 @@ export class AcpSession extends TransportSession {
     return { ok: true };
   }
 
-  async setModel(provider: string, modelId: string): Promise<unknown> {
+  /** Resolves to whether agy reports the model in use. */
+  async setModel(provider: string, modelId: string): Promise<boolean> {
     if (provider && provider !== AGY_PROVIDER) {
       throw new Error(`Antigravity sessions serve Gemini models only (provider ${AGY_PROVIDER})`);
     }
@@ -1824,10 +1892,10 @@ export class AcpSession extends TransportSession {
     if (!id.startsWith('gemini-')) throw new Error(`Antigravity serves Gemini models only: ${modelId}`);
     const offered = this._configValues('model');
     if (offered.length && !offered.includes(id)) throw new Error(`Antigravity did not offer model ${id}`);
-    const result = await this._setConfigOption('model', id);
+    const confirmed = await this._setConfigOption('model', id);
     this.transcript?.appendModelChange(id);
     if (this.thinkingNoticeShown) this._thinkingStatus('');
-    return result;
+    return confirmed;
   }
 
   async setThinkingLevel(level: string): Promise<unknown> {

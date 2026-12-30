@@ -529,7 +529,26 @@ test('agy new-session applies a catalog model and thinking level to the relay', 
       .find(candidate => candidate.id === sessionId), 'the new agy route is listed'));
     assert.equal(row.model, 'google-antigravity/gemini-4-hydrogen');
     assert.equal(row.thinkingLevel, 'high');
+
+    // Resume on an agent that will not leave its default: the transcript and the live row both say so.
+    await post(sessionPath(sessionId, '/close'), {});
+    process.env.PI_DISH_AGY_COMMAND = agyCommand('stuck-model');
+    const resumed = await post(sessionPath(sessionId, '/resume'), {});
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+    assert.equal(readClaim(sessionId).model, 'google-antigravity/gemini-4-carbon');
+    const messages = await get(sessionPath(sessionId, '/messages'));
+    assert.equal(record(messages.body.session).model, 'gemini-4-carbon', 'a transcript read names the model in use, not the pick');
+    const warning = records(messages.body.messages).map(message => record(message)).find(message => message.customType === 'model-warning');
+    assert.match(messageText(warning), /should run on google-antigravity\/gemini-4-hydrogen,.*google-antigravity\/gemini-4-carbon/);
+
+    // The restart sees the fallback running, and still goes back to the pick.
+    process.env.PI_DISH_AGY_COMMAND = agyBinary;
+    const restarted = await post(sessionPath(sessionId, '/restart'), {});
+    assert.equal(restarted.status, 200, JSON.stringify(restarted.body));
+    assert.equal(readClaim(sessionId).model, 'google-antigravity/gemini-4-hydrogen');
+    assert.equal(readClaim(sessionId).thinkingLevel, 'high');
   } finally {
+    process.env.PI_DISH_AGY_COMMAND = agyBinary;
     await post(sessionPath(sessionId, '/close'), {});
   }
 });

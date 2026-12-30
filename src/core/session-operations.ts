@@ -1076,7 +1076,9 @@ export function createSessionOperations(observations: SessionOperationObservatio
         const outcome = await launch.spawnHarnessInTmux({
           descriptor,
           target: { socket: spawn.socket },
-          args: descriptor.argv.resume({ file: sessionFile, model: resumeModel, sessionDir }),
+          args: descriptor.argv.resume({
+            file: sessionFile, sessionDir, ...(descriptor.id === 'agy' ? { observedModel: resumeModel } : { model: resumeModel }),
+          }),
           cwd,
           name: windowName,
           hidden: path.resolve(spawn.socket) === path.resolve(tmux.headlessTmuxSocket()),

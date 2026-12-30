@@ -28,7 +28,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
  *   hang-new  - session/new is never answered (agy 1.6.3 stalled on a backend fetch);
  *               stderr and its `--log-file` carry recognisable events next to
  *               STDERR_CANARY / GLOG_CANARY secrets that must never be copied
+ *   stuck-model - set_config_option answers normally but never changes the model
  * FAKE_AGY_VERSION overrides agentInfo.version for any script.
+ * FAKE_AGY_RETIRED_MODEL is no longer offered.
  */
 const node_string_decoder_1 = require("node:string_decoder");
 const crypto = require("node:crypto");
@@ -142,7 +144,7 @@ function configOptions() {
                 { value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6 (Thinking)' },
                 { value: 'claude-opus-4-6-thinking', name: 'Claude Opus 4.6 (Thinking)' },
                 { value: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
-            ],
+            ].filter(row => row.value !== process.env.FAKE_AGY_RETIRED_MODEL),
         }, ...(orchestrator ? [] : [{
                 id: 'thought_level',
                 name: 'Thinking Level',
@@ -926,7 +928,7 @@ function handleRequest(id, method, params) {
             const value = String(params.value ?? '');
             if (!sideSessions.has(targetSid)) {
                 if (configId === 'model')
-                    model = value;
+                    model = SCRIPT === 'stuck-model' ? model : value;
                 else if (configId === 'thought_level') {
                     const offered = configOptions().find(option => option.id === 'thought_level');
                     const levels = Array.isArray(offered?.options) ? offered.options.map(row => row.value) : [];

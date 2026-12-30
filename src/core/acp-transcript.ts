@@ -811,6 +811,38 @@ export function readAcpMirrorHeader(file: string): AcpMirrorHeader {
   };
 }
 
+/** The model and thinking level someone last picked for a session; null when nobody did. */
+export interface AcpMirrorChoice {
+  model: string | null;
+  thinking: string | null;
+}
+
+/**
+ * Last chosen model and level. Entries agy merely reported say `chosen: false`.
+ * Entries from before that marker count as chosen, except the first of each kind
+ * in an imported mirror, which always records what agy loaded the conversation with.
+ */
+export function readAcpMirrorChoice(file: string): AcpMirrorChoice {
+  const choice: AcpMirrorChoice = { model: null, thinking: null };
+  let content: string;
+  let imported: boolean;
+  try {
+    imported = readAcpMirrorHeader(file).imported !== null;
+    content = fs.readFileSync(file, 'utf8');
+  } catch { return choice; }
+  const unmarkedReport = new Set(imported ? ['model_change', 'thinking_level_change'] : []);
+  for (const [line] of content.matchAll(/^\{"type":"(?:model_change|thinking_level_change)".*$/gm)) {
+    let entry: unknown;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!isRecord(entry)) continue;
+    const first = unmarkedReport.delete(text(entry.type));
+    if (entry.chosen === false || (first && entry.chosen === undefined)) continue;
+    if (entry.type === 'model_change') choice.model = text(entry.modelId) || choice.model;
+    else choice.thinking = text(entry.thinkingLevel) || choice.thinking;
+  }
+  return choice;
+}
+
 /** Linear parent chain; agy has no branches, so every entry extends the last. */
 export class AcpTranscript {
   readonly file: string;
@@ -902,12 +934,18 @@ export class AcpTranscript {
     });
   }
 
-  appendModelChange(modelId: string): void {
-    this.entry('model_change', { modelId, provider: AGY_PROVIDER });
+  /** `chosen: false` records what agy reported, which a later resume must not restore. */
+  appendModelChange(modelId: string, chosen = true): void {
+    this.entry('model_change', { modelId, provider: AGY_PROVIDER, chosen });
   }
 
-  appendThinkingLevel(thinkingLevel: string): void {
-    this.entry('thinking_level_change', { thinkingLevel });
+  appendThinkingLevel(thinkingLevel: string, chosen = true): void {
+    this.entry('thinking_level_change', { thinkingLevel, chosen });
+  }
+
+  /** A visible pi-dish note: browsers render it and `sessions read` returns it; agy never sees it. */
+  appendNotice(customType: string, message: string): void {
+    this.entry('custom_message', { customType, content: [{ type: 'text', text: message }], display: true });
   }
 
   appendSessionInfo(name: string): void {

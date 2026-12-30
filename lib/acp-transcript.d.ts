@@ -136,6 +136,17 @@ export declare function backupAcpMirror(file: string): AcpMirrorBackup;
 export declare function restoreAcpMirror(file: string, backup: AcpMirrorBackup): void;
 /** Read the mirror header (id, cwd, agy version); throws when the file is not a mirror. */
 export declare function readAcpMirrorHeader(file: string): AcpMirrorHeader;
+/** The model and thinking level someone last picked for a session; null when nobody did. */
+export interface AcpMirrorChoice {
+    model: string | null;
+    thinking: string | null;
+}
+/**
+ * Last chosen model and level. Entries agy merely reported say `chosen: false`.
+ * Entries from before that marker count as chosen, except the first of each kind
+ * in an imported mirror, which always records what agy loaded the conversation with.
+ */
+export declare function readAcpMirrorChoice(file: string): AcpMirrorChoice;
 /** Linear parent chain; agy has no branches, so every entry extends the last. */
 export declare class AcpTranscript {
     readonly file: string;
@@ -158,8 +169,11 @@ export declare class AcpTranscript {
         details?: ProtocolRecord;
         timestamp?: number;
     }): void;
-    appendModelChange(modelId: string): void;
-    appendThinkingLevel(thinkingLevel: string): void;
+    /** `chosen: false` records what agy reported, which a later resume must not restore. */
+    appendModelChange(modelId: string, chosen?: boolean): void;
+    appendThinkingLevel(thinkingLevel: string, chosen?: boolean): void;
+    /** A visible pi-dish note: browsers render it and `sessions read` returns it; agy never sees it. */
+    appendNotice(customType: string, message: string): void;
     appendSessionInfo(name: string): void;
     /**
      * `session/load` replay: user chunks carry whole prompts, assistant text and

@@ -32,8 +32,8 @@ function primeResume({ file, model }: ResumeOptions = {}): (string | undefined)[
 
 function agyResume(options: ResumeFileOptions): string[];
 function agyResume(options?: ResumeOptions): (string | undefined)[];
-function agyResume({ file, model }: ResumeOptions = {}): (string | undefined)[] {
-  return ['resume', file, ...(model ? ['--model', model] : [])];
+function agyResume({ file, model, observedModel }: ResumeOptions = {}): (string | undefined)[] {
+  return ['resume', file, ...(model ? ['--model', model] : []), ...(observedModel ? ['--observed-model', observedModel] : [])];
 }
 
 function botResume(options: ResumeFileOptions): string[];

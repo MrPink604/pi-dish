@@ -732,6 +732,77 @@ test('resumes a mirror without replaying or rewriting its header', async (t) => 
     assert.equal(entries.filter(entry => asRecord(entry.message).role === 'user').length, 2);
     assert.equal(entries.filter(entry => asRecord(entry.message).role === 'assistant').length, 2);
 });
+/** Closes `session` and resumes its mirror in a fresh fake agent, which starts on Carbon/medium like agy's own default. */
+async function reopen(session, extra = {}, env = {}) {
+    await session.close();
+    return acp.resumeAcpSession(session.sessionFile, {
+        command: process.execPath, args: [FIXTURE], env: { ...process.env, FAKE_AGY_SCRIPT: 'default', ...env }, ...extra,
+    });
+}
+const selection = (session) => [asRecord(session.state.model).id, session.state.thinkingLevel];
+/** Requests sent since the last `session/resume`, as `method` or `configId=value`. */
+function sentSinceResume(session) {
+    const sent = mirrorEntries(session.sessionFile.replace(/\.jsonl$/, '.acp.jsonl')).filter(frame => frame.dir === 'out')
+        .map(frame => asRecord(frame.msg));
+    return sent.slice(sent.map(msg => msg.method).lastIndexOf('session/resume') + 1).map(({ method, params }) => method === 'session/set_config_option' ? `${String(asRecord(params).configId)}=${String(asRecord(params).value)}` : String(method));
+}
+const modelWarnings = (file) => mirrorEntries(file)
+    .filter(entry => entry.type === 'custom_message' && entry.customType === acp.AGY_MODEL_WARNING_TYPE && entry.display === true)
+    .map(entry => String(blockAt(entry.content).text));
+test('resume restores the chosen model and level before the first prompt, without touching the mirror', async (t) => {
+    const first = await launch('default', { model: 'google-antigravity/gemini-4-argon', thinking: 'high' });
+    cleanup(t);
+    await first.close();
+    const before = fs.readFileSync(first.sessionFile, 'utf8');
+    const resumed = await reopen(first);
+    assert.deepEqual(selection(resumed), ['gemini-4-argon', 'high']);
+    assert.equal(fs.readFileSync(first.sessionFile, 'utf8'), before, 'crash recovery needs an unchanged checkpoint');
+    await resumed.prompt('after resume');
+    assert.deepEqual(sentSinceResume(resumed), ['model=gemini-4-argon', 'thought_level=high', 'session/prompt']);
+});
+test('an explicit model on resume wins and becomes the choice; the level still comes back', async (t) => {
+    const first = await launch('default', { model: 'gemini-4-argon', thinking: 'high' });
+    cleanup(t);
+    const second = await reopen(first, { model: 'gemini-4-hydrogen' });
+    assert.deepEqual(selection(second), ['gemini-4-hydrogen', 'high']);
+    const third = await reopen(second, { thinking: 'low' });
+    assert.deepEqual(selection(third), ['gemini-4-hydrogen', 'low']);
+    assert.deepEqual(selection(await reopen(third)), ['gemini-4-hydrogen', 'low']);
+    assert.deepEqual(modelWarnings(first.sessionFile), []);
+});
+test('a resume that falls back warns with both models and keeps the choice for the next resume', async (t) => {
+    const first = await launch('default', { model: 'gemini-4-argon', thinking: 'high' });
+    cleanup(t);
+    const fallen = await reopen(first, {}, { FAKE_AGY_RETIRED_MODEL: 'gemini-4-argon' });
+    assert.deepEqual(selection(fallen), ['gemini-4-carbon', 'high']);
+    const [warning] = modelWarnings(first.sessionFile);
+    assert.match(warning, /should run on google-antigravity\/gemini-4-argon,.* is running google-antigravity\/gemini-4-carbon \(Antigravity does not offer it\)/);
+    assert.equal(thinkingStatus(fallen), warning);
+    const stuck = await reopen(fallen, {}, { FAKE_AGY_SCRIPT: 'stuck-model' });
+    assert.deepEqual(selection(stuck), ['gemini-4-carbon', 'high'], 'agy\'s report stands over the request');
+    assert.match(modelWarnings(first.sessionFile)[1], /gemini-4-argon,.* last reported google-antigravity\/gemini-4-carbon \(Antigravity did not confirm/);
+    // A restart passes the fallback it saw; the recorded choice still wins.
+    assert.deepEqual(selection(await reopen(stuck, { observedModel: 'google-antigravity/gemini-4-carbon' })), ['gemini-4-argon', 'high']);
+    assert.equal(modelWarnings(first.sessionFile).length, 2);
+});
+test('a session with no recorded choice resumes on the agent default, or on what a restart observed', async (t) => {
+    const first = await launch('default');
+    cleanup(t);
+    const resumed = await reopen(first);
+    assert.deepEqual(selection(resumed), ['gemini-4-carbon', 'medium']);
+    await resumed.prompt('hello');
+    assert.deepEqual(sentSinceResume(resumed), ['session/prompt'], 'the reported launch default is not a choice');
+    // Older mirrors may hold no model entries at all.
+    await resumed.close();
+    const header = fs.readFileSync(first.sessionFile, 'utf8').split('\n')[0];
+    fs.writeFileSync(first.sessionFile, `${header}\n`);
+    const bare = await reopen(resumed);
+    assert.deepEqual(selection(bare), ['gemini-4-carbon', 'medium']);
+    const restarted = await reopen(bare, { observedModel: 'google-antigravity/gemini-4-argon' });
+    assert.deepEqual(selection(restarted), ['gemini-4-argon', 'medium']);
+    assert.deepEqual(selection(await reopen(restarted)), ['gemini-4-carbon', 'medium'], 'an observed model is never recorded');
+    assert.equal(fs.readFileSync(first.sessionFile, 'utf8'), `${header}\n`);
+});
 test('surfaces prompt RPC errors and refusals even when no chunks streamed', async (t) => {
     const errored = await launch('prompt-error');
     cleanup(t, errored);

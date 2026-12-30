@@ -23,6 +23,8 @@ export declare const AGY_THINKING_STATUS_KEY = "agy-thinking";
  * below it, else the lowest above it. Null when nothing offered is comparable.
  */
 export declare function nearestThinkingLevel(requested: string, offered: readonly string[]): string | null;
+/** `customType` of the transcript note for a resume that is not on the wanted model or level. */
+export declare const AGY_MODEL_WARNING_TYPE = "model-warning";
 /**
  * agy persists a conversation slightly after pi-dish closes the mirror entry;
  * a comparison this loose still catches TUI turns, which are minutes apart.
@@ -51,6 +53,8 @@ export interface AcpLaunchOptions {
     model?: string | null;
     /** A `thought_level` value from the session's config options. */
     thinking?: string | null;
+    /** Resume only: what the replaced relay was running, for a session whose mirror records no choice. */
+    observedModel?: string | null;
     command?: string;
     args?: string[];
     env?: NodeJS.ProcessEnv;
@@ -67,7 +71,7 @@ export declare class AcpSession extends TransportSession {
     agentVersion: string | null;
     /** The unverified-version notice is on screen; a normal turn clears it. */
     private versionNoticeShown;
-    /** A launch thinking level was remapped or dropped; an explicit level or model change clears it. */
+    /** A launch level was remapped or dropped, or a resume missed its model; an explicit level or model change clears it. */
     private thinkingNoticeShown;
     /** This session already recorded its agent version as working. */
     private versionRecorded;
@@ -218,9 +222,21 @@ export declare class AcpSession extends TransportSession {
      * offers none, and say so in the status strip.
      */
     private _applyLaunchThinking;
+    private _noticeThinkingLevel;
+    /** Set one option without recording it as a choice; returns why agy is not known to use it, or ''. */
+    private _restoreOption;
+    /**
+     * agy resumes a conversation on its own default model, so put back what was
+     * last chosen; the relay takes no prompt until this returns. An explicit
+     * request wins and, as at launch, fails the start when agy refuses it. A
+     * restore never does: the session comes up on what agy reports, the transcript
+     * says so, and the recorded choice stays for the next resume.
+     */
+    private _applyResumeSelection;
     /** A turn completed normally after `end_turn`: this agent version speaks the protocol pi-dish expects. */
     private _recordVersionWorked;
     _initialize(): Promise<void>;
+    /** Resolves to whether agy itself reports the new value. */
     private _setConfigOption;
     /** New session: spawn → initialize → `session/new` → mirror header → initial options. */
     _start(opts: AcpLaunchOptions): Promise<void>;
@@ -268,7 +284,8 @@ export declare class AcpSession extends TransportSession {
         ok: true;
     }>;
     abort(): Promise<unknown>;
-    setModel(provider: string, modelId: string): Promise<unknown>;
+    /** Resolves to whether agy reports the model in use. */
+    setModel(provider: string, modelId: string): Promise<boolean>;
     setThinkingLevel(level: string): Promise<unknown>;
     setMode(modeId: string): Promise<unknown>;
     /** agy has no rename ACP method; the title is read-only from `session_info_update`. */

@@ -9,7 +9,11 @@
  *
  * Usage:
  *   agy-relay new --cwd <dir> [--model <id>] [--thinking <level>]
- *   agy-relay resume <mirror.jsonl> [--model <id>] [--thinking <level>]
+ *   agy-relay resume <mirror.jsonl> [--model <id>] [--thinking <level>] [--observed-model <id>]
+ *
+ * A resume restores the model and level the mirror records as chosen; `--model`
+ * and `--thinking` override them, and `--observed-model` (a restart's running
+ * model) applies only when the mirror records no choice.
  *
  * `PI_DISH_AGY_COMMAND` still names the agy binary (a shell-style command line);
  * `PI_DISH_SPAWN_TOKEN` correlates this claim with the launch that started it; the relay
@@ -62,6 +66,7 @@ interface RelayOptions {
   file?: string;
   model?: string;
   thinking?: string;
+  observedModel?: string;
 }
 
 // A closed pane (close, hibernation, user kill) breaks the pty; logging must
@@ -106,6 +111,7 @@ function parseRelayArgs(argv: readonly string[]): RelayOptions {
     if (name === '--cwd') options.cwd = read();
     else if (name === '--model') options.model = read();
     else if (name === '--thinking') options.thinking = read();
+    else if (name === '--observed-model') options.observedModel = read();
     else throw new Error(`unknown relay argument: ${flag}`);
   }
   if (options.mode === 'new' && !options.cwd) options.cwd = process.cwd();
@@ -140,6 +146,7 @@ async function main(): Promise<void> {
     session = await resumeAcpSession(options.file!, {
       model: options.model ?? null,
       thinking: options.thinking ?? null,
+      observedModel: options.observedModel ?? null,
       ...child,
       trace: START_LOG?.trace,
     });

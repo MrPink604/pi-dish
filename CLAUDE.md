@@ -961,7 +961,15 @@ The design and real frames are in `TASKS/antigravity-acp.md` and
   `thought_level` options don't offer, but a launch level (`--thinking`) maps
   to the nearest offered one (`nearestThinkingLevel`), or the model's default
   when it offers none, with an `agy-thinking` status notice instead of failing
-  the relay start; an explicit level or model change clears it. `/api/usage-limits` runs
+  the relay start; an explicit level or model change clears it. agy resumes
+  every conversation on its own default model, so `_applyResumeSelection` puts
+  back the last model and level the mirror records as chosen
+  (`readAcpMirrorChoice`) before the relay binds its socket. Values agy only
+  reported (launch defaults, imports) are written `chosen: false` and never
+  restored; `/restart` passes the running model as `--observed-model`, used only
+  without a recorded choice. A model that is refused or unconfirmed leaves a
+  visible `model-warning` transcript note naming the wanted and actual models,
+  and the recorded choice stands. `/api/usage-limits` runs
   `agy -p /usage --output-format json` (zero-turn CLI builtin) and pairs its
   Gemini buckets with the tier name saved in `~/.pi/dish/agy/tier.json` on ACP
   session open. Both commands strip ambient `GEMINI_API_KEY`/`GOOGLE_*`.

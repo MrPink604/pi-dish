@@ -6,6 +6,7 @@ interface RelayOptions {
     file?: string;
     model?: string;
     thinking?: string;
+    observedModel?: string;
 }
 declare function parseRelayArgs(argv: readonly string[]): RelayOptions;
 export { parseRelayArgs };

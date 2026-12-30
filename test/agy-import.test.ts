@@ -142,6 +142,25 @@ test('re-imports a stale mirror and keeps the previous transcript and sidecar', 
   assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /prompt from before the import/);
 });
 
+test('a re-import keeps the chosen model, not the one agy loaded the conversation with', async () => {
+  const id = crypto.randomUUID();
+  const { file } = seedStaleMirror(id);
+  const at = new Date(Date.now() - 60 * 60_000).toISOString();
+  // Entries from before the `chosen` marker.
+  fs.appendFileSync(file, [
+    { type: 'model_change', id: 'm', parentId: 'old-user-entry', timestamp: at, modelId: 'gemini-4-argon', provider: 'google-antigravity' },
+    { type: 'thinking_level_change', id: 't', parentId: 'm', timestamp: at, thinkingLevel: 'high' },
+  ].map(entry => JSON.stringify(entry) + '\n').join(''));
+  mockAgyList([{ sessionId: id, cwd: workDir, title: 'Stale', updatedAt: new Date().toISOString() }]);
+  await importer.createAgyImportRuntime({ log: () => {} }).run('test');
+  assert.deepEqual(transcript.readAcpMirrorChoice(file), { model: 'gemini-4-argon', thinking: 'high' });
+
+  // An unmarked import starts with agy's report; only what follows was chosen.
+  const lines = entries(file).filter(entry => entry.chosen !== true).map(({ chosen: _chosen, ...entry }) => JSON.stringify(entry));
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  assert.deepEqual(transcript.readAcpMirrorChoice(file), { model: null, thinking: null });
+});
+
 test('skips conversations that a live relay already owns', async (t) => {
   const live = await acp.createAcpSession({
     cwd: workDir,
