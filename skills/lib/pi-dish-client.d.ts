@@ -50,6 +50,8 @@ export interface FleetHost {
     hostId?: unknown;
     self?: unknown;
     reachable?: unknown;
+    /** No answer yet, but not down either: neither `reachable` nor `capabilities` is known. */
+    unconfirmed?: unknown;
     error?: unknown;
     capabilities?: unknown;
 }
@@ -204,7 +206,7 @@ declare function fleetCallerId(sessionId: unknown): string;
  * and any match on this host's own entry mean local (no proxy prefix).
  */
 declare function resolveHostPart(base: string, hostPart: string | null): Promise<ResolvedHost>;
-/** The fleet entry a `--host NAME` flag names, when the fleet is readable. */
+/** The fleet entry a `--host NAME` flag names, when the fleet is readable and that host has answered it. */
 declare function entryForHostName(base: string, host: unknown): Promise<FleetHost | null>;
 /**
  * Resolve locally for hosts that predate /api/sessions/resolve or its ref

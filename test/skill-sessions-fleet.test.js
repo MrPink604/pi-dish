@@ -194,7 +194,7 @@ test('hosts lists self and every remote, with reachability and capabilities', as
     // An unreachable host is listed with its classified reason, not hidden.
     const downFields = downLine.split('\t');
     assert.equal(downFields[0], 'down');
-    assert.equal(downFields[1], 'unreachable:connection_refused');
+    assert.match(downFields[1], /^(?:unconfirmed|unreachable):connection_refused$/);
     assert.equal(downFields[3], '-', 'nothing is claimed for a host that did not answer');
     assert.match((0, test_types_js_1.present)(lines.at(-1)), /^# Add --host <name>/);
     const parsed = (0, test_types_js_1.record)(JSON.parse((await runCli(['hosts', '--json'])).stdout));

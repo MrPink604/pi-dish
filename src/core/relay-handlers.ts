@@ -332,7 +332,10 @@ interface FleetHostEntry {
   name: string | null;
   base: string;
   kind?: Remote['kind'];
-  reachable: boolean;
+  /** Absent while `unconfirmed`: clients read a missing value as not contacted yet. */
+  reachable?: boolean;
+  /** The host has not answered this hub, and has not failed long enough to be down. */
+  unconfirmed?: true;
   hostId?: string;
   label?: string;
   version?: string | null;
@@ -490,8 +493,9 @@ const MAX_DIALS = 4;
 // A gateway's own answer says nothing about the host behind it.
 const GATEWAY_STATUSES = new Set([502, 503, 504]);
 
-/** GETs that act on the host: this one claims a pending review answer. */
-const ACTING_GET_RE = /\/reviews\/[^/]+\/wait(?:\?|$)/;
+// Reads known to change nothing on the host, spelled as pi-dish clients spell
+// them. Any other path, however close, is sent once.
+const REPEATABLE_READ_RE = /^\/api\/(?:host(?:\/health)?|search|session-spawns\/[^/?]+|sessions(?:\/resolve|\/[^/?]+\/(?:messages(?:\/[^/?]+\/(?:images|media)\/[^/?]+)?|tree|stats|lineage|related|artifacts|search|files|file(?:\/content)?|diff(?:\/patch)?))?)(?:\?|$)/;
 const isRead = (method: string) => method === 'GET' || method === 'HEAD';
 
 interface HostRelay {
@@ -526,6 +530,7 @@ function relayToHost(remote: Remote, relay: HostRelay): (options?: { evenIfSent:
   let settled = false;
   let nextDial: NodeJS.Timeout | undefined;
   let deadline: NodeJS.Timeout | undefined;
+  let lastReason: unknown;
 
   const timedOut = () => Object.assign(new Error('relay timeout'), { code: 'ETIMEDOUT' });
   const settle = () => {
@@ -538,8 +543,16 @@ function relayToHost(remote: Remote, relay: HostRelay): (options?: { evenIfSent:
   const dialAt = (at: number): boolean => {
     if (dials >= maxDials || at - begunAt > timeoutMs - CONNECT_TIMEOUT_MS || remoteHosts.isDown(remote)) return false;
     clearTimeout(nextDial);
-    nextDial = setTimeout(dial, at - Date.now());
+    nextDial = setTimeout(redial, at - Date.now());
     return true;
+  };
+  // The host may have been marked down, removed or repointed while this waited.
+  // A replacement endpoint never receives a request meant for the old one.
+  const redial = () => {
+    if (!remoteHosts.isDown(remote) && remoteHosts.getRemote(remote.name) === remote) { dial(); return; }
+    if (live.size) return;
+    settle();
+    relay.onFailure(lastReason, sent);
   };
 
   function dial(): void {
@@ -586,6 +599,7 @@ function relayToHost(remote: Remote, relay: HostRelay): (options?: { evenIfSent:
         clearTimeout(connectTimer);
         if (settled) return;
         if (request) live.delete(request);
+        lastReason = reason;
         remoteHosts.noteTransportFailure(remote, reason, startedAt);
         // Failed ssh setup keeps its own backoff; a write that went out may have run.
         const retry = request !== null && (!opened || repeatable)
@@ -847,9 +861,8 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     const headers = hook ? { ...baseHeaders, 'accept-encoding': 'identity' } : baseHeaders;
     const targetPath = override.path ?? withoutHubTickets(`/api${req.url}`);
     const timeoutMs = override.timeoutMs ?? proxyResponseTimeoutMs;
-    // When in doubt a request is not repeatable: computer-use calls and any
-    // request with a body (consumed by its first send) go out once.
-    const repeatable = isRead(req.method) && !override.cuResponseKind && !ACTING_GET_RE.test(targetPath)
+    // A request with a body is consumed by its first send, so it goes out once.
+    const repeatable = isRead(req.method) && REPEATABLE_READ_RE.test(targetPath)
       && req.headers['transfer-encoding'] === undefined && !Number(req.headers['content-length'] ?? 0);
     const cancel = relayToHost(remote, {
       method: req.method, path: targetPath, headers, timeoutMs, repeatable,
@@ -903,6 +916,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     });
     // A half-uploaded body is cut; a whole request already sent runs on without its client.
     req.on('aborted', () => cancel({ evenIfSent: true }));
+    // A computer-use body was read before this, so only 'close' tells that its client left.
     res.on('close', () => cancel());
   }
 
@@ -1257,7 +1271,10 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
       reachable: true,
     }];
     for (const [remote, probe] of probes) {
-      const entry: FleetHostEntry = { name: remote.name, base: `/hosts/${remote.name}`, kind: remote.kind, reachable: !!probe.reachable };
+      const entry: FleetHostEntry = {
+        name: remote.name, base: `/hosts/${remote.name}`, kind: remote.kind,
+        ...(probe.reachable || remoteHosts.isDown(remote) ? { reachable: probe.reachable } : { unconfirmed: true }),
+      };
       if (probe.reachable && probe.descriptor) {
         entry.hostId = probe.descriptor.hostId;
         entry.label = probe.descriptor.label || remote.name;

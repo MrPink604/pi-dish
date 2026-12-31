@@ -560,7 +560,7 @@ async function entryForHostName(base, host) {
   }
   const hosts = await fleetHosts(base);
   const entry = hosts ? hosts.find((h) => fleetHost(h).name === host) : null;
-  return entry ? fleetHost(entry) : null;
+  return entry && !fleetHost(entry).unconfirmed ? fleetHost(entry) : null;
 }
 function ambiguousRefError(ref, matches) {
   const lines = (matches || []).map((m) => {

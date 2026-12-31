@@ -535,7 +535,7 @@ const AGENT_CAPABILITIES = ['sessions', 'search', 'spawns', 'comments', 'pages',
 function hostLine(value) {
     const host = core.fleetHost(value);
     const name = host.self ? '(self)' : host.name;
-    const state = host.reachable ? 'reachable' : `unreachable:${host.error || 'unknown'}`;
+    const state = host.reachable ? 'reachable' : `${host.unconfirmed ? 'unconfirmed' : 'unreachable'}:${host.error || 'unknown'}`;
     const capabilities = host.capabilities
         ? (AGENT_CAPABILITIES.filter(key => core.record(host.capabilities)[key]).join(',') || 'none')
         : '-';

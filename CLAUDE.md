@@ -2079,7 +2079,9 @@ Raw API, public artifact and parsed comment relays remain separate policies.
   black-holes the connect, so every request would otherwise burn a connect
   timeout. `relayToHost` rides out a pause: any request is redialed while its
   connection never opened (nothing is written before that); after that only
-  a repeatable read gets one duplicate, and a write reports `outcome: 'unknown'`.
+  a read on the `REPEATABLE_READ_RE` allowlist gets one duplicate, and a write
+  reports `outcome: 'unknown'`. An `/api/hosts` row for a host that has never
+  answered this hub and is not down has `unconfirmed: true` and no `reachable`.
   Success only clears the failure count after `STABLE_RESET_MS` (30s) of
   continuous reachability — a flapper must keep climbing the ladder, not
   reset it to the 3s rung on every brief recovery.

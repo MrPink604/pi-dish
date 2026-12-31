@@ -777,7 +777,8 @@ test('GET /api/hosts lists self first, then every configured remote', async () =
   // An unreachable peer is reported, with a classified reason and no raw
   // socket/ssh text.
   const down = present(hosts.find(host => host.name === 'down'));
-  assert.equal(down.reachable, false);
+  assert.equal(down.reachable, undefined, 'one failure right after boot is not down');
+  assert.equal(down.unconfirmed, true);
   assert.equal(down.hostId, undefined);
   assert.match(String(down.error), /^[a-z_]+$/);
   assert.equal(down.error, 'connection_refused');
@@ -1164,7 +1165,8 @@ test('a failing ssh forward is reported as a class, never as its stderr', async 
   const hostBody = record(await (await fetch(`${sshHub.base}/api/hosts`)).json());
   const hosts = records(hostBody.hosts);
   const work = present(hosts.find(host => host.name === 'work'));
-  assert.equal(work.reachable, false);
+  assert.equal(work.reachable, undefined);
+  assert.equal(work.unconfirmed, true);
   assert.equal(work.error, 'ssh_auth_failed');
 
   const proxied = await fetch(`${sshHub.base}/hosts/work/api/sessions`);
@@ -1610,7 +1612,8 @@ test('a failed request leaves the peer open, and a restarting peer is ridden out
   const peerUp = http.createServer((req, res) => {
     if (req.method === 'POST') spawns++;
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ awake: true }));
+    // The hub's own confirmation probe must see a pi-dish, or it marks the host down.
+    res.end(JSON.stringify(req.url === '/api/host' ? { hostId: 'flap' } : { awake: true }));
   });
   closables.push(peerUp);
   await listenHttp(peerUp, port);
@@ -1620,6 +1623,27 @@ test('a failed request leaves the peer open, and a restarting peer is ridden out
   const recovered = await fetch(`${breakerHub.base}/hosts/flap/api/sessions`);
   assert.equal(recovered.status, 200);
   assert.deepEqual(await recovered.json(), { awake: true });
+});
+
+test('after a hub restart a host that misses its first probe is listed as unconfirmed until it is really down', { timeout: 60_000 }, async () => {
+  const peer = http.createServer((req, res) => { if (req.url !== '/api/host') res.end('{}'); });
+  closables.push(peer);
+  const home = makeHome();
+  writeSettings(home, { remotes: [{ name: 'fresh', url: `http://127.0.0.1:${await listenHttp(peer)}` }] });
+  const freshHub = await boot(home);
+  const row = async () => {
+    const hosts = records(record(await (await fetch(`${freshHub.base}/api/hosts`)).json()).hosts);
+    return present(hosts.find(host => host.name === 'fresh'));
+  };
+  const listing = row();
+  assert.equal((await fetch(`${freshHub.base}/hosts/fresh/api/sessions`)).status, 200);
+  assert.deepEqual(await listing, { name: 'fresh', base: '/hosts/fresh', kind: 'direct', unconfirmed: true, error: 'timeout' });
+
+  const deadline = Date.now() + 40_000;
+  let last = await row();
+  while (last.unconfirmed && Date.now() < deadline) last = await row();
+  assert.equal(last.reachable, false);
+  assert.equal(last.unconfirmed, undefined);
 });
 
 test('peer-proxied SSE streams forward ?delta=1 to new peers and degrade cleanly for old peers', async () => {

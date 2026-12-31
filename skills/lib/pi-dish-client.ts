@@ -58,6 +58,8 @@ export interface FleetHost {
   hostId?: unknown;
   self?: unknown;
   reachable?: unknown;
+  /** No answer yet, but not down either: neither `reachable` nor `capabilities` is known. */
+  unconfirmed?: unknown;
   error?: unknown;
   capabilities?: unknown;
 }
@@ -523,7 +525,7 @@ async function resolveHostPart(base: string, hostPart: string | null): Promise<R
   return { host: resolved.self ? null : resolved.name, entry: resolved };
 }
 
-/** The fleet entry a `--host NAME` flag names, when the fleet is readable. */
+/** The fleet entry a `--host NAME` flag names, when the fleet is readable and that host has answered it. */
 async function entryForHostName(base: string, host: unknown): Promise<FleetHost | null> {
   if (!host) {
     const hosts = await fleetHosts(base);
@@ -532,7 +534,7 @@ async function entryForHostName(base: string, host: unknown): Promise<FleetHost 
   }
   const hosts = await fleetHosts(base);
   const entry = hosts ? hosts.find((h) => fleetHost(h).name === host) : null;
-  return entry ? fleetHost(entry) : null;
+  return entry && !fleetHost(entry).unconfirmed ? fleetHost(entry) : null;
 }
 
 function ambiguousRefError(ref: unknown, matches: readonly SessionRow[] | null | undefined) {
