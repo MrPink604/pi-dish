@@ -11,6 +11,7 @@ import http = require('node:http');
 import https = require('node:https');
 import path = require('node:path');
 import type { Readable, Writable } from 'node:stream';
+import { recordDiagnostic } from './diagnostic-log';
 import { dishDir, readStore } from './dish-store';
 import { hostBundle, type HostBundle } from './host-bundle';
 import { readVapidKeys } from './push-notifications';
@@ -860,7 +861,9 @@ function probeNow(remote: Remote): Promise<ProbeResult> {
 function logTransition(event: 'host_down' | 'host_up', st: ProbeSlot, error: unknown, now: number): void {
   const code = typeof error === 'string' && /^[a-z0-9_]{1,40}$/.test(error) ? error : 'unreachable';
   const { count = 0, first = now } = st.streak ?? {};
-  console.error(`[hosts] ${JSON.stringify({ event, host: st.remote.name, failures: count, spanMs: now - first, code })}`);
+  const entry = { event, host: st.remote.name, failures: count, spanMs: now - first, code };
+  console.error(`[hosts] ${JSON.stringify(entry)}`);
+  recordDiagnostic(entry);
 }
 
 function recordSuccess(st: ProbeSlot, at: number): void {

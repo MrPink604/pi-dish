@@ -948,9 +948,8 @@ through this path. Both rely on `tmux -N`, available since tmux 3.2.
 It exits `0` if the probe succeeds and `1` otherwise; it does not need Tailscale
 or tmux. Status is a liveness check, not a deployment readiness check.
 
-The server logs to its tmux pane, which every restart replaces. Its host
-up/down and event-loop delay lines are also copied to the systemd user journal,
-when there is one: `journalctl --user -t pi-dish-server`.
+The server records hosts going down or recovering and event-loop delays over
+500 ms in `~/.pi/dish/logs/diagnostics.jsonl` (owner-only, rotated to `.1` at 1 MB).
 
 For deployment, probe `GET /api/ready` on the server (for example,
 `curl --fail-with-body http://127.0.0.1:3333/api/ready`). Like `/api/host`,

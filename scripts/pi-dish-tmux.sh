@@ -151,32 +151,6 @@ start_tmux_server() {
   tmux "$@"
 }
 
-# Copy the server's own diagnostics from its pane to the user journal, which
-# outlives the pane. The pane also carries agent stderr, and journals get
-# forwarded, so only whole lines of the exact shapes logTransition()
-# (remote-hosts.ts) and watchEventLoopDelay() (event-loop-delay.ts) print pass,
-# without the carriage returns and colours around them. Best effort: never fails
-# a start. The filter exits when the pane closes.
-attach_diagnostic_journal() {
-  local noise='(\x1b\[[0-9;]*m|\r)*' int='[0-9]{1,16}'
-  local host="\\[hosts\\] \\{\"event\":\"host_(down|up)\",\"host\":\"[a-z0-9][a-z0-9-]{0,31}\",\"failures\":$int,\"spanMs\":-?$int,\"code\":\"[a-z0-9_]{1,40}\"\\}"
-  local loop="\\{\"event\":\"event-loop-delay\",\"ms\":$int\\}"
-  # tmux expands % and # sequences, then runs this with sh -c: keep both
-  # characters, single quotes and host-specific values out of it.
-  local filter="LC_ALL=C sed -unE 's/^$noise($host|$loop)$noise\$/\\2/p' | systemd-cat -t pi-dish-server"
-  local skipped=
-
-  # Opening a pipe replaces the pane's current one, and -o would close it.
-  if [[ $(tmux display-message -p -t "$target" '#{pane_pipe}' 2>/dev/null) != 0 ]]; then
-    skipped='pane is already piped or gone'
-  elif ! timeout 2 systemd-cat -t pi-dish-server true >/dev/null 2>&1; then
-    skipped='systemd-cat or the journal is unavailable'
-  elif ! tmux pipe-pane -t "$target" "$filter" 2>/dev/null; then
-    skipped='tmux pipe-pane failed'
-  fi
-  [[ -z $skipped ]] || echo "pi-dish-tmux.sh: diagnostics not copied to the journal: $skipped" >&2
-}
-
 start_service() {
   local bootstrap_session= rc=0
 
@@ -208,7 +182,6 @@ start_service() {
       (cd / && start_tmux_server new-session -d -s "$session" -n "$window" -c "$root" \
         -e "PI_DISH_ENV_FILE=$env_file" "$runner")
     fi
-    attach_diagnostic_journal || true
     wait_until_healthy || rc=$?
   fi
 

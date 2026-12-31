@@ -99,6 +99,7 @@
     "test/omp-models.test.ts",
     "test/session-worktree.test.ts",
     "test/alert-intake.test.ts",
-    "test/plan-limits.test.ts"
+    "test/plan-limits.test.ts",
+    "test/diagnostic-log.test.ts"
   ]
 }

@@ -88,6 +88,7 @@ import { createSessionDelete } from './session-delete';
 import { createUploadHandlers, uploadMaxBytes } from './upload-handlers';
 import { createComposerDraftHandlers } from './composer-drafts';
 import { createOmpModelsHandlers } from './omp-models';
+import { startDiagnosticLog } from './diagnostic-log';
 import { watchEventLoopDelay } from './event-loop-delay';
 import { errorMessage, errorStatus, logSafeErrorMessage, requestBody, type ApplicationRequest, type ApplicationResponse } from './http-boundary';
 import type { NextFunction } from 'express';
@@ -1762,6 +1763,7 @@ export function startServer(rootDirectory: string): Server {
           }
         } catch (error) { console.error(`[cu-vault-fill] ${errorMessage(error)}`); }
       }
+      startDiagnosticLog();
       watchEventLoopDelay();
       // Prime roots live in the daemon roster, not the bridge registry, so poll it.
       getPrimeDaemon().start();
