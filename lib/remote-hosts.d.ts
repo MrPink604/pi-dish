@@ -22,6 +22,8 @@ export interface RemoteRequestOptions {
     path?: string;
     headers?: http.OutgoingHttpHeaders;
     upgrade?: boolean;
+    /** Direct remotes only: never reuse a pooled socket, whose silence proves nothing. */
+    freshConnection?: boolean;
 }
 export interface RemoteDescriptor {
     hostId: string;
@@ -38,6 +40,8 @@ export interface UnreachableProbeResult {
     reachable: false;
     error: unknown;
     at: number;
+    /** The host itself refused or is no pi-dish: a fact, not a pause to ride out. */
+    answered?: true;
 }
 export type ProbeResult = ReachableProbeResult | UnreachableProbeResult;
 export type ReachabilityResult = ProbeResult & {
@@ -51,6 +55,7 @@ export interface TransportError extends Error {
 }
 export type SshErrorCode = 'ssh_host_key_failed' | 'ssh_auth_failed' | 'ssh_dns_failed' | 'ssh_connection_refused' | 'ssh_timeout' | 'ssh_forward_failed' | 'ssh_unreachable' | 'ssh_failed';
 export declare const DEFAULT_REMOTE_PORT = 3333;
+export declare const DOWN_SPAN_MS = 8000;
 export declare const BACKOFF_LADDER: number[];
 export declare const STABLE_RESET_MS = 30000;
 export declare const DEPLOY_IDLE_MS: number;
@@ -92,8 +97,9 @@ export declare function shutdown(): void;
  */
 export declare function request(target: Remote | string, options?: RemoteRequestOptions): Promise<http.ClientRequest>;
 /**
- * Memoized for PROBE_TTL_MS on success; a failure stands until the backoff
- * ladder's next slot, so poll-driven callers can ask freely.
+ * Memoized for PROBE_TTL_MS on success; once the host is down, the failure
+ * stands until the backoff ladder's next slot, so poll-driven callers can ask
+ * freely. Until then a failed probe answers with the last good descriptor.
  */
 export declare function probe(target: Remote | string, { force }?: ProbeOptions): Promise<ProbeResult>;
 /**
@@ -107,8 +113,9 @@ export declare function isAwake(target: Remote | string): boolean;
 export declare function noteRemoteWorking(target: Remote | string, at?: number): void;
 /** Pure in-memory check (never dials): true if any configured remote saw recent session work through this hub. */
 export declare function hasRecentRemoteWork(windowMs: number, now?: number): boolean;
-/**
- * Real traffic failures (the /hosts proxy's dials) overwrite a cached reachable
- * result and advance the same ladder a failed probe would.
- */
-export declare function noteTransportFailure(target: Remote | string, code?: unknown): void;
+/** Real traffic failures (the /hosts proxy's dials) count exactly like a failed probe. */
+export declare function noteTransportFailure(target: Remote | string, code?: unknown, startedAt?: number): void;
+/** The host answered real traffic. Only a probe lifts a refusal the host itself gave. */
+export declare function noteTransportSuccess(target: Remote | string): void;
+/** Confirmed down and not heard from since, even if its backoff slot has expired. */
+export declare function isDown(target: Remote | string): boolean;

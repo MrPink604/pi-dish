@@ -363,6 +363,12 @@ async function withFakeClock<T>(fn: (advance: (milliseconds: number) => void) =>
   try { return await fn((milliseconds: number) => { now += milliseconds; }); } finally { Date.now = realNow; }
 }
 
+/** Two failed attempts far enough apart to confirm the host down. */
+function failAcrossSpan(target: import('../lib/remote-hosts.js').Remote | string, code: string): void {
+  remoteHosts.noteTransportFailure(target, code, Date.now() - remoteHosts.DOWN_SPAN_MS);
+  remoteHosts.noteTransportFailure(target, code);
+}
+
 /** The slot the breaker is currently holding, i.e. which ladder rung it is on. */
 function heldSlot(name: string) {
   const state = remoteHosts.reachability(name);
@@ -377,7 +383,7 @@ test('reachability() is a pure cache read that expires on the ladder', async () 
       assert.equal(remoteHosts.reachability('peer'), null);
       assert.equal(remoteHosts.reachability('nobody'), null);
 
-      remoteHosts.noteTransportFailure('peer', 'timeout');
+      failAcrossSpan('peer', 'timeout');
       const down = present(remoteHosts.reachability('peer'));
       assert.equal(down.reachable, false);
       if (down.reachable) throw new Error('failed peer unexpectedly reachable');
@@ -408,7 +414,7 @@ test('a flapping peer climbs the ladder; only sustained health resets it', async
 
   await withHomeAsync({ remotes: [{ name: 'flapper', url: `http://127.0.0.1:${port}` }] }, async () => {
     await withFakeClock(async advance => {
-      remoteHosts.noteTransportFailure('flapper', 'timeout');
+      failAcrossSpan('flapper', 'timeout');
       remoteHosts.noteTransportFailure('flapper', 'timeout');
       assert.equal(heldSlot('flapper'), remoteHosts.BACKOFF_LADDER[1]);
 
@@ -416,15 +422,77 @@ test('a flapping peer climbs the ladder; only sustained health resets it', async
       advance(1000);
       assert.equal((await remoteHosts.probe('flapper', { force: true })).reachable, true);
       // Up for one second, then down again: the ladder must remember.
-      remoteHosts.noteTransportFailure('flapper', 'timeout');
+      advance(remoteHosts.DOWN_SPAN_MS);
+      failAcrossSpan('flapper', 'timeout');
       assert.equal(heldSlot('flapper'), remoteHosts.BACKOFF_LADDER[2], 'a brief recovery must not forgive the failures');
 
       assert.equal((await remoteHosts.probe('flapper', { force: true })).reachable, true);
       advance(remoteHosts.STABLE_RESET_MS + 1000);
       assert.equal((await remoteHosts.probe('flapper', { force: true })).reachable, true);
-      remoteHosts.noteTransportFailure('flapper', 'timeout');
+      advance(remoteHosts.DOWN_SPAN_MS);
+      failAcrossSpan('flapper', 'timeout');
       assert.equal(heldSlot('flapper'), remoteHosts.BACKOFF_LADDER[0], 'sustained health starts the ladder over');
     });
+  });
+});
+
+test('a host is marked down only by failures spanning the window with no success between', async t => {
+  const lines: string[] = [];
+  t.mock.method(console, 'error', (line: unknown) => { lines.push(String(line)); });
+  await withHomeAsync({ remotes: [{ name: 'span', url: 'http://127.0.0.1:1/' }] }, async () => {
+    await withFakeClock(async advance => {
+      const isOpen = () => remoteHosts.reachability('span') === null && !remoteHosts.isDown('span');
+      // One timeout, then a burst lost together, whatever each one's own limit.
+      const burst = Date.now();
+      remoteHosts.noteTransportFailure('span', 'timeout', burst);
+      assert.ok(isOpen(), 'a single timeout');
+      advance(15_000);
+      for (let i = 0; i < 5; i++) remoteHosts.noteTransportFailure('span', 'timeout', burst);
+      assert.ok(isOpen(), 'concurrent failures are one event');
+
+      // A success clears the streak, and an attempt begun before it proves nothing.
+      remoteHosts.noteTransportSuccess('span');
+      remoteHosts.noteTransportFailure('span', 'timeout', burst);
+      advance(1);
+      remoteHosts.noteTransportFailure('span', 'timeout');
+      advance(remoteHosts.DOWN_SPAN_MS - 1);
+      remoteHosts.noteTransportFailure('span', 'timeout');
+      assert.ok(isOpen(), 'just short of the span');
+      assert.deepEqual(lines, []);
+
+      advance(1);
+      remoteHosts.noteTransportFailure('span', 'secret http://host/?token=x');
+      assert.equal(present(remoteHosts.reachability('span')).reachable, false);
+      advance(remoteHosts.BACKOFF_LADDER[0]);
+      assert.equal(remoteHosts.reachability('span'), null);
+      assert.ok(remoteHosts.isDown('span'), 'an expired slot is not a recovery');
+      remoteHosts.noteTransportSuccess('span');
+      assert.ok(isOpen());
+      assert.deepEqual(lines.map(line => JSON.parse(line.replace(/^\[hosts\] /, ''))), [
+        { event: 'host_down', host: 'span', failures: 3, spanMs: 8000, code: 'unreachable' },
+        { event: 'host_up', host: 'span', failures: 3, spanMs: 11_000, code: 'unreachable' },
+      ]);
+    });
+  });
+});
+
+test('a silent host keeps its last descriptor through a pause, is confirmed down without traffic, and recovers', { timeout: 60_000 }, async () => {
+  let silent = false;
+  const server = http.createServer((_req, res) => { if (!silent) res.end(JSON.stringify({ hostId: 'pausing' })); });
+  closables.push(server);
+  await withHomeAsync({ remotes: [{ name: 'pausing', url: `http://127.0.0.1:${await listenHttp(server)}` }] }, async () => {
+    assert.equal((await remoteHosts.probe('pausing')).reachable, true);
+    silent = true;
+    const started = Date.now();
+    assert.equal((await remoteHosts.probe('pausing', { force: true })).reachable, true, 'one lost probe');
+    // No further traffic: the hub confirms on its own.
+    while (!remoteHosts.isDown('pausing') && Date.now() - started < 40_000) await new Promise(resolve => setTimeout(resolve, 50));
+    const took = Date.now() - started;
+    assert.ok(took >= remoteHosts.DOWN_SPAN_MS && took < 30_000, `confirmed down after ${took}ms`);
+    assert.equal((await remoteHosts.probe('pausing')).reachable, false);
+    silent = false;
+    assert.equal((await remoteHosts.probe('pausing', { force: true })).reachable, true);
+    assert.equal(remoteHosts.isDown('pausing'), false);
   });
 });
 
@@ -453,9 +521,9 @@ test('equivalent endpoints share probes, but a credential change retires even a 
     assert.equal('error' in denied && denied.error, 'unauthorized');
     writeSettings(home, { remotes: [original] });
     assert.equal((await remoteHosts.probe('lab')).reachable, true);
-    remoteHosts.noteTransportFailure(old, 'timeout');
+    failAcrossSpan(old, 'timeout');
     const detached = { ...old, token: ECHO_TOKEN };
-    remoteHosts.noteTransportFailure(detached, 'timeout');
+    failAcrossSpan(detached, 'timeout');
     assert.equal(remoteHosts.reachability(detached)?.reachable, false);
     assert.equal((await remoteHosts.probe('lab')).reachable, true);
     assert.equal(calls, 3, 'neither a late failure nor a detached object can evict the replacement probe');
@@ -473,7 +541,7 @@ test('a new SSH destination, bind address, port or deployment starts with a fres
     ]) {
       writeSettings(home, { remotes: [{ name: 'lab', ...endpoint }] });
       assert.equal(remoteHosts.reachability('lab'), null);
-      remoteHosts.noteTransportFailure('lab', 'timeout');
+      failAcrossSpan('lab', 'timeout');
       assert.equal(heldSlot('lab'), remoteHosts.BACKOFF_LADDER[0]);
     }
     writeSettings(home, { remotes: [] });
@@ -1518,8 +1586,8 @@ test('a hub token gates /hosts/* exactly like /api/*', async () => {
   assert.equal((await fetch(`${gated.base}/hosts/peer/api/sessions/nope/stream?ticket=not-a-ticket`)).status, 401);
 });
 
-test('the proxy trips a breaker on a down peer and re-dials when the slot expires', async () => {
-  // Its own hub, so the ladder position is exactly what this test put there.
+test('a failed request leaves the peer open, and a restarting peer is ridden out', async () => {
+  // Its own hub, so the failure streak is exactly what this test put there.
   // Hold the port bound without listen() until the peer actually comes up so
   // neither breakerHub nor parallel tests can steal it before the first dial.
   const flap = await reserveRefusedPort();
@@ -1528,30 +1596,27 @@ test('the proxy trips a breaker on a down peer and re-dials when the slot expire
   writeSettings(home, { remotes: [{ name: 'flap', url: `http://127.0.0.1:${port}` }] });
   const breakerHub = await boot(home);
 
-  const started = Date.now();
   const first = await fetch(`${breakerHub.base}/hosts/flap/api/sessions`);
   assert.equal(first.status, 502);
   const body = record(await first.json());
   assert.equal(body.host, 'flap');
   assert.equal(body.reason, 'connection_refused');
 
-  // The peer comes up immediately - and is still refused, because the answer
-  // now comes from the cached failure rather than a dial.
+  // Sent while the peer still refuses: it is dialed again once the peer listens.
+  const riding = fetch(`${breakerHub.base}/hosts/flap/api/sessions/new`, { method: 'POST', body: 'spawn' });
+  await new Promise(resolve => setTimeout(resolve, 200));
   await flap.release();
+  let spawns = 0;
   const peerUp = http.createServer((req, res) => {
+    if (req.method === 'POST') spawns++;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ awake: true }));
   });
   closables.push(peerUp);
   await listenHttp(peerUp, port);
 
-  const shorted = await fetch(`${breakerHub.base}/hosts/flap/api/sessions`);
-  assert.equal(shorted.status, 502, 'a known-down peer is not dialed again inside its slot');
-  assert.equal(record(await shorted.json()).reason, 'connection_refused');
-
-  // Nothing else expires the breaker: the ladder slot does.
-  const elapsed = Date.now() - started;
-  await new Promise((r) => setTimeout(r, Math.max(0, remoteHosts.BACKOFF_LADDER[0] - elapsed) + 400));
+  assert.equal((await riding).status, 200);
+  assert.equal(spawns, 1);
   const recovered = await fetch(`${breakerHub.base}/hosts/flap/api/sessions`);
   assert.equal(recovered.status, 200);
   assert.deepEqual(await recovered.json(), { awake: true });

@@ -480,6 +480,136 @@ export function relayFirstResponse(
   }).catch(error);
 }
 
+// Riding out a short pause (an event-loop stall, a Tailscale path switch) inside
+// the caller's time limit: a connection not open after CONNECT_TIMEOUT_MS is
+// redialed, a refused one after REDIAL_SPACING_MS. No dial starts with less than
+// CONNECT_TIMEOUT_MS of the limit left.
+const CONNECT_TIMEOUT_MS = 3000;
+const REDIAL_SPACING_MS = 1000;
+const MAX_DIALS = 4;
+// A gateway's own answer says nothing about the host behind it.
+const GATEWAY_STATUSES = new Set([502, 503, 504]);
+
+/** GETs that act on the host: this one claims a pending review answer. */
+const ACTING_GET_RE = /\/reviews\/[^/]+\/wait(?:\?|$)/;
+const isRead = (method: string) => method === 'GET' || method === 'HEAD';
+
+interface HostRelay {
+  method: string;
+  path: string;
+  headers: OutgoingHttpHeaders;
+  timeoutMs: number;
+  /** Running it twice changes nothing on the host. */
+  repeatable: boolean;
+  /** Writes the request. Called once a connection is open, so before it nothing can have run. */
+  send(upstream: ClientRequest): void;
+  respond(peerRes: IncomingMessage): void;
+  /** `sent`: the request went out on an open connection, so it may have run. */
+  onFailure(reason: unknown, sent: boolean): void;
+}
+
+/**
+ * One relayed request, redialed while its connection never opened. After that
+ * only a repeatable request gets another try: one duplicate for its last
+ * CONNECT_TIMEOUT_MS, beside the first, whichever answers first winning. Every
+ * attempt feeds the host's reachability. The returned function drops the
+ * request when its client left.
+ */
+function relayToHost(remote: Remote, relay: HostRelay): (options?: { evenIfSent: boolean }) => void {
+  const { timeoutMs, repeatable } = relay;
+  const live = new Set<ClientRequest>();
+  // A host already down gets one try per backoff slot, not a full ride-out.
+  const maxDials = remoteHosts.isDown(remote) ? 1 : MAX_DIALS;
+  let dials = 0;
+  let begunAt = 0;
+  let sent = false;
+  let settled = false;
+  let nextDial: NodeJS.Timeout | undefined;
+  let deadline: NodeJS.Timeout | undefined;
+
+  const timedOut = () => Object.assign(new Error('relay timeout'), { code: 'ETIMEDOUT' });
+  const settle = () => {
+    settled = true;
+    clearTimeout(nextDial);
+    clearTimeout(deadline);
+    for (const upstream of live) upstream.destroy();
+    live.clear();
+  };
+  const dialAt = (at: number): boolean => {
+    if (dials >= maxDials || at - begunAt > timeoutMs - CONNECT_TIMEOUT_MS || remoteHosts.isDown(remote)) return false;
+    clearTimeout(nextDial);
+    nextDial = setTimeout(dial, at - Date.now());
+    return true;
+  };
+
+  function dial(): void {
+    dials++;
+    const startedAt = Date.now();
+    let request: ClientRequest | null = null;
+    let opened = false;
+    let connectTimer: NodeJS.Timeout | undefined;
+    relayFirstResponse(
+      remoteHosts.request(remote, {
+        method: relay.method, path: relay.path, headers: relay.headers, freshConnection: !repeatable,
+      }),
+      timeoutMs,
+      (upstream) => {
+        if (settled) { upstream.destroy(); return; }
+        request = upstream;
+        live.add(upstream);
+        // The clock starts here: an ssh forward's own setup has its own limits.
+        if (!begunAt) {
+          begunAt = Date.now();
+          if (repeatable) deadline = setTimeout(() => { for (const one of live) one.destroy(timedOut()); }, timeoutMs);
+        }
+        connectTimer = setTimeout(() => upstream.destroy(timedOut()), CONNECT_TIMEOUT_MS);
+        const open = () => {
+          clearTimeout(connectTimer);
+          if (settled || upstream.destroyed) return;
+          opened = sent = true;
+          relay.send(upstream);
+          const duplicateAt = begunAt + timeoutMs - CONNECT_TIMEOUT_MS;
+          if (repeatable && live.size === 1 && duplicateAt > Date.now()) dialAt(duplicateAt);
+        };
+        const onSocket = (socket: Socket) => { if (socket.connecting) socket.once('connect', open); else open(); };
+        if (upstream.socket) onSocket(upstream.socket);
+        else upstream.once('socket', onSocket);
+      },
+      (peerRes) => {
+        if (!GATEWAY_STATUSES.has(peerRes.statusCode ?? 0)) remoteHosts.noteTransportSuccess(remote);
+        if (settled) { peerRes.destroy(); return; }
+        live.delete(request!);
+        settle();
+        relay.respond(peerRes);
+      },
+      (reason) => {
+        clearTimeout(connectTimer);
+        if (settled) return;
+        if (request) live.delete(request);
+        remoteHosts.noteTransportFailure(remote, reason, startedAt);
+        // Failed ssh setup keeps its own backoff; a write that went out may have run.
+        const retry = request !== null && (!opened || repeatable)
+          && dialAt(Math.max(Date.now(), startedAt + REDIAL_SPACING_MS));
+        if (retry || live.size) return;
+        settle();
+        relay.onFailure(reason, sent);
+      },
+      remoteHosts.errorCode,
+    );
+  }
+  dial();
+  return ({ evenIfSent } = { evenIfSent: false }) => { if (!settled && (evenIfSent || repeatable || !sent)) settle(); };
+}
+
+function hostFailureBody(remote: Remote, method: string, reason: unknown, sent: boolean) {
+  return sent && !isRead(method)
+    ? {
+      error: `Host ${remote.name} did not answer in time or dropped the connection, and the outcome of this request is unknown, so it was not sent again. Check ${remote.name} before repeating it.`,
+      host: remote.name, reason, outcome: 'unknown',
+    }
+    : { error: `Host ${remote.name} is unreachable`, host: remote.name, reason };
+}
+
 /**
  * Copies the allowlisted peer response headers. `routeLocation` is the one
  * redirect target the caller relays (the owner's own path, identical on this
@@ -704,31 +834,36 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
       cuResponseKind?: CuResponseKind;
     } = {},
   ) {
-    const unreachable = (reason: unknown) => {
-      res.status(502).json({ error: `Host ${remote.name} is unreachable`, host: remote.name, reason });
-    };
     // A peer known down answers instantly: a sleeping tailscale machine
-    // black-holes the connect and would cost the whole first-byte timer.
+    // black-holes the connect and would cost a connect timeout.
     const known = remoteHosts.reachability(remote);
-    if (known && !known.reachable) return unreachable(known.error || 'unreachable');
+    if (known && !known.reachable) {
+      res.status(502).json(hostFailureBody(remote, req.method, known.error || 'unreachable', false));
+      return;
+    }
 
     // A hooked response is parsed, not relayed byte for byte, so it must be uncompressed.
     const baseHeaders = override.headers ?? allowlistHeaders(req.headers, HUB_API_RELAY_HEADERS);
     const headers = hook ? { ...baseHeaders, 'accept-encoding': 'identity' } : baseHeaders;
     const targetPath = override.path ?? withoutHubTickets(`/api${req.url}`);
     const timeoutMs = override.timeoutMs ?? proxyResponseTimeoutMs;
-    relayFirstResponse(
-      remoteHosts.request(remote, { method: req.method, path: targetPath, headers }),
-      timeoutMs,
-      (upstream) => {
+    // When in doubt a request is not repeatable: computer-use calls and any
+    // request with a body (consumed by its first send) go out once.
+    const repeatable = isRead(req.method) && !override.cuResponseKind && !ACTING_GET_RE.test(targetPath)
+      && req.headers['transfer-encoding'] === undefined && !Number(req.headers['content-length'] ?? 0);
+    const cancel = relayToHost(remote, {
+      method: req.method, path: targetPath, headers, timeoutMs, repeatable,
+      send: (upstream) => {
         if (override.bodyPayload !== undefined) {
           upstream.end(override.bodyPayload);
+        } else if (repeatable) {
+          upstream.end();
         } else {
           req.on('aborted', () => { try { upstream.destroy(); } catch {} });
           req.pipe(upstream);
         }
       },
-      (peerRes) => {
+      respond: (peerRes) => {
           if (override.cuResponseKind) {
             const statusCode = peerRes.statusCode ?? 0;
             if (!isAllowedCuResponse(override.cuResponseKind, statusCode, peerRes.headers['content-type'])) {
@@ -764,13 +899,11 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
           peerRes.pipe(res);
           res.on('close', () => { try { peerRes.destroy(); } catch {} });
       },
-      (reason) => {
-        // Only transport failures reach here; peer HTTP statuses don't trip the breaker.
-        remoteHosts.noteTransportFailure(remote, reason);
-        unreachable(reason);
-      },
-      remoteHosts.errorCode,
-    );
+      onFailure: (reason, sent) => { res.status(502).json(hostFailureBody(remote, req.method, reason, sent)); },
+    });
+    // A half-uploaded body is cut; a whole request already sent runs on without its client.
+    req.on('aborted', () => cancel({ evenIfSent: true }));
+    res.on('close', () => cancel());
   }
 
   // The only buffered exception to the byte-relay rule: small JSON creation/revocation replies.
@@ -980,6 +1113,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
         if (known && !known.reachable) { definite = false; continue; }
         pending++;
         probed++;
+        const startedAt = Date.now();
         relayFirstResponse(
           remoteHosts.request(remote, {
             method: 'HEAD',
@@ -991,6 +1125,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
           (peerRes) => {
             peerRes.resume();
             const status = peerRes.statusCode || 0;
+            if (!GATEWAY_STATUSES.has(status)) remoteHosts.noteTransportSuccess(remote);
             if (status >= 200 && status < 400 && !claimed) {
               claimed = true;
               // A concurrent explicit unmap wins over discovery.
@@ -1000,7 +1135,7 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
             settle();
           },
           (reason) => {
-            remoteHosts.noteTransportFailure(remote, reason);
+            remoteHosts.noteTransportFailure(remote, reason, startedAt);
             definite = false;
             settle();
           },
@@ -1206,14 +1341,13 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
       headers['content-length'] = String(Buffer.byteLength(payload));
     }
 
-    relayFirstResponse(
-      remoteHosts.request(remote, { method: req.method, path: peerPath, headers }),
-      proxyResponseTimeoutMs,
-      (upstream) => {
+    const cancel = relayToHost(remote, {
+      method: req.method, path: peerPath, headers, timeoutMs: proxyResponseTimeoutMs, repeatable: payload === null,
+      send: (upstream) => {
         if (payload !== null) upstream.write(payload);
         upstream.end();
       },
-      (peerRes) => {
+      respond: (peerRes) => {
           let raw = '';
           let size = 0;
           let done = false;
@@ -1249,9 +1383,9 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
             res.status(peerRes.statusCode!).type('application/json').send(raw);
           });
       },
-      (reason) => { res.status(502).json({ error: `Host ${remote.name} is unreachable`, host: remote.name, reason }); },
-      remoteHosts.errorCode,
-    );
+      onFailure: (reason, sent) => { res.status(502).json(hostFailureBody(remote, req.method, reason, sent)); },
+    });
+    res.on('close', () => cancel());
   }
 
   // Works even when this host's terminal or computer-use feature is off: the

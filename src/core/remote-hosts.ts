@@ -41,6 +41,8 @@ export interface RemoteRequestOptions {
   path?: string;
   headers?: http.OutgoingHttpHeaders;
   upgrade?: boolean;
+  /** Direct remotes only: never reuse a pooled socket, whose silence proves nothing. */
+  freshConnection?: boolean;
 }
 
 export interface RemoteDescriptor {
@@ -60,6 +62,8 @@ export interface UnreachableProbeResult {
   reachable: false;
   error: unknown;
   at: number;
+  /** The host itself refused or is no pi-dish: a fact, not a pause to ride out. */
+  answered?: true;
 }
 
 export type ProbeResult = ReachableProbeResult | UnreachableProbeResult;
@@ -109,6 +113,13 @@ interface ProbeSlot {
   failures: number;
   reachableSince: number;
   lastWorkAt: number;
+  /** Last descriptor the host gave; stands in while failures are unconfirmed. */
+  lastGood: ReachableProbeResult | null;
+  lastSuccessAt: number;
+  /** Failed attempts since the last success, by when each attempt started. */
+  streak: { first: number; last: number; count: number } | null;
+  down: boolean;
+  confirmTimer: NodeJS.Timeout | null;
 }
 
 interface RemoteState {
@@ -122,6 +133,12 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const DEFAULT_REMOTE_PORT = 3333;
 const PROBE_TIMEOUT_MS = 2500;
 const PROBE_TTL_MS = 10_000;
+// A host is down once attempts started this far apart failed with no success
+// between: longer than an event-loop stall or a Tailscale path switch (~6.5s).
+export const DOWN_SPAN_MS = 8000;
+// Re-probe delay while failures are unconfirmed, so a dead host is confirmed
+// without waiting for traffic. Two cycles with a timed-out probe exceed the span.
+const CONFIRM_DELAY_MS = 1600;
 export const BACKOFF_LADDER = [3000, 4000, 8000, 16_000];
 // A peer must be *continuously* reachable this long before failures are forgiven,
 // or a flapper re-dials at the 3s slot forever.
@@ -213,6 +230,7 @@ function slotFor(remote: Remote): ProbeSlot {
   const slot = {
     remote, probe: null, probeUntil: 0, inFlight: null,
     failures: 0, reachableSince: 0, lastWorkAt: 0,
+    lastGood: null, lastSuccessAt: 0, streak: null, down: false, confirmTimer: null,
   };
   capturedSlots.set(remote, slot);
   return slot;
@@ -736,7 +754,7 @@ function trackForwardConnection(forward: ForwardState, req: http.ClientRequest, 
 export async function request(target: Remote | string, options: RemoteRequestOptions = {}): Promise<http.ClientRequest> {
   const remote = target && typeof target === 'object' ? target : getRemote(target);
   if (!remote) throw transportError('unknown_host');
-  const { method = 'GET', path: reqPath = '/', headers = {}, upgrade = false } = options;
+  const { method = 'GET', path: reqPath = '/', headers = {}, upgrade = false, freshConnection = false } = options;
   if (method.toUpperCase() === 'POST' && REMOTE_WORK_PATH_RE.test(reqPath)) {
     slotFor(remote).lastWorkAt = Date.now();
   }
@@ -762,6 +780,7 @@ export async function request(target: Remote | string, options: RemoteRequestOpt
   const url = new URL(remote.origin);
   const secure = url.protocol === 'https:';
   return (secure ? https : http).request({
+    ...(freshConnection ? { agent: false } : {}),
     protocol: url.protocol,
     hostname: url.hostname,
     port: url.port || (secure ? 443 : 80),
@@ -812,19 +831,23 @@ function probeNow(remote: Remote): Promise<ProbeResult> {
       if (settled) { req.on('error', () => {}); req.destroy(); return; }
       req.on('error', (e: Error) => finish({ reachable: false, error: errorCode(e) }));
       req.on('response', (res) => {
-        if (res.statusCode === 401 || res.statusCode === 403) { res.resume(); return finish({ reachable: false, error: 'unauthorized' }); }
-        if (res.statusCode !== 200) { res.resume(); return finish({ reachable: false, error: 'not_pi_dish' }); }
+        if (res.statusCode === 401 || res.statusCode === 403) { res.resume(); return finish({ reachable: false, error: 'unauthorized', answered: true }); }
+        if (res.statusCode !== 200) {
+          res.resume();
+          // A 5xx may be a gateway in front of a restarting host.
+          return finish({ reachable: false, error: 'not_pi_dish', ...((res.statusCode ?? 500) < 500 ? { answered: true } : {}) });
+        }
         let body = '';
         res.setEncoding('utf8');
         res.on('data', (chunk: string) => {
           body += chunk;
-          if (body.length > MAX_DESCRIPTOR_BYTES) { res.destroy(); finish({ reachable: false, error: 'not_pi_dish' }); }
+          if (body.length > MAX_DESCRIPTOR_BYTES) { res.destroy(); finish({ reachable: false, error: 'not_pi_dish', answered: true }); }
         });
         res.on('error', (e: Error) => finish({ reachable: false, error: errorCode(e) }));
         res.on('end', () => {
           let descriptor: RemoteDescriptor | null = null;
           try { descriptor = sanitizeDescriptor(JSON.parse(body)); } catch {}
-          if (!descriptor) return finish({ reachable: false, error: 'not_pi_dish' });
+          if (!descriptor) return finish({ reachable: false, error: 'not_pi_dish', answered: true });
           finish({ reachable: true, descriptor });
         });
       });
@@ -833,9 +856,66 @@ function probeNow(remote: Remote): Promise<ProbeResult> {
   });
 }
 
+/** One line per transition, allowlisted fields only. */
+function logTransition(event: 'host_down' | 'host_up', st: ProbeSlot, error: unknown, now: number): void {
+  const code = typeof error === 'string' && /^[a-z0-9_]{1,40}$/.test(error) ? error : 'unreachable';
+  const { count = 0, first = now } = st.streak ?? {};
+  console.error(`[hosts] ${JSON.stringify({ event, host: st.remote.name, failures: count, spanMs: now - first, code })}`);
+}
+
+function recordSuccess(st: ProbeSlot, at: number): void {
+  if (st.down) {
+    logTransition('host_up', st, st.probe && !st.probe.reachable ? st.probe.error : null, at);
+    st.down = false;
+    st.probeUntil = 0;
+  }
+  st.lastSuccessAt = at;
+  st.streak = null;
+  clearTimeout(st.confirmTimer ?? undefined);
+  st.confirmTimer = null;
+}
+
 /**
- * Memoized for PROBE_TTL_MS on success; a failure stands until the backoff
- * ladder's next slot, so poll-driven callers can ask freely.
+ * Marks the host down only when the failed attempts since its last success
+ * *started* DOWN_SPAN_MS apart: requests launched together and lost together
+ * are one event, however long each one took to time out.
+ */
+function recordFailure(st: ProbeSlot, failure: UnreachableProbeResult, startedAt: number): void {
+  // The host answered something after this attempt began, or was already marked down.
+  if (startedAt < st.lastSuccessAt || (st.down && st.probe && startedAt < st.probe.at)) return;
+  const streak = st.streak ??= { first: startedAt, last: startedAt, count: 0 };
+  streak.first = Math.min(streak.first, startedAt);
+  streak.last = Math.max(streak.last, startedAt);
+  streak.count++;
+  if (!st.down) {
+    if (!failure.answered && streak.last - streak.first < DOWN_SPAN_MS) {
+      st.probeUntil = 0;
+      confirmSoon(st);
+      return;
+    }
+    st.down = true;
+    logTransition('host_down', st, failure.error, failure.at);
+  }
+  st.probe = failure;
+  st.reachableSince = 0;
+  st.probeUntil = failure.at + backoffMs(st.failures);
+  st.failures = Math.min(st.failures + 1, BACKOFF_LADDER.length - 1);
+}
+
+function confirmSoon(st: ProbeSlot): void {
+  if (st.confirmTimer) return;
+  st.confirmTimer = setTimeout(() => {
+    st.confirmTimer = null;
+    // A retired endpoint is never dialed again.
+    if (st.streak && !st.down && getRemote(st.remote.name) === st.remote) void probe(st.remote);
+  }, CONFIRM_DELAY_MS);
+  st.confirmTimer.unref();
+}
+
+/**
+ * Memoized for PROBE_TTL_MS on success; once the host is down, the failure
+ * stands until the backoff ladder's next slot, so poll-driven callers can ask
+ * freely. Until then a failed probe answers with the last good descriptor.
  */
 export function probe(target: Remote | string, { force = false }: ProbeOptions = {}): Promise<ProbeResult> {
   const remote = target && typeof target === 'object' ? target : getRemote(target);
@@ -845,18 +925,18 @@ export function probe(target: Remote | string, { force = false }: ProbeOptions =
   if (!force && st.probe && Date.now() < st.probeUntil) return Promise.resolve(st.probe);
   if (st.inFlight) return st.inFlight;
 
+  const startedAt = Date.now();
   st.inFlight = probeNow(remote).then((result) => {
     st.inFlight = null;
-    st.probe = result;
-    if (result.reachable) {
-      if (!st.reachableSince) st.reachableSince = result.at;
-      if (result.at - st.reachableSince >= STABLE_RESET_MS) st.failures = 0;
-      st.probeUntil = result.at + PROBE_TTL_MS;
-    } else {
-      st.reachableSince = 0;
-      st.probeUntil = result.at + backoffMs(st.failures);
-      st.failures = Math.min(st.failures + 1, BACKOFF_LADDER.length - 1);
+    if (!result.reachable) {
+      recordFailure(st, result, startedAt);
+      return st.down ? result : st.lastGood ?? result;
     }
+    recordSuccess(st, result.at);
+    st.probe = st.lastGood = result;
+    if (!st.reachableSince) st.reachableSince = result.at;
+    if (result.at - st.reachableSince >= STABLE_RESET_MS) st.failures = 0;
+    st.probeUntil = result.at + PROBE_TTL_MS;
     return result;
   });
   return st.inFlight;
@@ -900,17 +980,24 @@ export function hasRecentRemoteWork(windowMs: number, now = Date.now()): boolean
   return false;
 }
 
-/**
- * Real traffic failures (the /hosts proxy's dials) overwrite a cached reachable
- * result and advance the same ladder a failed probe would.
- */
-export function noteTransportFailure(target: Remote | string, code?: unknown): void {
+/** Real traffic failures (the /hosts proxy's dials) count exactly like a failed probe. */
+export function noteTransportFailure(target: Remote | string, code?: unknown, startedAt = Date.now()): void {
+  const remote = target && typeof target === 'object' ? target : getRemote(target);
+  if (!remote) return;
+  recordFailure(slotFor(remote), { reachable: false, error: code || 'unreachable', at: Date.now() }, startedAt);
+}
+
+/** The host answered real traffic. Only a probe lifts a refusal the host itself gave. */
+export function noteTransportSuccess(target: Remote | string): void {
   const remote = target && typeof target === 'object' ? target : getRemote(target);
   if (!remote) return;
   const st = slotFor(remote);
-  const now = Date.now();
-  st.probe = { reachable: false, error: code || 'unreachable', at: now };
-  st.reachableSince = 0;
-  st.probeUntil = now + backoffMs(st.failures);
-  st.failures = Math.min(st.failures + 1, BACKOFF_LADDER.length - 1);
+  if (st.down && st.probe && !st.probe.reachable && st.probe.answered) return;
+  recordSuccess(st, Date.now());
+}
+
+/** Confirmed down and not heard from since, even if its backoff slot has expired. */
+export function isDown(target: Remote | string): boolean {
+  const remote = target && typeof target === 'object' ? target : getRemote(target);
+  return !!remote && slotFor(remote).down;
 }

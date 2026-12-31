@@ -2063,15 +2063,23 @@ Raw API, public artifact and parsed comment relays remain separate policies.
   BatchMode + ExitOnForwardFailure + keepalives). `remoteHost` (default
   127.0.0.1) exists because real peers often bind a tailnet IP with nothing
   on loopback. Names are path segments — `^[a-z0-9][a-z0-9-]{0,31}$`.
-  Probes memoize: 10s on success, `[3,4,8,16]s` ladder on failure; ssh
+  Probes memoize: 10s on success, `[3,4,8,16]s` ladder once down; ssh
   stderr is **classified to an enum and discarded** (it can carry keys),
   and forwards are reaped on close/SIGINT/SIGTERM. The proxy's own transport
   failures feed the same memo (`noteTransportFailure` — a peer HTTP status,
-  401 or 500 included, is not a transport failure and never does), and a
-  peer cached as down short-circuits to an instant 502 instead of dialing
+  401 or 500 included, is not a transport failure and never does). A host is
+  **down** only once failed attempts *started* `DOWN_SPAN_MS` (8s) apart with no
+  success between (`recordFailure`), so an event-loop stall, a Tailscale path
+  switch or a burst lost together never marks it; until then probes answer with
+  the last good descriptor and the hub re-probes on its own. A probe the host
+  itself refused (401, not a pi-dish) counts at once. Transitions log one
+  `[hosts] {event,host,failures,spanMs,code}` line. A peer
+  cached as down short-circuits to an instant 502 instead of dialing
   (`reachability()`, a pure cache read): a sleeping tailscale machine
-  black-holes the connect, so every request would otherwise burn the full
-  10s first-byte timer. The slot expiring is the only recovery machinery.
+  black-holes the connect, so every request would otherwise burn a connect
+  timeout. `relayToHost` rides out a pause: any request is redialed while its
+  connection never opened (nothing is written before that); after that only
+  a repeatable read gets one duplicate, and a write reports `outcome: 'unknown'`.
   Success only clears the failure count after `STABLE_RESET_MS` (30s) of
   continuous reachability — a flapper must keep climbing the ladder, not
   reset it to the 3s rung on every brief recovery.

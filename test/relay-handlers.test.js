@@ -46,6 +46,7 @@ const express = require("express");
 const node_events_1 = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const node_stream_1 = require("node:stream");
@@ -363,7 +364,7 @@ test('proxyToRemote returns 502 and records transport timeout when an upload sta
     assert.equal(json.host, 'stall-peer');
     assert.equal(json.reason, 'timeout');
     assert.equal(noteFailure.mock.callCount(), 1);
-    assert.deepEqual(noteFailure.mock.calls[0].arguments, [remote, 'timeout']);
+    assert.deepEqual(noteFailure.mock.calls[0].arguments.slice(0, 2), [remote, 'timeout']);
 });
 test('proxyToRemote returns 502 and records transport timeout when the peer hangs after upload finishes', async (t) => {
     const timeoutMs = 120;
@@ -384,7 +385,112 @@ test('proxyToRemote returns 502 and records transport timeout when the peer hang
     assert.equal(json.host, 'hang-peer');
     assert.equal(json.reason, 'timeout');
     assert.equal(noteFailure.mock.callCount(), 1);
-    assert.deepEqual(noteFailure.mock.calls[0].arguments, [remote, 'timeout']);
+    assert.deepEqual(noteFailure.mock.calls[0].arguments.slice(0, 2), [remote, 'timeout']);
+});
+/** Sockets to `port` that stay unopened, retransmitting their SYN each second, until `pauseEnds`. */
+function pausedNetwork(t, port, pauseEnds) {
+    let dials = 0;
+    t.mock.method(remoteHosts, 'request', async (_remote, options) => http.request({
+        host: '127.0.0.1', port, method: options.method, path: options.path, headers: options.headers,
+        createConnection: () => {
+            dials++;
+            const socket = new net.Socket();
+            Object.assign(socket, { connecting: true });
+            const syn = setInterval(() => {
+                if (Date.now() < pauseEnds)
+                    return;
+                clearInterval(syn);
+                socket.connect(port, '127.0.0.1');
+            }, 1000);
+            socket.once('close', () => clearInterval(syn));
+            return socket;
+        },
+    }));
+    return () => dials;
+}
+test('a read and a spawn both ride out a 6.5s network pause, and the spawn arrives once', { timeout: 60_000 }, async (t) => {
+    const seen = [];
+    const peerPort = await listen(t, http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (chunk) => { body += chunk; });
+        req.on('end', () => { seen.push(`${req.method} ${body}`); res.end('{}'); });
+    }));
+    const base = await mountRawApi(t, 10_000);
+    const { noteFailure } = bindDirectPeer(t, 'pause-peer', peerPort);
+    const dials = pausedNetwork(t, peerPort, Date.now() + 6500);
+    const [list, spawn] = await Promise.all([
+        fetch(`${base}/hosts/pause-peer/api/sessions`),
+        fetch(`${base}/hosts/pause-peer/api/sessions/new`, { method: 'POST', body: 'spawn' }),
+    ]);
+    assert.deepEqual([list.status, spawn.status], [200, 200]);
+    assert.deepEqual(seen.sort(), ['GET ', 'POST spawn']);
+    assert.ok(dials() > 2, 'unopened connections were redialed');
+    assert.ok(noteFailure.mock.callCount() >= 2);
+});
+test('a host that never opens a connection is reported inside the relay limit, on one dial once down', { timeout: 60_000 }, async (t) => {
+    const base = await mountRawApi(t, 10_000);
+    bindDirectPeer(t, 'dead-peer', 1);
+    const dials = pausedNetwork(t, 1, Infinity);
+    const post = async () => {
+        const response = await fetch(`${base}/hosts/dead-peer/api/sessions/new`, { method: 'POST', body: 'spawn' });
+        return { status: response.status, body: await response.json() };
+    };
+    const never = { status: 502, body: { error: 'Host dead-peer is unreachable', host: 'dead-peer', reason: 'timeout' } };
+    const started = Date.now();
+    assert.deepEqual(await post(), never, 'never sent, so the outcome is known');
+    assert.equal(dials(), 3);
+    assert.ok(Date.now() - started < 15_000);
+    t.mock.method(remoteHosts, 'isDown', () => true);
+    assert.deepEqual(await post(), never);
+    assert.equal(dials(), 4);
+});
+test('once its connection opened, a silent or dropped write is sent once with an unknown outcome while a read is repeated', { timeout: 60_000 }, async (t) => {
+    const seen = {};
+    const peerPort = await listen(t, http.createServer((req, res) => {
+        const key = `${req.method} ${req.url}`;
+        seen[key] = (seen[key] ?? 0) + 1;
+        req.resume();
+        if (req.url === '/api/dropped' && seen[key] === 1) {
+            req.socket.destroy();
+            return;
+        }
+        if (req.method === 'GET' && seen[key] > 1)
+            res.end('{}');
+    }));
+    const base = await mountRawApi(t, 4000);
+    bindDirectPeer(t, 'lossy-peer', peerPort);
+    const call = async (method, path) => {
+        const response = await fetch(`${base}/hosts/lossy-peer/api/${path}`, method === 'POST' ? { method, body: 'spawn' } : { method });
+        return { status: response.status, body: await response.json() };
+    };
+    const wait = 'sessions/s/reviews/r/wait';
+    const [silentRead, droppedRead, silentWrite, droppedWrite, claim] = await Promise.all([
+        call('GET', 'silent'), call('GET', 'dropped'), call('POST', 'silent'), call('POST', 'dropped'), call('GET', wait),
+    ]);
+    assert.equal(silentRead.status, 200);
+    assert.equal(droppedRead.status, 200);
+    for (const [write, reason] of [[silentWrite, 'timeout'], [droppedWrite, 'connection_lost']]) {
+        assert.equal(write.status, 502);
+        assert.equal(write.body.reason, reason);
+        assert.equal(write.body.outcome, 'unknown');
+        assert.match(String(write.body.error), /outcome of this request is unknown, so it was not sent again/);
+    }
+    assert.equal(claim.status, 502);
+    assert.deepEqual(seen, {
+        'GET /api/silent': 2, 'GET /api/dropped': 2, 'POST /api/silent': 1, 'POST /api/dropped': 1, [`GET /api/${wait}`]: 1,
+    });
+});
+test('a client that leaves before the connection opens has its write dropped, and the host is not blamed', async (t) => {
+    let hits = 0;
+    const peerPort = await listen(t, http.createServer((_req, res) => { hits++; res.end('{}'); }));
+    const base = await mountRawApi(t, 10_000);
+    const { noteFailure } = bindDirectPeer(t, 'left-peer', peerPort);
+    const dials = pausedNetwork(t, peerPort, Date.now() + 500);
+    await assert.rejects(fetch(`${base}/hosts/left-peer/api/sessions/new`, {
+        method: 'POST', body: 'spawn', signal: AbortSignal.timeout(300),
+    }));
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    assert.deepEqual([dials(), hits, noteFailure.mock.callCount()], [1, 0, 0]);
 });
 test('proxyToRemote clears the upstream socket inactivity timeout once response headers arrive (idle SSE survives)', async (t) => {
     const timeoutMs = 100;
