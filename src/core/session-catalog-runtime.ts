@@ -10,7 +10,7 @@ import tmux = require('./tmux');
 import sessionIndex = require('./session-index');
 import { sourceForIdentity } from './session-source';
 import { discoverHarnessSessions, readSessionHeader } from './session-discovery';
-import { privacySnapshot, sessionRootsFor } from './private-sessions';
+import { privacySnapshot } from './private-sessions';
 import {
   buildSnippet, evaluateSessionQuery, parseSessionQuery, positiveQueryTokens, scoreSessionMatch,
 } from './helper-query.js';
@@ -30,9 +30,9 @@ import { record as isRecord } from './helper-values';
 import { parseHostQualifiedCaller } from './session-key';
 import { AGY_BRAIN_PROFILE_ID } from './agy-brain';
 import type { SessionOwnership } from './session-ownership';
-import type { AdvertisedCapabilities, BridgeRegistryEntry, HarnessId, NativeSessionId, SessionId } from './contracts';
+import type { AdvertisedCapabilities, BridgeRegistryEntry, HarnessId, NativeSessionId } from './contracts';
 import type { SessionInfo } from './session-metadata';
-import type { DiscoveryCandidate, DiscoveryResult, SessionSource } from './session-source';
+import type { DiscoveryCandidate, SessionSource } from './session-source';
 import type { CatalogAdvice, CatalogHistoryObservation, CatalogLiveObservation, CatalogSession, SessionCatalog, SessionCatalogOptions } from './session-catalog';
 import type { SessionQuery } from './helper-types';
 import type { AvailableModel } from './pi-sdk';
@@ -63,23 +63,6 @@ const SUBSESSION_ROW_CAP = 64;
 const BRIDGE_ATTEMPT_CAP = 32;
 const BRIDGE_INDEX_TTL_MS = 60_000;
 const BRIDGE_MISS_MAX = 512;
-/** Upper bound on reusing one corpus walk; `sharedCorpus` drops it sooner on any change it can see. */
-const CORPUS_TTL_MS = 5000;
-/** A store directory written this close to a walk could change again within the same mtime tick. */
-const CORPUS_RACY_MS = 20;
-
-/**
- * One walk of every session store. It holds no session state and no access decision: metadata, live rows and
- * privacy are read again for each catalog, so callers with different access may share it.
- */
-interface Corpus {
-  readonly discovery: DiscoveryResult;
-  readonly byId: Map<string, DiscoveryCandidate>;
-  /** Every session known at the walk, including live ones a truncated walk missed. */
-  readonly ids: ReadonlySet<string>;
-  /** Memoized `canonicalSessionPath`, the costliest part of composing a catalog. */
-  readonly canonicalPath: (file: string | null) => string | null;
-}
 
 export interface CatalogRuntimePorts {
   ownership: SessionOwnership;
@@ -95,16 +78,8 @@ export type SessionFileInfo = SessionInfo & {
 
 export interface CatalogRuntime {
   readonly options: SessionCatalogOptions;
-  /**
-   * Private rows stay hidden unless `includePrivate` (a PIN-unlocked request). `fresh` walks the stores again: a
-   * lookup that picks which session a ref means must not miss one written since the shared walk.
-   */
-  buildSessionCatalog(options?: { activeOnly?: boolean; includePrivate?: boolean; fresh?: boolean }): SessionCatalog;
-  /**
-   * One session by its exact route id, without a corpus walk; null when only a catalog can answer. The walk it reads
-   * may be old, so it cannot vouch for a short ref: another session may own it by now.
-   */
-  resolveExactSession(id: string, includePrivate: boolean): CatalogSession | null;
+  /** Private rows stay hidden unless `includePrivate` (a PIN-unlocked request). */
+  buildSessionCatalog(options?: { activeOnly?: boolean; includePrivate?: boolean }): SessionCatalog;
   getActiveSessions(registered?: readonly BridgeRegistryEntry[]): readonly CatalogSession[];
   enumerateSessionCandidates(excludeIds?: ReadonlySet<string>): DiscoveryCandidate[];
   filterSessionsByQuery(list: readonly CatalogSession[], query: string): Promise<readonly CatalogSession[]>;
@@ -120,7 +95,7 @@ export interface CatalogRuntime {
 
 export function canonicalSessionPath(file: string | null): string | null {
   if (!file) return null;
-  try { return fs.realpathSync.native(file); } catch { return path.resolve(file); }
+  try { return fs.realpathSync(file); } catch { return path.resolve(file); }
 }
 
 /** Cheap header+stat metadata for a deferred candidate while full indexing is queued. */
@@ -174,9 +149,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
   let modelsCache: AvailableModel[] | null = null;
   let modelsCacheTime = 0;
   const contextWindowMemo = new Map<string, number>();
-  let corpus: Corpus | null = null;
-  /** Set while `corpus` may be reused; null after a walk that failed or raced a store change. */
-  let corpusReuse: { state: string; builtAt: number } | null = null;
+  let bridgeIndex: { builtAt: number; byId: Map<string, DiscoveryCandidate> } | null = null;
   let lastBridgeScanAt = 0;
   const bridgeMisses = new Map<string, number>();
 
@@ -380,101 +353,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
     return resolveSessionRefAmong(catalog.list, ref, { exactOnly });
   }
 
-  /** The live set and the modification time of every store and workspace directory: what a reused walk must match. */
-  function corpusState(active: readonly CatalogLiveObservation[], liveChildren: readonly DiscoveryCandidate[]): { state: string; newest: number } {
-    const parts = [...active.map(o => `${o.id}\0${o.claimedFile}`), ...liveChildren.map(child => child.routeId)].sort();
-    let newest = 0;
-    const stamp = (dir: string) => {
-      let mtime = 0;
-      try { mtime = fs.statSync(dir).mtimeMs; } catch {}
-      newest = Math.max(newest, mtime);
-      parts.push(`${dir}\0${mtime}`);
-    };
-    for (const descriptor of listHarnesses()) {
-      for (const { root, singleWorkspace } of sessionRootsFor(descriptor)) {
-        stamp(root);
-        if (singleWorkspace || descriptor.layout === 'flat') continue;
-        let entries: fs.Dirent[] = [];
-        try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch {}
-        for (const entry of entries) if (entry.isDirectory()) stamp(path.join(root, entry.name));
-      }
-    }
-    return { state: parts.join('\n'), newest };
-  }
-
-  /**
-   * The corpus walk, shared by catalogs built within `CORPUS_TTL_MS`. A session started, closed or switched, and a
-   * transcript added to or removed from a workspace, change `corpusState` and force a new walk; a rename or an
-   * append is seen by the index scan every catalog still runs. Only a subagent file of a session that is not live
-   * can appear up to the lifetime late.
-   */
-  function sharedCorpus(active: readonly CatalogLiveObservation[], liveChildren: readonly DiscoveryCandidate[],
-    mayBePrivate: (file: unknown) => boolean, fresh = false): Corpus {
-    // Read before the walk, so a change during it is seen by the next caller.
-    const { state, newest } = corpusState(active, liveChildren);
-    const startedAt = Date.now();
-    if (!fresh && corpus && corpusReuse?.state === state && startedAt - corpusReuse.builtAt < CORPUS_TTL_MS) return corpus;
-    corpusReuse = null;
-    const discovery = discoverHarnessSessions(undefined, { mayBePrivate });
-    sessionSources.refresh(discovery);
-    const canonical = new Map<string, string | null>();
-    const byId = new Map<string, DiscoveryCandidate>(discovery.candidates.map(candidate => [candidate.routeId, candidate]));
-    corpus = {
-      discovery, byId, ids: new Set([...byId.keys(), ...active.map(observation => observation.id)]),
-      canonicalPath: file => {
-        if (!file) return null;
-        let resolved = canonical.get(file);
-        if (resolved === undefined) canonical.set(file, resolved = canonicalSessionPath(file));
-        return resolved;
-      },
-    };
-    lastBridgeScanAt = Date.now();
-    bridgeMisses.clear();
-    if (newest < startedAt - CORPUS_RACY_MS) corpusReuse = { state, builtAt: lastBridgeScanAt };
-    return corpus;
-  }
-
-  function resolveExactSession(id: string, includePrivate: boolean) {
-    // A session known at the last walk had its parents by then, so a parent missing from it does not exist.
-    if (!corpus?.ids.has(id)) return null;
-    const { byId, discovery } = corpus;
-    const active = collectActiveObservations();
-    const launches = sessionProvenance.readLaunches();
-    const launchParents = decodeLaunchParents(launches);
-    const history: CatalogHistoryObservation[] = [];
-    // Null leaves the answer to a full build: the transcript is gone, or its id comes from a header, which needs the
-    // whole corpus to rule out a second file claiming it (session-source.ts).
-    const addHistory = (source: DiscoveryCandidate | undefined): Readonly<SessionInfo> | null => {
-      if (source?.identitySource !== 'basename' || !fs.existsSync(source.file)) return null;
-      // The scan keeps to the sync budget; past it the row is the header-only one a catalog lookup gives.
-      const info = sessionIndex.scanSessions([source], { prune: false }).infos.get(source.file) ?? lightweightSessionInfo(source);
-      history.push({ source, info, liveChild: false, advice: historicalAdvice(source) });
-      return info;
-    };
-    const live = active.find(observation => observation.id === id);
-    const source = live ? live.source : byId.get(id);
-    const info = live ? live.info : addHistory(byId.get(id));
-    if (!live && !info) return null;
-    const file = live ? live.claimedFile : source!.file;
-    const parentSession = info?.parentSession || source?.parentSession;
-    if (file && parentSession) {
-      const parentFile = path.resolve(path.dirname(file), parentSession);
-      if (!active.some(observation => observation.claimedFile === parentFile)
-          && !addHistory(discovery.candidates.find(candidate => candidate.file === parentFile))) return null;
-    }
-    const launchParent = byId.get(launchParents.get(id as SessionId) ?? '');
-    if (launchParent && !active.some(observation => observation.id === launchParent.routeId) && !addHistory(launchParent)) return null;
-    const catalog = composeSessionCatalog({
-      active, history, activeOnly: false, indexing: false,
-      discoveryTruncated: discovery.truncated, discoverySkipped: discovery.skipped,
-      hidePrivate: !includePrivate, mayBePrivate: privacySnapshot(options.harnesses.values()),
-      launchParents, launchSourceBases: decodeLaunchSourceBases(launches),
-      routines: decodeRoutineAnnotations(routinesStore.invocationsBySessionId()),
-    }, options);
-    return catalog.byId.get(id as SessionId) ?? null;
-  }
-
-  function buildSessionCatalog({ activeOnly = false, includePrivate = false, fresh = false }: { activeOnly?: boolean; includePrivate?: boolean; fresh?: boolean } = {}): SessionCatalog {
+  function buildSessionCatalog({ activeOnly = false, includePrivate = false }: { activeOnly?: boolean; includePrivate?: boolean } = {}): SessionCatalog {
     const registered = listRegisteredSessions();
     const mayBePrivate = privacySnapshot(options.harnesses.values());
     const active = collectActiveObservations(registered);
@@ -487,7 +366,6 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
     const history: CatalogHistoryObservation[] = [];
     const deferred: DiscoveryCandidate[] = [];
     let indexing = false, discoveryTruncated = false, discoverySkipped = 0;
-    let canonicalPath = options.canonicalPath;
     if (activeOnly) {
       const visibleIds = new Set<string>([
         ...active.map(observation => observation.id),
@@ -528,11 +406,14 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
           const missedAt = bridgeMisses.get(id);
           return missedAt !== undefined && now - missedAt < BRIDGE_INDEX_TTL_MS;
         };
-        const hasUnseen = bridgeIds.some(id => !corpus?.byId.has(id) && !isFreshMiss(id));
+        const hasUnseen = bridgeIds.some(id => !bridgeIndex?.byId.has(id) && !isFreshMiss(id));
         let scannedBridgeIndex = false;
-        if ((!corpus || hasUnseen) && (lastBridgeScanAt === 0 || now - lastBridgeScanAt >= BRIDGE_INDEX_TTL_MS)) {
+        if ((!bridgeIndex || hasUnseen) && (lastBridgeScanAt === 0 || now - lastBridgeScanAt >= BRIDGE_INDEX_TTL_MS)) {
           try {
-            sharedCorpus(active, liveChildren, mayBePrivate);
+            const discovery = discoverHarnessSessions(undefined, { mayBePrivate });
+            sessionSources.refresh(discovery);
+            bridgeIndex = { builtAt: now, byId: new Map(discovery.candidates.map(candidate => [candidate.routeId, candidate])) };
+            bridgeMisses.clear();
             scannedBridgeIndex = true;
           } catch {}
           lastBridgeScanAt = now;
@@ -543,7 +424,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
         };
         for (const bridgeId of bridgeIds) {
           if (isFreshMiss(bridgeId)) continue;
-          const candidate = corpus?.byId.get(bridgeId);
+          const candidate = bridgeIndex?.byId.get(bridgeId);
           if (!candidate) {
             // Only record a miss when we actually ran a discovery scan for this index;
             // otherwise a bridge created during the TTL cooldown would be suppressed for another full TTL.
@@ -553,7 +434,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
           try {
             history.push({ source: candidate, info: sessionIndex.getSessionInfo(candidate), liveChild: false, bridge: true, advice: historicalAdvice(candidate, false) });
           } catch {
-            corpus?.byId.delete(bridgeId);
+            bridgeIndex?.byId.delete(bridgeId);
             recordMiss(bridgeId);
           }
         }
@@ -562,9 +443,12 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
           || history.some(h => sessionIndex.isReindexing(h.source.file)))) indexing = true;
     } else {
       try {
-        const shared = sharedCorpus(active, liveChildren, mayBePrivate, fresh);
-        const { discovery } = shared;
-        canonicalPath = shared.canonicalPath;
+        const discovery = discoverHarnessSessions(undefined, { mayBePrivate });
+        sessionSources.refresh(discovery);
+        const now = Date.now();
+        bridgeIndex = { builtAt: now, byId: new Map(discovery.candidates.map(candidate => [candidate.routeId, candidate])) };
+        lastBridgeScanAt = now;
+        bridgeMisses.clear();
         discoveryTruncated = discovery.truncated;
         discoverySkipped = discovery.skipped;
         const activeIds = new Set(active.map(observation => observation.id));
@@ -578,7 +462,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
           if (!info) {
             if (liveChild || sessionIndex.isReindexDeferred(source.file)) {
               history.push({ source, info: lightweightSessionInfo(source), liveChild, advice: historicalAdvice(source, liveChild) });
-            } else if (fs.existsSync(source.file)) { // A reused walk may name a subagent deleted since.
+            } else {
               deferred.push(source);
             }
             continue;
@@ -592,7 +476,7 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
       launchParents,
       launchSourceBases,
       routines: decodeRoutineAnnotations(routinesStore.invocationsBySessionId()),
-    }, { ...options, canonicalPath });
+    }, options);
   }
 
   function parseSessionFile(source: SessionSource) {
@@ -616,7 +500,6 @@ export function createCatalogRuntime(ports: CatalogRuntimePorts): CatalogRuntime
   return {
     options,
     buildSessionCatalog,
-    resolveExactSession,
     getActiveSessions,
     enumerateSessionCandidates,
     filterSessionsByQuery,

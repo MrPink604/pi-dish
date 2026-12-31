@@ -5911,9 +5911,7 @@ test('GET /api/sessions/resolve accepts a native id or uuid tail and answers wit
         assert.equal((0, test_types_js_1.record)(body.session).id, ALIAS_ROUTE_ID, ref);
     }
     // The short ref is what a caller should keep — and it resolves back here.
-    // A full id already names one session, so it is answered as given.
-    assert.equal((await get(`/api/sessions/resolve?id=${encodeURIComponent(ALIAS_ROUTE_ID)}`)).body.ref, ALIAS_ROUTE_ID);
-    const { body } = await get(`/api/sessions/resolve?id=${encodeURIComponent(ALIAS_NATIVE_ID)}`);
+    const { body } = await get(`/api/sessions/resolve?id=${encodeURIComponent(ALIAS_ROUTE_ID)}`);
     const shortRef = text(body.ref);
     assert.ok(shortRef && shortRef.length <= 40, `short ref: ${shortRef}`);
     assert.notEqual(shortRef, ALIAS_ROUTE_ID);

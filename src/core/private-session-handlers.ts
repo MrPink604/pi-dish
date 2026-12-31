@@ -40,7 +40,7 @@ export function createPrivateSessionHandlers(ports: PrivateSessionPorts) {
     access.lock(requestUnlockToken(req));
     res.json({ unlocked: false });
   };
-  /** Mounted on `/api/sessions/:id`, which also sees `/new`; it never resolves to a session. */
+  /** Mounted on `/api/sessions/:id`, which also sees `/new` and `/resolve-batch`; neither resolves to a session. */
   function sessionGate(req: ApplicationRequest, res: ApplicationResponse, next: NextFunction): void {
     if (refused(req, req.params.id)) { res.status(404).json(NOT_FOUND); return; }
     next();

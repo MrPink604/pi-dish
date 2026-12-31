@@ -21,7 +21,7 @@ import { collectActivePath, walkBranchTree } from './helper-tree';
 import { refreshHarnessPricing } from './harness-pricing';
 import * as piSDK from './pi-sdk';
 import { subsessionLabel } from './session-catalog';
-import { createNestedSubsessionResolver } from './session-discovery';
+import { createNestedSubsessionResolver, transcriptCarriesIdentity } from './session-discovery';
 import {
   extractTaskSubagents, projectToolDetails, stripUntrustedTaskCallBlock, type TaskSubagentProjection,
 } from './tool-event-stream';
@@ -638,6 +638,12 @@ export function createSessionReadHandlers({ ownership, catalog, findSessionSourc
       pageMessages = startIdx <= endIdx && totalMessages > 0 ? all.slice(startIdx, endIdx + 1) : [];
     }
     if (accessDenied(req, sessionId, source.file)) { res.status(404).json({ error: 'Session not found' }); return; }
+    // A worker watch reports what it reads as this session's answer. Checked after the read, so a file replaced before
+    // or during it is refused.
+    if (req.query.watch === '1' && !transcriptCarriesIdentity(source)) {
+      res.status(409).json({ error: 'The transcript no longer belongs to this session' });
+      return;
+    }
     if (startIdx > endIdx || totalMessages === 0) {
       res.json({ ...viewField, catchup, messages: [], session: { ...identity, isActive, ...info }, totalMessages,
         firstIndex: null, lastIndex: null, hasMore: startIdx > 0 && totalMessages > 0,

@@ -588,7 +588,7 @@ async function resolveSessionClientSide(base, host, id, exactOnly, init) {
   if (matches.length > 1) throw ambiguousRefError(id, matches);
   throw new Error(`Session not found: ${id}`);
 }
-async function resolveSessionRef(base, rawRef, hostFlag, init) {
+async function resolveSessionRef(base, rawRef, hostFlag, init, live = false) {
   const ref = parseRef(rawRef);
   let host = hostFlag || null;
   let entry = null;
@@ -608,7 +608,7 @@ async function resolveSessionRef(base, rawRef, hostFlag, init) {
   }
   if (hostSupports(entry, "resolve")) {
     try {
-      const response = await api(base, host, `/api/sessions/resolve?id=${encodeURIComponent(ref.id)}`, init);
+      const response = await api(base, host, `/api/sessions/resolve?id=${encodeURIComponent(ref.id)}${live ? "&live=1" : ""}`, init);
       const data = record2(response.data ?? {});
       if (isSessionRow(data.session)) {
         if (ref.hostIdForm && data.session.id !== ref.id) throw new Error(`Session not found: ${ref.id}`);

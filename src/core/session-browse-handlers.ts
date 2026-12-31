@@ -14,6 +14,7 @@ import type { HibernationState } from './session-api';
 import { canonicalSessionPath, historicalAdvice, lightweightSessionInfo, visitSearchRows, type CatalogRuntime } from './session-catalog-runtime';
 import { buildSourceSession, type CatalogSession, type SessionCatalog } from './session-catalog';
 import { privacySnapshot } from './private-sessions';
+import { transcriptCarriesIdentity } from './session-discovery';
 import type { IncomingMessage } from 'http';
 
 export interface SessionBrowsePorts {
@@ -242,15 +243,23 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
     if (ref.length < 4) return res.status(400).json({ error: 'id prefix must be at least 4 characters' });
 
     const includePrivate = ports.privateUnlocked(req);
-    const reply = (session: CatalogSession, shortRef: string) => {
-      const hibernation = ports.hibernated().get(session.id);
-      res.json({ session: hibernation ? { ...session, hibernation } : session, ref: shortRef });
-    };
-    const exact = runtime.resolveExactSession(ref, includePrivate);
-    if (exact) return reply(exact, exact.id);
-    const resolver = createCatalogResolver(runtime.buildSessionCatalog({ includePrivate, fresh: true }));
+    // Only a worker watch sends `live`: it polls full ids, and a live row needs no walk of the stores. Its `ref` is
+    // the id, since nothing here can vouch for a short one. Any doubt goes to the full lookup below.
+    if (req.query.live === '1') {
+      const live = runtime.getActiveSessions().find(session => session.id === ref);
+      if (live?.sessionFile && !live.conflicted && (includePrivate || !live.private)
+          && transcriptCarriesIdentity(sourceForIdentity(live.harnessId, live.nativeSessionId, live.sessionFile))) {
+        return res.json({ session: live, ref: live.id });
+      }
+    }
+    const catalog = runtime.buildSessionCatalog({ includePrivate });
+    const resolver = createCatalogResolver(catalog);
     const { session, matches, materialize } = resolver.resolveOne(ref);
-    if (session) return reply(session, resolver.refFor(session.id));
+    if (session) {
+      const hibernation = ports.hibernated().get(session.id);
+      const resolved = hibernation ? { ...session, hibernation } : session;
+      return res.json({ session: resolved, ref: resolver.refFor(session.id) });
+    }
     if (matches.length > 1) {
       return res.status(409).json({
         error: 'ambiguous session id prefix',
@@ -289,7 +298,7 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
     }
     if (!ids.length) return res.json({ results: {} });
     const includePrivate = ports.privateUnlocked(req);
-    const catalog = runtime.buildSessionCatalog({ includePrivate, fresh: true });
+    const catalog = runtime.buildSessionCatalog({ includePrivate });
     const resolver = createCatalogResolver(catalog);
     const hibernated = ports.hibernated();
     const results: Record<string, unknown> = Object.create(null);

@@ -545,12 +545,7 @@ test('single-snapshot resolve & resolve-batch respect budget=0 without getSessio
     // Truncated discovery cannot prove short-ref uniqueness -> keeps the full-route fallback.
     const prevMaxFiles = process.env.PI_DISH_SESSION_DISCOVERY_MAX_FILES;
     process.env.PI_DISH_SESSION_DISCOVERY_MAX_FILES = '1';
-    // The limit is fixed in a real process; a workspace dated ahead of the clock keeps walks made under either from being reused.
-    const ahead = Date.now() / 1000 + 3600;
-    fs.utimesSync(ompWorkspace, ahead, ahead);
     try {
-        const listed = (await (await fetch(`${baseUrl}/api/sessions`)).json());
-        assert.equal(listed.discoveryTruncated, true);
         const truncRes = await fetch(`${baseUrl}/api/sessions/resolve?id=${encodeURIComponent(PARENT_ROUTE)}`);
         assert.equal(truncRes.status, 200);
         const truncData = (await truncRes.json());

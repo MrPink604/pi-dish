@@ -216,9 +216,10 @@ declare function resolveSessionClientSide(base: string, host: unknown, id: strin
 /**
  * Resolve a ref to `{ host, id, session, ref }`. A full id resolves to
  * itself, so existing callers passing bare ids are unaffected; `ref` is the
- * short handle the owning host recommends for it, when it serves one.
+ * short handle the owning host recommends for it, when it serves one. `live`
+ * is for polling a full id: a live session is answered without a store walk.
  */
-declare function resolveSessionRef(base: string, rawRef: unknown, hostFlag?: string | null, init?: RequestOptions): Promise<ResolvedSession>;
+declare function resolveSessionRef(base: string, rawRef: unknown, hostFlag?: string | null, init?: RequestOptions, live?: boolean): Promise<ResolvedSession>;
 /**
  * Merge per-host search results into one ranked list. The client is the
  * aggregator: there is no server-side merged endpoint, and there must not be

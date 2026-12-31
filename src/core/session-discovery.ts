@@ -5,7 +5,8 @@ import { getHarness, listHarnesses } from './harnesses';
 import { privacySnapshot, sessionRootsFor } from './private-sessions';
 import { record as isRecord } from './helper-values';
 import type { HarnessDescriptor, HarnessId, NativeSessionId, SessionId } from './contracts';
-import type { DiscoveryCandidate, DiscoveryOptions, DiscoveryResult, LiveSourceObservation } from './session-source';
+import { SESSION_UUID_TAIL_RE } from './helper-refs.js';
+import type { DiscoveryCandidate, DiscoveryOptions, DiscoveryResult, LiveSourceObservation, SessionSource } from './session-source';
 import { readSessionTailEntry } from './session-files';
 import { AGY_BRAIN_PROFILE_ID, readAgySubagentDescriptors } from './agy-brain';
 import { errorMessage } from './http-boundary';
@@ -111,6 +112,18 @@ function scopedHeaders(): typeof readSessionHeader {
 
 function safeHeaderSessionId(value: unknown): NativeSessionId | null {
   return validSessionId(value) ? value : null;
+}
+
+/**
+ * Whether a transcript still belongs to the session it was looked up for. An id taken from the header must still be
+ * there; an id taken from the file name is contradicted by a header naming another uuid than the name ends in.
+ */
+function transcriptCarriesIdentity(source: SessionSource): boolean {
+  if (source.profileId === AGY_BRAIN_PROFILE_ID) return fs.existsSync(source.file); // The path is the identity.
+  const header = readSessionHeader(source.file, source.profileId);
+  if (path.basename(source.file, '.jsonl') !== source.nativeSessionId) return header?.id === source.nativeSessionId;
+  const uuid = SESSION_UUID_TAIL_RE.exec(source.nativeSessionId)?.[1];
+  return !!header && (!uuid || !header.id || header.id.endsWith(uuid));
 }
 
 function decorateCandidate(candidate: CandidateHint, descriptor: HarnessDescriptor, options: DiscoveryOptions = {}): Candidate {
@@ -850,6 +863,7 @@ export = {
   createNestedSubsessionResolver,
   resolveNestedSubsessionRouteId,
   readSessionHeader,
+  transcriptCarriesIdentity,
   safeHeaderSessionId,
   DEFAULT_MAX_DEPTH,
   DEFAULT_MAX_FILES,

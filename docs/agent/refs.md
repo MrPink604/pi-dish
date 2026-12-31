@@ -87,8 +87,7 @@ A `#token` that resolves to nothing is left alone, so `#include` and
 ## Resolution mechanics
 
 `resolve <ref>` prints what a ref points at without touching the session,
-plus the short `ref:` to keep (a full id is usually answered without one:
-keep the id). Every other command resolves refs the same
+plus the short `ref:` to keep. Every other command resolves refs the same
 way before acting: the CLI asks the owning host's `GET
 /api/sessions/resolve?id=<ref>`; on hosts too old to serve it (no `resolve`
 capability) — or too old to resolve aliases (no `refAliases`) — the CLI

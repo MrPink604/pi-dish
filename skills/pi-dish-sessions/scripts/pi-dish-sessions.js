@@ -76,7 +76,7 @@ const COMMANDS = [
         usage: 'resolve <ref> [--fields A,B] [--last-message] [--host NAME] [--json]',
         summary: 'Show what a ref points at (full id, host, name, cwd, state) without touching the session.',
         flags: [
-            ['--last-message', 'with --json, add `window`: the newest message as `show --limit 1` returns it, without resolving again'],
+            ['--last-message', 'with --json, add `window`: the newest message as `show --limit 1` returns it. For polling one session by its full id'],
             FIELDS_FLAG, FULL_FLAG,
         ],
         example: 'resolve 8f3ab2c1',
@@ -1733,7 +1733,7 @@ async function main() {
         // Every session-scoped command resolves its ref first: a full id resolves
         // to itself, so callers passing bare ids are unaffected, and the resolved
         // host is what routes the call from here on.
-        const target = await resolveSessionRef(base, ref, hostFlag);
+        const target = await resolveSessionRef(base, ref, hostFlag, undefined, !!args.last_message);
         const host = target.host;
         const id = target.id;
         if (spec.name === 'resolve') {
@@ -1741,8 +1741,11 @@ async function main() {
                 const { fields, chars } = outputBounds(args, SESSION_FIELDS);
                 // Read after the row, so a turn that ends in between is reported late, never early.
                 const window = args.last_message
-                    ? boundShow(core.record((await api(base, host, `/api/sessions/${encodeURIComponent(id)}/messages?limit=1`)).data ?? {}), chars).payload
+                    ? boundShow(core.record((await api(base, host, `/api/sessions/${encodeURIComponent(id)}/messages?limit=1&watch=1`)).data ?? {}), chars).payload
                     : undefined;
+                // The messages route matches a partial id when the session itself is gone.
+                if (window && core.record(window.session ?? {}).id !== id)
+                    throw new Error(`the newest message belongs to another session than ${id}`);
                 return print({ host, id, ref: target.ref || null, session: pickFields(target.session, fields), ...(window ? { window } : {}) }, true);
             }
             const session = target.session;

@@ -1,6 +1,6 @@
 // Generated from src/core/session-discovery.ts; edit that source and run npm run build:core.
 import type { HarnessDescriptor, HarnessId, NativeSessionId, SessionId } from './contracts';
-import type { DiscoveryCandidate, DiscoveryOptions, DiscoveryResult, LiveSourceObservation } from './session-source';
+import type { DiscoveryCandidate, DiscoveryOptions, DiscoveryResult, LiveSourceObservation, SessionSource } from './session-source';
 interface SessionHeader {
     id: string | null;
     cwd: string | null;
@@ -16,6 +16,11 @@ interface FindOptions extends DiscoveryOptions {
 }
 declare function readSessionHeader(filePath: string, profileId?: string): SessionHeader | null;
 declare function safeHeaderSessionId(value: unknown): NativeSessionId | null;
+/**
+ * Whether a transcript still belongs to the session it was looked up for. An id taken from the header must still be
+ * there; an id taken from the file name is contradicted by a header naming another uuid than the name ends in.
+ */
+declare function transcriptCarriesIdentity(source: SessionSource): boolean;
 /**
  * Basename identity for normal files; generic/nested session files use
  * validated header ids. Nested layouts are bounded.
@@ -109,6 +114,7 @@ declare const _default: {
     createNestedSubsessionResolver: typeof createNestedSubsessionResolver;
     resolveNestedSubsessionRouteId: typeof resolveNestedSubsessionRouteId;
     readSessionHeader: typeof readSessionHeader;
+    transcriptCarriesIdentity: typeof transcriptCarriesIdentity;
     safeHeaderSessionId: typeof safeHeaderSessionId;
     DEFAULT_MAX_DEPTH: number;
     DEFAULT_MAX_FILES: number;

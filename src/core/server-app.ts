@@ -646,7 +646,6 @@ export function startServer(rootDirectory: string): Server {
   });
   // Ahead of the `:id` gates, which would walk the Pi store looking for a session named "resolve".
   app.get('/api/sessions/resolve', browseHandlers.resolve);
-  app.post('/api/sessions/resolve-batch', browseHandlers.resolveBatch);
 
   const STALE_BOT_WAIT_PATHS = /^\/(?:prompt|steer|follow-up)$/;
   app.use('/api/sessions/:id', privateSessions.sessionGate);
@@ -674,6 +673,7 @@ export function startServer(rootDirectory: string): Server {
 
   app.get('/api/sessions', browseHandlers.list);
   app.get('/api/host/health', browseHandlers.hostHealth);
+  app.post('/api/sessions/resolve-batch', browseHandlers.resolveBatch);
   app.get('/api/sessions/:id/related', relationHandlers.related);
   app.get('/api/sessions/:id/lineage', relationHandlers.lineage);
   app.get('/api/sessions/:id/tasks', agySessionHandlers.tasks);
@@ -705,7 +705,7 @@ export function startServer(rootDirectory: string): Server {
     return {
       selfHostId: hostIdentity.getHostId(),
       resolveLocal: (id, exactOnly) => {
-        if (!built) built = catalog.buildSessionCatalog({ fresh: true });
+        if (!built) built = catalog.buildSessionCatalog();
         return catalog.resolveRefInCatalog(built, id, exactOnly).session;
       },
       fleetNames: () => remoteHosts.listRemotes().map((remote) => remote.name),

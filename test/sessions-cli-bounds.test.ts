@@ -13,7 +13,7 @@ import path = require('node:path');
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
-import type { Server } from 'node:http';
+import { createServer, type Server } from 'node:http';
 
 const execFileAsync = promisify(execFile);
 
@@ -204,7 +204,42 @@ test('resolve --json --last-message adds the window show returns, resolving once
   assert.equal(record(resolved.session).id, LONG_ID);
   assert.deepEqual(records(record(resolved.window).messages), records(shown.messages));
   assert.equal(record(resolved.window).totalMessages, LONG_MESSAGES);
+
+  const uuid = '01a2ccf1-1111-7000-8000-000000000001';
+  const id = `2026-07-02T10-00-00-000Z_${uuid}`;
+  const answer = { type: 'message', message: { role: 'assistant', content: 'mine' } };
+  const write = (headerId: string) => fs.writeFileSync(path.join(sessionDir, `${id}.jsonl`),
+    [{ type: 'session', id: headerId, cwd: '/home/user/boundproj' }, answer].map(entry => `${JSON.stringify(entry)}\n`).join(''));
+  write(uuid);
+  assert.equal(record(record(JSON.parse((await run(['resolve', id, '--json', '--last-message'])).stdout)).window).totalMessages, 1);
+  write('01a2ccf1-2222-7000-8000-000000000002');
+  await assert.rejects(run(['resolve', id, '--json', '--last-message']), (error: unknown) => /no longer belongs to this session/.test(errorMessage(error)));
+  fs.rmSync(path.join(sessionDir, `${id}.jsonl`));
   await assert.rejects(run(['resolve', LONG_ID, '--last-message']), (error: unknown) => /only valid with resolve --json/.test(errorMessage(error)));
+});
+
+test('resolve --last-message refuses a newest message the host read from another session', async () => {
+  const seen: string[] = [];
+  const other = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/hosts') return res.end(JSON.stringify({ hosts: [{ self: true, capabilities: { resolve: true, refAliases: true } }] }));
+    seen.push(String(req.url));
+    res.end(JSON.stringify(req.url?.includes('/messages')
+      ? { session: { id: 'watched-and-more' }, messages: [], totalMessages: 0 }
+      : { session: { id: 'watched' }, ref: 'watched' }));
+  });
+  await once(other.listen(0, '127.0.0.1'), 'listening');
+  const address = other.address();
+  if (!address || typeof address === 'string') throw new Error('Test server lacks TCP address');
+  try {
+    const env: NodeJS.ProcessEnv = { ...process.env, PI_DISH_URL: `http://127.0.0.1:${address.port}` };
+    await assert.rejects(execFileAsync(process.execPath, [CLI, 'resolve', 'watched', '--json', '--last-message'], { env }),
+      (error: unknown) => /belongs to another session than watched/.test(errorMessage(error)));
+    assert.deepEqual(seen, ['/api/sessions/resolve?id=watched&live=1', '/api/sessions/watched/messages?limit=1&watch=1']);
+    seen.length = 0;
+    await execFileAsync(process.execPath, [CLI, 'resolve', 'watched', '--json'], { env });
+    assert.deepEqual(seen, ['/api/sessions/resolve?id=watched'], 'an ordinary resolve asks for the full lookup');
+  } finally { other.close(); }
 });
 
 test('hosts text is capped only when asked below its size', async () => {

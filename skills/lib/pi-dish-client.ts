@@ -573,9 +573,10 @@ async function resolveSessionClientSide(base: string, host: unknown, id: string,
 /**
  * Resolve a ref to `{ host, id, session, ref }`. A full id resolves to
  * itself, so existing callers passing bare ids are unaffected; `ref` is the
- * short handle the owning host recommends for it, when it serves one.
+ * short handle the owning host recommends for it, when it serves one. `live`
+ * is for polling a full id: a live session is answered without a store walk.
  */
-async function resolveSessionRef(base: string, rawRef: unknown, hostFlag?: string | null, init?: RequestOptions): Promise<ResolvedSession> {
+async function resolveSessionRef(base: string, rawRef: unknown, hostFlag?: string | null, init?: RequestOptions, live = false): Promise<ResolvedSession> {
   const ref = parseRef(rawRef);
   let host: unknown = hostFlag || null;
   let entry: FleetHost | null = null;
@@ -600,7 +601,7 @@ async function resolveSessionRef(base: string, rawRef: unknown, hostFlag?: strin
 
   if (hostSupports(entry, 'resolve')) {
     try {
-      const response = await api(base, host, `/api/sessions/resolve?id=${encodeURIComponent(ref.id)}`, init);
+      const response = await api(base, host, `/api/sessions/resolve?id=${encodeURIComponent(ref.id)}${live ? '&live=1' : ''}`, init);
       const data: ResolveResponse = record(response.data ?? {});
       if (isSessionRow(data.session)) {
         // The provenance form is machine-produced and whole: the server's

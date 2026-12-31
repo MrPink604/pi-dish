@@ -16,6 +16,7 @@ const path = require("node:path");
 const node_child_process_1 = require("node:child_process");
 const node_util_1 = require("node:util");
 const node_events_1 = require("node:events");
+const node_http_1 = require("node:http");
 const execFileAsync = (0, node_util_1.promisify)(node_child_process_1.execFile);
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-dish-cli-bounds-'));
 process.env.HOME = tmpHome;
@@ -187,7 +188,43 @@ test('resolve --json --last-message adds the window show returns, resolving once
     assert.equal((0, test_types_js_1.record)(resolved.session).id, LONG_ID);
     assert.deepEqual((0, test_types_js_1.records)((0, test_types_js_1.record)(resolved.window).messages), (0, test_types_js_1.records)(shown.messages));
     assert.equal((0, test_types_js_1.record)(resolved.window).totalMessages, LONG_MESSAGES);
+    const uuid = '01a2ccf1-1111-7000-8000-000000000001';
+    const id = `2026-07-02T10-00-00-000Z_${uuid}`;
+    const answer = { type: 'message', message: { role: 'assistant', content: 'mine' } };
+    const write = (headerId) => fs.writeFileSync(path.join(sessionDir, `${id}.jsonl`), [{ type: 'session', id: headerId, cwd: '/home/user/boundproj' }, answer].map(entry => `${JSON.stringify(entry)}\n`).join(''));
+    write(uuid);
+    assert.equal((0, test_types_js_1.record)((0, test_types_js_1.record)(JSON.parse((await run(['resolve', id, '--json', '--last-message'])).stdout)).window).totalMessages, 1);
+    write('01a2ccf1-2222-7000-8000-000000000002');
+    await assert.rejects(run(['resolve', id, '--json', '--last-message']), (error) => /no longer belongs to this session/.test((0, test_types_js_1.errorMessage)(error)));
+    fs.rmSync(path.join(sessionDir, `${id}.jsonl`));
     await assert.rejects(run(['resolve', LONG_ID, '--last-message']), (error) => /only valid with resolve --json/.test((0, test_types_js_1.errorMessage)(error)));
+});
+test('resolve --last-message refuses a newest message the host read from another session', async () => {
+    const seen = [];
+    const other = (0, node_http_1.createServer)((req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/api/hosts')
+            return res.end(JSON.stringify({ hosts: [{ self: true, capabilities: { resolve: true, refAliases: true } }] }));
+        seen.push(String(req.url));
+        res.end(JSON.stringify(req.url?.includes('/messages')
+            ? { session: { id: 'watched-and-more' }, messages: [], totalMessages: 0 }
+            : { session: { id: 'watched' }, ref: 'watched' }));
+    });
+    await (0, node_events_1.once)(other.listen(0, '127.0.0.1'), 'listening');
+    const address = other.address();
+    if (!address || typeof address === 'string')
+        throw new Error('Test server lacks TCP address');
+    try {
+        const env = { ...process.env, PI_DISH_URL: `http://127.0.0.1:${address.port}` };
+        await assert.rejects(execFileAsync(process.execPath, [CLI, 'resolve', 'watched', '--json', '--last-message'], { env }), (error) => /belongs to another session than watched/.test((0, test_types_js_1.errorMessage)(error)));
+        assert.deepEqual(seen, ['/api/sessions/resolve?id=watched&live=1', '/api/sessions/watched/messages?limit=1&watch=1']);
+        seen.length = 0;
+        await execFileAsync(process.execPath, [CLI, 'resolve', 'watched', '--json'], { env });
+        assert.deepEqual(seen, ['/api/sessions/resolve?id=watched'], 'an ordinary resolve asks for the full lookup');
+    }
+    finally {
+        other.close();
+    }
 });
 test('hosts text is capped only when asked below its size', async () => {
     const plain = await run(['hosts']);
