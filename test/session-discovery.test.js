@@ -270,10 +270,10 @@ test('only directories walked and JSONL files considered spend the entry limit',
         assert.equal(withEntryLimit(spent - 1, scan).truncated, true, `${descriptor.id}: one entry over the limit is reported`);
     }
 });
-test('an endless directory of non-session files still stops the walk and is reported', t => {
-    const sessions = path.join(root, 'sessions-endless');
-    const workspace = path.join(sessions, 'ws');
-    write(path.join(workspace, 'one.jsonl'), { type: 'session', id: 'one' });
+test('non-session files spread over several directories still stop the walk and are reported', t => {
+    const sessions = path.join(root, 'sessions-junk');
+    for (let i = 0; i < 4; i += 1)
+        fs.mkdirSync(path.join(sessions, `ws${i}`), { recursive: true });
     const log = path.join(root, 'junk.log');
     fs.writeFileSync(log, '');
     const entry = (0, test_types_js_1.present)(fs.readdirSync(root, { withFileTypes: true }).find(dirent => dirent.name === 'junk.log'));
@@ -281,8 +281,16 @@ test('an endless directory of non-session files still stops the walk and is repo
     let reads = 0;
     t.mock.method(fs, 'opendirSync', (dir) => {
         const real = opendir(dir);
-        if (dir === workspace)
-            real.readSync = () => { reads += 1; return entry; };
+        // No directory reaches the bound alone; together they hold 1.6 million names.
+        let left = 400_000;
+        if (path.dirname(dir) === sessions)
+            real.readSync = () => {
+                if (left === 0)
+                    return null;
+                left -= 1;
+                reads += 1;
+                return entry;
+            };
         return real;
     });
     assert.equal(discoverSessionCandidates(sessions).truncated, true);

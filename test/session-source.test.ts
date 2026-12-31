@@ -286,9 +286,23 @@ test('recovery validation accepts a private-root transcript and refuses an outsi
   };
   assert.equal(validateRecoveryRecord(record).file, file,
     'a private-root transcript is a valid recovery source');
-  process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES = '0';
+
+  // The scan meets the saved transcript, then stops before the second file.
+  fs.writeFileSync(path.join(privateRoot, 'second.jsonl'), JSON.stringify({ type: 'session', id: 'second', cwd }) + '\n');
+  const dir = fs.opendirSync(privateRoot);
+  const met = path.join(privateRoot, present(dir.readSync()).name);
+  dir.closeSync();
+  const stat = fs.statSync(met);
+  const saved = {
+    ...record, sessionFile: met, nativeSessionId: path.basename(met, '.jsonl'),
+    checkpoint: { size: stat.size, mtimeMs: stat.mtimeMs },
+  };
   try {
-    assert.throws(() => validateRecoveryRecord(record), OwnershipRefusal, 'a truncated scan proves no identity');
+    process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES = '2';
+    assert.equal(validateRecoveryRecord(saved).file, met, 'a complete scan accepts it');
+    process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES = '1';
+    assert.throws(() => validateRecoveryRecord(saved), OwnershipRefusal,
+      'a truncated scan proves no identity, even when it found the transcript');
   } finally {
     delete process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES;
   }

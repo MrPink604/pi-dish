@@ -27,5 +27,6 @@ The modification times of the store and workspace directories do not reveal eith
 ## Related, found on the way
 
 - The index sync budget (PI_DISH_INDEX_SYNC_BUDGET, default 20) is reset by each scanSessions call (src/core/session-index.ts), so concurrent or multi-scan requests each parse up to 20 changed files on the event loop.
+- Discovery limits how many names a walk reads, not how long it takes (src/core/session-discovery.ts:304). 120,000 directories with 9 junk files each blocked the event loop for 1,055 ms. The same tree took 121 ms before pd-xict, because the scan truncated early.
 - resolve-batch skips an id over 260 characters without saying so (src/core/session-browse-handlers.ts). A native id may be 200 characters, and its encoded route id is then longer than that.
 
