@@ -25,6 +25,9 @@ interface FindOptions extends DiscoveryOptions { allowPartial?: boolean; }
 const DEFAULT_MAX_DEPTH = 4;
 const DEFAULT_MAX_FILES = 20000;
 const DEFAULT_MAX_ENTRIES = 100000;
+// Names one walk may read, sessions or not. The walk blocks the event loop, and
+// a million junk names add about 0.3 s to it.
+const MAX_NAMES_READ = 1000000;
 // One live session's own subagent subtree: small (dozens of agents) and read
 // per request. Depth matches the corpus walk so both reach the same files.
 const DEFAULT_SUBSESSION_FILES = 200;
@@ -215,6 +218,8 @@ function discoverSessionCandidates(rootDir: string, options: DiscoveryOptions = 
   const maxDepth = positiveInt(options.maxDepth ?? process.env.PI_DISH_SESSION_DISCOVERY_DEPTH, DEFAULT_MAX_DEPTH);
   const maxFiles = positiveInt(options.maxFiles ?? process.env.PI_DISH_SESSION_DISCOVERY_MAX_FILES, DEFAULT_MAX_FILES);
   const maxEntries = positiveInt(options.maxEntries ?? process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES, DEFAULT_MAX_ENTRIES);
+  // A raised entry limit never reads fewer names than it allows entries.
+  const maxNames = Math.max(MAX_NAMES_READ, maxEntries);
   const excludeIds = options.excludeIds instanceof Set ? options.excludeIds : new Set(options.excludeIds || []);
   const candidates: Candidate[] = [];
   const byId = new Map<string, Candidate>();
@@ -223,6 +228,7 @@ function discoverSessionCandidates(rootDir: string, options: DiscoveryOptions = 
   let skipped = 0;
   let filesSeen = 0;
   let entriesSeen = 0;
+  let namesRead = 0;
   const readHeader = scopedHeaders();
 
   const add = (hint: CandidateHint | null) => {
@@ -274,16 +280,30 @@ function discoverSessionCandidates(rootDir: string, options: DiscoveryOptions = 
     candidates.push(candidate);
   };
 
+  // Only what can lead to a session spends maxEntries: a directory the walk
+  // opens, or a JSONL file it considers. Tool output beside them does not.
+  const takeEntry = (): boolean => {
+    if (entriesSeen >= maxEntries) { truncated = true; return false; }
+    entriesSeen += 1;
+    return true;
+  };
+  const takeFile = (): boolean => {
+    if (filesSeen >= maxFiles) { truncated = true; return false; }
+    if (!takeEntry()) return false;
+    filesSeen += 1;
+    return true;
+  };
+
   // Stream entries instead of materializing an unbounded directory before
-  // applying maxEntries; truncation is reported on the result.
+  // applying the limits; truncation is reported on the result.
   const eachEntry = (dirPath: string, visit: (entry: fs.Dirent) => void) => {
     let dir: fs.Dir;
     try { dir = fs.opendirSync(dirPath); } catch { return; }
     try {
       let entry;
       while (!truncated && (entry = dir.readSync())) {
-        if (entriesSeen >= maxEntries) { truncated = true; break; }
-        entriesSeen += 1;
+        if (namesRead >= maxNames) { truncated = true; break; }
+        namesRead += 1;
         visit(entry);
       }
     } finally {
@@ -294,14 +314,10 @@ function discoverSessionCandidates(rootDir: string, options: DiscoveryOptions = 
   const walk = (dirPath: string, workspaceDirName: string, depth: number): void => {
     if (truncated) return;
     eachEntry(dirPath, (entry) => {
-      if (truncated) return;
-      const full = path.join(dirPath, entry.name);
       if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-        if (filesSeen >= maxFiles) { truncated = true; return; }
-        filesSeen += 1;
-        add(candidateForFile(full, workspaceDirName, depth, descriptor, readHeader));
-      } else if (entry.isDirectory() && !entry.isSymbolicLink() && depth < maxDepth) {
-        walk(full, workspaceDirName, depth + 1);
+        if (takeFile()) add(candidateForFile(path.join(dirPath, entry.name), workspaceDirName, depth, descriptor, readHeader));
+      } else if (entry.isDirectory() && !entry.isSymbolicLink() && depth < maxDepth && takeEntry()) {
+        walk(path.join(dirPath, entry.name), workspaceDirName, depth + 1);
       }
     });
   };
@@ -313,12 +329,10 @@ function discoverSessionCandidates(rootDir: string, options: DiscoveryOptions = 
       if (!entry.isFile() || !entry.name.endsWith('.jsonl')) return;
       // Auxiliary JSONL (agy's raw ACP sidecar) is never a session route.
       if (descriptor.auxiliaryJsonlSuffixes?.some(suffix => entry.name.endsWith(suffix))) return;
-      if (filesSeen >= maxFiles) { truncated = true; return; }
-      filesSeen += 1;
-      add(candidateForFile(path.join(rootDir, entry.name), path.basename(rootDir), 0, descriptor, readHeader));
+      if (takeFile()) add(candidateForFile(path.join(rootDir, entry.name), path.basename(rootDir), 0, descriptor, readHeader));
     });
   } else eachEntry(rootDir, (workspace) => {
-    if (!workspace.isDirectory() || workspace.isSymbolicLink()) return;
+    if (!workspace.isDirectory() || workspace.isSymbolicLink() || !takeEntry()) return;
     walk(path.join(rootDir, workspace.name), workspace.name, 0);
   });
 
@@ -330,19 +344,16 @@ function discoverSessionCandidates(rootDir: string, options: DiscoveryOptions = 
     const walkArtifacts = (dirPath: string, depth: number): void => {
       if (truncated || depth > DEFAULT_ARTIFACTS_DEPTH) return;
       eachEntry(dirPath, (entry) => {
-        if (truncated) return;
-        const full = path.join(dirPath, entry.name);
         if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-          if (filesSeen >= maxFiles) { truncated = true; return; }
-          filesSeen += 1;
-          add(artifactCandidateForFile(full, dirName, depth, descriptor,
+          if (!takeFile()) return;
+          add(artifactCandidateForFile(path.join(dirPath, entry.name), dirName, depth, descriptor,
             artifactParentFallback(artifactsRoot, dirPath, (topId) => {
               if (topId === null) return null;
               const parentFile = path.join(rootDir, `${topId}.jsonl`);
               return readHeader(parentFile, descriptor.profileId) ? parentFile : null;
             }), readHeader));
-        } else if (entry.isDirectory() && !entry.isSymbolicLink()) {
-          walkArtifacts(full, depth + 1);
+        } else if (entry.isDirectory() && !entry.isSymbolicLink() && depth < DEFAULT_ARTIFACTS_DEPTH && takeEntry()) {
+          walkArtifacts(path.join(dirPath, entry.name), depth + 1);
         }
       });
     };

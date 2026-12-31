@@ -1,6 +1,6 @@
 ---
 id: pd-xict
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-31T16:41:34Z

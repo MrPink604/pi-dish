@@ -235,6 +235,76 @@ test('bounded discovery skips over-depth directories, symlinks, and reports caps
   assert.equal(capped.candidates.some((c: DiscoveryCandidate) => c.nativeSessionId === 'linked'), false);
 });
 
+/** Runs `scan` with the operator's entry limit set to `limit`. */
+function withEntryLimit<T>(limit: number, scan: () => T): T {
+  process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES = String(limit);
+  try { return scan(); } finally { delete process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES; }
+}
+
+test('only directories walked and JSONL files considered spend the entry limit', () => {
+  const junk = (dir: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 40; i += 1) fs.writeFileSync(path.join(dir, `${i}.bash.log`), 'output');
+  };
+  const header = (id: string) => ({ type: 'session', id, cwd: '/w' });
+
+  const omp = path.join(root, 'limit-omp');
+  const session = path.join(omp, 'ws', 'parent');
+  junk(omp); junk(path.join(omp, 'ws')); junk(session); junk(path.join(session, 'Explore'));
+  write(`${session}.jsonl`, header('parent'));
+  write(path.join(session, 'changes.jsonl'), { type: 'change' });
+  write(path.join(session, 'Explore.jsonl'), header('child'));
+  write(path.join(session, 'Explore', 'Helper.jsonl'), header('grandchild'));
+  write(path.join(session, 'scope', 'run-0', 'session.jsonl'), header('generic'));
+
+  const prime = path.join(root, 'limit-prime', 'sessions');
+  const sub = path.join(root, 'limit-prime', 'session-artifacts', 'parent', 'sub-a');
+  junk(prime); junk(sub);
+  fs.mkdirSync(path.join(prime, 'never-opened'));
+  write(path.join(prime, 'parent.jsonl'), header('parent'));
+  write(path.join(sub, 'child.jsonl'), header('child'));
+
+  const agy = path.join(root, 'limit-agy');
+  junk(agy);
+  write(path.join(agy, 'mirror.jsonl'), header('mirror'));
+  for (const id of ['mirror', 'other', 'third']) write(path.join(agy, `${id}.acp.jsonl`), header(id));
+
+  for (const [dir, descriptor, spent, ids] of [
+    // ws, parent/, Explore/, scope/, run-0/ and five JSONL files.
+    [omp, registry.omp, 10, ['child', 'generic', 'grandchild', 'parent']],
+    // parent/, sub-a/ and two JSONL files.
+    [prime, registry.prime, 4, ['child', 'parent']],
+    [agy, registry.agy, 1, ['mirror']],
+  ] as const) {
+    const scan = () => discoverSessionCandidates(dir, { descriptor });
+    const full = withEntryLimit(spent, scan);
+    assert.deepEqual(full.candidates.map((c: DiscoveryCandidate) => c.nativeSessionId).sort(), ids);
+    assert.equal(full.truncated, false, `${descriptor.id}: other files do not spend the limit`);
+    assert.equal(withEntryLimit(spent - 1, scan).truncated, true, `${descriptor.id}: one entry over the limit is reported`);
+  }
+});
+
+test('an endless directory of non-session files still stops the walk and is reported', t => {
+  const sessions = path.join(root, 'sessions-endless');
+  const workspace = path.join(sessions, 'ws');
+  write(path.join(workspace, 'one.jsonl'), { type: 'session', id: 'one' });
+  const log = path.join(root, 'junk.log');
+  fs.writeFileSync(log, '');
+  const entry = present(fs.readdirSync(root, { withFileTypes: true }).find(dirent => dirent.name === 'junk.log'));
+  const opendir = fs.opendirSync;
+  let reads = 0;
+  t.mock.method(fs, 'opendirSync', (dir: string) => {
+    const real = opendir(dir);
+    if (dir === workspace) real.readSync = () => { reads += 1; return entry; };
+    return real;
+  });
+  assert.equal(discoverSessionCandidates(sessions).truncated, true);
+  assert.ok(reads > 100_000 && reads <= 1_000_001, `stopped after ${reads} names`);
+  reads = 0;
+  assert.equal(withEntryLimit(1_200_000, () => discoverSessionCandidates(sessions)).truncated, true);
+  assert.ok(reads > 1_100_000, 'a raised entry limit reads at least that many names');
+});
+
 test('generic header cache reuses positive and negative results', () => {
   const sessions = path.join(root, 'sessions-cache');
   const workspace = path.join(sessions, '--workspace--');

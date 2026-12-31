@@ -277,6 +277,13 @@ test('recovery validation accepts a private-root transcript and refuses an outsi
         observationId: 'observation', updatedAt: new Date().toISOString(),
     };
     assert.equal(validateRecoveryRecord(record).file, file, 'a private-root transcript is a valid recovery source');
+    process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES = '0';
+    try {
+        assert.throws(() => validateRecoveryRecord(record), OwnershipRefusal, 'a truncated scan proves no identity');
+    }
+    finally {
+        delete process.env.PI_DISH_SESSION_DISCOVERY_MAX_ENTRIES;
+    }
     const outside = path.join(home, 'outside.jsonl');
     fs.writeFileSync(outside, fs.readFileSync(file));
     assert.throws(() => validateRecoveryRecord({ ...record, sessionFile: outside }), OwnershipRefusal, 'an outside file is refused even with a valid header and checkpoint');
