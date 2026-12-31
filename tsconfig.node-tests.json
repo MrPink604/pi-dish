@@ -39,6 +39,7 @@
     "test/agy-lifecycle.test.ts",
     "test/session-source.test.ts",
     "test/session-catalog.test.ts",
+    "test/session-catalog-runtime.test.ts",
     "test/session-discovery.test.ts",
     "test/cache-lifetime.test.ts",
     "test/session-index.test.ts",

@@ -68,7 +68,7 @@ async function openTestBot(t, sessions, { contextWindow = 200_000, api = noApi, 
         bot: row(), storageFile: botsDir ? path.join(botsDir, bot.id, 'durable.sqlite') : path.join(dir, 'durable.sqlite'),
         botsDir: botsDir ?? path.join(dir, 'bots'),
         mirror: new BotMirror(mirrorFile, { id: bot.id, cwd: dir, name: bot.name }),
-        models, sessions, api, loadBot: row,
+        models, sessions: withLastMessage(sessions), api, loadBot: row,
         emit: (event, data) => events.push({ event, data }),
         changed: () => { }, log, pollMs, scriptTimeoutMs, idleRollover, authFile: ultra?.authFile,
     });
@@ -89,6 +89,18 @@ async function openTestBot(t, sessions, { contextWindow = 200_000, api = noApi, 
     };
     t.after(async () => { await harness.runtime.close(); fs.rmSync(dir, { recursive: true, force: true }); });
     return harness;
+}
+/** `resolve --last-message` answered as the CLI does: the row, then the newest message, from the fake's own two answers. */
+function withLastMessage(port) {
+    return async (args, signal) => {
+        if (!args.includes('--last-message'))
+            return port(args, signal);
+        const answer = await port(args, signal);
+        const row = JSON.parse(answer);
+        if ('window' in row)
+            return answer;
+        return JSON.stringify({ ...row, window: JSON.parse(await port(['show', args[1], '--limit', '1', '--json'], signal)) });
+    };
 }
 const noSessions = async (args) => { throw new Error(`unexpected sessions call: ${args.join(' ')}`); };
 const noApi = async (path) => { throw new Error(`unexpected API call: ${path}`); };
@@ -694,6 +706,30 @@ test('spawn_worker returns the ref at once and the worker\u2019s answer arrives 
     assert.equal(reports.length, 1);
     assert.match(textOf(reports[0]), /^\[worker report\] "branch check" \(worker-1\) finished\.\n\nWORKER-OK main$/);
     assert.equal(bot.events.filter(event => event.event === 'agent_start').length, 2, 'the report starts its own run');
+});
+test('a watch asks once per poll, up to a fifth early and never late', async (t) => {
+    const calls = [];
+    const bot = await openTestBot(t, async (args) => {
+        calls.push(args);
+        if (args[0] === 'spawn')
+            return JSON.stringify({ sessionId: 'worker-1', harness: 'pi' });
+        const done = calls.filter(call => call[0] === 'resolve').length > 2;
+        return JSON.stringify({
+            session: { id: 'worker-1', isActive: true, turnInProgress: !done },
+            window: { totalMessages: 2, messages: [{ role: 'assistant', content: 'ONCE' }] },
+        });
+    });
+    bot.respond(toolCall(bot, 'spawn_worker', { name: 'one', brief: 'Go.' }), bot.faux.fauxAssistantMessage('Started.'), () => bot.faux.fauxAssistantMessage('Relayed.'));
+    await bot.runtime.prompt('Go', 'followUp');
+    await until(() => reportsOf(bot).length === 1, 'the report arrives');
+    const polls = calls.filter(args => args[0] !== 'spawn');
+    assert.ok(polls.length >= 3);
+    for (const poll of polls)
+        assert.deepEqual(poll, ['resolve', 'worker-1', '--json', '--fields', 'all', '--last-message']);
+    const random = t.mock.method(Math, 'random', () => 0);
+    assert.equal(runtimeModule.jittered(60_000), 60_000);
+    random.mock.mockImplementation(() => 0.999999);
+    assert.equal(runtimeModule.jittered(60_000), 48_000);
 });
 test('a relay restarted while a worker runs delivers the report once', async (t) => {
     let worker = workerSessions(1_000_000);

@@ -49,7 +49,7 @@ interface ValueArgs {
 }
 interface BooleanArgs {
   json?: boolean; active?: boolean; no_wait?: boolean; private?: boolean;
-  thinking?: boolean; all_hosts?: boolean; full?: boolean; if_idle?: boolean; exact?: boolean;
+  thinking?: boolean; all_hosts?: boolean; full?: boolean; if_idle?: boolean; exact?: boolean; last_message?: boolean;
 }
 interface SessionArgs extends ValueArgs, BooleanArgs {
   command: string;
@@ -153,9 +153,12 @@ const COMMANDS: CommandSpec[] = [
   },
   {
     name: 'resolve',
-    usage: 'resolve <ref> [--fields A,B] [--host NAME] [--json]',
+    usage: 'resolve <ref> [--fields A,B] [--last-message] [--host NAME] [--json]',
     summary: 'Show what a ref points at (full id, host, name, cwd, state) without touching the session.',
-    flags: [FIELDS_FLAG, FULL_FLAG],
+    flags: [
+      ['--last-message', 'with --json, add `window`: the newest message as `show --limit 1` returns it, without resolving again'],
+      FIELDS_FLAG, FULL_FLAG,
+    ],
     example: 'resolve 8f3ab2c1',
   },
   {
@@ -502,7 +505,7 @@ const VALUE_FLAGS = new Map<string, keyof ValueArgs>([
 const BOOL_FLAGS = new Map<string, keyof BooleanArgs>([
   ['--json', 'json'], ['--active', 'active'], ['--no-wait', 'no_wait'], ['--private', 'private'],
   ['--thinking', 'thinking'], ['--all-hosts', 'all_hosts'], ['--full', 'full'],
-  ['--if-idle', 'if_idle'], ['--exact', 'exact'],
+  ['--if-idle', 'if_idle'], ['--exact', 'exact'], ['--last-message', 'last_message'],
 ]);
 
 function parseArgs(argv: string[]): SessionArgs {
@@ -1450,6 +1453,7 @@ async function main() {
   }
   if (args.if_idle && spec.name !== 'close') return fail('--if-idle is only valid with close');
   if (args.exact && spec.name !== 'close') return fail('--exact is only valid with close');
+  if (args.last_message && !(spec.name === 'resolve' && args.json)) return fail('--last-message is only valid with resolve --json');
   if ((args.worktree_branch !== undefined || args.worktree_base !== undefined || args.worktree_path !== undefined) && spec.name !== 'spawn') {
     return fail('--worktree-branch, --worktree-base and --worktree-path are only valid with spawn');
   }
@@ -1710,8 +1714,12 @@ async function main() {
 
     if (spec.name === 'resolve') {
       if (args.json) {
-        const { fields } = outputBounds(args, SESSION_FIELDS);
-        return print({ host, id, ref: target.ref || null, session: pickFields(target.session, fields) }, true);
+        const { fields, chars } = outputBounds(args, SESSION_FIELDS);
+        // Read after the row, so a turn that ends in between is reported late, never early.
+        const window = args.last_message
+          ? boundShow(core.record((await api(base, host, `/api/sessions/${encodeURIComponent(id)}/messages?limit=1`)).data ?? {}), chars).payload
+          : undefined;
+        return print({ host, id, ref: target.ref || null, session: pickFields(target.session, fields), ...(window ? { window } : {}) }, true);
       }
       const session = target.session;
       // The short ref first: it is what the caller should keep, and the full

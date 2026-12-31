@@ -25,6 +25,14 @@ export interface CatalogRuntime {
         activeOnly?: boolean;
         includePrivate?: boolean;
     }): SessionCatalog;
+    /**
+     * One session by its exact route id, without a corpus walk; null when only a catalog can answer. `peerIds` are the
+     * other ids a short ref must not match, null when they are not all known.
+     */
+    resolveExactSession(id: string, includePrivate: boolean): {
+        session: CatalogSession;
+        peerIds: readonly string[] | null;
+    } | null;
     getActiveSessions(registered?: readonly BridgeRegistryEntry[]): readonly CatalogSession[];
     enumerateSessionCandidates(excludeIds?: ReadonlySet<string>): DiscoveryCandidate[];
     filterSessionsByQuery(list: readonly CatalogSession[], query: string): Promise<readonly CatalogSession[]>;

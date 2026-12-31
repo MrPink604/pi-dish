@@ -121,6 +121,7 @@
     "test/browser-message-render.test.ts",
     "test/session-source.test.ts",
     "test/session-catalog.test.ts",
+    "test/session-catalog-runtime.test.ts",
     "test/browser-session-navigation.test.ts",
     "test/session-discovery.test.ts",
     "test/session-index.test.ts",

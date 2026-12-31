@@ -372,6 +372,18 @@ route aliases and header-cache invalidation. Registered/RPC claims enter explici
 no path-to-source side map establishes identity. Cached header-derived identities,
 including OMP named children, are revalidated against ambiguity on route access.
 
+`buildSessionCatalog` is synchronous, so its cost is a stall for every other request.
+Catalogs built within five seconds share one corpus walk (`sharedCorpus`,
+`src/core/session-catalog-runtime.ts`). The walk holds file identities only: live
+rows, index metadata and privacy are read again for each catalog, so callers with
+different access can share it. A change in the live set, or in the modification time
+of a store or workspace directory, forces a new walk; a failed walk is not kept.
+`GET /api/sessions/resolve` with an exact route id composes that one row from the
+last walk (`resolveExactSession`) and builds a catalog only when it cannot, and a
+bot's worker watch polls with one `resolve --last-message`. A handler that awaits
+after building a catalog must check private access again before answering.
+The server logs `{"event":"event-loop-delay","ms":N}` for stalls over 500 ms.
+
 Private sessions (`private: true` on `POST /api/sessions/new`, `spawn --private`)
 are ordinary harness JSONLs written under
 `$XDG_STATE_HOME/pi-dish/private-sessions/<harness>/` (default

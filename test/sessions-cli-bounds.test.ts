@@ -198,6 +198,15 @@ test('resolve --json keeps a compact session unless asked for every field', asyn
   for (const key of Object.keys(compact)) assert.ok(key in full, key);
 });
 
+test('resolve --json --last-message adds the window show returns, resolving once', async () => {
+  const resolved = record(JSON.parse((await run(['resolve', LONG_ID, '--json', '--last-message'])).stdout));
+  const shown = record(JSON.parse((await run(['show', LONG_ID, '--limit', '1'])).stdout));
+  assert.equal(record(resolved.session).id, LONG_ID);
+  assert.deepEqual(records(record(resolved.window).messages), records(shown.messages));
+  assert.equal(record(resolved.window).totalMessages, LONG_MESSAGES);
+  await assert.rejects(run(['resolve', LONG_ID, '--last-message']), (error: unknown) => /only valid with resolve --json/.test(errorMessage(error)));
+});
+
 test('hosts text is capped only when asked below its size', async () => {
   const plain = await run(['hosts']);
   assert.equal(plain.stdout.includes('# Output cut'), false);

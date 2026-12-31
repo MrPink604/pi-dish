@@ -13,6 +13,7 @@ import { sessionForClient } from './session-api';
 import type { HibernationState } from './session-api';
 import { canonicalSessionPath, historicalAdvice, lightweightSessionInfo, visitSearchRows, type CatalogRuntime } from './session-catalog-runtime';
 import { buildSourceSession, type CatalogSession, type SessionCatalog } from './session-catalog';
+import { privacySnapshot } from './private-sessions';
 import type { IncomingMessage } from 'http';
 
 export interface SessionBrowsePorts {
@@ -90,6 +91,16 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
   let hostHealth: ReturnType<typeof createHostHealth> | null = null;
   const getHostHealth = () => (hostHealth ??= createHostHealth(ports.hostHealthDeps));
 
+  /**
+   * Which rows a request may see, decided after its last await: while a search yielded, the unlock may have been
+   * revoked or a transcript made private.
+   */
+  function visibleTo(req: IncomingMessage): (session: CatalogSession) => boolean {
+    if (ports.privateUnlocked(req)) return () => true;
+    const mayBePrivate = privacySnapshot(runtime.options.harnesses.values());
+    return session => !session.private && !mayBePrivate(session.sessionFile);
+  }
+
   const list = asyncBrowse(async (req, res) => {
     const bounds = parseCatalogBounds(req.query.limit, req.query.fields);
     if ('error' in bounds) return void res.status(400).json({ error: bounds.error });
@@ -117,11 +128,18 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
         return state ? { ...session, hibernation: state } : session;
       })
       : catalog.previous;
-    const projection = async (rows: readonly CatalogSession[]) => {
-      const filtered = query ? await runtime.filterSessionsByQuery(rows, query) : rows;
-      return req.query.view === 'client' ? filtered.map(session => sessionForClient(session)) : filtered;
-    };
-    const groups = { active: await projection(active), previous: await projection(previous), children: await projection(catalog.children) };
+    let found = { active, previous, children: catalog.children };
+    if (query) {
+      found = {
+        active: await runtime.filterSessionsByQuery(active, query),
+        previous: await runtime.filterSessionsByQuery(previous, query),
+        children: await runtime.filterSessionsByQuery(catalog.children, query),
+      };
+      const visible = visibleTo(req);
+      found = { active: found.active.filter(visible), previous: found.previous.filter(visible), children: found.children.filter(visible) };
+    }
+    const project = (rows: readonly CatalogSession[]) => req.query.view === 'client' ? rows.map(session => sessionForClient(session)) : rows;
+    const groups = { active: project(found.active), previous: project(found.previous), children: project(found.children) };
     res.json({
       ...boundCatalog(groups, bounds),
       indexing: catalog.indexing,
@@ -224,14 +242,15 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
     if (ref.length < 4) return res.status(400).json({ error: 'id prefix must be at least 4 characters' });
 
     const includePrivate = ports.privateUnlocked(req);
-    const catalog = runtime.buildSessionCatalog({ includePrivate });
-    const resolver = createCatalogResolver(catalog);
-    const { session, matches, materialize } = resolver.resolveOne(ref);
-    if (session) {
+    const reply = (session: CatalogSession, shortRef: string) => {
       const hibernation = ports.hibernated().get(session.id);
-      const resolved = hibernation ? { ...session, hibernation } : session;
-      return res.json({ session: resolved, ref: resolver.refFor(session.id) });
-    }
+      res.json({ session: hibernation ? { ...session, hibernation } : session, ref: shortRef });
+    };
+    const exact = runtime.resolveExactSession(ref, includePrivate);
+    if (exact) return reply(exact.session, exact.peerIds ? stableSessionRef(ref, exact.peerIds) : ref);
+    const resolver = createCatalogResolver(runtime.buildSessionCatalog({ includePrivate }));
+    const { session, matches, materialize } = resolver.resolveOne(ref);
+    if (session) return reply(session, resolver.refFor(session.id));
     if (matches.length > 1) {
       return res.status(409).json({
         error: 'ambiguous session id prefix',
@@ -303,11 +322,11 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
       && !queryAsksForAutomation(parsed) && !(hasScope && queryAsksForAutomation(scopeParsed));
     const contentTokens = positiveQueryTokens(parsed);
     const ranked: Array<{ session: CatalogSession; text: string | null; searchScore: number }> = [];
-    let hiddenByScopes = 0;
-    let hiddenByAutomation = 0;
+    const outOfScope: CatalogSession[] = [];
+    const automation: CatalogSession[] = [];
     await visitSearchRows([...active, ...previous], session => {
       if (hideAutomation && !session.isActive && isAutomationSession(session)) {
-        hiddenByAutomation++;
+        automation.push(session);
         return;
       }
       let text: string | null = null;
@@ -317,7 +336,7 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
         if (!evaluateSessionQuery(parsed, session, text)) return;
       }
       if (hasScope && !evaluateSessionQuery(scopeParsed, session)) {
-        hiddenByScopes++;
+        outOfScope.push(session);
         return;
       }
       if (contentTokens.length && session.sessionFile) {
@@ -333,11 +352,12 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
       if (text) ({ snippets, count: matchCount } = buildSnippets(text, contentTokens));
       results.push({ ...session, snippets, matchCount, searchScore });
     });
+    const visible = visibleTo(req);
     res.json({
-      results,
-      total: ranked.length,
-      hiddenByScopes,
-      hiddenByAutomation,
+      results: results.filter(visible),
+      total: ranked.filter(entry => visible(entry.session)).length,
+      hiddenByScopes: outOfScope.filter(visible).length,
+      hiddenByAutomation: automation.filter(visible).length,
       indexing,
       discoveryTruncated,
       discoverySkipped,

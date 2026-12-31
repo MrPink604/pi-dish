@@ -88,6 +88,7 @@ import { createSessionDelete } from './session-delete';
 import { createUploadHandlers, uploadMaxBytes } from './upload-handlers';
 import { createComposerDraftHandlers } from './composer-drafts';
 import { createOmpModelsHandlers } from './omp-models';
+import { watchEventLoopDelay } from './event-loop-delay';
 import { errorMessage, errorStatus, logSafeErrorMessage, requestBody, type ApplicationRequest, type ApplicationResponse } from './http-boundary';
 import type { NextFunction } from 'express';
 import type { Server } from 'node:http';
@@ -635,6 +636,18 @@ export function startServer(rootDirectory: string): Server {
   // One short-lived agy child per batch; skips conversations a relay already owns.
   const agyImport = createAgyImportRuntime({ readSettings: readDishSettings });
 
+  const browseHandlers = createSessionBrowseHandlers({
+    catalog,
+    hibernated: () => hibernation.records(),
+    privateUnlocked,
+    cuOwnerId: id => cuAgentLeases.ownerIdForSession(id),
+    cuDesktopAccessLost: id => cuAgentLeases.isDesktopAccessLost(id),
+    cuDesktopChecking: id => cuAgentLeases.isDesktopChecking(id),
+  });
+  // Ahead of the `:id` gates, which would walk the Pi store looking for a session named "resolve".
+  app.get('/api/sessions/resolve', browseHandlers.resolve);
+  app.post('/api/sessions/resolve-batch', browseHandlers.resolveBatch);
+
   const STALE_BOT_WAIT_PATHS = /^\/(?:prompt|steer|follow-up)$/;
   app.use('/api/sessions/:id', privateSessions.sessionGate);
   app.use('/api/sessions/:id', async (req: ApplicationRequest, res: ApplicationResponse, next: NextFunction) => {
@@ -656,21 +669,11 @@ export function startServer(rootDirectory: string): Server {
     next();
   });
 
-  const browseHandlers = createSessionBrowseHandlers({
-    catalog,
-    hibernated: () => hibernation.records(),
-    privateUnlocked,
-    cuOwnerId: id => cuAgentLeases.ownerIdForSession(id),
-    cuDesktopAccessLost: id => cuAgentLeases.isDesktopAccessLost(id),
-    cuDesktopChecking: id => cuAgentLeases.isDesktopChecking(id),
-  });
   const relationHandlers = createSessionRelationHandlers({ catalog, resolveSessionCandidate, privateUnlocked });
   const agySessionHandlers = createAgySessionHandlers({ ownership, findSessionSource });
 
   app.get('/api/sessions', browseHandlers.list);
   app.get('/api/host/health', browseHandlers.hostHealth);
-  app.get('/api/sessions/resolve', browseHandlers.resolve);
-  app.post('/api/sessions/resolve-batch', browseHandlers.resolveBatch);
   app.get('/api/sessions/:id/related', relationHandlers.related);
   app.get('/api/sessions/:id/lineage', relationHandlers.lineage);
   app.get('/api/sessions/:id/tasks', agySessionHandlers.tasks);
@@ -1759,6 +1762,7 @@ export function startServer(rootDirectory: string): Server {
           }
         } catch (error) { console.error(`[cu-vault-fill] ${errorMessage(error)}`); }
       }
+      watchEventLoopDelay();
       // Prime roots live in the daemon roster, not the bridge registry, so poll it.
       getPrimeDaemon().start();
       // Reconcile persisted CU agent leases against broker status before restart recovery

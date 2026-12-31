@@ -94,6 +94,9 @@ const TAIL_MESSAGE_CHARS = 2000;
 const REPORT_CHARS = 8000;
 const WATCH_FIRST_POLL_MS = 5_000;
 const WATCH_MAX_POLL_MS = 60_000;
+/** Watches spread out by polling up to this much early, never late. */
+const WATCH_POLL_JITTER = 0.2;
+export const jittered = (delayMs: number) => Math.round(delayMs * (1 - Math.random() * WATCH_POLL_JITTER));
 /** A worker still running after this long is reported as such and no longer watched. */
 const WATCH_GIVE_UP_MS = 24 * 60 * 60_000;
 const NOT_FOUND_RESOLVE_RE = /Session not found|id prefix must be at least 4 characters/i;
@@ -1571,14 +1574,16 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         let active: boolean | null = null;
         let localCheckout: string | undefined;
         try {
-          const resolved: unknown = JSON.parse(await sessions(['resolve', ref, '--json', '--fields', 'all'], runtime.signal));
+          const resolved: unknown = JSON.parse(await sessions(
+            ['resolve', ref, '--json', '--fields', 'all', ...(silent ? [] : ['--last-message'])], runtime.signal));
           const row = isRecord(resolved) ? resolved.session : null;
           if (!isRecord(row) || typeof row.isActive !== 'boolean' || row.id !== splitWorkerRef(ref).id) {
             throw new Error('unconfirmed worker identity or activity');
           }
           if (isRecord(resolved) && (resolved.host === null || resolved.host === 'self') && typeof row.cwd === 'string') localCheckout = row.cwd;
           if (!silent) {
-            const window: unknown = JSON.parse(await sessions(['show', ref, '--limit', '1', '--json'], runtime.signal));
+            const window = isRecord(resolved) ? resolved.window : null;
+            if (!isRecord(window)) throw new Error('worker transcript missing from the resolve answer');
             settled = settledWorker(row, window, since);
             stopReason = lastMessageStopReason(window);
           }
@@ -1591,7 +1596,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
         const expired = runtime.now() - startedAt >= WATCH_GIVE_UP_MS;
         if (!expired && (silent ? active !== false : !settled)) {
           const next = { phase: 'poll', delayMs: Math.min(Math.round(delayMs * 1.5), pollMs.max), since, reports } as const;
-          return runtime.sleepUntil(runtime.now() + delayMs, next, taskContext);
+          return runtime.sleepUntil(runtime.now() + jittered(delayMs), next, taskContext);
         }
         const stopped = active === false;
         if (stopped) {
@@ -1616,7 +1621,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
             return { status: 'terminal', outcome: { status: 'completed', result: null } };
           }
           const later = (nextSince: number) => ({
-            status: 'sleeping' as const, until: runtime.now() + delayMs,
+            status: 'sleeping' as const, until: runtime.now() + jittered(delayMs),
             checkpoint: { phase: 'poll' as const, delayMs: Math.min(Math.round(delayMs * 1.5), pollMs.max), since: nextSince, reports },
           });
           // A script is waiting for this answer with sessions wait: it is the script's, unless the wait gives up.
@@ -1676,7 +1681,7 @@ export async function openBotRuntime(options: BotRuntimeOptions): Promise<BotRun
           }
           if (final) return { status: 'terminal', outcome: { status: 'completed', result: null } };
           // Back to watching: a later turn that adds messages is the next report.
-          return { status: 'sleeping', until: runtime.now() + pollMs.first, checkpoint: { phase: 'poll', delayMs: pollMs.first, since, reports } };
+          return { status: 'sleeping', until: runtime.now() + jittered(pollMs.first), checkpoint: { phase: 'poll', delayMs: pollMs.first, since, reports } };
         };
 
         type GatePlan =

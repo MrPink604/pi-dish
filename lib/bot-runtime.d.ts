@@ -19,6 +19,7 @@ export declare const REMINDER_RATIO = 0.75;
 export declare const FORCED_RATIO = 0.9;
 /** At or above this share, forced rollover runs immediately without spending a rescue turn. */
 export declare const HARD_FORCED_RATIO = 0.97;
+export declare const jittered: (delayMs: number) => number;
 /** A code mode script ends with an error after this long, whatever its options line asks for: the bot is busy while it runs. */
 export declare const SCRIPT_TIME_CAP_MS: number;
 /** Runs the pi-dish-sessions CLI as the bot; resolves with its stdout. `signal` stops it. */
