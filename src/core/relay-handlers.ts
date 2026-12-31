@@ -332,9 +332,9 @@ interface FleetHostEntry {
   name: string | null;
   base: string;
   kind?: Remote['kind'];
-  /** Absent while `unconfirmed`: clients read a missing value as not contacted yet. */
-  reachable?: boolean;
-  /** The host has not answered this hub, and has not failed long enough to be down. */
+  /** False without a known descriptor: a browser would take a row with no hostId for this host. */
+  reachable: boolean;
+  /** Set beside `reachable: false`: the host never answered this hub, but is not down either. */
   unconfirmed?: true;
   hostId?: string;
   label?: string;
@@ -494,8 +494,10 @@ const MAX_DIALS = 4;
 const GATEWAY_STATUSES = new Set([502, 503, 504]);
 
 // Reads known to change nothing on the host, spelled as pi-dish clients spell
-// them. Any other path, however close, is sent once.
-const REPEATABLE_READ_RE = /^\/api\/(?:host(?:\/health)?|search|session-spawns\/[^/?]+|sessions(?:\/resolve|\/[^/?]+\/(?:messages(?:\/[^/?]+\/(?:images|media)\/[^/?]+)?|tree|stats|lineage|related|artifacts|search|files|file(?:\/content)?|diff(?:\/patch)?))?)(?:\?|$)/;
+// them. Any other path, however close, is sent once. Left out on purpose: `diff`
+// (each read retires the last snapshot), `diff/patch` (renews it), `host/health`
+// (moves the CPU sample), `tree` (may migrate the file), `files` (builds an index).
+const REPEATABLE_READ_RE = /^\/api\/(?:host|search|session-spawns\/[^/?]+|sessions(?:\/resolve|\/[^/?]+\/(?:messages(?:\/[^/?]+\/(?:images|media)\/[^/?]+)?|stats|lineage|related|artifacts|search|file(?:\/content)?))?)(?:\?|$)/;
 const isRead = (method: string) => method === 'GET' || method === 'HEAD';
 
 interface HostRelay {
@@ -1273,7 +1275,8 @@ export function createRelayHandlers(ports: RelayPorts): RelayHandlers {
     for (const [remote, probe] of probes) {
       const entry: FleetHostEntry = {
         name: remote.name, base: `/hosts/${remote.name}`, kind: remote.kind,
-        ...(probe.reachable || remoteHosts.isDown(remote) ? { reachable: probe.reachable } : { unconfirmed: true }),
+        reachable: probe.reachable,
+        ...(probe.reachable || remoteHosts.isDown(remote) ? {} : { unconfirmed: true }),
       };
       if (probe.reachable && probe.descriptor) {
         entry.hostId = probe.descriptor.hostId;

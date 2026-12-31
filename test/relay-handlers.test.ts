@@ -493,7 +493,7 @@ test('once its connection opened, a silent or dropped write is sent once with an
   };
   // Express serves the variants as the same route; an unlisted spelling is never repeated.
   const once = ['wait', 'wait/', 'Wait?timeout=1'].map(end => `sessions/s/reviews/r/${end}`)
-    .concat('sessions/dropped/messages/', 'sessions/dropped/export', 'dropped');
+    .concat('sessions/dropped/messages/', 'sessions/dropped/diff', 'sessions/dropped/tree', 'dropped');
   const [silentRead, droppedRead, silentWrite, droppedWrite, ...singles] = await Promise.all([
     call('GET', 'sessions/silent/messages?limit=1'), call('GET', 'sessions/dropped/messages'),
     call('POST', 'sessions/silent/messages'), call('POST', 'sessions/dropped/messages'),

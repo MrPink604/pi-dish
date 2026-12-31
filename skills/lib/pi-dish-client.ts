@@ -58,7 +58,7 @@ export interface FleetHost {
   hostId?: unknown;
   self?: unknown;
   reachable?: unknown;
-  /** No answer yet, but not down either: neither `reachable` nor `capabilities` is known. */
+  /** No answer yet, but not down either: check it before `reachable`, which is then false. */
   unconfirmed?: unknown;
   error?: unknown;
   capabilities?: unknown;

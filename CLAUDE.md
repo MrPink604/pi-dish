@@ -2081,7 +2081,8 @@ Raw API, public artifact and parsed comment relays remain separate policies.
   connection never opened (nothing is written before that); after that only
   a read on the `REPEATABLE_READ_RE` allowlist gets one duplicate, and a write
   reports `outcome: 'unknown'`. An `/api/hosts` row for a host that has never
-  answered this hub and is not down has `unconfirmed: true` and no `reachable`.
+  answered this hub and is not down has `unconfirmed: true` beside
+  `reachable: false`; a row without a hostId must never look usable to a browser.
   Success only clears the failure count after `STABLE_RESET_MS` (30s) of
   continuous reachability — a flapper must keep climbing the ladder, not
   reset it to the 3s rung on every brief recovery.

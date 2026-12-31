@@ -777,8 +777,8 @@ test('GET /api/hosts lists self first, then every configured remote', async () =
   // An unreachable peer is reported, with a classified reason and no raw
   // socket/ssh text.
   const down = present(hosts.find(host => host.name === 'down'));
-  assert.equal(down.reachable, undefined, 'one failure right after boot is not down');
-  assert.equal(down.unconfirmed, true);
+  assert.equal(down.reachable, false);
+  assert.equal(down.unconfirmed, true, 'one failure right after boot is not down');
   assert.equal(down.hostId, undefined);
   assert.match(String(down.error), /^[a-z_]+$/);
   assert.equal(down.error, 'connection_refused');
@@ -1165,7 +1165,7 @@ test('a failing ssh forward is reported as a class, never as its stderr', async 
   const hostBody = record(await (await fetch(`${sshHub.base}/api/hosts`)).json());
   const hosts = records(hostBody.hosts);
   const work = present(hosts.find(host => host.name === 'work'));
-  assert.equal(work.reachable, undefined);
+  assert.equal(work.reachable, false);
   assert.equal(work.unconfirmed, true);
   assert.equal(work.error, 'ssh_auth_failed');
 
@@ -1637,7 +1637,9 @@ test('after a hub restart a host that misses its first probe is listed as unconf
   };
   const listing = row();
   assert.equal((await fetch(`${freshHub.base}/hosts/fresh/api/sessions`)).status, 200);
-  assert.deepEqual(await listing, { name: 'fresh', base: '/hosts/fresh', kind: 'direct', unconfirmed: true, error: 'timeout' });
+  assert.deepEqual(await listing, {
+    name: 'fresh', base: '/hosts/fresh', kind: 'direct', reachable: false, unconfirmed: true, error: 'timeout',
+  });
 
   const deadline = Date.now() + 40_000;
   let last = await row();

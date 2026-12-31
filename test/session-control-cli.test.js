@@ -747,6 +747,7 @@ test('peer-session CLI list --active excludes closed bridge ancestors returned i
 test('peer-session CLI close --exact --if-idle skips resolve, checks ifIdleClose fail-closed, and spawn sends requestedBySource', async (t) => {
     const requests = [];
     let remoteIfIdleCap = true;
+    let unconfirmed = false;
     const server = http.createServer((req, res) => {
         const chunks = [];
         req.on('data', (chunk) => chunks.push(chunk));
@@ -763,9 +764,15 @@ test('peer-session CLI close --exact --if-idle skips resolve, checks ifIdleClose
                     hosts: [
                         // Local label collides with remote name "framework" to verify exact host routing.
                         { self: true, name: null, label: 'framework', reachable: true, capabilities: { sessions: true, ifIdleClose: true } },
-                        { self: false, name: 'framework', label: 'framework-remote', reachable: true, capabilities: { sessions: true, ...(remoteIfIdleCap ? { ifIdleClose: true } : {}) } },
+                        unconfirmed
+                            ? { name: 'framework', base: '/hosts/framework', kind: 'direct', reachable: false, unconfirmed: true, error: 'timeout' }
+                            : { self: false, name: 'framework', label: 'framework-remote', reachable: true, capabilities: { sessions: true, ...(remoteIfIdleCap ? { ifIdleClose: true } : {}) } },
                     ],
                 }));
+                return;
+            }
+            if (req.method === 'GET' && req.url === '/hosts/framework/api/host') {
+                res.end(JSON.stringify({ hostId: 'framework-id', capabilities: { sessions: true, ifIdleClose: true } }));
                 return;
             }
             if (req.method === 'GET' && req.url === '/api/harnesses') {
@@ -807,6 +814,13 @@ test('peer-session CLI close --exact --if-idle skips resolve, checks ifIdleClose
     assert.equal(requests.some(r => r.url === '/api/sessions/exact-remote-id/close'), false, 'must not hit local host');
     const closeReq = (0, test_types_js_1.present)(requests.find(r => r.url === '/hosts/framework/api/sessions/exact-remote-id/close'));
     assert.deepEqual(closeReq.body, { ifIdle: true });
+    // A host this server has not confirmed yet is asked itself, not refused as unreachable.
+    unconfirmed = true;
+    requests.length = 0;
+    await run(['close', 'exact-remote-id', '--host', 'framework', '--exact', '--if-idle'], base);
+    assert.deepEqual(requests.map(r => r.url), ['/api/hosts', '/hosts/framework/api/host', '/hosts/framework/api/sessions/exact-remote-id/close']);
+    assert.match((await run(['hosts'], base)).stdout, /^framework\tunconfirmed:timeout\t/m);
+    unconfirmed = false;
     // Older remote without ifIdleClose capability fails closed without posting /close.
     remoteIfIdleCap = false;
     requests.length = 0;

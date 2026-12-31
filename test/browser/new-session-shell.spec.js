@@ -14,6 +14,21 @@ const fixtures_js_1 = require("./fixtures.js");
     await page.evaluate(() => fixtureElement(window.peerWorkspaceButton, 'peer workspace button').click());
     await (0, fixtures_js_1.expect)(page.locator('#newSessionCwd')).toHaveValue('/peer-manual');
 });
+(0, fixtures_js_1.test)('a host the hub has never heard from is not offered as a launch destination', async ({ page, fleet }) => {
+    await page.route(`${fleet.self.base}/api/hosts`, async (route) => {
+        const { hosts } = await (await route.fetch()).json();
+        // The row the server sends while the first probes fail: no hostId to launch on.
+        await route.fulfill({ json: { hosts: [...hosts,
+                    { name: 'paused', base: '/hosts/paused', kind: 'direct', reachable: false, unconfirmed: true, error: 'timeout' }] } });
+    });
+    await page.route(`${fleet.self.base}/hosts/paused/**`, route => route.fulfill({ status: 502, json: { error: 'Host paused is unreachable' } }));
+    await page.reload();
+    await fixtures_js_1.expect.poll(() => page.evaluate(() => fixtureApp.features.hostDirectory.effectiveHosts().map(host => host.base))).toContain('/hosts/paused');
+    await page.evaluate(() => fixtureApp.features.newSessionController.open({ cwd: '/initial' }));
+    await (0, fixtures_js_1.expect)(page.locator('#nsHostSelect option')).toHaveCount(2);
+    (0, fixtures_js_1.expect)(await page.locator('#nsHostSelect option').evaluateAll(options => options.map(option => option.value)))
+        .toEqual([fleet.self.hostId, fleet.peer.hostId]);
+});
 (0, fixtures_js_1.test)('disposing the form retires late harness results, debounce callbacks and input listeners', async ({ page, fleet }) => {
     const reads = [];
     let modelReads = 0;
