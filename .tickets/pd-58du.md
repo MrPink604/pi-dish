@@ -13,6 +13,8 @@ tags: [sessions, performance]
 
 Every GET /api/sessions, /api/search, /api/sessions/resolve, /api/sessions/resolve-batch, /related, /lineage and #ref expansion calls buildSessionCatalog (src/core/session-catalog-runtime.ts), a synchronous walk of every session store. Requests queue behind each other. Only a bot's worker watch avoids it (`live=1` on resolve).
 
+A watch on a worker started with report 'none' uses plain `resolve`, so it still does a full walk per poll.
+
 ## Any sharing must not produce refs from stale rows
 
 Sharing one walk between requests was tried and withdrawn, because it answered refs from rows older than the stores:

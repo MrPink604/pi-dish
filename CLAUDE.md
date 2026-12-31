@@ -376,8 +376,9 @@ including OMP named children, are revalidated against ambiguity on route access.
 every other request. Its rows are not shared between requests: a ref taken from an old
 row can name another session. Only a bot's worker watch avoids it. The watch polls with
 one `resolve --last-message`; that sends `live=1`, which answers a full id from the
-live registry when the claimed transcript still carries the id, and `watch=1` on
-`/messages`, which refuses a transcript that no longer does. A handler that awaits
+live registry, and `watch=1` on `/messages`. Both turn down a transcript found by its
+header id once the header names another session. An id from anywhere else (file name,
+Prime's roster) is never checked against the header, which may differ. A handler that awaits
 after building a catalog must check private access again before answering.
 The server logs `{"event":"event-loop-delay","ms":N}` for stalls over 500 ms.
 

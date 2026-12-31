@@ -159,19 +159,19 @@ test('only a watch poll for the full id of a live session skips the walk', async
 });
 test('a live row in doubt is looked up in full', async () => {
     const http = client(newRuntime());
-    const walked = async (id) => { const before = walks; await http.resolve(id, { live: '1' }); return walks > before; };
-    const name = `2026-11-01T00-00-00-000Z_${THIEF}`;
-    const file = transcript(workspace, name, { id: THIEF });
-    goLive(name, file);
-    assert.equal(await walked(name), false);
-    transcript(workspace, name, { id: '01a2ccf1-3333-7000-8000-000000000003' });
-    assert.equal(await walked(name), true, 'the file now carries another session');
+    const walked = async (id) => { const before = walks; assert.equal((await http.resolve(id, { live: '1' })).id, id); return walks > before; };
+    nested(THIEF);
+    const file = path.join(workspace, 'run-1', 'session.jsonl');
+    goLive(THIEF, file);
+    assert.equal(await walked(THIEF), false);
+    nested('01a2ccf1-3333-7000-8000-000000000003');
+    assert.equal(await walked(THIEF), true, 'the file now carries another session');
     fs.rmSync(file);
-    assert.equal(await walked(name), true, 'the file is gone');
-    transcript(workspace, name, { id: THIEF });
-    assert.equal(await walked(name), false);
-    goLive(name, file, 'second');
-    assert.equal(await walked(name), true, 'two processes claim the session');
+    assert.equal(await walked(THIEF), true, 'the file is gone, or not written yet');
+    nested(THIEF);
+    assert.equal(await walked(THIEF), false);
+    goLive(THIEF, file, 'second');
+    assert.equal(await walked(THIEF), true, 'two processes claim the session');
 });
 test('a locked watch poll is not told of a private worker', async () => {
     goLive('private-one', transcript(privateRoot, 'private-one'));
@@ -179,18 +179,29 @@ test('a locked watch poll is not told of a private worker', async () => {
     assert.equal((await client(runtime).resolve('private-one', { live: '1' })).status, 404);
     assert.equal((await client(runtime, true).resolve('private-one', { live: '1' })).id, 'private-one');
 });
-test('a transcript carries its identity in the header, or in a name the header does not contradict', () => {
-    const carries = (harness, native, file) => discovery.transcriptCarriesIdentity(sourceForIdentity(harness, nativeId(native), file));
-    const agents = path.join(ompWorkspace, 'omp-parent');
-    const agent = transcript(agents, 'Agent', { id: 'child-one' });
-    assert.equal(carries('omp', 'child-one', agent), true);
-    assert.equal(carries('omp', 'child-two', agent), false);
-    const named = transcript(workspace, `t_${THIEF}`, { id: THIEF });
-    assert.equal(carries('pi', `t_${THIEF}`, named), true);
-    assert.equal(carries('pi', 'named-by-hand', transcript(workspace, 'named-by-hand', { id: THIEF })), true, 'a chosen file name is the id');
-    assert.equal(carries('pi', `t_${THIEF}`, transcript(workspace, `t_${THIEF}`, { id: undefined })), true);
-    fs.writeFileSync(named, 'not a transcript\n');
-    assert.equal(carries('pi', `t_${THIEF}`, named), false);
+test('only a transcript found by its header id is turned down for naming another session', () => {
+    const agents = transcript(ompWorkspace, 'omp-parent').slice(0, -'.jsonl'.length);
+    const agent = transcript(agents, 'Agent', { id: 'child-two' });
+    nested('child-two');
+    const other = (harness, native, file) => discovery.transcriptNamesAnotherSession(sourceForIdentity(harness, nativeId(native), file));
+    const generic = path.join(workspace, 'run-1', 'session.jsonl');
+    assert.deepEqual([other('omp', 'child-two', agent), other('omp', 'child-one', agent)], [false, true]);
+    assert.deepEqual([other('pi', 'child-two', generic), other('pi', 'child-one', generic)], [false, true]);
+    const named = transcript(workspace, OMP_NAME, { id: THIEF });
+    assert.equal(other('pi', OMP_NAME, named), false, 'a file name is the id, whatever the header says');
+    assert.equal(other('pi', OMP_NAME.slice(25), named), false, 'a claim may use a shorter id than the file name');
+    assert.equal(other('prime', 'roster-id', named), false, 'the Prime daemon names its roots');
+    assert.equal(other('prime', 'roster-id', generic), false);
+    const artifact = transcript(path.join(home, '.prime', 'agent', 'session-artifacts', 'root', 'sub-1'), 'a', { id: 'rlm-one' });
+    fs.mkdirSync(path.join(home, '.prime', 'agent', 'sessions'), { recursive: true });
+    const child = (0, test_types_js_1.present)(discovery.discoverHarnessSessions().candidates.find(row => row.nativeSessionId === nativeId('rlm-one')));
+    assert.equal(discovery.transcriptNamesAnotherSession(child), false);
+    fs.writeFileSync(artifact, `${JSON.stringify({ type: 'session', id: 'rlm-two' })}\n`);
+    assert.equal(discovery.transcriptNamesAnotherSession(child), true, 'a Prime subagent is found by its header');
+    for (const unwritten of ['', '{"type":"sess']) {
+        fs.writeFileSync(generic, unwritten);
+        assert.equal(other('pi', 'child-two', generic), false, 'a header still being written names no one');
+    }
 });
 test('an unlock revoked while a search yields hides private rows and their counts', async () => {
     transcript(privateRoot, 'private-one');

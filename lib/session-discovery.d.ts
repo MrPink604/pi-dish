@@ -17,10 +17,10 @@ interface FindOptions extends DiscoveryOptions {
 declare function readSessionHeader(filePath: string, profileId?: string): SessionHeader | null;
 declare function safeHeaderSessionId(value: unknown): NativeSessionId | null;
 /**
- * Whether a transcript still belongs to the session it was looked up for. An id taken from the header must still be
- * there; an id taken from the file name is contradicted by a header naming another uuid than the name ends in.
+ * Whether a transcript found by its header id now names another session. A header not written yet, or unreadable,
+ * names none.
  */
-declare function transcriptCarriesIdentity(source: SessionSource): boolean;
+declare function transcriptNamesAnotherSession(source: SessionSource): boolean;
 /**
  * Basename identity for normal files; generic/nested session files use
  * validated header ids. Nested layouts are bounded.
@@ -114,7 +114,7 @@ declare const _default: {
     createNestedSubsessionResolver: typeof createNestedSubsessionResolver;
     resolveNestedSubsessionRouteId: typeof resolveNestedSubsessionRouteId;
     readSessionHeader: typeof readSessionHeader;
-    transcriptCarriesIdentity: typeof transcriptCarriesIdentity;
+    transcriptNamesAnotherSession: typeof transcriptNamesAnotherSession;
     safeHeaderSessionId: typeof safeHeaderSessionId;
     DEFAULT_MAX_DEPTH: number;
     DEFAULT_MAX_FILES: number;

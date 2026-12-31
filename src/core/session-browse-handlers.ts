@@ -1,3 +1,4 @@
+import fs = require('fs');
 import path = require('path');
 import type { ApplicationRequest, ApplicationResponse, RouteHandler } from './http-boundary';
 import { errorMessage } from './http-boundary';
@@ -14,7 +15,7 @@ import type { HibernationState } from './session-api';
 import { canonicalSessionPath, historicalAdvice, lightweightSessionInfo, visitSearchRows, type CatalogRuntime } from './session-catalog-runtime';
 import { buildSourceSession, type CatalogSession, type SessionCatalog } from './session-catalog';
 import { privacySnapshot } from './private-sessions';
-import { transcriptCarriesIdentity } from './session-discovery';
+import { transcriptNamesAnotherSession } from './session-discovery';
 import type { IncomingMessage } from 'http';
 
 export interface SessionBrowsePorts {
@@ -248,7 +249,8 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
     if (req.query.live === '1') {
       const live = runtime.getActiveSessions().find(session => session.id === ref);
       if (live?.sessionFile && !live.conflicted && (includePrivate || !live.private)
-          && transcriptCarriesIdentity(sourceForIdentity(live.harnessId, live.nativeSessionId, live.sessionFile))) {
+          && fs.existsSync(live.sessionFile)
+          && !transcriptNamesAnotherSession(sourceForIdentity(live.harnessId, live.nativeSessionId, live.sessionFile))) {
         return res.json({ session: live, ref: live.id });
       }
     }
