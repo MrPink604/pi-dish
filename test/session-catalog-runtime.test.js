@@ -28,8 +28,13 @@ const workspace = path.join(home, '.pi', 'agent', 'sessions', '--w--');
 const ompWorkspace = path.join(home, '.omp', 'agent', 'sessions', '-w');
 const privateRoot = path.join(home, '.local', 'state', 'pi-dish', 'private-sessions', 'pi');
 const registry = path.join(home, '.pi', 'dish', 'sessions');
-for (const dir of [workspace, ompWorkspace, privateRoot, registry])
-    fs.mkdirSync(dir, { recursive: true });
+test.beforeEach(() => {
+    for (const dir of [workspace, ompWorkspace, privateRoot, registry]) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.mkdirSync(dir, { recursive: true });
+    }
+    invalidateRegistryCache();
+});
 let walks = 0;
 let failWalk = false;
 const walk = discovery.discoverHarnessSessions;
@@ -105,6 +110,7 @@ test('a started, closed, renamed, deleted or newly private session shows in the 
     assert.ok(!ids(runtime, true).includes('fresh'));
 });
 test('a walk is reused for five seconds at most, and a failed one never', t => {
+    transcript(workspace, 'steady');
     const parent = transcript(ompWorkspace, 'omp-parent').slice(0, -'.jsonl'.length);
     fs.mkdirSync(parent, { recursive: true });
     settle();
@@ -128,30 +134,92 @@ test('an exact id resolves without a walk to the row a full catalog has', () => 
     const worker = transcript(workspace, 'worker');
     transcript(workspace, 'fork', { parentSession: worker });
     recordLaunch('worker', 'boss');
+    transcript(privateRoot, 'private-one');
+    transcript(transcript(ompWorkspace, 'omp-parent').slice(0, -'.jsonl'.length), 'Agent', { id: 'omp-child' });
     settle();
     const runtime = newRuntime();
     assert.equal(runtime.resolveExactSession('worker', false), null, 'nothing is known before the first walk');
     const full = runtime.buildSessionCatalog({ includePrivate: true });
-    const same = (id) => assert.deepEqual((0, test_types_js_1.present)(runtime.resolveExactSession(id, false)).session, full.byId.get(id), id);
+    const same = (id) => assert.deepEqual((0, test_types_js_1.present)(runtime.resolveExactSession(id, false)), full.byId.get(id), id);
     assert.equal(walksDuring(() => {
         same('worker');
         same('fork');
         assert.equal(runtime.resolveExactSession('work', false), null, 'a prefix needs the catalog');
         assert.equal(runtime.resolveExactSession('private-one', false), null, 'a locked caller is not told');
-        assert.equal(runtime.resolveExactSession('private-one', true)?.session.private, true);
-        assert.ok(!(0, test_types_js_1.present)(runtime.resolveExactSession('worker', false)).peerIds?.includes('private-one'));
+        assert.equal(runtime.resolveExactSession('private-one', true)?.private, true);
         assert.equal(runtime.resolveExactSession(encodeSessionKey('omp', nativeId('omp-child')), false), null, 'a header id needs the whole store');
     }), 0);
     const stop = goLive('worker', worker);
-    const live = (0, test_types_js_1.present)(runtime.resolveExactSession('worker', false)).session;
+    const live = (0, test_types_js_1.present)(runtime.resolveExactSession('worker', false));
     assert.deepEqual(live, runtime.buildSessionCatalog().byId.get('worker'));
     assert.deepEqual([live.isActive, live.name, live.familyParentId], [true, 'Live worker', 'boss']);
     stop();
-    assert.equal(runtime.resolveExactSession('worker', false)?.session.isActive, false);
+    assert.equal(runtime.resolveExactSession('worker', false)?.isActive, false);
     fs.rmSync(worker);
     assert.equal(runtime.resolveExactSession('worker', false), null);
 });
+/** `GET /api/sessions/resolve` for `ref`: the status, and the id and short ref it answered. */
+function resolver(runtime) {
+    const handlers = createSessionBrowseHandlers({ catalog: runtime, hibernated: () => new Map(), privateUnlocked: () => false });
+    return (ref) => {
+        let status = 200;
+        let body = {};
+        const res = { status(code) { status = code; return res; }, json(value) { body = value; } };
+        void handlers.resolve({ query: { id: ref } }, res, () => { });
+        return { status, id: body.session?.id, ref: body.ref };
+    };
+}
+test('a returned ref still means the same session after another takes its prefix', () => {
+    const uuid = '01a2ccf1-1111-7000-8000-000000000001';
+    transcript(ompWorkspace, `2026-12-01T00-00-00-000Z_${uuid}`);
+    const run = path.join(workspace, 'run-1'); // Below what the shared walk's lifetime check stamps.
+    fs.mkdirSync(run);
+    settle();
+    const runtime = newRuntime();
+    const resolve = resolver(runtime);
+    const id = encodeSessionKey('omp', nativeId(`2026-12-01T00-00-00-000Z_${uuid}`));
+    assert.equal(resolve(id).ref, '01a2ccf1', 'the first lookup walks the stores');
+    assert.equal(resolve('01a2ccf1').id, id);
+    runtime.buildSessionCatalog();
+    const thief = '01a2ccf1-2222-7000-8000-000000000002';
+    fs.renameSync(transcript(run, 'x', { id: thief }), path.join(run, 'session.jsonl'));
+    const again = (0, test_types_js_1.present)(resolve(id).ref);
+    assert.equal(resolve(again).id, id);
+    const byUuid = (0, test_types_js_1.present)(resolve(uuid).ref);
+    assert.equal(resolve(byUuid).id, id, 'a lookup inside the shared walk\u2019s lifetime sees the new session');
+    assert.equal(resolve('01a2ccf1').id, thief);
+});
+test('a second file claiming an id, or a replaced one, is seen by the next lookup', () => {
+    const agents = transcript(ompWorkspace, 'omp-parent').slice(0, -'.jsonl'.length);
+    const agent = transcript(agents, 'Agent', { id: 'child-one' });
+    settle();
+    const runtime = newRuntime();
+    const resolve = resolver(runtime);
+    const child = encodeSessionKey('omp', nativeId('child-one'));
+    assert.equal(resolve(child).status, 200);
+    const copy = transcript(agents, 'Copy', { id: 'child-one' });
+    assert.equal(resolve(child).status, 404);
+    fs.rmSync(copy);
+    fs.rmSync(agent);
+    transcript(agents, 'Agent', { id: 'child-two' });
+    assert.equal(resolve(child).status, 404);
+    assert.equal(resolve(encodeSessionKey('omp', nativeId('child-two'))).status, 200);
+});
+test('an exact lookup keeps to the index sync budget', t => {
+    transcript(workspace, 'unindexed');
+    settle();
+    const budget = process.env.PI_DISH_INDEX_SYNC_BUDGET;
+    process.env.PI_DISH_INDEX_SYNC_BUDGET = '0';
+    t.after(() => { if (budget === undefined)
+        delete process.env.PI_DISH_INDEX_SYNC_BUDGET;
+    else
+        process.env.PI_DISH_INDEX_SYNC_BUDGET = budget; });
+    const runtime = newRuntime();
+    runtime.buildSessionCatalog();
+    assert.equal((0, test_types_js_1.present)(runtime.resolveExactSession('unindexed', false)).messageCount, 0, 'a header-only row, not a parsed transcript');
+});
 test('an unlock revoked while a search yields hides private rows and their counts', async () => {
+    transcript(privateRoot, 'private-one');
     const runtime = newRuntime();
     const run = async (route, stillUnlocked) => {
         let checks = 0;

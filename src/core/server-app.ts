@@ -705,7 +705,7 @@ export function startServer(rootDirectory: string): Server {
     return {
       selfHostId: hostIdentity.getHostId(),
       resolveLocal: (id, exactOnly) => {
-        if (!built) built = catalog.buildSessionCatalog();
+        if (!built) built = catalog.buildSessionCatalog({ fresh: true });
         return catalog.resolveRefInCatalog(built, id, exactOnly).session;
       },
       fleetNames: () => remoteHosts.listRemotes().map((remote) => remote.name),

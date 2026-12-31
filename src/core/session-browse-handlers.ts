@@ -247,8 +247,8 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
       res.json({ session: hibernation ? { ...session, hibernation } : session, ref: shortRef });
     };
     const exact = runtime.resolveExactSession(ref, includePrivate);
-    if (exact) return reply(exact.session, exact.peerIds ? stableSessionRef(ref, exact.peerIds) : ref);
-    const resolver = createCatalogResolver(runtime.buildSessionCatalog({ includePrivate }));
+    if (exact) return reply(exact, exact.id);
+    const resolver = createCatalogResolver(runtime.buildSessionCatalog({ includePrivate, fresh: true }));
     const { session, matches, materialize } = resolver.resolveOne(ref);
     if (session) return reply(session, resolver.refFor(session.id));
     if (matches.length > 1) {
@@ -289,7 +289,7 @@ export function createSessionBrowseHandlers(ports: SessionBrowsePorts) {
     }
     if (!ids.length) return res.json({ results: {} });
     const includePrivate = ports.privateUnlocked(req);
-    const catalog = runtime.buildSessionCatalog({ includePrivate });
+    const catalog = runtime.buildSessionCatalog({ includePrivate, fresh: true });
     const resolver = createCatalogResolver(catalog);
     const hibernated = ports.hibernated();
     const results: Record<string, unknown> = Object.create(null);

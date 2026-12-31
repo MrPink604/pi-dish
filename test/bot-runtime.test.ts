@@ -809,25 +809,65 @@ test('spawn_worker returns the ref at once and the worker\u2019s answer arrives 
   assert.equal(bot.events.filter(event => event.event === 'agent_start').length, 2, 'the report starts its own run');
 });
 
-test('a watch asks once per poll, up to a fifth early and never late', async t => {
-  const calls: string[][] = [];
+test('a watch asks once per wake, and every wait it schedules is spread', async t => {
+  t.mock.method(Math, 'random', () => 0.999999); // The earliest poll: a fifth before the 400 ms interval.
+  let asked: string[][] = [];
+  let answers = [{ busy: true, total: 1 }];
   const bot = await openTestBot(t, async args => {
-    calls.push(args);
     if (args[0] === 'spawn') return JSON.stringify({ sessionId: 'worker-1', harness: 'pi' });
-    const done = calls.filter(call => call[0] === 'resolve').length > 2;
+    asked.push(args);
+    const { busy, total } = answers.length > 1 ? answers.shift()! : answers[0];
     return JSON.stringify({
-      session: { id: 'worker-1', isActive: true, turnInProgress: !done },
-      window: { totalMessages: 2, messages: [{ role: 'assistant', content: 'ONCE' }] },
+      session: { id: 'worker-1', isActive: true, turnInProgress: busy },
+      window: { totalMessages: total, messages: [{ role: 'assistant', content: `ANSWER ${total}` }] },
     });
-  });
-  bot.respond(toolCall(bot, 'spawn_worker', { name: 'one', brief: 'Go.' }), bot.faux.fauxAssistantMessage('Started.'),
-    () => bot.faux.fauxAssistantMessage('Relayed.'));
+  }, { pollMs: { first: 400, max: 400 } });
+  bot.respond(toolCall(bot, 'spawn_worker', { name: 'one', brief: 'Go.' }), bot.faux.fauxAssistantMessage('Started.'), relay(bot));
   await bot.runtime.prompt('Go', 'followUp');
-  await until(() => reportsOf(bot).length === 1, 'the report arrives');
-  const polls = calls.filter(args => args[0] !== 'spawn');
-  assert.ok(polls.length >= 3);
-  for (const poll of polls) assert.deepEqual(poll, ['resolve', 'worker-1', '--json', '--fields', 'all', '--last-message']);
+  await until(() => said(bot, 'Started.') && asked.length > 0, 'the watch runs');
 
+  const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
+  const dbPath = path.join(path.dirname(path.dirname(bot.mirrorPath)), 'durable.sqlite');
+  await bot.reopen(() => {
+    const db = new sqlite.DatabaseSync(dbPath);
+    try {
+      // Every state a wake commits, with the time left until the deadline it set.
+      db.exec(`
+        CREATE TABLE wakes (phase TEXT, since INTEGER, reports INTEGER, wait REAL);
+        CREATE TRIGGER cap_wake AFTER UPDATE OF record ON tasks
+        WHEN NEW.kind = 'bot.worker-watch' AND (NEW.status = 'sleeping' OR (json_extract(NEW.record, '$.state.checkpoint.phase') = 'report'
+          AND json_extract(OLD.record, '$.state.checkpoint.phase') = 'poll'))
+        BEGIN INSERT INTO wakes VALUES (json_extract(NEW.record, '$.state.checkpoint.phase'), json_extract(NEW.record, '$.state.checkpoint.since'),
+          json_extract(NEW.record, '$.state.checkpoint.reports'), json_extract(NEW.record, '$.state.until') - unixepoch('subsec') * 1000); END;
+      `);
+      // A script already took the answer of 2 messages.
+      const rev = db.prepare(
+        `SELECT r.document_id, r.seq, r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = 'bot.memory' ORDER BY r.seq DESC LIMIT 1`,
+      ).get() as { document_id: number; seq: number; content: string };
+      const memory = JSON.parse(rev.content) as { workers: Record<string, WorkerRecord & { seen?: number }> };
+      Object.values(memory.workers)[0]!.seen = 2;
+      db.prepare('UPDATE document_revisions SET content = ? WHERE document_id = ? AND seq = ?').run(JSON.stringify(memory), rev.document_id, rev.seq);
+    } finally { db.close(); }
+    asked = [];
+    answers = [{ busy: true, total: 1 }, { busy: false, total: 2 }, { busy: false, total: 4 }];
+  });
+  type Wake = { phase: string; since: number; reports: number; wait: number };
+  let wakes: Wake[] = [];
+  await until(() => {
+    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try { wakes = db.prepare('SELECT * FROM wakes').all() as Wake[]; } finally { db.close(); }
+    // The report's own commit goes back to sleep without a poll.
+    return wakes.length === 5 && asked.length === 4;
+  }, 'one question per wake');
+  for (const args of asked) assert.deepEqual(args, ['resolve', 'worker-1', '--json', '--fields', 'all', '--last-message']);
+  // Still working, answer already taken, reported, watching again after the report, nothing new.
+  assert.deepEqual(wakes.map(wake => [wake.phase, wake.since > 1 ? wake.since : 'start', wake.reports]),
+    [['poll', 'start', 0], ['poll', 2, 0], ['report', 4, 1], ['poll', 4, 1], ['poll', 4, 1]]);
+  for (const { phase, wait } of wakes) if (phase === 'poll') assert.ok(wait > 0 && wait <= 321, `a wait of ${wait} ms is not spread`);
+  assert.equal(reportsOf(bot).length, 1);
+});
+
+test('a spread wait is up to a fifth early and never late', t => {
   const random = t.mock.method(Math, 'random', () => 0);
   assert.equal(runtimeModule.jittered(60_000), 60_000);
   random.mock.mockImplementation(() => 0.999999);

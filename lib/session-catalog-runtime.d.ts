@@ -20,19 +20,20 @@ export type SessionFileInfo = SessionInfo & {
 };
 export interface CatalogRuntime {
     readonly options: SessionCatalogOptions;
-    /** Private rows stay hidden unless `includePrivate` (a PIN-unlocked request). */
+    /**
+     * Private rows stay hidden unless `includePrivate` (a PIN-unlocked request). `fresh` walks the stores again: a
+     * lookup that picks which session a ref means must not miss one written since the shared walk.
+     */
     buildSessionCatalog(options?: {
         activeOnly?: boolean;
         includePrivate?: boolean;
+        fresh?: boolean;
     }): SessionCatalog;
     /**
-     * One session by its exact route id, without a corpus walk; null when only a catalog can answer. `peerIds` are the
-     * other ids a short ref must not match, null when they are not all known.
+     * One session by its exact route id, without a corpus walk; null when only a catalog can answer. The walk it reads
+     * may be old, so it cannot vouch for a short ref: another session may own it by now.
      */
-    resolveExactSession(id: string, includePrivate: boolean): {
-        session: CatalogSession;
-        peerIds: readonly string[] | null;
-    } | null;
+    resolveExactSession(id: string, includePrivate: boolean): CatalogSession | null;
     getActiveSessions(registered?: readonly BridgeRegistryEntry[]): readonly CatalogSession[];
     enumerateSessionCandidates(excludeIds?: ReadonlySet<string>): DiscoveryCandidate[];
     filterSessionsByQuery(list: readonly CatalogSession[], query: string): Promise<readonly CatalogSession[]>;
