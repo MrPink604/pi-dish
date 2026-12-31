@@ -25,13 +25,18 @@ const mode = (file: string) => fs.statSync(file).mode & 0o777;
 const loop = (ms: number) => ({ event: 'event-loop-delay' as const, ms });
 
 test('both diagnostics are recorded with their allowlisted fields, owner-only', async t => {
-  t.mock.method(console, 'error', () => {});
-  const remote = { name: 'peer', kind: 'direct' as const, origin: 'http://127.0.0.1:1', token: 'secret' };
-  const fail = (ago: number) => remoteHosts.noteTransportFailure(remote, 'secret http://h/?token=x', Date.now() - ago);
-  fail(remoteHosts.DOWN_SPAN_MS); // Nothing is recorded before a server starts the log.
+  const errors = t.mock.method(console, 'error', () => {});
+  const goDown = (name: string) => {
+    const remote = { name, kind: 'direct' as const, origin: 'http://127.0.0.1:1', token: 'secret' };
+    for (const ago of [remoteHosts.DOWN_SPAN_MS, 0]) remoteHosts.noteTransportFailure(remote, 'secret http://h/?token=x', Date.now() - ago);
+  };
   const file = path.join(process.env.HOME!, '.pi', 'dish', 'logs', 'diagnostics.jsonl');
+  goDown('early');
+  assert.match(String(errors.mock.calls[0]?.arguments[0]), /^\[hosts\] \{"event":"host_down","host":"early",/);
+  await delay(100); // A write would be asynchronous, and there is no event for its absence.
+  assert.equal(fs.existsSync(path.dirname(file)), false, 'nothing is recorded before a server starts the log');
   startDiagnosticLog();
-  fail(0);
+  goDown('peer');
   let at = 0;
   let tick = () => {};
   watchEventLoopDelay({ now: () => at, every: (_ms, run) => { tick = run; return { unref() {} }; }, log: () => {} });
@@ -67,6 +72,44 @@ test('the file rotates at its cap and keeps one old copy', async () => {
     assert.equal(mode(name), 0o600);
   }
   assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), ['diagnostics.jsonl', 'diagnostics.jsonl.1']);
+});
+
+test('a failed rotation drops the record instead of outgrowing the cap', async t => {
+  const errors = t.mock.method(console, 'error', () => {});
+  const file = logFile();
+  fs.mkdirSync(path.join(`${file}.1`, 'in the way'), { recursive: true });
+  const record = createDiagnosticLog(file, { maxBytes: 200 });
+  for (let ms = 1; ms <= 3; ms++) record(loop(ms));
+  await waitFor(() => errors.mock.callCount() > 0, 'rotation failure');
+  assert.deepEqual(read(file).map(entry => entry.ms), [1, 2]);
+  fs.rmSync(`${file}.1`, { recursive: true });
+  record(loop(4));
+  await waitFor(() => read(file)[0]?.ms === 4, 'a record after rotation works again');
+  assert.deepEqual([`${file}.1`, file].map(name => read(name).map(entry => entry.ms)), [[1, 2], [4]]);
+});
+
+test('an existing directory and file are made owner-only', async () => {
+  const file = logFile();
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, '{"ms":1}\n');
+  fs.chmodSync(path.dirname(file), 0o755);
+  fs.chmodSync(file, 0o644);
+  createDiagnosticLog(file)(loop(2));
+  await waitFor(() => read(file).length === 2, 'the appended record');
+  assert.deepEqual([mode(path.dirname(file)), mode(file)], [0o700, 0o600]);
+});
+
+test('a symlinked log directory is refused and its target left alone', async t => {
+  const errors = t.mock.method(console, 'error', () => {});
+  const file = logFile();
+  const target = `${path.dirname(file)}.target`;
+  fs.mkdirSync(target);
+  fs.chmodSync(target, 0o755);
+  fs.symlinkSync(target, path.dirname(file));
+  createDiagnosticLog(file)(loop(1));
+  await waitFor(() => errors.mock.callCount() > 0 || fs.existsSync(file), 'the attempt to finish');
+  assert.deepEqual([fs.readdirSync(target), mode(target)], [[], 0o755]);
+  assert.equal(errors.mock.callCount(), 1);
 });
 
 test('an unusable path costs one message, and recording resumes once it is usable', async t => {
